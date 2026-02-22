@@ -1,6 +1,7 @@
 import { createHashRouter, RouterProvider } from 'react-router';
 import AppShell from './components/layout/AppShell';
 import Dashboard from './routes/Dashboard';
+import Members from './routes/Members';
 import Settings from './routes/Settings';
 
 const router = createHashRouter([
@@ -9,9 +10,8 @@ const router = createHashRouter([
     element: <AppShell />,
     children: [
       { index: true, element: <Dashboard /> },
+      { path: 'members', element: <Members /> },
       { path: 'settings', element: <Settings /> },
-      // Phase 1: Only Dashboard and Settings are active pages.
-      // Termine, Mitglieder, Sperrtermine will be added in later phases.
     ],
   },
 ]);
