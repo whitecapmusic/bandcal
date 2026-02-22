@@ -4,6 +4,8 @@ mod commands;
 
 use db::{AppState, setup_db};
 use tauri::Manager;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -13,7 +15,10 @@ pub fn run() {
             let db = tauri::async_runtime::block_on(setup_db(app));
 
             // Register the database pool in Tauri's managed state so all commands can access it
-            app.manage(AppState { db });
+            app.manage(AppState {
+                db,
+                sync_cancel: Arc::new(AtomicBool::new(false)),
+            });
 
             // Register the window-state plugin (desktop only)
             // This persists window size and position across restarts

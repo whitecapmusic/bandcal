@@ -1,11 +1,16 @@
 use sqlx::{Pool, Sqlite, SqlitePool, sqlite::SqliteConnectOptions};
 use tauri::{App, Manager};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Shared application state managed by Tauri.
 /// All Tauri commands that access the database receive this via `State<'_, AppState>`.
 pub struct AppState {
     pub db: Pool<Sqlite>,
+    /// Cancellation flag for the background feed-sync loop.
+    /// Set to `true` by `cancel_sync` command; reset to `false` at sync start.
+    pub sync_cancel: Arc<AtomicBool>,
 }
 
 /// Initialize the SQLite database for the application.
