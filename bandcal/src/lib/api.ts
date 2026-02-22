@@ -83,12 +83,12 @@ export const api = {
   // Feed commands
   validateFeed: (url: string): Promise<FeedValidationResult> =>
     invoke('validate_feed', { url }),
-  addMemberFeed: (member_id: number, url: string, label: string): Promise<number> =>
-    invoke('add_member_feed', { member_id, url, label }),
-  listMemberFeeds: (member_id: number): Promise<MemberFeed[]> =>
-    invoke('list_member_feeds', { member_id }),
-  toggleMemberFeed: (feed_id: number, enabled: boolean): Promise<void> =>
-    invoke('toggle_member_feed', { feed_id, enabled }),
-  deleteMemberFeed: (feed_id: number): Promise<void> =>
-    invoke('delete_member_feed', { feed_id }),
+  addMemberFeed: (memberId: number, url: string, label: string): Promise<number> =>
+    invoke('add_member_feed', { memberId, url, label }),
+  listMemberFeeds: (memberId: number): Promise<MemberFeed[]> =>
+    invoke('list_member_feeds', { memberId }),
+  toggleMemberFeed: (feedId: number, enabled: boolean): Promise<void> =>
+    invoke('toggle_member_feed', { feedId, enabled }),
+  deleteMemberFeed: (feedId: number): Promise<void> =>
+    invoke('delete_member_feed', { feedId }),
 };
