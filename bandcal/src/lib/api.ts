@@ -20,4 +20,6 @@ export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSetting: (key: string, value: string) =>
     invoke('update_setting', { key, value }),
+  sendTestEmail: (recipient: string) =>
+    invoke<string>('send_test_email', { recipient }),
 };

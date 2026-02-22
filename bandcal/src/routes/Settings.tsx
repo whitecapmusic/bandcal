@@ -1,24 +1,95 @@
-export default function Settings() {
-  return (
-    <div className="page-enter p-8">
-      <div className="mb-8">
-        <h1 className="text-3xl font-bold text-foreground mb-2">Einstellungen</h1>
-        <p className="text-muted-foreground text-base">
-          Organizer-Profil, SMTP-Konfiguration und App-Einstellungen.
-        </p>
-      </div>
+import { useState, useEffect, useCallback } from 'react';
+import { Settings as SettingsIcon, Mail } from 'lucide-react';
+import { api, Settings } from '@/lib/api';
+import { GeneralTab } from '@/components/settings/GeneralTab';
+import { EmailTab } from '@/components/settings/EmailTab';
 
-      {/* Placeholder card */}
-      <div className="rounded-lg border border-border bg-card p-6 shadow-sm max-w-md">
-        <div className="flex items-center gap-3 mb-3">
-          <div className="w-2 h-8 rounded-full bg-primary shrink-0" />
-          <h2 className="text-lg font-semibold text-card-foreground">Wird in Plan 03 gebaut</h2>
-        </div>
-        <p className="text-muted-foreground text-sm leading-relaxed">
-          Die vollstandige Einstellungsseite mit SMTP-Konfiguration, Organizer-Profil
-          und Verbindungstest wird in Plan 01-03 implementiert.
-        </p>
-      </div>
+type TabId = 'allgemein' | 'email';
+
+interface NavTab {
+  id: TabId;
+  label: string;
+  icon: React.ReactNode;
+}
+
+const TABS: NavTab[] = [
+  { id: 'allgemein', label: 'Allgemein', icon: <SettingsIcon size={16} /> },
+  { id: 'email', label: 'E-Mail', icon: <Mail size={16} /> },
+];
+
+export default function SettingsPage() {
+  const [activeTab, setActiveTab] = useState<TabId>('allgemein');
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadSettings = useCallback(async () => {
+    try {
+      const s = await api.getSettings();
+      setSettings(s);
+      setError(null);
+    } catch (err) {
+      setError(typeof err === 'string' ? err : 'Einstellungen konnten nicht geladen werden');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadSettings();
+  }, [loadSettings]);
+
+  return (
+    <div className="page-enter flex h-full">
+      {/* Vertical tab navigation */}
+      <nav className="w-48 shrink-0 border-r border-border bg-card pt-2 pr-0">
+        <ul className="space-y-0.5 px-2">
+          {TABS.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <li key={tab.id}>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={[
+                    'relative w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-sm font-medium transition-colors',
+                    isActive
+                      ? 'text-primary bg-primary/10'
+                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary',
+                  ].join(' ')}
+                >
+                  {/* Active indicator bar */}
+                  {isActive && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-5 rounded-full bg-primary" />
+                  )}
+                  <span className={isActive ? 'text-primary' : ''}>{tab.icon}</span>
+                  {tab.label}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </nav>
+
+      {/* Tab content */}
+      <main className="flex-1 overflow-auto p-8">
+        {loading && (
+          <div className="text-muted-foreground text-sm">Lade Einstellungen...</div>
+        )}
+        {error && (
+          <div className="text-red-400 text-sm">{error}</div>
+        )}
+        {!loading && !error && settings && (
+          <>
+            {activeTab === 'allgemein' && (
+              <GeneralTab settings={settings} refresh={loadSettings} />
+            )}
+            {activeTab === 'email' && (
+              <EmailTab settings={settings} refresh={loadSettings} />
+            )}
+          </>
+        )}
+      </main>
     </div>
   );
 }
