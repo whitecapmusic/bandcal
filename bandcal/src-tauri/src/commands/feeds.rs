@@ -1,0 +1,151 @@
+use tauri::State;
+use crate::{db::AppState, error::{AppError, Result}};
+
+/// Mirrors the `member_feeds` table schema.
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct MemberFeed {
+    pub id: i64,
+    pub member_id: i64,
+    pub url: String,
+    pub label: String,
+    pub enabled: i64,
+    pub last_synced_at: Option<String>,
+    pub event_count: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// Result returned from feed URL validation.
+#[derive(Debug, serde::Serialize)]
+pub struct FeedValidationResult {
+    pub url: String,
+    pub event_count: usize,
+    pub converted: bool,
+}
+
+/// Validate a feed URL: normalize webcal→https, fetch, parse ICS, return event count.
+/// Does not access the database.
+#[tauri::command]
+pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
+    use icalendar::{Calendar, CalendarComponent};
+
+    // Normalize webcal:// to https://
+    let converted = url.starts_with("webcal://");
+    let normalized = if converted {
+        url.replacen("webcal://", "https://", 1)
+    } else {
+        url.clone()
+    };
+
+    // Build reqwest client with timeout
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| AppError::Other(format!("HTTP-Client-Fehler: {}", e)))?;
+
+    // Fetch the feed URL
+    let response = client
+        .get(&normalized)
+        .header("User-Agent", "BandCal/1.0")
+        .send()
+        .await
+        .map_err(|e| AppError::Other(format!("Feed-Abruf fehlgeschlagen: {}", e)))?;
+
+    if !response.status().is_success() {
+        return Err(AppError::Other(format!(
+            "Feed-Server antwortete mit Fehler: {}",
+            response.status()
+        )));
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|e| AppError::Other(format!("Feed-Inhalt konnte nicht gelesen werden: {}", e)))?;
+
+    // Parse the ICS body
+    let calendar: Calendar = body
+        .parse()
+        .map_err(|_| AppError::Other("Ungultiges ICS-Format".to_string()))?;
+
+    // Count VEVENT components
+    let event_count = calendar
+        .components
+        .iter()
+        .filter(|c| matches!(c, CalendarComponent::Event(_)))
+        .count();
+
+    Ok(FeedValidationResult {
+        url: normalized,
+        event_count,
+        converted,
+    })
+}
+
+/// Add a feed URL for a member. Returns the new feed row id.
+#[tauri::command]
+pub async fn add_member_feed(
+    state: State<'_, AppState>,
+    member_id: i64,
+    url: String,
+    label: String,
+) -> Result<i64> {
+    let result = sqlx::query(
+        "INSERT INTO member_feeds (member_id, url, label) VALUES (?, ?, ?)"
+    )
+    .bind(member_id)
+    .bind(&url)
+    .bind(&label)
+    .execute(&state.db)
+    .await?;
+
+    Ok(result.last_insert_rowid())
+}
+
+/// List all feeds for a member ordered by id.
+#[tauri::command]
+pub async fn list_member_feeds(
+    state: State<'_, AppState>,
+    member_id: i64,
+) -> Result<Vec<MemberFeed>> {
+    let feeds = sqlx::query_as::<_, MemberFeed>(
+        "SELECT id, member_id, url, label, enabled, last_synced_at, event_count, last_error \
+         FROM member_feeds WHERE member_id = ? ORDER BY id ASC"
+    )
+    .bind(member_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(feeds)
+}
+
+/// Toggle the enabled state of a feed.
+#[tauri::command]
+pub async fn toggle_member_feed(
+    state: State<'_, AppState>,
+    feed_id: i64,
+    enabled: bool,
+) -> Result<()> {
+    let enabled_int: i64 = if enabled { 1 } else { 0 };
+
+    sqlx::query("UPDATE member_feeds SET enabled = ? WHERE id = ?")
+        .bind(enabled_int)
+        .bind(feed_id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(())
+}
+
+/// Delete a feed by id.
+#[tauri::command]
+pub async fn delete_member_feed(
+    state: State<'_, AppState>,
+    feed_id: i64,
+) -> Result<()> {
+    sqlx::query("DELETE FROM member_feeds WHERE id = ?")
+        .bind(feed_id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(())
+}

@@ -31,6 +31,15 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::update_setting,
             commands::settings::send_test_email,
+            commands::members::list_members,
+            commands::members::create_member,
+            commands::members::update_member,
+            commands::members::toggle_member_active,
+            commands::feeds::validate_feed,
+            commands::feeds::add_member_feed,
+            commands::feeds::list_member_feeds,
+            commands::feeds::toggle_member_feed,
+            commands::feeds::delete_member_feed,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
