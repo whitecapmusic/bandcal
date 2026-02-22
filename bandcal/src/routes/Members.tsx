@@ -1,8 +1,211 @@
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { Search, Plus } from 'lucide-react';
+import { api, type Member, type MemberFeed } from '@/lib/api';
+import { MembersTable } from '@/components/members/MembersTable';
+import { MemberModal } from '@/components/members/MemberModal';
+import { MemberDetailPanel } from '@/components/members/MemberDetailPanel';
+import { cn } from '@/lib/utils';
+
+type RoleFilter = 'Alle' | 'Manager' | 'Musiker' | 'Crew';
+type SortCol = 'name' | 'role' | 'instrument' | 'email';
+type SortDir = 'asc' | 'desc';
+
+const ROLE_FILTERS: RoleFilter[] = ['Alle', 'Manager', 'Musiker', 'Crew'];
+
 export default function Members() {
+  const [members, setMembers] = useState<Member[]>([]);
+  const [feedsByMember, setFeedsByMember] = useState<Record<number, MemberFeed[]>>({});
+  const [search, setSearch] = useState('');
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>('Alle');
+  const [sortCol, setSortCol] = useState<SortCol>('name');
+  const [sortDir, setSortDir] = useState<SortDir>('asc');
+
+  // Modal state
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingMember, setEditingMember] = useState<Member | undefined>(undefined);
+
+  // Detail panel state
+  const [selectedMember, setSelectedMember] = useState<Member | null>(null);
+
+  const loadMembers = useCallback(async () => {
+    try {
+      const list = await api.listMembers();
+      setMembers(list);
+
+      // Load feeds for all members in parallel
+      const feedsMap: Record<number, MemberFeed[]> = {};
+      await Promise.all(
+        list.map(async (m) => {
+          try {
+            feedsMap[m.id] = await api.listMemberFeeds(m.id);
+          } catch {
+            feedsMap[m.id] = [];
+          }
+        }),
+      );
+      setFeedsByMember(feedsMap);
+    } catch {
+      // Could log to error state, but keep simple for now
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMembers();
+  }, [loadMembers]);
+
+  // Client-side filter + sort
+  const filtered = useMemo(() => {
+    let list = members;
+    if (roleFilter !== 'Alle') list = list.filter((m) => m.role === roleFilter);
+    if (search) {
+      const q = search.toLowerCase();
+      list = list.filter(
+        (m) => m.name.toLowerCase().includes(q) || m.email.toLowerCase().includes(q),
+      );
+    }
+    return [...list].sort((a, b) => {
+      const va = ((a[sortCol] as string | null) ?? '') as string;
+      const vb = ((b[sortCol] as string | null) ?? '') as string;
+      return sortDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
+    });
+  }, [members, search, roleFilter, sortCol, sortDir]);
+
+  function handleSort(col: SortCol) {
+    if (sortCol === col) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortCol(col);
+      setSortDir('asc');
+    }
+  }
+
+  function handleEdit(member: Member) {
+    setEditingMember(member);
+    setModalOpen(true);
+  }
+
+  function handleAddNew() {
+    setEditingMember(undefined);
+    setModalOpen(true);
+  }
+
+  async function handleToggleActive(member: Member) {
+    try {
+      await api.toggleMemberActive(member.id, member.active === 0);
+      await loadMembers();
+      // Update selected member if it's the same one
+      if (selectedMember?.id === member.id) {
+        setSelectedMember((prev) =>
+          prev ? { ...prev, active: prev.active === 1 ? 0 : 1 } : null,
+        );
+      }
+    } catch {
+      // silently ignore
+    }
+  }
+
+  function handleRowClick(member: Member) {
+    setSelectedMember((prev) => (prev?.id === member.id ? null : member));
+  }
+
+  function handleRoleFilter(role: string) {
+    setRoleFilter(role as RoleFilter);
+  }
+
+  function handleModalOpenChange(open: boolean) {
+    setModalOpen(open);
+    if (!open) setEditingMember(undefined);
+  }
+
+  async function handleSaved() {
+    await loadMembers();
+  }
+
   return (
-    <div className="p-6">
-      <h1 className="text-2xl font-bold mb-4">Mitglieder</h1>
-      <p className="text-muted-foreground">Mitgliederverwaltung wird in Plan 02-02 implementiert.</p>
+    <div className="flex flex-col h-full p-6 gap-4">
+      {/* Page header */}
+      <div className="flex items-center justify-between">
+        <h1 className="text-2xl font-bold">Mitglieder</h1>
+        <button
+          type="button"
+          onClick={handleAddNew}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+        >
+          <Plus size={16} />
+          Mitglied hinzufugen
+        </button>
+      </div>
+
+      {/* Search + role filter bar */}
+      <div className="flex items-center gap-3 flex-wrap">
+        {/* Search input */}
+        <div className="relative flex-1 min-w-48 max-w-sm">
+          <Search
+            size={15}
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
+          />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Suchen..."
+            className="w-full h-9 pl-9 pr-3 rounded-md border border-input bg-transparent text-sm placeholder:text-muted-foreground focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px]"
+          />
+        </div>
+
+        {/* Role filter chips */}
+        <div className="flex items-center gap-1.5">
+          {ROLE_FILTERS.map((rf) => (
+            <button
+              key={rf}
+              type="button"
+              onClick={() => setRoleFilter(rf)}
+              className={cn(
+                'px-3 py-1.5 rounded-full text-xs font-medium border transition-colors',
+                roleFilter === rf
+                  ? 'bg-primary text-primary-foreground border-primary'
+                  : 'border-border text-muted-foreground hover:border-muted-foreground/50 hover:text-foreground',
+              )}
+            >
+              {rf}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Members table */}
+      <MembersTable
+        members={filtered}
+        feedsByMember={feedsByMember}
+        sortCol={sortCol}
+        sortDir={sortDir}
+        onSort={handleSort}
+        onEdit={handleEdit}
+        onToggleActive={handleToggleActive}
+        onRowClick={handleRowClick}
+        onRoleFilter={handleRoleFilter}
+      />
+
+      {/* Add/Edit modal */}
+      <MemberModal
+        open={modalOpen}
+        onOpenChange={handleModalOpenChange}
+        member={editingMember}
+        feeds={editingMember ? (feedsByMember[editingMember.id] ?? []) : []}
+        onSaved={handleSaved}
+      />
+
+      {/* Detail panel */}
+      <MemberDetailPanel
+        member={selectedMember}
+        feeds={selectedMember ? (feedsByMember[selectedMember.id] ?? []) : []}
+        onClose={() => setSelectedMember(null)}
+        onEdit={() => {
+          if (selectedMember) {
+            handleEdit(selectedMember);
+            setSelectedMember(null);
+          }
+        }}
+      />
     </div>
   );
 }
