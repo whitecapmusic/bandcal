@@ -3,6 +3,7 @@ import AppShell from './components/layout/AppShell';
 import Dashboard from './routes/Dashboard';
 import Members from './routes/Members';
 import Events from './routes/Events';
+import Sperrtermine from './routes/Sperrtermine';
 import Settings from './routes/Settings';
 
 const router = createHashRouter([
@@ -13,6 +14,7 @@ const router = createHashRouter([
       { index: true, element: <Dashboard /> },
       { path: 'members', element: <Members /> },
       { path: 'events', element: <Events /> },
+      { path: 'blockers', element: <Sperrtermine /> },
       { path: 'settings', element: <Settings /> },
     ],
   },
