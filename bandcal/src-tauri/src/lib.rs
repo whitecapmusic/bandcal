@@ -40,6 +40,12 @@ pub fn run() {
             commands::feeds::list_member_feeds,
             commands::feeds::toggle_member_feed,
             commands::feeds::delete_member_feed,
+            commands::events::create_event,
+            commands::events::update_event,
+            commands::events::update_event_status,
+            commands::events::list_events,
+            commands::events::get_event_members,
+            commands::events::delete_event,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
