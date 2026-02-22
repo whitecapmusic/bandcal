@@ -1,8 +1,18 @@
 import { useState } from 'react';
 import { Plus, X, Loader2, CheckCircle, AlertCircle, RefreshCw } from 'lucide-react';
+import { formatDistanceToNow } from 'date-fns';
+import { de } from 'date-fns/locale';
 import { api, type MemberFeed, type FeedValidationResult } from '@/lib/api';
+import { useSyncState } from '@/hooks/useSyncState';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 
 interface FeedChipListProps {
@@ -22,6 +32,9 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
   const [deleting, setDeleting] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
+  const [updatingFilter, setUpdatingFilter] = useState<number | null>(null);
+
+  const { isSyncing, triggerMemberSync } = useSyncState();
 
   if (memberId === null) {
     return (
@@ -92,6 +105,18 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
     }
   }
 
+  async function handleFilterModeChange(feedId: number, mode: 'all_day' | 'all') {
+    setUpdatingFilter(feedId);
+    try {
+      await api.updateMemberFeedFilter(feedId, mode);
+      onFeedsChanged();
+    } catch (err) {
+      console.error('updateMemberFeedFilter error:', err);
+    } finally {
+      setUpdatingFilter(null);
+    }
+  }
+
   function handleCancelAdd() {
     setShowAddSection(false);
     setNewUrl('');
@@ -103,66 +128,124 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
 
   return (
     <div className="space-y-3">
+      {/* Per-member sync button */}
+      {feeds.length > 0 && (
+        <div className="flex items-center justify-between">
+          <span className="text-xs text-muted-foreground font-medium">Feeds</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => triggerMemberSync(memberId)}
+            disabled={isSyncing}
+            className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+            title="Feeds dieses Mitglieds synchronisieren"
+          >
+            <RefreshCw size={12} className={cn('mr-1', isSyncing && 'animate-spin')} />
+            Sync
+          </Button>
+        </div>
+      )}
+
       {/* Existing feeds */}
       {feeds.length > 0 && (
-        <div className="flex flex-wrap gap-2">
+        <div className="space-y-2">
           {feeds.map((feed) => (
-            <div
-              key={feed.id}
-              className={cn(
-                'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs',
-                feed.enabled
-                  ? feed.last_error
-                    ? 'bg-red-500/10 border-red-500/30 text-red-400'
-                    : 'bg-green-500/10 border-green-500/30 text-green-400'
-                  : 'bg-muted border-border text-muted-foreground',
-              )}
-            >
-              {/* Toggle button */}
-              <button
-                type="button"
-                onClick={() => handleToggle(feed)}
-                disabled={toggling === feed.id}
-                className="hover:opacity-70 transition-opacity"
-                title={feed.enabled ? 'Deaktivieren' : 'Aktivieren'}
+            <div key={feed.id} className="space-y-1">
+              <div
+                className={cn(
+                  'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs',
+                  feed.enabled
+                    ? feed.last_error
+                      ? 'bg-red-500/10 border-red-500/30 text-red-400'
+                      : 'bg-green-500/10 border-green-500/30 text-green-400'
+                    : 'bg-muted border-border text-muted-foreground',
+                )}
               >
-                {toggling === feed.id ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : feed.enabled ? (
-                  feed.last_error ? (
-                    <AlertCircle size={12} />
+                {/* Toggle button */}
+                <button
+                  type="button"
+                  onClick={() => handleToggle(feed)}
+                  disabled={toggling === feed.id}
+                  className="hover:opacity-70 transition-opacity"
+                  title={feed.enabled ? 'Deaktivieren' : 'Aktivieren'}
+                >
+                  {toggling === feed.id ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : feed.enabled ? (
+                    feed.last_error ? (
+                      <AlertCircle size={12} />
+                    ) : (
+                      <CheckCircle size={12} />
+                    )
                   ) : (
-                    <CheckCircle size={12} />
-                  )
-                ) : (
-                  <RefreshCw size={12} />
+                    <RefreshCw size={12} />
+                  )}
+                </button>
+
+                {/* Feed label */}
+                <span className="max-w-32 truncate" title={feed.url}>
+                  {feed.label || feed.url}
+                </span>
+
+                {/* Event count */}
+                {feed.event_count !== null && feed.enabled === 1 && (
+                  <span className="opacity-60">({feed.event_count})</span>
                 )}
-              </button>
 
-              {/* Feed label */}
-              <span className="max-w-32 truncate" title={feed.url}>
-                {feed.label || feed.url}
-              </span>
+                {/* Delete button */}
+                <button
+                  type="button"
+                  onClick={() => handleDelete(feed.id)}
+                  disabled={deleting === feed.id}
+                  className="hover:opacity-70 transition-opacity ml-0.5"
+                  title="Feed entfernen"
+                >
+                  {deleting === feed.id ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <X size={12} />
+                  )}
+                </button>
+              </div>
 
-              {/* Event count */}
-              {feed.event_count !== null && feed.enabled === 1 && (
-                <span className="opacity-60">({feed.event_count})</span>
-              )}
-
-              {/* Delete button */}
-              <button
-                type="button"
-                onClick={() => handleDelete(feed.id)}
-                disabled={deleting === feed.id}
-                className="hover:opacity-70 transition-opacity ml-0.5"
-                title="Feed entfernen"
-              >
-                {deleting === feed.id ? (
-                  <Loader2 size={12} className="animate-spin" />
-                ) : (
-                  <X size={12} />
+              {/* Feed metadata row: last_synced_at + filter_mode */}
+              <div className="flex items-center gap-3 pl-1">
+                {feed.last_synced_at && (
+                  <span className="text-xs text-muted-foreground">
+                    Zuletzt:{' '}
+                    {formatDistanceToNow(new Date(feed.last_synced_at), {
+                      addSuffix: true,
+                      locale: de,
+                    })}
+                  </span>
                 )}
-              </button>
+                {feed.last_error && (
+                  <span className="text-xs text-red-400 truncate max-w-48" title={feed.last_error}>
+                    Fehler: {feed.last_error}
+                  </span>
+                )}
+                <div className="flex items-center gap-1">
+                  {updatingFilter === feed.id && (
+                    <Loader2 size={10} className="animate-spin text-muted-foreground" />
+                  )}
+                  <Select
+                    value={feed.filter_mode}
+                    onValueChange={(val) =>
+                      handleFilterModeChange(feed.id, val as 'all_day' | 'all')
+                    }
+                    disabled={updatingFilter === feed.id}
+                  >
+                    <SelectTrigger size="sm" className="h-5 text-xs px-1.5 py-0 min-w-[120px]">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all_day">Nur ganztägig</SelectItem>
+                      <SelectItem value="all">Alle Events</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
             </div>
           ))}
         </div>

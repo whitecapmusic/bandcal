@@ -1,16 +1,23 @@
 import { useLocation } from 'react-router';
-import { Sun, Moon } from 'lucide-react';
+import { Sun, Moon, RefreshCw, X } from 'lucide-react';
+import { formatDistanceToNow } from 'date-fns';
+import { de } from 'date-fns/locale';
 import { useTheme } from '../../hooks/useTheme';
+import { useSyncState } from '../../hooks/useSyncState';
 import { Button } from '../ui/button';
 
 const routeTitles: Record<string, string> = {
   '/': 'Dashboard',
+  '/members': 'Mitglieder',
+  '/events': 'Termine',
+  '/blockers': 'Sperrtermine',
   '/settings': 'Einstellungen',
 };
 
 export default function Header() {
   const { theme, toggle } = useTheme();
   const location = useLocation();
+  const { isSyncing, lastSyncAt, triggerSync, cancel } = useSyncState();
 
   const pageTitle = routeTitles[location.pathname] ?? 'BandCal';
 
@@ -21,8 +28,26 @@ export default function Header() {
 
       {/* Actions */}
       <div className="flex items-center gap-2">
-        {/* Sync placeholder — hidden in Phase 1 */}
-        {/* <Button variant="outline" size="sm" disabled>Alle Feeds synchen</Button> */}
+        {/* Last sync label */}
+        {lastSyncAt && (
+          <span className="text-xs text-muted-foreground">
+            Letzter Sync:{' '}
+            {formatDistanceToNow(new Date(lastSyncAt), { addSuffix: true, locale: de })}
+          </span>
+        )}
+
+        {/* Sync button OR Cancel button */}
+        {isSyncing ? (
+          <Button variant="outline" size="sm" onClick={cancel}>
+            <X size={14} className="mr-1" />
+            Abbrechen
+          </Button>
+        ) : (
+          <Button variant="outline" size="sm" onClick={triggerSync}>
+            <RefreshCw size={14} className="mr-1" />
+            Alle Feeds synchen
+          </Button>
+        )}
 
         {/* Theme toggle */}
         <Button
