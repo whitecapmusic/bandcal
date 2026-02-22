@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { Check, Eye, EyeOff } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -29,13 +29,16 @@ export function SettingsField({
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSavedRef = useRef(value);
 
   // Sync with prop changes (e.g. when settings reload from DB or preset fills in value)
-  const prevValueRef = useRef(value);
-  if (prevValueRef.current !== value && document.activeElement?.id !== `field-${settingsKey}`) {
-    prevValueRef.current = value;
-    setLocalValue(value);
-  }
+  // useEffect only fires when the `value` prop actually changes — not on every render
+  useEffect(() => {
+    if (document.activeElement?.id !== `field-${settingsKey}`) {
+      setLocalValue(value);
+      lastSavedRef.current = value;
+    }
+  }, [value, settingsKey]);
 
   function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
     const newVal = e.target.value;
@@ -44,12 +47,12 @@ export function SettingsField({
   }
 
   async function handleBlur() {
-    if (localValue === prevValueRef.current) return; // no change
+    if (localValue === lastSavedRef.current) return; // no change
     setError(null);
 
     try {
       await api.updateSetting(settingsKey, localValue);
-      prevValueRef.current = localValue;
+      lastSavedRef.current = localValue;
       setSaved(true);
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
       savedTimerRef.current = setTimeout(() => setSaved(false), 2000);
