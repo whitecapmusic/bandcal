@@ -81,14 +81,15 @@ export const api = {
     invoke('toggle_member_active', { id, active }),
 
   // Feed commands
+  // NOTE: Tauri v2 maps camelCase JS keys → snake_case Rust params automatically.
   validateFeed: (url: string): Promise<FeedValidationResult> =>
     invoke('validate_feed', { url }),
   addMemberFeed: (memberId: number, url: string, label: string): Promise<number> =>
-    invoke('add_member_feed', { member_id: memberId, url, label }),
+    invoke('add_member_feed', { memberId, url, label }),
   listMemberFeeds: (memberId: number): Promise<MemberFeed[]> =>
-    invoke('list_member_feeds', { member_id: memberId }),
+    invoke('list_member_feeds', { memberId }),
   toggleMemberFeed: (feedId: number, enabled: boolean): Promise<void> =>
-    invoke('toggle_member_feed', { feed_id: feedId, enabled }),
+    invoke('toggle_member_feed', { feedId, enabled }),
   deleteMemberFeed: (feedId: number): Promise<void> =>
-    invoke('delete_member_feed', { feed_id: feedId }),
+    invoke('delete_member_feed', { feedId }),
 };

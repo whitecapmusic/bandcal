@@ -38,14 +38,15 @@ export default function Members() {
         list.map(async (m) => {
           try {
             feedsMap[m.id] = await api.listMemberFeeds(m.id);
-          } catch {
+          } catch (err) {
+            console.error(`[BandCal] listMemberFeeds(${m.id}) failed:`, err);
             feedsMap[m.id] = [];
           }
         }),
       );
       setFeedsByMember(feedsMap);
-    } catch {
-      // Could log to error state, but keep simple for now
+    } catch (err) {
+      console.error('[BandCal] loadMembers failed:', err);
     }
   }, []);
 
@@ -99,8 +100,8 @@ export default function Members() {
           prev ? { ...prev, active: prev.active === 1 ? 0 : 1 } : null,
         );
       }
-    } catch {
-      // silently ignore
+    } catch (err) {
+      console.error('[BandCal] toggleMemberActive failed:', err);
     }
   }
 
@@ -114,7 +115,12 @@ export default function Members() {
 
   function handleModalOpenChange(open: boolean) {
     setModalOpen(open);
-    if (!open) setEditingMember(undefined);
+    if (!open) {
+      setEditingMember(undefined);
+      // Reload members+feeds whenever the modal closes so the detail panel
+      // always reflects feed changes made inside the modal (add/delete/toggle).
+      void loadMembers();
+    }
   }
 
   async function handleSaved() {

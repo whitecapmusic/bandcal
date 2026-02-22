@@ -143,8 +143,8 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
     try {
       const updated = await api.listMemberFeeds(member.id);
       setCurrentFeeds(updated);
-    } catch {
-      // silently ignore
+    } catch (err) {
+      console.error('[BandCal] handleFeedsChanged / listMemberFeeds failed:', err);
     }
   }
 
