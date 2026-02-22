@@ -3,6 +3,8 @@ import { Plus, List, Calendar } from 'lucide-react';
 import { api, type BandEvent, type EventStatus } from '@/lib/api';
 import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
+import { CalendarView } from '@/components/events/CalendarView';
+import { EventDetailPopup } from '@/components/events/EventDetailPopup';
 import { cn } from '@/lib/utils';
 
 export default function Events() {
@@ -10,7 +12,12 @@ export default function Events() {
   const [memberMap, setMemberMap] = useState<Record<number, number[]>>({});
   const [editEvent, setEditEvent] = useState<BandEvent | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
   const [view, setView] = useState<'list' | 'calendar'>('list');
+
+  // Detail popup state
+  const [popupEvent, setPopupEvent] = useState<BandEvent | null>(null);
+  const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
 
   const loadEvents = useCallback(async () => {
     try {
@@ -41,11 +48,13 @@ export default function Events() {
 
   function handleNewEvent() {
     setEditEvent(null);
+    setModalInitialDate(undefined);
     setModalOpen(true);
   }
 
   function handleEdit(event: BandEvent) {
     setEditEvent(event);
+    setModalInitialDate(undefined);
     setModalOpen(true);
   }
 
@@ -66,7 +75,35 @@ export default function Events() {
     setModalOpen(open);
     if (!open) {
       setEditEvent(null);
+      setModalInitialDate(undefined);
     }
+  }
+
+  // Calendar: clicking empty day opens create modal with date pre-filled
+  function handleCalendarDayClick(date: Date) {
+    setEditEvent(null);
+    // Pre-fill date at 19:00
+    const d = new Date(date);
+    d.setHours(19, 0, 0, 0);
+    setModalInitialDate(d);
+    setModalOpen(true);
+  }
+
+  // Calendar: clicking event bar opens detail popup
+  function handleCalendarEventClick(event: BandEvent, el: HTMLElement) {
+    setPopupEvent(event);
+    setPopupAnchor(el);
+  }
+
+  function handlePopupClose() {
+    setPopupEvent(null);
+    setPopupAnchor(null);
+  }
+
+  function handlePopupEdit(event: BandEvent) {
+    setPopupEvent(null);
+    setPopupAnchor(null);
+    handleEdit(event);
   }
 
   return (
@@ -74,45 +111,46 @@ export default function Events() {
       {/* Page header */}
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">Termine</h1>
-        <button
-          type="button"
-          onClick={handleNewEvent}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
-        >
-          <Plus size={16} />
-          Neuer Termin
-        </button>
-      </div>
+        <div className="flex items-center gap-2">
+          {/* View toggle */}
+          <div className="flex items-center gap-1 bg-muted rounded-lg p-1">
+            <button
+              type="button"
+              onClick={() => setView('list')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors',
+                view === 'list'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <List size={14} />
+              Liste
+            </button>
+            <button
+              type="button"
+              onClick={() => setView('calendar')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors',
+                view === 'calendar'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <Calendar size={14} />
+              Kalender
+            </button>
+          </div>
 
-      {/* View toggle */}
-      <div className="flex items-center gap-1 bg-muted rounded-lg p-1 w-fit">
-        <button
-          type="button"
-          onClick={() => setView('list')}
-          className={cn(
-            'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors',
-            view === 'list'
-              ? 'bg-card text-foreground shadow-sm'
-              : 'text-muted-foreground hover:text-foreground',
-          )}
-        >
-          <List size={14} />
-          Liste
-        </button>
-        <button
-          type="button"
-          onClick={() => setView('calendar')}
-          className={cn(
-            'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors',
-            view === 'calendar'
-              ? 'bg-card text-foreground shadow-sm'
-              : 'text-muted-foreground hover:text-foreground',
-          )}
-          title="Kommt in Plan 03"
-        >
-          <Calendar size={14} />
-          Kalender
-        </button>
+          <button
+            type="button"
+            onClick={handleNewEvent}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+          >
+            <Plus size={16} />
+            Neuer Termin
+          </button>
+        </div>
       </div>
 
       {/* Main content area */}
@@ -123,10 +161,20 @@ export default function Events() {
           onStatusChange={handleStatusChange}
         />
       ) : (
-        <div className="flex items-center justify-center flex-1 text-muted-foreground text-sm">
-          Kalenderansicht wird in einem spateren Update implementiert.
-        </div>
+        <CalendarView
+          events={events}
+          onDayClick={handleCalendarDayClick}
+          onEventClick={handleCalendarEventClick}
+        />
       )}
+
+      {/* Detail popup (calendar view) */}
+      <EventDetailPopup
+        event={popupEvent}
+        anchorEl={popupAnchor}
+        onClose={handlePopupClose}
+        onEdit={handlePopupEdit}
+      />
 
       {/* Create/Edit modal */}
       <EventModal
@@ -135,6 +183,7 @@ export default function Events() {
         event={editEvent}
         eventMemberIds={editEvent ? (memberMap[editEvent.id] ?? []) : undefined}
         onSaved={handleSaved}
+        initialDate={modalInitialDate}
       />
     </div>
   );

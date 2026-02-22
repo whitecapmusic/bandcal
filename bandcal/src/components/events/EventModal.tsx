@@ -15,6 +15,8 @@ interface EventModalProps {
   event?: BandEvent | null;
   eventMemberIds?: number[];
   onSaved: () => void;
+  /** Pre-fill start date (and derive time) when opening in create mode from calendar */
+  initialDate?: Date;
 }
 
 function getDefaultDate(): Date {
@@ -36,7 +38,7 @@ function combineDateAndTime(date: Date | null, time: string): string {
   return `${dateStr}T${time}:00.000Z`;
 }
 
-export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved }: EventModalProps) {
+export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved, initialDate }: EventModalProps) {
   const isEdit = !!event;
 
   // Form fields
@@ -75,14 +77,18 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved 
         setRecipientIds(recipients);
         setOriginalRecipientIds(recipients);
       } else {
-        // Create mode: smart defaults
-        const tomorrow = getDefaultDate();
+        // Create mode: use initialDate (from calendar click) or tomorrow default
+        const baseDate = initialDate ?? getDefaultDate();
+        const defaultTime = initialDate ? format(initialDate, 'HH:mm') : '19:00';
+        const endBaseDate = new Date(baseDate);
+        endBaseDate.setHours(endBaseDate.getHours() + 2);
+        const defaultEndTime = initialDate ? format(endBaseDate, 'HH:mm') : '21:00';
         setEventType('Probe');
         setTitle('');
-        setStartDate(tomorrow);
-        setStartTime('19:00');
-        setEndDate(tomorrow);
-        setEndTime('21:00');
+        setStartDate(baseDate);
+        setStartTime(defaultTime);
+        setEndDate(baseDate);
+        setEndTime(defaultEndTime);
         setLocation('');
         setDescription('');
         setRecipientIds([]);
@@ -91,7 +97,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved 
       setTitleError(null);
       setSaveError(null);
     }
-  }, [open, event, eventMemberIds]);
+  }, [open, event, eventMemberIds, initialDate]);
 
   async function handleSave() {
     if (!title.trim()) {
