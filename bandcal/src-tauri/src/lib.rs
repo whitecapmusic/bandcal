@@ -45,12 +45,20 @@ pub fn run() {
             commands::feeds::list_member_feeds,
             commands::feeds::toggle_member_feed,
             commands::feeds::delete_member_feed,
+            commands::feeds::update_member_feed_filter,
             commands::events::create_event,
             commands::events::update_event,
             commands::events::update_event_status,
             commands::events::list_events,
             commands::events::get_event_members,
             commands::events::delete_event,
+            commands::blockers::sync_all_feeds,
+            commands::blockers::sync_single_member_feed,
+            commands::blockers::cancel_sync,
+            commands::blockers::create_blocker,
+            commands::blockers::list_blockers,
+            commands::blockers::update_blocker,
+            commands::blockers::delete_blocker,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

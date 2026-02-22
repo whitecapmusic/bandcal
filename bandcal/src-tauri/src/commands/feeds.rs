@@ -12,6 +12,7 @@ pub struct MemberFeed {
     pub last_synced_at: Option<String>,
     pub event_count: Option<i64>,
     pub last_error: Option<String>,
+    pub filter_mode: String,  // 'all_day' | 'all'
 }
 
 /// Result returned from feed URL validation.
@@ -108,7 +109,7 @@ pub async fn list_member_feeds(
     member_id: i64,
 ) -> Result<Vec<MemberFeed>> {
     let feeds = sqlx::query_as::<_, MemberFeed>(
-        "SELECT id, member_id, url, label, enabled, last_synced_at, event_count, last_error \
+        "SELECT id, member_id, url, label, enabled, last_synced_at, event_count, last_error, filter_mode \
          FROM member_feeds WHERE member_id = ? ORDER BY id ASC"
     )
     .bind(member_id)
@@ -143,6 +144,22 @@ pub async fn delete_member_feed(
     feed_id: i64,
 ) -> Result<()> {
     sqlx::query("DELETE FROM member_feeds WHERE id = ?")
+        .bind(feed_id)
+        .execute(&state.db)
+        .await?;
+
+    Ok(())
+}
+
+/// Update the filter_mode of a feed ('all_day' | 'all').
+#[tauri::command]
+pub async fn update_member_feed_filter(
+    state: State<'_, AppState>,
+    feed_id: i64,
+    filter_mode: String,
+) -> Result<()> {
+    sqlx::query("UPDATE member_feeds SET filter_mode = ? WHERE id = ?")
+        .bind(&filter_mode)
         .bind(feed_id)
         .execute(&state.db)
         .await?;
