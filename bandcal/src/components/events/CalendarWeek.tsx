@@ -1,0 +1,259 @@
+import { useEffect, useRef } from 'react';
+import {
+  startOfWeek,
+  addDays,
+  isSameDay,
+  isToday,
+  parseISO,
+  format,
+  differenceInMinutes,
+  getHours,
+  getMinutes,
+} from 'date-fns';
+import { de } from 'date-fns/locale';
+import { type BandEvent } from '@/lib/api';
+import { CalendarEventBar } from './CalendarEventBar';
+import { cn } from '@/lib/utils';
+
+interface CalendarWeekProps {
+  currentDate: Date;
+  events: BandEvent[];
+  onSlotClick: (date: Date) => void;
+  onEventClick: (event: BandEvent, el: HTMLElement) => void;
+}
+
+const HOUR_HEIGHT = 60; // px per hour
+const START_HOUR = 8;   // 08:00
+const END_HOUR = 23;    // 23:00
+const HOURS = Array.from({ length: END_HOUR - START_HOUR }, (_, i) => START_HOUR + i);
+
+interface PositionedEvent {
+  event: BandEvent;
+  top: number;
+  height: number;
+  column: number;
+  totalColumns: number;
+}
+
+function getWeekDays(currentDate: Date): Date[] {
+  const weekStart = startOfWeek(currentDate, { weekStartsOn: 1 });
+  return Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
+}
+
+function getDayEvents(events: BandEvent[], day: Date): BandEvent[] {
+  return events.filter((e) => {
+    try {
+      const start = parseISO(e.start_at);
+      return isSameDay(start, day);
+    } catch {
+      return false;
+    }
+  });
+}
+
+function layoutEvents(events: BandEvent[]): PositionedEvent[] {
+  if (events.length === 0) return [];
+
+  // Sort by start time
+  const sorted = [...events].sort((a, b) =>
+    parseISO(a.start_at).getTime() - parseISO(b.start_at).getTime()
+  );
+
+  const result: PositionedEvent[] = [];
+
+  // Simple overlap grouping
+  const groups: BandEvent[][] = [];
+
+  for (const event of sorted) {
+    const start = parseISO(event.start_at);
+    const end = parseISO(event.end_at);
+
+    // Find a group this event overlaps with
+    let placed = false;
+    for (const group of groups) {
+      const overlaps = group.some((g) => {
+        const gStart = parseISO(g.start_at);
+        const gEnd = parseISO(g.end_at);
+        return start < gEnd && end > gStart;
+      });
+      if (overlaps) {
+        group.push(event);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      groups.push([event]);
+    }
+  }
+
+  // Assign columns within each group
+  for (const group of groups) {
+    const totalColumns = group.length;
+    group.forEach((event, colIndex) => {
+      const start = parseISO(event.start_at);
+      const end = parseISO(event.end_at);
+      const startH = getHours(start);
+      const startM = getMinutes(start);
+      const durationMin = Math.max(differenceInMinutes(end, start), 30);
+
+      const top = (startH - START_HOUR) * HOUR_HEIGHT + startM;
+      const height = (durationMin / 60) * HOUR_HEIGHT;
+
+      result.push({
+        event,
+        top: Math.max(0, top),
+        height: Math.max(30, height),
+        column: colIndex,
+        totalColumns,
+      });
+    });
+  }
+
+  return result;
+}
+
+function getCurrentTimeTop(): number {
+  const now = new Date();
+  const h = getHours(now);
+  const m = getMinutes(now);
+  return (h - START_HOUR) * HOUR_HEIGHT + m;
+}
+
+export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick }: CalendarWeekProps) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const weekDays = getWeekDays(currentDate);
+  const isCurrentWeek = weekDays.some((d) => isToday(d));
+
+  // Auto-scroll to business hours / current time on mount
+  useEffect(() => {
+    if (scrollRef.current) {
+      const scrollTarget = isCurrentWeek
+        ? Math.max(0, getCurrentTimeTop() - 60)
+        : 0; // scroll to 08:00 (top)
+      scrollRef.current.scrollTop = scrollTarget;
+    }
+  }, [isCurrentWeek]);
+
+  function handleSlotClick(day: Date, hour: number) {
+    const date = new Date(day);
+    date.setHours(hour, 0, 0, 0);
+    onSlotClick(date);
+  }
+
+  const totalHeight = HOURS.length * HOUR_HEIGHT;
+  const currentTimeTop = isCurrentWeek ? getCurrentTimeTop() : null;
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0">
+      {/* Day header row */}
+      <div className="flex border-b border-border flex-shrink-0">
+        {/* Time gutter */}
+        <div className="w-16 flex-shrink-0" />
+        {weekDays.map((day) => {
+          const isTodayDay = isToday(day);
+          return (
+            <div
+              key={day.toISOString()}
+              className={cn(
+                'flex-1 py-2 text-center border-l border-border',
+              )}
+            >
+              <div className={cn('text-xs text-muted-foreground', isTodayDay && 'text-primary font-semibold')}>
+                {format(day, 'EEE', { locale: de })}
+              </div>
+              <div
+                className={cn(
+                  'text-sm font-medium mx-auto w-7 h-7 flex items-center justify-center rounded-full',
+                  isTodayDay && 'bg-primary text-primary-foreground',
+                )}
+              >
+                {format(day, 'd')}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Scrollable time grid */}
+      <div ref={scrollRef} className="flex-1 overflow-y-auto">
+        <div className="flex" style={{ height: `${totalHeight}px`, minWidth: 0 }}>
+          {/* Hour labels */}
+          <div className="w-16 flex-shrink-0 relative">
+            {HOURS.map((hour) => (
+              <div
+                key={hour}
+                className="absolute w-full flex items-start justify-end pr-2"
+                style={{ top: `${(hour - START_HOUR) * HOUR_HEIGHT}px`, height: `${HOUR_HEIGHT}px` }}
+              >
+                <span className="text-xs text-muted-foreground -mt-2">
+                  {String(hour).padStart(2, '0')}:00
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {/* Day columns */}
+          {weekDays.map((day) => {
+            const dayEvents = getDayEvents(events, day);
+            const positioned = layoutEvents(dayEvents);
+
+            return (
+              <div
+                key={day.toISOString()}
+                className="flex-1 border-l border-border relative"
+                style={{ height: `${totalHeight}px` }}
+              >
+                {/* Hour slot lines */}
+                {HOURS.map((hour) => (
+                  <div
+                    key={hour}
+                    className="absolute w-full border-t border-border/50 cursor-pointer hover:bg-accent/10 transition-colors"
+                    style={{ top: `${(hour - START_HOUR) * HOUR_HEIGHT}px`, height: `${HOUR_HEIGHT}px` }}
+                    onClick={() => handleSlotClick(day, hour)}
+                  />
+                ))}
+
+                {/* Current time indicator */}
+                {isCurrentWeek && isToday(day) && currentTimeTop !== null && currentTimeTop >= 0 && currentTimeTop <= totalHeight && (
+                  <div
+                    className="absolute left-0 right-0 flex items-center pointer-events-none z-10"
+                    style={{ top: `${currentTimeTop}px` }}
+                  >
+                    <div className="w-2 h-2 rounded-full bg-red-500 -ml-1 flex-shrink-0" />
+                    <div className="flex-1 h-px bg-red-500" />
+                  </div>
+                )}
+
+                {/* Positioned events */}
+                {positioned.map(({ event, top, height, column, totalColumns }) => {
+                  const widthPct = 100 / totalColumns;
+                  const leftPct = column * widthPct;
+                  return (
+                    <div
+                      key={event.id}
+                      className="absolute px-0.5"
+                      style={{
+                        top: `${top}px`,
+                        height: `${height}px`,
+                        left: `${leftPct}%`,
+                        width: `${widthPct}%`,
+                        zIndex: 5,
+                      }}
+                    >
+                      <CalendarEventBar
+                        event={event}
+                        onClick={onEventClick}
+                        compact={false}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

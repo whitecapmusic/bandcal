@@ -1,0 +1,133 @@
+import { useEffect, useRef } from 'react';
+import { Popover } from 'radix-ui';
+import { MapPin, X } from 'lucide-react';
+import { format } from 'date-fns';
+import { de } from 'date-fns/locale';
+import {
+  type BandEvent,
+  EVENT_TYPE_COLORS,
+  STATUS_LABELS,
+  STATUS_COLORS,
+} from '@/lib/api';
+
+interface EventDetailPopupProps {
+  event: BandEvent | null;
+  anchorEl: HTMLElement | null;
+  onClose: () => void;
+  onEdit: (event: BandEvent) => void;
+}
+
+export function EventDetailPopup({ event, anchorEl, onClose, onEdit }: EventDetailPopupProps) {
+  const isOpen = event !== null;
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+
+  // Position the virtual anchor near the clicked element
+  useEffect(() => {
+    if (anchorEl && anchorRef.current) {
+      const rect = anchorEl.getBoundingClientRect();
+      anchorRef.current.style.position = 'fixed';
+      anchorRef.current.style.top = `${rect.bottom}px`;
+      anchorRef.current.style.left = `${rect.left}px`;
+      anchorRef.current.style.width = `${rect.width}px`;
+      anchorRef.current.style.height = '0px';
+      anchorRef.current.style.pointerEvents = 'none';
+    }
+  }, [anchorEl]);
+
+  if (!event) return null;
+
+  const typeColor = EVENT_TYPE_COLORS[event.event_type];
+  const startDate = new Date(event.start_at);
+  const endDate = new Date(event.end_at);
+  const dateStr = format(startDate, 'dd.MM.yyyy', { locale: de });
+  const startTime = format(startDate, 'HH:mm');
+  const endTime = format(endDate, 'HH:mm');
+
+  function handleEdit() {
+    onClose();
+    onEdit(event!);
+  }
+
+  return (
+    <>
+      {/* Virtual anchor element — positioned where the event bar was clicked */}
+      <span ref={anchorRef} aria-hidden="true" />
+
+      <Popover.Root open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
+        <Popover.Anchor asChild>
+          <span
+            style={{
+              position: 'fixed',
+              top: anchorEl ? anchorEl.getBoundingClientRect().bottom : 0,
+              left: anchorEl ? anchorEl.getBoundingClientRect().left : 0,
+              width: anchorEl ? anchorEl.getBoundingClientRect().width : 0,
+              height: 0,
+              pointerEvents: 'none',
+            }}
+          />
+        </Popover.Anchor>
+
+        <Popover.Portal>
+          <Popover.Content
+            className="z-[90] max-w-xs w-72 rounded-lg border border-border bg-popover text-popover-foreground shadow-lg p-4"
+            sideOffset={6}
+            align="start"
+            avoidCollisions
+            onOpenAutoFocus={(e) => e.preventDefault()}
+          >
+            {/* Header: color dot + title + close */}
+            <div className="flex items-start gap-2 mb-3">
+              <span
+                className="mt-0.5 flex-shrink-0 w-3 h-3 rounded-full"
+                style={{ backgroundColor: typeColor }}
+              />
+              <span className="font-semibold text-sm flex-1 leading-tight">
+                {event.title}
+              </span>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                aria-label="Schliessen"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Date/time */}
+            <div className="text-xs text-muted-foreground mb-2">
+              {dateStr}, {startTime} – {endTime} Uhr
+            </div>
+
+            {/* Location */}
+            {event.location && (
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
+                <MapPin size={12} className="flex-shrink-0" />
+                <span>{event.location}</span>
+              </div>
+            )}
+
+            {/* Status badge (read-only) */}
+            <div className="mb-4">
+              <span
+                className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium text-white"
+                style={{ backgroundColor: STATUS_COLORS[event.status] }}
+              >
+                {STATUS_LABELS[event.status]}
+              </span>
+            </div>
+
+            {/* Edit button */}
+            <button
+              type="button"
+              onClick={handleEdit}
+              className="w-full px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+            >
+              Bearbeiten
+            </button>
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+    </>
+  );
+}
