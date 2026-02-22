@@ -27,18 +27,19 @@ type TestStatus =
   | { phase: 'error'; message: string };
 
 export function EmailTab({ settings, refresh }: EmailTabProps) {
-  // Local mirror of SMTP fields so we can react to preset changes instantly
+  // Local mirror of SMTP fields — updated by preset selection and onValueChange callbacks
   const [smtpHost, setSmtpHost] = useState(settings.smtp_host);
   const [smtpPort, setSmtpPort] = useState(String(settings.smtp_port));
   const [smtpEncryption, setSmtpEncryption] = useState(settings.smtp_encryption);
-  const [smtpUser] = useState(settings.smtp_user);
-  const [smtpPassword] = useState(settings.smtp_password);
+  // Track user/password to determine if test button should be enabled
+  const [smtpUserLocal, setSmtpUserLocal] = useState(settings.smtp_user);
+  const [smtpPasswordLocal, setSmtpPasswordLocal] = useState(settings.smtp_password);
 
   const [selectedPreset, setSelectedPreset] = useState('Benutzerdefiniert');
   const [recipientEmail, setRecipientEmail] = useState(settings.organizer_email);
   const [testStatus, setTestStatus] = useState<TestStatus>({ phase: 'idle' });
 
-  // Update recipient if organizer email changes
+  // Update recipient if organizer email changes (and field is empty)
   useEffect(() => {
     if (settings.organizer_email && recipientEmail === '') {
       setRecipientEmail(settings.organizer_email);
@@ -49,8 +50,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   const canTest =
     smtpHost.trim() !== '' &&
     smtpPort.trim() !== '' &&
-    smtpUser.trim() !== '' &&
-    smtpPassword.trim() !== '' &&
+    smtpUserLocal.trim() !== '' &&
+    smtpPasswordLocal.trim() !== '' &&
     recipientEmail.trim() !== '';
 
   // Format last test date
@@ -110,12 +111,12 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
       clearTimeout(sendingTimer);
       const raw = typeof err === 'string' ? err : String(err);
       // Make error human-friendly
-      let friendly = 'Verbindung fehlgeschlagen';
+      let friendly: string;
       if (raw.includes('Connection refused')) {
         friendly = `Verbindung fehlgeschlagen: Server nicht erreichbar (Connection refused auf Port ${smtpPort})`;
       } else if (raw.includes('authentication') || raw.includes('535')) {
         friendly = 'Authentifizierung fehlgeschlagen: Benutzername oder Passwort falsch';
-      } else if (raw.includes('tls') || raw.includes('TLS') || raw.includes('SSL')) {
+      } else if (raw.toLowerCase().includes('tls') || raw.includes('SSL')) {
         friendly = `TLS/SSL-Fehler: ${raw}`;
       } else {
         friendly = raw;
@@ -159,6 +160,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             settingsKey="smtp_host"
             value={smtpHost}
             placeholder="z.B. smtp.gmail.com"
+            onValueChange={setSmtpHost}
           />
 
           {/* Encryption */}
@@ -183,23 +185,26 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             value={smtpPort}
             type="number"
             placeholder="587"
+            onValueChange={setSmtpPort}
           />
 
           {/* SMTP User */}
           <SettingsField
             label="Benutzername"
             settingsKey="smtp_user"
-            value={smtpUser}
+            value={smtpUserLocal}
             placeholder="z.B. max@gmail.com"
+            onValueChange={setSmtpUserLocal}
           />
 
           {/* SMTP Password */}
           <SettingsField
             label="Passwort"
             settingsKey="smtp_password"
-            value={smtpPassword}
+            value={smtpPasswordLocal}
             type="password"
             placeholder="App-Passwort oder SMTP-Passwort"
+            onValueChange={setSmtpPasswordLocal}
           />
         </div>
       </section>

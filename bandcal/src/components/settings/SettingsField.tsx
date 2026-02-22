@@ -11,6 +11,8 @@ interface SettingsFieldProps {
   type?: 'text' | 'password' | 'number';
   placeholder?: string;
   description?: string;
+  /** Called whenever the local input value changes (on every keystroke) */
+  onValueChange?: (value: string) => void;
 }
 
 export function SettingsField({
@@ -20,6 +22,7 @@ export function SettingsField({
   type = 'text',
   placeholder,
   description,
+  onValueChange,
 }: SettingsFieldProps) {
   const [localValue, setLocalValue] = useState(value);
   const [showPassword, setShowPassword] = useState(false);
@@ -27,11 +30,17 @@ export function SettingsField({
   const [error, setError] = useState<string | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Sync with prop changes (e.g. when settings reload from DB)
+  // Sync with prop changes (e.g. when settings reload from DB or preset fills in value)
   const prevValueRef = useRef(value);
   if (prevValueRef.current !== value && document.activeElement?.id !== `field-${settingsKey}`) {
     prevValueRef.current = value;
     setLocalValue(value);
+  }
+
+  function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const newVal = e.target.value;
+    setLocalValue(newVal);
+    onValueChange?.(newVal);
   }
 
   async function handleBlur() {
@@ -65,7 +74,7 @@ export function SettingsField({
           type={inputType}
           value={localValue}
           placeholder={placeholder}
-          onChange={(e) => setLocalValue(e.target.value)}
+          onChange={handleChange}
           onBlur={handleBlur}
           className={[
             'pr-8',
@@ -91,8 +100,6 @@ export function SettingsField({
             <Check size={16} />
           </span>
         )}
-        {/* Non-password, no checkmark overlap */}
-        {!type || (type !== 'password' && !saved && null)}
       </div>
       {description && (
         <p className="text-xs text-muted-foreground leading-relaxed">{description}</p>
