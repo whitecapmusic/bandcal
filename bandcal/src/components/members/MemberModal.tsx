@@ -263,7 +263,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                         className={cn(
                           'flex-1 py-1.5 rounded-md border-2 text-sm font-medium transition-all',
                           role === r
-                            ? 'border-lime-400 ring-1 ring-lime-400/50'
+                            ? 'border-primary ring-1 ring-primary/50'
                             : 'border-border hover:border-muted-foreground/50 bg-transparent text-muted-foreground',
                         )}
                       >

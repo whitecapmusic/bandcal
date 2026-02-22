@@ -260,9 +260,24 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
       )}
 
       {/* Help text */}
-      <p className="text-xs text-muted-foreground leading-relaxed">
-        Google Calendar: Einstellungen &gt; Geheime Adresse im iCal-Format | Apple iCloud: webcal:// Links werden automatisch konvertiert
-      </p>
+      <div className="space-y-1 text-xs text-muted-foreground leading-relaxed">
+        <p className="font-medium text-foreground/70">So findest du die ICS-URL:</p>
+        <ul className="list-disc list-inside space-y-0.5 pl-1">
+          <li><span className="font-medium">Google Calendar:</span> Einstellungen → Kalender auswählen → &quot;Geheime Adresse im iCal-Format&quot; kopieren</li>
+          <li><span className="font-medium">Apple iCloud:</span> Kalender teilen → Öffentlicher Kalender → webcal:// Link kopieren (wird automatisch konvertiert)</li>
+          <li><span className="font-medium">Outlook:</span> Einstellungen → Geteilte Kalender → ICS-Link veröffentlichen</li>
+        </ul>
+        <p>
+          <a
+            href="https://www.onecal.io/de/blog/how-to-get-an-ics-url-for-your-calendar"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-primary hover:underline"
+          >
+            Ausführliche Anleitung für alle Kalender-Anbieter →
+          </a>
+        </p>
+      </div>
     </div>
   );
 }
