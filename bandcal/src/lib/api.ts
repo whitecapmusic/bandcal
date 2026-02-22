@@ -37,6 +37,35 @@ export interface MemberFeed {
   last_synced_at: string | null;
   event_count: number | null;
   last_error: string | null;
+  filter_mode: 'all_day' | 'all';
+}
+
+export interface Blocker {
+  id: number;
+  member_id: number;
+  start_at: string;
+  end_at: string;
+  title: string;
+  note: string | null;
+  all_day: number; // 0 | 1
+  feed_uid: string | null;
+  source: 'manual' | 'feed';
+  recurrence_group_id: string | null;
+  created_at: string;
+}
+
+export interface SyncProgress {
+  done: number;
+  total: number;
+  memberName: string;
+  success: boolean;
+  error: string | null;
+}
+
+export interface SyncResult {
+  succeeded: number;
+  failed: { memberName: string; error: string }[];
+  skippedNoFeed: number;
 }
 
 export interface FeedValidationResult {
@@ -136,6 +165,35 @@ export const api = {
     invoke('toggle_member_feed', { feedId, enabled }),
   deleteMemberFeed: (feedId: number): Promise<void> =>
     invoke('delete_member_feed', { feedId }),
+  updateMemberFeedFilter: (feedId: number, filterMode: 'all_day' | 'all'): Promise<void> =>
+    invoke('update_member_feed_filter', { feedId, filterMode }),
+
+  // Sync commands
+  syncAllFeeds: (): Promise<SyncResult> =>
+    invoke('sync_all_feeds'),
+  syncSingleMemberFeed: (memberId: number): Promise<SyncResult> =>
+    invoke('sync_single_member_feed', { memberId }),
+  cancelSync: (): Promise<void> =>
+    invoke('cancel_sync'),
+
+  // Blocker commands
+  listBlockers: (memberId?: number, includePast?: boolean): Promise<Blocker[]> =>
+    invoke('list_blockers', { memberId, includePast }),
+  createBlocker: (
+    memberIds: number[],
+    title: string,
+    note: string | null,
+    startAt: string,
+    endAt: string,
+    allDay: boolean,
+    recurrencePattern?: 'Weekly' | 'Monthly',
+    recurrenceEnd?: { Date: string } | { Count: number },
+  ): Promise<number> =>
+    invoke('create_blocker', { memberIds, title, note, startAt, endAt, allDay, recurrencePattern, recurrenceEnd }),
+  updateBlocker: (id: number, title: string, note: string | null, startAt: string, endAt: string, allDay: boolean): Promise<void> =>
+    invoke('update_blocker', { id, title, note, startAt, endAt, allDay }),
+  deleteBlocker: (id: number, deleteSeries: boolean): Promise<void> =>
+    invoke('delete_blocker', { id, deleteSeries }),
 
   // Event commands
   listEvents: (): Promise<BandEvent[]> => invoke('list_events'),
@@ -158,3 +216,27 @@ export const api = {
   deleteEvent: (id: number): Promise<void> =>
     invoke('delete_event', { id }),
 };
+
+// ---------------------------------------------------------------------------
+// Member color palette (Pattern 6 from RESEARCH.md)
+// 12 harmonious colors assigned by member index; readable in dark and light mode
+// ---------------------------------------------------------------------------
+
+export const MEMBER_COLORS = [
+  '#3B82F6', // blue-500
+  '#EC4899', // pink-500
+  '#F97316', // orange-500
+  '#14B8A6', // teal-500
+  '#8B5CF6', // violet-500
+  '#EF4444', // red-500
+  '#84CC16', // lime-500
+  '#06B6D4', // cyan-500
+  '#F59E0B', // amber-500
+  '#6366F1', // indigo-500
+  '#D946EF', // fuchsia-500
+  '#22C55E', // green-500
+];
+
+export function getMemberColor(index: number): string {
+  return MEMBER_COLORS[index % MEMBER_COLORS.length];
+}
