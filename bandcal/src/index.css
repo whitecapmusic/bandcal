@@ -33,6 +33,10 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
 
   --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
 }
@@ -59,7 +63,13 @@
   --border: #dee2e6;
   --input: #dee2e6;
   --ring: #00b8b8;
-  --sidebar: #e9ecef;
+
+  /* Sidebar light mode */
+  --sidebar: #e2e6ea;
+  --sidebar-foreground: #0f0f0f;
+  --sidebar-border: #ced4da;
+  --sidebar-accent: #00b8b8;
+  --sidebar-accent-foreground: #ffffff;
 }
 
 .dark {
@@ -82,12 +92,38 @@
   --border: #2a2a2a;
   --input: #2a2a2a;
   --ring: #66ffff;
-  --sidebar: #0a0a0a;          /* sidebar darker than content in dark mode */
+
+  /* Sidebar dark mode: slightly darker than content with subtle mint tint */
+  --sidebar: #0a0f0f;
+  --sidebar-foreground: #f5f5f5;
+  --sidebar-border: #1a2a2a;
+  --sidebar-accent: #66ffff;
+  --sidebar-accent-foreground: #0a0a0a;
 }
 
-/* Theme transition */
-html {
-  transition: background-color 200ms ease, color 200ms ease;
+/* Base body styles */
+body {
+  font-family: var(--font-sans);
+  background-color: var(--background);
+  color: var(--foreground);
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* Theme transition — applied to all elements for smooth switching */
+*,
+*::before,
+*::after {
+  transition-property: background-color, border-color, color;
+  transition-duration: 200ms;
+  transition-timing-function: ease;
+}
+
+/* Exception: don't animate transforms/opacity via the blanket rule */
+.page-enter {
+  animation: page-fade-in 150ms ease-out;
+  /* override the blanket transition for animations */
 }
 
 /* Scrollbar styling */
@@ -113,8 +149,4 @@ html {
 @keyframes page-fade-in {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
-}
-
-.page-enter {
-  animation: page-fade-in 150ms ease-out;
 }

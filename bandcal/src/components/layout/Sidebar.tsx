@@ -1,0 +1,97 @@
+import { NavLink } from 'react-router';
+import { LayoutDashboard, Settings, ChevronLeft, ChevronRight } from 'lucide-react';
+import { useSidebar } from '../../hooks/useSidebar';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '../ui/tooltip';
+import { cn } from '../../lib/utils';
+
+const navItems = [
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
+  { to: '/settings', label: 'Einstellungen', icon: Settings, end: false },
+];
+
+export default function Sidebar() {
+  const { collapsed, toggle } = useSidebar();
+
+  return (
+    <TooltipProvider delayDuration={300}>
+      <aside
+        className={cn(
+          'relative flex flex-col h-full bg-sidebar border-r border-sidebar-border',
+          'transition-all duration-200 ease-in-out shrink-0',
+          collapsed ? 'w-[60px]' : 'w-[200px]',
+        )}
+      >
+        {/* Logo */}
+        <div className="flex items-center h-14 px-4 border-b border-sidebar-border shrink-0 overflow-hidden">
+          {collapsed ? (
+            <span className="text-primary font-bold text-lg tracking-wider w-full text-center">BC</span>
+          ) : (
+            <span className="text-primary font-bold text-xl tracking-wide whitespace-nowrap">BandCal</span>
+          )}
+        </div>
+
+        {/* Nav items */}
+        <nav className="flex-1 py-3 space-y-1 overflow-hidden">
+          {navItems.map(({ to, label, icon: Icon, end }) => (
+            <Tooltip key={to}>
+              <TooltipTrigger asChild>
+                <NavLink
+                  to={to}
+                  end={end}
+                  className={({ isActive }) =>
+                    cn(
+                      'relative flex items-center gap-3 h-10 px-4 rounded-none text-sm font-medium',
+                      'hover:bg-sidebar-accent/10 hover:text-sidebar-accent transition-colors',
+                      isActive
+                        ? 'text-sidebar-accent bg-sidebar-accent/10'
+                        : 'text-sidebar-foreground/70',
+                      collapsed && 'justify-center px-0',
+                    )
+                  }
+                >
+                  {({ isActive }) => (
+                    <>
+                      {/* Active accent bar */}
+                      {isActive && (
+                        <span className="absolute left-0 top-1 bottom-1 w-[3px] rounded-r-full bg-sidebar-accent" />
+                      )}
+                      <Icon size={18} strokeWidth={isActive ? 2.5 : 2} className="shrink-0" />
+                      {!collapsed && (
+                        <span className="truncate">{label}</span>
+                      )}
+                    </>
+                  )}
+                </NavLink>
+              </TooltipTrigger>
+              {collapsed && (
+                <TooltipContent side="right" sideOffset={8}>
+                  {label}
+                </TooltipContent>
+              )}
+            </Tooltip>
+          ))}
+        </nav>
+
+        {/* Collapse toggle button */}
+        <div className="shrink-0 py-3 border-t border-sidebar-border">
+          <button
+            onClick={toggle}
+            className={cn(
+              'flex items-center justify-center h-8 w-8 mx-auto rounded-md',
+              'text-sidebar-foreground/50 hover:text-sidebar-foreground',
+              'hover:bg-sidebar-accent/10 transition-colors',
+            )}
+            title={collapsed ? 'Sidebar aufklappen' : 'Sidebar zuklappen'}
+          >
+            {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
+          </button>
+        </div>
+      </aside>
+    </TooltipProvider>
+  );
+}
