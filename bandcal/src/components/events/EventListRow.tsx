@@ -1,0 +1,86 @@
+import { format, parseISO } from 'date-fns';
+import { de } from 'date-fns/locale';
+import { MapPin } from 'lucide-react';
+import { type BandEvent, type EventStatus, EVENT_TYPE_COLORS } from '@/lib/api';
+import { StatusBadge } from './StatusBadge';
+import { cn } from '@/lib/utils';
+
+interface EventListRowProps {
+  event: BandEvent;
+  onEdit: (event: BandEvent) => void;
+  onStatusChange: (id: number, status: EventStatus) => void;
+}
+
+export function EventListRow({ event, onEdit, onStatusChange }: EventListRowProps) {
+  const isCancelled = event.status === 'CANCELLED';
+  const typeColor = EVENT_TYPE_COLORS[event.event_type];
+
+  const startFormatted = format(parseISO(event.start_at), 'dd.MM.yyyy HH:mm', { locale: de });
+  const endFormatted = format(parseISO(event.end_at), 'HH:mm', { locale: de });
+
+  return (
+    <div
+      className={cn(
+        'flex items-center gap-4 px-4 py-3 rounded-lg border border-border bg-card hover:bg-accent/30 transition-colors cursor-pointer',
+        'border-l-4',
+        isCancelled && 'opacity-50',
+      )}
+      style={{ borderLeftColor: typeColor }}
+      onClick={() => onEdit(event)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onEdit(event);
+        }
+      }}
+    >
+      {/* Date/time block */}
+      <div className="min-w-[120px] flex-shrink-0">
+        <p className="text-sm font-medium tabular-nums">{startFormatted}</p>
+        <p className="text-xs text-muted-foreground">bis {endFormatted}</p>
+      </div>
+
+      {/* Title + location */}
+      <div className="flex-1 min-w-0">
+        <p
+          className={cn(
+            'text-sm font-semibold truncate',
+            isCancelled && 'line-through',
+          )}
+        >
+          {event.title}
+        </p>
+        {event.location && (
+          <p className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5 truncate">
+            <MapPin size={10} className="flex-shrink-0" />
+            {event.location}
+          </p>
+        )}
+      </div>
+
+      {/* Type label */}
+      <div className="flex-shrink-0">
+        <span
+          className="text-xs font-medium px-2 py-0.5 rounded"
+          style={{ color: typeColor, backgroundColor: `${typeColor}20` }}
+        >
+          {event.event_type}
+        </span>
+      </div>
+
+      {/* Status badge */}
+      <div
+        className="flex-shrink-0"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <StatusBadge
+          status={event.status}
+          onStatusChange={(newStatus) => onStatusChange(event.id, newStatus)}
+          disabled={false}
+        />
+      </div>
+    </div>
+  );
+}
