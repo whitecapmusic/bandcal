@@ -1,0 +1,136 @@
+import { useState } from 'react';
+import { format, parseISO, isSameDay } from 'date-fns';
+import { de } from 'date-fns/locale';
+import { Rss, PenLine, Lock, ChevronDown, ChevronUp } from 'lucide-react';
+import { type Blocker } from '@/lib/api';
+import { cn } from '@/lib/utils';
+
+interface BlockerListRowProps {
+  blocker: Blocker;
+  memberName: string;
+  memberColor: string;
+  onEdit: (blocker: Blocker) => void;
+  onDelete: (blocker: Blocker) => void;
+}
+
+function formatDateRange(startIso: string, endIso: string): string {
+  try {
+    const start = parseISO(startIso);
+    const end = parseISO(endIso);
+    if (isSameDay(start, end)) {
+      return format(start, 'dd.MM.yyyy', { locale: de });
+    }
+    return `${format(start, 'dd.MM.', { locale: de })} \u2013 ${format(end, 'dd.MM.yyyy', { locale: de })}`;
+  } catch {
+    return startIso;
+  }
+}
+
+export function BlockerListRow({ blocker, memberName, memberColor, onEdit, onDelete }: BlockerListRowProps) {
+  const [expanded, setExpanded] = useState(false);
+  const isManual = blocker.source === 'manual';
+  const dateRange = formatDateRange(blocker.start_at, blocker.end_at);
+
+  return (
+    <div
+      className={cn(
+        'border-b border-border last:border-0 transition-colors',
+        expanded ? 'bg-accent/5' : 'hover:bg-accent/5',
+      )}
+    >
+      {/* Compact view */}
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        className="w-full flex items-center gap-2 px-3 py-2 text-left"
+      >
+        {/* Member color dot */}
+        <span
+          className="w-2.5 h-2.5 rounded-full flex-shrink-0"
+          style={{ backgroundColor: memberColor }}
+        />
+
+        {/* Member name */}
+        <span className="text-xs font-medium text-muted-foreground w-20 truncate flex-shrink-0">
+          {memberName}
+        </span>
+
+        {/* Title */}
+        <span className="text-sm flex-1 truncate">
+          {blocker.title}
+        </span>
+
+        {/* Date range */}
+        <span className="text-xs text-muted-foreground flex-shrink-0">
+          {dateRange}
+        </span>
+
+        {/* All-day badge */}
+        {blocker.all_day === 1 && (
+          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground flex-shrink-0">
+            ganztaegig
+          </span>
+        )}
+
+        {/* Source icon */}
+        <span className="flex-shrink-0 text-muted-foreground/60" title={isManual ? 'Manuell' : 'Feed-Import'}>
+          {isManual ? <PenLine size={12} /> : <Rss size={12} />}
+        </span>
+
+        {/* Expand toggle */}
+        <span className="flex-shrink-0 text-muted-foreground">
+          {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+        </span>
+      </button>
+
+      {/* Expanded detail */}
+      {expanded && (
+        <div className="px-3 pb-3 pt-1 space-y-2">
+          {/* Title (if truncated) */}
+          {blocker.title.length > 30 && (
+            <p className="text-sm font-medium">{blocker.title}</p>
+          )}
+
+          {/* Note */}
+          {blocker.note && (
+            <p className="text-xs text-muted-foreground">{blocker.note}</p>
+          )}
+
+          {/* Feed source info */}
+          {!isManual && blocker.feed_uid && (
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Lock size={11} />
+              <span>Importiert aus Feed — nur ueber Feed-Sync aktualisierbar</span>
+            </div>
+          )}
+
+          {/* Actions */}
+          {isManual && (
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEdit(blocker);
+                }}
+                className="px-2.5 py-1 text-xs rounded border border-border hover:bg-accent transition-colors"
+              >
+                Bearbeiten
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDelete(blocker);
+                }}
+                className="px-2.5 py-1 text-xs rounded border border-destructive/40 text-destructive hover:bg-destructive/10 transition-colors"
+              >
+                Loeschen
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

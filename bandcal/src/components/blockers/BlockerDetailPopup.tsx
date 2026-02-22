@@ -1,0 +1,211 @@
+import { useState } from 'react';
+import { Popover, AlertDialog } from 'radix-ui';
+import { X, Rss, PenLine, Lock } from 'lucide-react';
+import { format, parseISO, isSameDay } from 'date-fns';
+import { de } from 'date-fns/locale';
+import { type Blocker } from '@/lib/api';
+
+interface BlockerDetailPopupProps {
+  blocker: Blocker | null;
+  memberName: string;
+  memberColor: string;
+  anchorEl: HTMLElement | null;
+  onClose: () => void;
+  onEdit: (blocker: Blocker) => void;
+  onDelete: (blocker: Blocker, deleteSeries: boolean) => void;
+}
+
+function formatDateRange(startIso: string, endIso: string): string {
+  try {
+    const start = parseISO(startIso);
+    const end = parseISO(endIso);
+    if (isSameDay(start, end)) {
+      return format(start, 'dd.MM.yyyy', { locale: de });
+    }
+    return `${format(start, 'dd.MM.', { locale: de })} \u2013 ${format(end, 'dd.MM.yyyy', { locale: de })}`;
+  } catch {
+    return startIso;
+  }
+}
+
+export function BlockerDetailPopup({
+  blocker,
+  memberName,
+  memberColor,
+  anchorEl,
+  onClose,
+  onEdit,
+  onDelete,
+}: BlockerDetailPopupProps) {
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+
+  const isOpen = blocker !== null;
+
+  if (!blocker) return null;
+
+  const isManual = blocker.source === 'manual';
+  const dateRange = formatDateRange(blocker.start_at, blocker.end_at);
+
+  function handleEdit() {
+    onClose();
+    onEdit(blocker!);
+  }
+
+  function handleDeleteRequest() {
+    if (blocker!.recurrence_group_id) {
+      setDeleteConfirmOpen(true);
+    } else {
+      onDelete(blocker!, false);
+    }
+  }
+
+  return (
+    <>
+      {/* Virtual anchor pattern — position near the clicked element */}
+      <Popover.Root open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
+        <Popover.Anchor asChild>
+          <span
+            style={{
+              position: 'fixed',
+              top: anchorEl ? anchorEl.getBoundingClientRect().bottom : 0,
+              left: anchorEl ? anchorEl.getBoundingClientRect().left : 0,
+              width: anchorEl ? anchorEl.getBoundingClientRect().width : 0,
+              height: 0,
+              pointerEvents: 'none',
+            }}
+          />
+        </Popover.Anchor>
+
+        <Popover.Portal>
+          <Popover.Content
+            className="z-[90] max-w-xs w-72 rounded-lg border border-border bg-popover text-popover-foreground shadow-lg p-4"
+            sideOffset={6}
+            align="start"
+            avoidCollisions
+            onOpenAutoFocus={(e) => e.preventDefault()}
+          >
+            {/* Header: color dot + title + close */}
+            <div className="flex items-start gap-2 mb-3">
+              <span
+                className="mt-0.5 flex-shrink-0 w-3 h-3 rounded-full"
+                style={{ backgroundColor: memberColor }}
+              />
+              <div className="flex-1 min-w-0">
+                <span className="font-semibold text-sm leading-tight block truncate">
+                  {blocker.title}
+                </span>
+                <span className="text-xs text-muted-foreground">{memberName}</span>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                aria-label="Schliessen"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            {/* Date range */}
+            <div className="text-xs text-muted-foreground mb-2">
+              {dateRange}
+              {blocker.all_day === 1 && (
+                <span className="ml-2 px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px]">
+                  ganztaegig
+                </span>
+              )}
+            </div>
+
+            {/* Source badge */}
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
+              {isManual ? <PenLine size={12} /> : <Rss size={12} />}
+              <span>{isManual ? 'Manuell erstellt' : 'Importiert aus Feed'}</span>
+            </div>
+
+            {/* Note */}
+            {blocker.note && (
+              <p className="text-xs text-muted-foreground mb-3 border-l-2 border-border pl-2">
+                {blocker.note}
+              </p>
+            )}
+
+            {/* Feed read-only hint */}
+            {!isManual && (
+              <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-3">
+                <Lock size={11} />
+                <span>Nur ueber Feed-Sync aktualisierbar</span>
+              </div>
+            )}
+
+            {/* Actions (manual only) */}
+            {isManual && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleEdit}
+                  className="flex-1 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+                >
+                  Bearbeiten
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteRequest}
+                  className="px-3 py-1.5 rounded-md border border-destructive/40 text-destructive text-sm hover:bg-destructive/10 transition-colors"
+                >
+                  Loeschen
+                </button>
+              </div>
+            )}
+          </Popover.Content>
+        </Popover.Portal>
+      </Popover.Root>
+
+      {/* Delete confirmation for recurring blockers */}
+      <AlertDialog.Root open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="fixed inset-0 z-[100] bg-black/50" />
+          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[100] -translate-x-1/2 -translate-y-1/2 w-[420px] rounded-lg border border-border bg-card p-6 shadow-xl">
+            <AlertDialog.Title className="text-base font-semibold mb-2">
+              Blocker loeschen?
+            </AlertDialog.Title>
+            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
+              Dieser Blocker gehoert zu einer Wiederholungsserie. Moechten Sie nur diesen Blocker oder alle Wiederholungen loeschen?
+            </AlertDialog.Description>
+            <div className="flex justify-end gap-2">
+              <AlertDialog.Cancel asChild>
+                <button
+                  type="button"
+                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+                >
+                  Abbrechen
+                </button>
+              </AlertDialog.Cancel>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteConfirmOpen(false);
+                  onClose();
+                  onDelete(blocker!, false);
+                }}
+                className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+              >
+                Nur diesen
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteConfirmOpen(false);
+                  onClose();
+                  onDelete(blocker!, true);
+                }}
+                className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+              >
+                Alle Wiederholungen
+              </button>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+    </>
+  );
+}
