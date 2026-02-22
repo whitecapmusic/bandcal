@@ -1,0 +1,35 @@
+use thiserror::Error;
+
+/// Application error type for all Tauri commands.
+///
+/// Implements `serde::Serialize` so errors can be returned across the IPC bridge
+/// to the TypeScript frontend. The serialized form is the error's Display string.
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("Database error: {0}")]
+    Db(#[from] sqlx::Error),
+
+    #[error("SMTP error: {0}")]
+    Smtp(#[from] lettre::transport::smtp::Error),
+
+    #[error("Address parse error: {0}")]
+    Address(#[from] lettre::address::AddressError),
+
+    #[error("Email build error: {0}")]
+    Email(#[from] lettre::error::Error),
+
+    #[error("{0}")]
+    Other(String),
+}
+
+impl serde::Serialize for AppError {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::ser::Serializer,
+    {
+        serializer.serialize_str(self.to_string().as_ref())
+    }
+}
+
+/// Convenience type alias: all Tauri commands that can fail return `Result<T>`.
+pub type Result<T> = std::result::Result<T, AppError>;
