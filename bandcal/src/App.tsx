@@ -2,6 +2,7 @@ import { createHashRouter, RouterProvider } from 'react-router';
 import AppShell from './components/layout/AppShell';
 import Dashboard from './routes/Dashboard';
 import Members from './routes/Members';
+import Events from './routes/Events';
 import Settings from './routes/Settings';
 
 const router = createHashRouter([
@@ -11,6 +12,7 @@ const router = createHashRouter([
     children: [
       { index: true, element: <Dashboard /> },
       { path: 'members', element: <Members /> },
+      { path: 'events', element: <Events /> },
       { path: 'settings', element: <Settings /> },
     ],
   },

@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router';
-import { LayoutDashboard, Users, Settings, ChevronLeft, ChevronRight } from 'lucide-react';
+import { LayoutDashboard, Users, Calendar, Settings, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useSidebar } from '../../hooks/useSidebar';
 import {
   Tooltip,
@@ -12,6 +12,7 @@ import { cn } from '../../lib/utils';
 const navItems = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
   { to: '/members', label: 'Mitglieder', icon: Users, end: false },
+  { to: '/events', label: 'Termine', icon: Calendar, end: false },
   { to: '/settings', label: 'Einstellungen', icon: Settings, end: false },
 ];
 

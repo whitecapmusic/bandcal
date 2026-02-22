@@ -50,6 +50,50 @@ export function parseTags(tags: string | null): string[] {
   try { return JSON.parse(tags); } catch { return []; }
 }
 
+export type EventType = 'Gig' | 'Probe' | 'Meeting' | 'Sonstiges';
+export type EventStatus = 'TENTATIVE' | 'CONFIRMED' | 'CANCELLED';
+
+export const EVENT_TYPE_COLORS: Record<EventType, string> = {
+  Gig: '#8B5CF6',
+  Probe: '#10B981',
+  Meeting: '#F59E0B',
+  Sonstiges: '#6B7280',
+};
+
+export const STATUS_COLORS: Record<EventStatus, string> = {
+  TENTATIVE: '#EAB308',
+  CONFIRMED: '#22C55E',
+  CANCELLED: '#EF4444',
+};
+
+export const STATUS_LABELS: Record<EventStatus, string> = {
+  TENTATIVE: 'Option',
+  CONFIRMED: 'Bestätigt',
+  CANCELLED: 'Abgesagt',
+};
+
+export const EVENT_TYPE_LABELS: Record<EventType, string> = {
+  Gig: 'Gig',
+  Probe: 'Probe',
+  Meeting: 'Meeting',
+  Sonstiges: 'Sonstiges',
+};
+
+export interface BandEvent {
+  id: number;
+  uid: string;
+  title: string;
+  start_at: string;
+  end_at: string;
+  location: string | null;
+  description: string | null;
+  event_type: EventType;
+  status: EventStatus;
+  sequence: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSetting: (key: string, value: string) =>
@@ -92,4 +136,25 @@ export const api = {
     invoke('toggle_member_feed', { feedId, enabled }),
   deleteMemberFeed: (feedId: number): Promise<void> =>
     invoke('delete_member_feed', { feedId }),
+
+  // Event commands
+  listEvents: (): Promise<BandEvent[]> => invoke('list_events'),
+  createEvent: (
+    title: string, startAt: string, endAt: string,
+    location: string | null, description: string | null,
+    eventType: string, status: string, recipientIds: number[],
+  ): Promise<number> =>
+    invoke('create_event', { title, startAt, endAt, location, description, eventType, status, recipientIds }),
+  updateEvent: (
+    id: number, title: string, startAt: string, endAt: string,
+    location: string | null, description: string | null,
+    eventType: string, status: string, recipientIds: number[],
+  ): Promise<void> =>
+    invoke('update_event', { id, title, startAt, endAt, location, description, eventType, status, recipientIds }),
+  updateEventStatus: (id: number, status: string): Promise<void> =>
+    invoke('update_event_status', { id, status }),
+  getEventMembers: (eventId: number): Promise<number[]> =>
+    invoke('get_event_members', { eventId }),
+  deleteEvent: (id: number): Promise<void> =>
+    invoke('delete_event', { id }),
 };
