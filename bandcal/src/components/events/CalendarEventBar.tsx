@@ -5,12 +5,16 @@ import { cn } from '@/lib/utils';
 interface CalendarEventBarProps {
   event: BandEvent;
   onClick: (event: BandEvent, anchorEl: HTMLElement) => void;
+  /** compact: thin bar for month view cells */
   compact?: boolean;
+  /** block: fills full height of container, Google Calendar style (for week view) */
+  block?: boolean;
 }
 
-export function CalendarEventBar({ event, onClick, compact = false }: CalendarEventBarProps) {
+export function CalendarEventBar({ event, onClick, compact = false, block = false }: CalendarEventBarProps) {
   const color = EVENT_TYPE_COLORS[event.event_type];
   const startTime = format(new Date(event.start_at), 'HH:mm');
+  const endTime = format(new Date(event.end_at), 'HH:mm');
 
   function handleClick(e: React.MouseEvent<HTMLDivElement>) {
     e.stopPropagation();
@@ -29,25 +33,46 @@ export function CalendarEventBar({ event, onClick, compact = false }: CalendarEv
         }
       }}
       className={cn(
-        'rounded-sm px-1.5 py-0.5 cursor-pointer select-none',
-        'flex items-center gap-1 min-w-0 w-full',
+        'rounded-sm cursor-pointer select-none',
+        'min-w-0 w-full overflow-hidden',
         'transition-[filter] hover:brightness-110',
+        block ? 'h-full px-2 py-1 flex flex-col border-l-[3px]' : 'px-1.5 py-0.5 flex items-center gap-1',
         event.status === 'CANCELLED' && 'opacity-50',
       )}
-      style={{ backgroundColor: color + 'D9' }} // ~85% opacity
+      style={block
+        ? { backgroundColor: color + '26', borderLeftColor: color } // light tinted bg + solid left border
+        : { backgroundColor: color + 'D9' } // ~85% opacity solid bar
+      }
       title={event.title}
     >
-      <span
-        className={cn(
-          'text-white text-xs leading-tight truncate flex-1 min-w-0',
-          event.status === 'CANCELLED' && 'line-through',
-        )}
-      >
-        {!compact && (
-          <span className="mr-1 opacity-90">{startTime}</span>
-        )}
-        {event.title}
-      </span>
+      {block ? (
+        <>
+          <span
+            className={cn(
+              'text-xs font-semibold leading-tight truncate',
+              event.status === 'CANCELLED' && 'line-through',
+            )}
+            style={{ color }}
+          >
+            {event.title}
+          </span>
+          <span className="text-[10px] leading-tight text-muted-foreground">
+            {startTime} – {endTime}
+          </span>
+        </>
+      ) : (
+        <span
+          className={cn(
+            'text-white text-xs leading-tight truncate flex-1 min-w-0',
+            event.status === 'CANCELLED' && 'line-through',
+          )}
+        >
+          {!compact && (
+            <span className="mr-1 opacity-90">{startTime}</span>
+          )}
+          {event.title}
+        </span>
+      )}
     </div>
   );
 }

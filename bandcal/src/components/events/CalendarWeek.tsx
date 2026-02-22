@@ -2,7 +2,6 @@ import { useEffect, useRef } from 'react';
 import {
   startOfWeek,
   addDays,
-  isSameDay,
   isToday,
   parseISO,
   format,
@@ -23,8 +22,8 @@ interface CalendarWeekProps {
 }
 
 const HOUR_HEIGHT = 60; // px per hour
-const START_HOUR = 8;   // 08:00
-const END_HOUR = 23;    // 23:00
+const START_HOUR = 0;   // 00:00
+const END_HOUR = 24;    // 24:00 (inclusive of 23:00 slot)
 const HOURS = Array.from({ length: END_HOUR - START_HOUR }, (_, i) => START_HOUR + i);
 
 interface PositionedEvent {
@@ -44,15 +43,26 @@ function getDayEvents(events: BandEvent[], day: Date): BandEvent[] {
   return events.filter((e) => {
     try {
       const start = parseISO(e.start_at);
-      return isSameDay(start, day);
+      const end = parseISO(e.end_at);
+      // Event spans this day if it starts before end-of-day AND ends after start-of-day
+      const dayStart = new Date(day);
+      dayStart.setHours(0, 0, 0, 0);
+      const dayEnd = new Date(day);
+      dayEnd.setHours(23, 59, 59, 999);
+      return start <= dayEnd && end >= dayStart;
     } catch {
       return false;
     }
   });
 }
 
-function layoutEvents(events: BandEvent[]): PositionedEvent[] {
+function layoutEvents(events: BandEvent[], day: Date): PositionedEvent[] {
   if (events.length === 0) return [];
+
+  const dayStart = new Date(day);
+  dayStart.setHours(0, 0, 0, 0);
+  const dayEnd = new Date(day);
+  dayEnd.setHours(23, 59, 59, 999);
 
   // Sort by start time
   const sorted = [...events].sort((a, b) =>
@@ -91,11 +101,16 @@ function layoutEvents(events: BandEvent[]): PositionedEvent[] {
   for (const group of groups) {
     const totalColumns = group.length;
     group.forEach((event, colIndex) => {
-      const start = parseISO(event.start_at);
-      const end = parseISO(event.end_at);
-      const startH = getHours(start);
-      const startM = getMinutes(start);
-      const durationMin = Math.max(differenceInMinutes(end, start), 30);
+      const rawStart = parseISO(event.start_at);
+      const rawEnd = parseISO(event.end_at);
+
+      // Clamp to current day boundaries for multi-day events
+      const clampedStart = rawStart < dayStart ? dayStart : rawStart;
+      const clampedEnd = rawEnd > dayEnd ? dayEnd : rawEnd;
+
+      const startH = getHours(clampedStart);
+      const startM = getMinutes(clampedStart);
+      const durationMin = Math.max(differenceInMinutes(clampedEnd, clampedStart), 30);
 
       const top = (startH - START_HOUR) * HOUR_HEIGHT + startM;
       const height = (durationMin / 60) * HOUR_HEIGHT;
@@ -128,9 +143,10 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick }:
   // Auto-scroll to business hours / current time on mount
   useEffect(() => {
     if (scrollRef.current) {
+      const defaultScroll = 8 * HOUR_HEIGHT; // scroll to 08:00
       const scrollTarget = isCurrentWeek
-        ? Math.max(0, getCurrentTimeTop() - 60)
-        : 0; // scroll to 08:00 (top)
+        ? Math.max(defaultScroll, getCurrentTimeTop() - 60)
+        : defaultScroll;
       scrollRef.current.scrollTop = scrollTarget;
     }
   }, [isCurrentWeek]);
@@ -196,7 +212,7 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick }:
           {/* Day columns */}
           {weekDays.map((day) => {
             const dayEvents = getDayEvents(events, day);
-            const positioned = layoutEvents(dayEvents);
+            const positioned = layoutEvents(dayEvents, day);
 
             return (
               <div
@@ -244,7 +260,7 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick }:
                       <CalendarEventBar
                         event={event}
                         onClick={onEventClick}
-                        compact={false}
+                        block={true}
                       />
                     </div>
                   );
