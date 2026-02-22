@@ -21,6 +21,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
   const [toggling, setToggling] = useState<number | null>(null);
   const [deleting, setDeleting] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
 
   if (memberId === null) {
     return (
@@ -54,6 +55,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
   async function handleAdd() {
     if (!validationResult || !memberId) return;
     setAdding(true);
+    setAddError(null);
     try {
       await api.addMemberFeed(memberId, validationResult.url, newLabel.trim());
       onFeedsChanged();
@@ -62,8 +64,9 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
       setNewLabel('');
       setValidationResult(null);
       setValidationError(null);
-    } catch {
-      // Show error inline
+    } catch (err) {
+      setAddError(typeof err === 'string' ? err : 'Feed konnte nicht gespeichert werden');
+      console.error('addMemberFeed error:', err);
     } finally {
       setAdding(false);
     }
@@ -95,6 +98,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
     setNewLabel('');
     setValidationResult(null);
     setValidationError(null);
+    setAddError(null);
   }
 
   return (
@@ -169,7 +173,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
         <button
           type="button"
           onClick={() => setShowAddSection(true)}
-          className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors"
+          className="inline-flex items-center gap-1 text-xs text-primary hover:text-primary/80 font-medium transition-colors"
         >
           <Plus size={14} />
           Feed hinzufugen
@@ -236,6 +240,13 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
               className="text-sm h-8"
             />
           </div>
+
+          {addError && (
+            <p className="text-xs text-red-400 flex items-center gap-1">
+              <AlertCircle size={12} />
+              {addError}
+            </p>
+          )}
 
           <div className="flex gap-2 pt-1">
             <Button
