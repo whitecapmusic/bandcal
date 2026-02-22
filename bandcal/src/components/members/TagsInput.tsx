@@ -1,5 +1,4 @@
-import { useState, useRef } from 'react';
-import { Popover } from 'radix-ui';
+import { useState, useRef, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -24,13 +23,14 @@ export function TagsInput({ value, onChange }: TagsInputProps) {
   const [inputVal, setInputVal] = useState('');
   const [open, setOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   function addTag(tag: string) {
     const trimmed = tag.trim();
     if (!trimmed || value.includes(trimmed)) return;
     onChange([...value, trimmed]);
     setInputVal('');
-    setOpen(false);
+    inputRef.current?.focus();
   }
 
   function removeTag(tag: string) {
@@ -50,12 +50,24 @@ export function TagsInput({ value, onChange }: TagsInputProps) {
 
   function handleInputChange(e: React.ChangeEvent<HTMLInputElement>) {
     setInputVal(e.target.value);
-    setOpen(e.target.value.length > 0 || true);
+    setOpen(true);
   }
 
   function handleInputFocus() {
     setOpen(true);
   }
+
+  // Close dropdown when clicking outside
+  useEffect(() => {
+    if (!open) return;
+    function handleMouseDown(e: MouseEvent) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleMouseDown);
+    return () => document.removeEventListener('mousedown', handleMouseDown);
+  }, [open]);
 
   const filteredSuggestions = PRESET_TAGS.filter(
     (t) =>
@@ -71,60 +83,50 @@ export function TagsInput({ value, onChange }: TagsInputProps) {
   const hasOptions = filteredSuggestions.length > 0 || showCustomOption;
 
   return (
-    <Popover.Root open={open && hasOptions} onOpenChange={setOpen}>
-      <Popover.Anchor asChild>
+    <div ref={containerRef} className="relative">
+      <div
+        className={cn(
+          'flex flex-wrap gap-1.5 min-h-9 w-full rounded-md border border-input bg-transparent px-3 py-1.5',
+          'focus-within:border-ring focus-within:ring-ring/50 focus-within:ring-[3px]',
+        )}
+        onClick={() => inputRef.current?.focus()}
+      >
+        {value.map((tag) => (
+          <span
+            key={tag}
+            className="inline-flex items-center gap-1 bg-secondary text-secondary-foreground text-xs px-2 py-0.5 rounded-full"
+          >
+            {tag}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                removeTag(tag);
+              }}
+              className="hover:opacity-70 transition-opacity"
+              aria-label={`${tag} entfernen`}
+            >
+              <X size={12} />
+            </button>
+          </span>
+        ))}
+        <input
+          ref={inputRef}
+          value={inputVal}
+          onChange={handleInputChange}
+          onFocus={handleInputFocus}
+          onKeyDown={handleKeyDown}
+          className="flex-1 min-w-24 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+          placeholder={value.length === 0 ? 'Tags hinzufugen...' : ''}
+        />
+      </div>
+
+      {open && hasOptions && (
         <div
           className={cn(
-            'flex flex-wrap gap-1.5 min-h-9 w-full rounded-md border border-input bg-transparent px-3 py-1.5',
-            'focus-within:border-ring focus-within:ring-ring/50 focus-within:ring-[3px]',
+            'absolute top-full left-0 right-0 z-[100] mt-1',
+            'rounded-md border border-border bg-popover text-popover-foreground shadow-md',
           )}
-          onClick={() => inputRef.current?.focus()}
-        >
-          {value.map((tag) => (
-            <span
-              key={tag}
-              className="inline-flex items-center gap-1 bg-secondary text-secondary-foreground text-xs px-2 py-0.5 rounded-full"
-            >
-              {tag}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  removeTag(tag);
-                }}
-                className="hover:opacity-70 transition-opacity"
-                aria-label={`${tag} entfernen`}
-              >
-                <X size={12} />
-              </button>
-            </span>
-          ))}
-          <input
-            ref={inputRef}
-            value={inputVal}
-            onChange={handleInputChange}
-            onFocus={handleInputFocus}
-            onKeyDown={handleKeyDown}
-            onBlur={() => {
-              // Delay close so mousedown on suggestions can fire first
-              setTimeout(() => setOpen(false), 150);
-            }}
-            className="flex-1 min-w-24 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-            placeholder={value.length === 0 ? 'Tags hinzufugen...' : ''}
-          />
-        </div>
-      </Popover.Anchor>
-
-      <Popover.Portal>
-        <Popover.Content
-          className={cn(
-            'z-50 w-[var(--radix-popover-trigger-width)] rounded-md border border-border bg-popover text-popover-foreground shadow-md',
-            'data-[state=open]:animate-in data-[state=closed]:animate-out',
-            'data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0',
-            'data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95',
-          )}
-          sideOffset={4}
-          onOpenAutoFocus={(e) => e.preventDefault()}
         >
           <div className="max-h-48 overflow-y-auto p-1">
             {filteredSuggestions.map((tag) => (
@@ -153,8 +155,8 @@ export function TagsInput({ value, onChange }: TagsInputProps) {
               </button>
             )}
           </div>
-        </Popover.Content>
-      </Popover.Portal>
-    </Popover.Root>
+        </div>
+      )}
+    </div>
   );
 }

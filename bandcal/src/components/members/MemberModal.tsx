@@ -261,9 +261,9 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                           if (errors.role) setErrors((prev) => ({ ...prev, role: undefined }));
                         }}
                         className={cn(
-                          'flex-1 py-1.5 rounded-md border text-sm font-medium transition-all',
+                          'flex-1 py-1.5 rounded-md border-2 text-sm font-medium transition-all',
                           role === r
-                            ? 'border-transparent'
+                            ? 'border-lime-400 ring-1 ring-lime-400/50'
                             : 'border-border hover:border-muted-foreground/50 bg-transparent text-muted-foreground',
                         )}
                       >
