@@ -30,6 +30,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::settings::get_settings,
             commands::settings::update_setting,
+            commands::settings::send_test_email,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

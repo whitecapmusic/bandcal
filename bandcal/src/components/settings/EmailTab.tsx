@@ -1,0 +1,276 @@
+import { useState, useEffect } from 'react';
+import { Check, Loader2 } from 'lucide-react';
+import { Settings, api } from '@/lib/api';
+import { SettingsField } from './SettingsField';
+import { smtpPresets } from './SmtpPresets';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Button } from '@/components/ui/button';
+
+interface EmailTabProps {
+  settings: Settings;
+  refresh: () => void;
+}
+
+type TestStatus =
+  | { phase: 'idle' }
+  | { phase: 'connecting' }
+  | { phase: 'sending' }
+  | { phase: 'success'; message: string }
+  | { phase: 'error'; message: string };
+
+export function EmailTab({ settings, refresh }: EmailTabProps) {
+  // Local mirror of SMTP fields so we can react to preset changes instantly
+  const [smtpHost, setSmtpHost] = useState(settings.smtp_host);
+  const [smtpPort, setSmtpPort] = useState(String(settings.smtp_port));
+  const [smtpEncryption, setSmtpEncryption] = useState(settings.smtp_encryption);
+  const [smtpUser] = useState(settings.smtp_user);
+  const [smtpPassword] = useState(settings.smtp_password);
+
+  const [selectedPreset, setSelectedPreset] = useState('Benutzerdefiniert');
+  const [recipientEmail, setRecipientEmail] = useState(settings.organizer_email);
+  const [testStatus, setTestStatus] = useState<TestStatus>({ phase: 'idle' });
+
+  // Update recipient if organizer email changes
+  useEffect(() => {
+    if (settings.organizer_email && recipientEmail === '') {
+      setRecipientEmail(settings.organizer_email);
+    }
+  }, [settings.organizer_email]);
+
+  // Is the test button enabled?
+  const canTest =
+    smtpHost.trim() !== '' &&
+    smtpPort.trim() !== '' &&
+    smtpUser.trim() !== '' &&
+    smtpPassword.trim() !== '' &&
+    recipientEmail.trim() !== '';
+
+  // Format last test date
+  const lastTestDisplay = settings.smtp_last_test_at
+    ? new Date(settings.smtp_last_test_at).toLocaleString('de-DE', {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      })
+    : null;
+
+  async function handlePresetChange(presetName: string) {
+    setSelectedPreset(presetName);
+    const preset = smtpPresets.find((p) => p.name === presetName);
+    if (!preset || preset.name === 'Benutzerdefiniert') return;
+
+    setSmtpHost(preset.host);
+    setSmtpPort(String(preset.port));
+    setSmtpEncryption(preset.encryption);
+
+    // Persist to DB
+    await api.updateSetting('smtp_host', preset.host).catch(console.error);
+    await api.updateSetting('smtp_port', String(preset.port)).catch(console.error);
+    await api.updateSetting('smtp_encryption', preset.encryption).catch(console.error);
+    refresh();
+  }
+
+  async function handleEncryptionChange(enc: string) {
+    setSmtpEncryption(enc);
+    // Auto-suggest port based on encryption
+    const suggestedPort = enc === 'SSL' ? '465' : enc === 'STARTTLS' ? '587' : smtpPort;
+    setSmtpPort(suggestedPort);
+    await api.updateSetting('smtp_encryption', enc).catch(console.error);
+    await api.updateSetting('smtp_port', suggestedPort).catch(console.error);
+    refresh();
+  }
+
+  async function handleSendTest() {
+    if (!canTest) return;
+    setTestStatus({ phase: 'connecting' });
+
+    // Show "connecting" for 1 second, then switch to "sending"
+    const sendingTimer = setTimeout(() => {
+      setTestStatus({ phase: 'sending' });
+    }, 1000);
+
+    try {
+      const result = await api.sendTestEmail(recipientEmail);
+      clearTimeout(sendingTimer);
+      setTestStatus({ phase: 'success', message: result });
+
+      // Persist last test metadata
+      const now = new Date().toISOString();
+      await api.updateSetting('smtp_last_test_at', now).catch(console.error);
+      await api.updateSetting('smtp_last_test_ok', '1').catch(console.error);
+      refresh();
+    } catch (err) {
+      clearTimeout(sendingTimer);
+      const raw = typeof err === 'string' ? err : String(err);
+      // Make error human-friendly
+      let friendly = 'Verbindung fehlgeschlagen';
+      if (raw.includes('Connection refused')) {
+        friendly = `Verbindung fehlgeschlagen: Server nicht erreichbar (Connection refused auf Port ${smtpPort})`;
+      } else if (raw.includes('authentication') || raw.includes('535')) {
+        friendly = 'Authentifizierung fehlgeschlagen: Benutzername oder Passwort falsch';
+      } else if (raw.includes('tls') || raw.includes('TLS') || raw.includes('SSL')) {
+        friendly = `TLS/SSL-Fehler: ${raw}`;
+      } else {
+        friendly = raw;
+      }
+      setTestStatus({ phase: 'error', message: friendly });
+    }
+  }
+
+  return (
+    <div className="space-y-8">
+      {/* Section: SMTP-Server */}
+      <section>
+        <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">
+          SMTP-Server
+        </h3>
+
+        <div className="max-w-sm space-y-4">
+          {/* Preset selector */}
+          <div className="space-y-1.5">
+            <Label className="text-sm font-medium text-foreground">E-Mail-Anbieter</Label>
+            <Select value={selectedPreset} onValueChange={handlePresetChange}>
+              <SelectTrigger>
+                <SelectValue placeholder="Anbieter auswahlen..." />
+              </SelectTrigger>
+              <SelectContent>
+                {smtpPresets.map((preset) => (
+                  <SelectItem key={preset.name} value={preset.name}>
+                    {preset.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              Preset auswahlen, um Host, Port und Verschlusselung automatisch auszufullen.
+            </p>
+          </div>
+
+          {/* SMTP Host */}
+          <SettingsField
+            label="SMTP-Host"
+            settingsKey="smtp_host"
+            value={smtpHost}
+            placeholder="z.B. smtp.gmail.com"
+          />
+
+          {/* Encryption */}
+          <div className="space-y-1.5">
+            <Label className="text-sm font-medium text-foreground">Verschlusselung</Label>
+            <Select value={smtpEncryption} onValueChange={handleEncryptionChange}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="STARTTLS">STARTTLS (empfohlen, Port 587)</SelectItem>
+                <SelectItem value="SSL">SSL/TLS (Port 465)</SelectItem>
+                <SelectItem value="NONE">Keine (nur lokal)</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          {/* Port */}
+          <SettingsField
+            label="Port"
+            settingsKey="smtp_port"
+            value={smtpPort}
+            type="number"
+            placeholder="587"
+          />
+
+          {/* SMTP User */}
+          <SettingsField
+            label="Benutzername"
+            settingsKey="smtp_user"
+            value={smtpUser}
+            placeholder="z.B. max@gmail.com"
+          />
+
+          {/* SMTP Password */}
+          <SettingsField
+            label="Passwort"
+            settingsKey="smtp_password"
+            value={smtpPassword}
+            type="password"
+            placeholder="App-Passwort oder SMTP-Passwort"
+          />
+        </div>
+      </section>
+
+      {/* Section: Test-E-Mail */}
+      <section>
+        <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">
+          Test-E-Mail
+        </h3>
+
+        <div className="max-w-sm space-y-3">
+          {/* Recipient field */}
+          <div className="space-y-1.5">
+            <Label htmlFor="test-recipient" className="text-sm font-medium text-foreground">
+              Empfanger
+            </Label>
+            <Input
+              id="test-recipient"
+              type="email"
+              value={recipientEmail}
+              onChange={(e) => setRecipientEmail(e.target.value)}
+              placeholder="empfanger@example.de"
+              className="focus-visible:ring-[var(--color-mint)] focus-visible:ring-offset-0"
+            />
+          </div>
+
+          {/* Send button */}
+          <Button
+            onClick={handleSendTest}
+            disabled={!canTest || testStatus.phase === 'connecting' || testStatus.phase === 'sending'}
+            className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {testStatus.phase === 'connecting' || testStatus.phase === 'sending' ? (
+              <span className="flex items-center gap-2">
+                <Loader2 size={15} className="animate-spin" />
+                {testStatus.phase === 'connecting' ? 'Verbinde...' : 'Sende...'}
+              </span>
+            ) : (
+              'Test-E-Mail senden'
+            )}
+          </Button>
+
+          {/* Inline progress/result */}
+          {testStatus.phase === 'success' && (
+            <div className="flex items-start gap-2 text-green-400 text-sm">
+              <Check size={16} className="mt-0.5 shrink-0" />
+              <span>{testStatus.message}</span>
+            </div>
+          )}
+          {testStatus.phase === 'error' && (
+            <div className="text-red-400 text-sm">
+              <span className="font-medium">Fehler: </span>
+              {testStatus.message}
+            </div>
+          )}
+
+          {/* Last test timestamp */}
+          {lastTestDisplay && (
+            <p className="text-xs text-muted-foreground">
+              Letzter erfolgreicher Test: {lastTestDisplay}
+            </p>
+          )}
+
+          {/* Hint when button is disabled */}
+          {!canTest && (
+            <p className="text-xs text-muted-foreground">
+              Alle SMTP-Felder (Host, Port, Benutzer, Passwort) und ein Empfanger mussen ausgefullt sein.
+            </p>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

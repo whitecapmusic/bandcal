@@ -20,22 +20,28 @@ pub struct Settings {
     pub sidebar_collapsed: i64,
 }
 
-/// Fetch the singleton settings row (id = 1).
-///
-/// Returns the full settings struct. The row is guaranteed to exist because
-/// the migration inserts it with `INSERT OR IGNORE INTO settings (id) VALUES (1)`.
-#[tauri::command]
-pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings> {
+/// Internal helper: fetch settings without needing a Tauri State wrapper.
+/// Used by `send_test_email` to read SMTP credentials before sending.
+async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
     let settings = sqlx::query_as::<_, Settings>(
         "SELECT id, theme, timezone, organizer_name, organizer_email, \
          smtp_host, smtp_port, smtp_user, smtp_password, smtp_encryption, \
          smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed \
          FROM settings WHERE id = 1"
     )
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .await?;
 
     Ok(settings)
+}
+
+/// Fetch the singleton settings row (id = 1).
+///
+/// Returns the full settings struct. The row is guaranteed to exist because
+/// the migration inserts it with `INSERT OR IGNORE INTO settings (id) VALUES (1)`.
+#[tauri::command]
+pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings> {
+    get_settings_inner(&state.db).await
 }
 
 /// Update a single setting by key name.
@@ -140,4 +146,94 @@ pub async fn update_setting(
     }
 
     Ok(())
+}
+
+/// Send a test email using the SMTP settings stored in the database.
+///
+/// Reads SMTP configuration from the settings row, validates that required
+/// fields are non-empty, builds the lettre email and mailer, sends the email,
+/// and returns a success message string.
+///
+/// On error, the AppError (Smtp/Address/Other variant) is serialized to a
+/// human-readable string via IPC for display in the frontend.
+#[tauri::command]
+pub async fn send_test_email(
+    state: State<'_, AppState>,
+    recipient: String,
+) -> Result<String> {
+    use lettre::{
+        AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+        message::header::ContentType,
+        transport::smtp::authentication::Credentials,
+    };
+
+    let settings = get_settings_inner(&state.db).await?;
+
+    // Validate required fields before attempting connection
+    if settings.smtp_host.trim().is_empty() {
+        return Err(AppError::Other("SMTP-Host ist erforderlich".to_string()));
+    }
+    if settings.smtp_user.trim().is_empty() {
+        return Err(AppError::Other("SMTP-Benutzername ist erforderlich".to_string()));
+    }
+    if settings.smtp_password.trim().is_empty() {
+        return Err(AppError::Other("SMTP-Passwort ist erforderlich".to_string()));
+    }
+    if recipient.trim().is_empty() {
+        return Err(AppError::Other("Empfanger-E-Mail ist erforderlich".to_string()));
+    }
+
+    // Build From address — use organizer name if available
+    let from_addr = if settings.organizer_name.trim().is_empty() {
+        settings.organizer_email.parse()?
+    } else {
+        format!("{} <{}>", settings.organizer_name.trim(), settings.organizer_email.trim())
+            .parse()?
+    };
+
+    let email = Message::builder()
+        .from(from_addr)
+        .to(recipient.trim().parse()?)
+        .subject("BandCal Test-E-Mail")
+        .header(ContentType::TEXT_PLAIN)
+        .body("Dies ist eine Test-E-Mail von BandCal. Ihre SMTP-Konfiguration funktioniert korrekt.".to_string())?;
+
+    let creds = Credentials::new(
+        settings.smtp_user.clone(),
+        settings.smtp_password.clone(),
+    );
+
+    let host = settings.smtp_host.trim();
+    let port = settings.smtp_port as u16;
+    let encryption = settings.smtp_encryption.as_str();
+
+    // Build mailer based on encryption type (see RESEARCH.md Pattern 6)
+    let mailer = match encryption {
+        "SSL" => {
+            AsyncSmtpTransport::<Tokio1Executor>::relay(host)?
+                .port(port)
+                .credentials(creds)
+                .build()
+        }
+        "STARTTLS" => {
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)?
+                .port(port)
+                .credentials(creds)
+                .build()
+        }
+        _ => {
+            // NONE — unencrypted, for local dev/testing only
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+                .port(port)
+                .credentials(creds)
+                .build()
+        }
+    };
+
+    mailer.send(email).await?;
+
+    Ok(format!(
+        "Erfolgreich uber {} an {}:{} gesendet",
+        settings.smtp_encryption, host, port
+    ))
 }
