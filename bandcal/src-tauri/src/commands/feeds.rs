@@ -137,16 +137,32 @@ pub async fn toggle_member_feed(
     Ok(())
 }
 
-/// Delete a feed by id.
+/// Delete a feed by id and clean up its imported blockers.
 #[tauri::command]
 pub async fn delete_member_feed(
     state: State<'_, AppState>,
     feed_id: i64,
 ) -> Result<()> {
+    // Find the member_id before deleting so we can clean up orphaned blockers
+    let member_id: Option<i64> = sqlx::query_scalar(
+        "SELECT member_id FROM member_feeds WHERE id = ?"
+    )
+        .bind(feed_id)
+        .fetch_optional(&state.db)
+        .await?;
+
     sqlx::query("DELETE FROM member_feeds WHERE id = ?")
         .bind(feed_id)
         .execute(&state.db)
         .await?;
+
+    // Remove all feed-sourced blockers for this member
+    if let Some(mid) = member_id {
+        sqlx::query("DELETE FROM blockers WHERE member_id = ? AND source = 'feed'")
+            .bind(mid)
+            .execute(&state.db)
+            .await?;
+    }
 
     Ok(())
 }

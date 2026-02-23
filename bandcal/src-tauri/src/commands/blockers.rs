@@ -404,6 +404,15 @@ pub async fn sync_all_feeds(
         });
     }
 
+    // Clean up orphaned feed blockers (from feeds that were deleted while app was closed)
+    sqlx::query(
+        "DELETE FROM blockers WHERE source = 'feed' \
+         AND member_id NOT IN (SELECT DISTINCT member_id FROM member_feeds)"
+    )
+    .execute(&state.db)
+    .await
+    .ok();
+
     Ok(SyncResult { succeeded, failed, skipped_no_feed })
 }
 
