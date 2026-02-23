@@ -6,6 +6,7 @@ export interface Settings {
   timezone: string;
   organizer_name: string;
   organizer_email: string;
+  band_name: string;
   smtp_host: string;
   smtp_port: number;
   smtp_user: string;

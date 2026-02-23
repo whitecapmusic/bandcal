@@ -89,6 +89,12 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
             placeholder="z.B. max@band.de"
             description="Diese E-Mail wird als ORGANIZER in Kalendereinladungen verwendet und muss mit dem SMTP-Absender ubereinstimmen."
           />
+          <SettingsField
+            label="Bandname"
+            settingsKey="band_name"
+            value={settings.band_name}
+            placeholder="z.B. The Funkateers"
+          />
         </div>
       </section>
     </div>

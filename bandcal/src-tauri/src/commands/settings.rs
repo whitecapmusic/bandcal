@@ -18,6 +18,7 @@ pub struct Settings {
     pub smtp_last_test_at: Option<String>,
     pub smtp_last_test_ok: i64,
     pub sidebar_collapsed: i64,
+    pub band_name: String,
 }
 
 /// Internal helper: fetch settings without needing a Tauri State wrapper.
@@ -26,7 +27,7 @@ async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
     let settings = sqlx::query_as::<_, Settings>(
         "SELECT id, theme, timezone, organizer_name, organizer_email, \
          smtp_host, smtp_port, smtp_user, smtp_password, smtp_encryption, \
-         smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed \
+         smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed, band_name \
          FROM settings WHERE id = 1"
     )
     .fetch_one(db)
@@ -62,6 +63,7 @@ pub async fn update_setting(
         | "timezone"
         | "organizer_name"
         | "organizer_email"
+        | "band_name"
         | "smtp_host"
         | "smtp_user"
         | "smtp_password"
@@ -138,7 +140,7 @@ pub async fn update_setting(
         unknown => {
             return Err(AppError::Other(format!(
                 "Unknown settings key: '{}'. Valid keys: theme, timezone, organizer_name, \
-                 organizer_email, smtp_host, smtp_port, smtp_user, smtp_password, \
+                 organizer_email, band_name, smtp_host, smtp_port, smtp_user, smtp_password, \
                  smtp_encryption, smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed",
                 unknown
             )));
