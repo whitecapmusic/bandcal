@@ -840,9 +840,10 @@ pub async fn send_event_cancel(
         return Err(AppError::Other("SMTP-Host ist nicht konfiguriert".to_string()));
     }
 
-    // Update event status to 'abgesagt' and increment SEQUENCE
+    // Update event status to 'CANCELLED' (uppercase, consistent with app EventStatus type)
+    // and increment SEQUENCE before sending so the ICS has the correct sequence number.
     sqlx::query(
-        "UPDATE events SET status = 'abgesagt', sequence = sequence + 1, \
+        "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
          updated_at = datetime('now') WHERE id = ?"
     )
     .bind(event_id)
