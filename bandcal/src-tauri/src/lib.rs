@@ -1,6 +1,7 @@
 mod db;
 mod error;
 mod commands;
+pub mod ics;
 
 use db::{AppState, setup_db};
 use tauri::Manager;
