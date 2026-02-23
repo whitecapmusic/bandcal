@@ -124,6 +124,43 @@ export interface BandEvent {
   updated_at: string;
 }
 
+// ---------------------------------------------------------------------------
+// Mail / send interfaces
+// ---------------------------------------------------------------------------
+
+export interface ConflictMember {
+  id: number;
+  name: string;
+}
+
+export interface RecipientStatus {
+  member_id: number;
+  member_name: string;
+  status: string;         // 'sent' | 'failed' | 'ausstehend'
+  sent_at: string | null;
+  error: string | null;
+}
+
+export interface EventSendStatus {
+  last_sent_at: string | null;
+  has_pending_update: boolean;
+  recipients: RecipientStatus[];
+  method: string | null;  // 'REQUEST' | 'CANCEL' | null
+}
+
+export interface SendProgress {
+  current: number;
+  total: number;
+  member_name: string;
+  success: boolean;
+}
+
+export interface SendResult {
+  succeeded: number;
+  failed: number;
+  errors: string[];
+}
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSetting: (key: string, value: string) =>
@@ -195,6 +232,16 @@ export const api = {
     invoke('update_blocker', { id, title, note, startAt, endAt, allDay }),
   deleteBlocker: (id: number, deleteSeries: boolean): Promise<void> =>
     invoke('delete_blocker', { id, deleteSeries }),
+
+  // Mail commands
+  checkSendConflicts: (eventId: number): Promise<ConflictMember[]> =>
+    invoke('check_send_conflicts', { eventId }),
+  getEventSendStatus: (eventId: number): Promise<EventSendStatus> =>
+    invoke('get_event_send_status', { eventId }),
+  sendEventInvitation: (eventId: number): Promise<SendResult> =>
+    invoke('send_event_invitation', { eventId }),
+  sendEventCancel: (eventId: number, cancelReason?: string): Promise<SendResult> =>
+    invoke('send_event_cancel', { eventId, cancelReason: cancelReason ?? null }),
 
   // Event commands
   listEvents: (): Promise<BandEvent[]> => invoke('list_events'),
