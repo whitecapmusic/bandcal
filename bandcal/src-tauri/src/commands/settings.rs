@@ -22,8 +22,8 @@ pub struct Settings {
 }
 
 /// Internal helper: fetch settings without needing a Tauri State wrapper.
-/// Used by `send_test_email` to read SMTP credentials before sending.
-async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
+/// Used by `send_test_email` and `mail` commands to read SMTP credentials before sending.
+pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
     let settings = sqlx::query_as::<_, Settings>(
         "SELECT id, theme, timezone, organizer_name, organizer_email, \
          smtp_host, smtp_port, smtp_user, smtp_password, smtp_encryption, \

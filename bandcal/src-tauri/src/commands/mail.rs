@@ -1,0 +1,1017 @@
+/// Email construction helpers and Tauri send commands for BandCal.
+///
+/// Provides:
+/// - German date formatter (UTC ISO -> Berlin local, German weekday/month names)
+/// - Email subject builder (type prefix, AKTUALISIERT, ABGESAGT)
+/// - Plain text email builder (German body text)
+/// - HTML email builder (branded, table-based, inline CSS, cancel/update variants)
+/// - MIME email builder (multipart/mixed -> multipart/alternative nesting per Outlook requirement)
+/// - Tauri commands: send_event_invitation, send_event_cancel, check_send_conflicts, get_event_send_status
+
+use tauri::State;
+use crate::{db::AppState, error::{AppError, Result}};
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Data types for Tauri commands
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ConflictMember {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct RecipientStatus {
+    pub member_id: i64,
+    pub member_name: String,
+    pub status: String,
+    pub sent_at: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct EventSendStatus {
+    pub last_sent_at: Option<String>,
+    pub has_pending_update: bool,
+    pub recipients: Vec<RecipientStatus>,
+    pub method: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SendProgress {
+    pub current: usize,
+    pub total: usize,
+    pub member_name: String,
+    pub success: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SendResult {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Convert a UTC ISO 8601 string to German date/time format.
+///
+/// Example: "2026-03-15T18:00:00Z" -> "Samstag, 15. März 2026, 19:00 Uhr"
+fn format_german_datetime(utc_iso: &str) -> String {
+    use chrono::{DateTime, Utc, Datelike, Timelike};
+    use chrono_tz::Europe::Berlin;
+
+    let utc: DateTime<Utc> = match utc_iso.parse() {
+        Ok(dt) => dt,
+        Err(_) => return utc_iso.to_string(),
+    };
+    let berlin = utc.with_timezone(&Berlin);
+
+    let weekday = match berlin.weekday() {
+        chrono::Weekday::Mon => "Montag",
+        chrono::Weekday::Tue => "Dienstag",
+        chrono::Weekday::Wed => "Mittwoch",
+        chrono::Weekday::Thu => "Donnerstag",
+        chrono::Weekday::Fri => "Freitag",
+        chrono::Weekday::Sat => "Samstag",
+        chrono::Weekday::Sun => "Sonntag",
+    };
+    let month = match berlin.month() {
+        1  => "Januar",
+        2  => "Februar",
+        3  => "März",
+        4  => "April",
+        5  => "Mai",
+        6  => "Juni",
+        7  => "Juli",
+        8  => "August",
+        9  => "September",
+        10 => "Oktober",
+        11 => "November",
+        12 => "Dezember",
+        _  => unreachable!(),
+    };
+
+    format!(
+        "{}, {}. {} {}, {:02}:{:02} Uhr",
+        weekday,
+        berlin.day(),
+        month,
+        berlin.year(),
+        berlin.hour(),
+        berlin.minute(),
+    )
+}
+
+/// Build the email subject line with type prefix and optional modifier.
+///
+/// - First send:  "[Gig] Auftritt im Jazzkeller"
+/// - Update:      "[AKTUALISIERT] [Gig] Auftritt im Jazzkeller"
+/// - Cancel:      "[ABGESAGT] [Gig] Auftritt im Jazzkeller"
+fn build_subject(method: &str, event_type: &str, title: &str, is_update: bool) -> String {
+    let type_label = match event_type.to_lowercase().as_str() {
+        "gig"       => "Gig",
+        "probe"     => "Probe",
+        "meeting"   => "Meeting",
+        _           => "Sonstiges",
+    };
+    let type_prefix = format!("[{}]", type_label);
+    match method {
+        "CANCEL" => format!("[ABGESAGT] {} {}", type_prefix, title),
+        _ if is_update => format!("[AKTUALISIERT] {} {}", type_prefix, title),
+        _ => format!("{} {}", type_prefix, title),
+    }
+}
+
+/// Build the plain-text email body in German.
+#[allow(clippy::too_many_arguments)]
+fn build_plain_text(
+    event_title: &str,
+    _event_type: &str,
+    _status: &str,
+    start: &str,
+    end: &str,
+    location: Option<&str>,
+    description: Option<&str>,
+    organizer_name: &str,
+    organizer_email: &str,
+    method: &str,
+    cancel_reason: Option<&str>,
+) -> String {
+    let mut body = String::new();
+
+    if method == "CANCEL" {
+        body.push_str("ABGESAGT\n\n");
+        if let Some(reason) = cancel_reason {
+            if !reason.trim().is_empty() {
+                body.push_str(&format!("Absagegrund: {}\n\n", reason));
+            }
+        }
+    }
+
+    body.push_str(&format!("Einladung: {}\n\n", event_title));
+    body.push_str(&format!("Wann: {}\n", format_german_datetime(start)));
+    body.push_str(&format!("    bis {}\n", format_german_datetime(end)));
+
+    if let Some(loc) = location {
+        if !loc.trim().is_empty() {
+            body.push_str(&format!("\nWo: {}\n", loc));
+        }
+    }
+
+    if let Some(desc) = description {
+        if !desc.trim().is_empty() {
+            body.push_str(&format!("\nBeschreibung: {}\n", desc));
+        }
+    }
+
+    body.push_str(&format!("\n--\nGesendet von {} <{}>\n", organizer_name, organizer_email));
+
+    body
+}
+
+/// Build a branded HTML email body in German.
+///
+/// Table-based layout with inline CSS only (email-safe, no external stylesheets).
+/// Supports three variants:
+/// - Normal (REQUEST, first send): header with type color, event details
+/// - Update (REQUEST, is_update): same as normal (diff highlighting deferred to v2)
+/// - Cancel (CANCEL): red banner, strikethrough event details, optional cancel reason
+#[allow(clippy::too_many_arguments)]
+fn build_html_email(
+    band_name: &str,
+    event_title: &str,
+    event_type: &str,
+    _status: &str,
+    start: &str,
+    end: &str,
+    location: Option<&str>,
+    description: Option<&str>,
+    organizer_name: &str,
+    organizer_email: &str,
+    method: &str,
+    cancel_reason: Option<&str>,
+    _changes: Option<&[(String, String, String)]>,
+) -> String {
+    // Muted type colors (per user decision)
+    let header_color = match event_type.to_lowercase().as_str() {
+        "gig"     => "#C4B5FD",  // violet-300
+        "probe"   => "#6EE7B7",  // emerald-300
+        "meeting" => "#FCD34D",  // amber-300
+        _         => "#D1D5DB",  // gray-300
+    };
+
+    let type_label = match event_type.to_lowercase().as_str() {
+        "gig"     => "Gig",
+        "probe"   => "Probe",
+        "meeting" => "Meeting",
+        _         => "Sonstiges",
+    };
+
+    let is_cancel = method == "CANCEL";
+
+    // Format date/time strings
+    let start_fmt = format_german_datetime(start);
+    let end_fmt   = format_german_datetime(end);
+
+    // Title display (with strikethrough if cancelled)
+    let title_display = if is_cancel {
+        format!("<del>{}</del>", html_escape(event_title))
+    } else {
+        html_escape(event_title)
+    };
+
+    // Cancel banner
+    let cancel_banner = if is_cancel {
+        let reason_html = if let Some(r) = cancel_reason {
+            if !r.trim().is_empty() {
+                format!(
+                    "<p style=\"margin:8px 0 0 0; font-size:14px;\">Absagegrund: {}</p>",
+                    html_escape(r)
+                )
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        format!(
+            "<tr>\
+               <td style=\"background:#EF4444; color:#ffffff; padding:16px 24px; text-align:center;\">\
+                 <strong style=\"font-size:18px;\">ABGESAGT</strong>\
+                 {}\
+               </td>\
+             </tr>",
+            reason_html
+        )
+    } else {
+        String::new()
+    };
+
+    // "Wann" row — strikethrough if cancelled
+    let when_style = if is_cancel { " text-decoration:line-through; color:#9CA3AF;" } else { "" };
+    let location_row = match location {
+        Some(loc) if !loc.trim().is_empty() => {
+            let loc_style = if is_cancel { " text-decoration:line-through; color:#9CA3AF;" } else { "" };
+            format!(
+                "<tr>\
+                   <td style=\"padding:0 24px 12px;\
+                     font-family:Arial,Helvetica,sans-serif; font-size:15px; color:#374151;{}\">\
+                     <strong>Wo:</strong> {}\
+                   </td>\
+                 </tr>",
+                loc_style,
+                html_escape(loc)
+            )
+        }
+        _ => String::new(),
+    };
+
+    let description_row = match description {
+        Some(desc) if !desc.trim().is_empty() => {
+            let desc_style = if is_cancel { " text-decoration:line-through; color:#9CA3AF;" } else { "" };
+            format!(
+                "<tr>\
+                   <td style=\"padding:0 24px 12px;\
+                     font-family:Arial,Helvetica,sans-serif; font-size:15px; color:#374151;{}\">\
+                     <strong>Beschreibung:</strong><br>{}\
+                   </td>\
+                 </tr>",
+                desc_style,
+                nl2br(&html_escape(desc))
+            )
+        }
+        _ => String::new(),
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin:0; padding:20px; background:#f0f0f0; font-family:Arial,Helvetica,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="max-width:600px; margin:0 auto; background:#ffffff; border-radius:8px; overflow:hidden;">
+
+  <!-- Header -->
+  <tr>
+    <td style="background:{header_color}; padding:24px;">
+      <p style="margin:0 0 8px 0; font-size:12px; color:#4B5563; font-family:Arial,Helvetica,sans-serif;">BandCal &mdash; {band_name_html}</p>
+      <span style="display:inline-block; background:rgba(0,0,0,0.15); color:#1F2937; padding:3px 10px; border-radius:12px; font-size:12px; font-weight:bold; font-family:Arial,Helvetica,sans-serif;">{type_label}</span>
+    </td>
+  </tr>
+
+  {cancel_banner}
+
+  <!-- Title -->
+  <tr>
+    <td style="padding:24px 24px 16px; font-family:Arial,Helvetica,sans-serif;">
+      <h2 style="margin:0; font-size:22px; color:#111827;">{title_display}</h2>
+    </td>
+  </tr>
+
+  <!-- Wann -->
+  <tr>
+    <td style="padding:0 24px 12px; font-family:Arial,Helvetica,sans-serif; font-size:15px; color:#374151;{when_style}">
+      <strong>Wann:</strong> {start_fmt}<br>
+      <span style="margin-left:48px;">bis {end_fmt}</span>
+    </td>
+  </tr>
+
+  {location_row}
+
+  {description_row}
+
+  <!-- Spacer -->
+  <tr><td style="padding:12px 0;">&nbsp;</td></tr>
+
+  <!-- Footer -->
+  <tr>
+    <td style="background:#f5f5f5; padding:12px 24px; font-family:Arial,Helvetica,sans-serif; font-size:12px; color:#6B7280;">
+      Einladung von {organizer_name_html} &lt;{organizer_email_html}&gt;
+    </td>
+  </tr>
+
+</table>
+</body>
+</html>"#,
+        header_color = header_color,
+        band_name_html = html_escape(band_name),
+        type_label = type_label,
+        cancel_banner = cancel_banner,
+        title_display = title_display,
+        when_style = when_style,
+        start_fmt = start_fmt,
+        end_fmt = end_fmt,
+        location_row = location_row,
+        description_row = description_row,
+        organizer_name_html = html_escape(organizer_name),
+        organizer_email_html = html_escape(organizer_email),
+    )
+}
+
+/// Escape HTML special characters for safe embedding in HTML body.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Convert newlines to HTML <br> tags.
+fn nl2br(s: &str) -> String {
+    s.replace('\n', "<br>")
+}
+
+/// Build a lettre::Message with the correct MIME structure for cross-client
+/// calendar Accept/Decline buttons.
+///
+/// CRITICAL nesting (per RESEARCH.md Pattern 3 and Outlook MS-STANOICAL spec):
+///   multipart/mixed
+///     -> multipart/alternative  (FIRST child — Outlook requirement!)
+///        -> text/plain
+///        -> text/html
+///        -> text/calendar; charset=utf-8; method={METHOD}  (inline ICS)
+///     -> application/ics attachment named "einladung.ics"  (SECOND child)
+///
+/// One fresh Message per recipient (never reuse builders — Pitfall 7).
+fn build_mime_email(
+    from: &str,
+    from_name: &str,
+    to_email: &str,
+    to_name: &str,
+    subject: &str,
+    plain_text: &str,
+    html_body: &str,
+    ics_content: &str,
+    method: &str,
+) -> std::result::Result<lettre::Message, AppError> {
+    use lettre::message::{header::ContentType, Attachment, MultiPart, SinglePart, Message};
+
+    let from_mailbox: lettre::message::Mailbox = if from_name.trim().is_empty() {
+        from.parse()?
+    } else {
+        format!("{} <{}>", from_name.trim(), from.trim()).parse()?
+    };
+
+    let to_mailbox: lettre::message::Mailbox = if to_name.trim().is_empty() {
+        to_email.parse()?
+    } else {
+        format!("{} <{}>", to_name.trim(), to_email.trim()).parse()?
+    };
+
+    // text/calendar content type with method parameter
+    let cal_ct = ContentType::parse(
+        &format!("text/calendar; charset=utf-8; method={}", method)
+    ).map_err(|e| AppError::Other(format!("Invalid calendar content type: {}", e)))?;
+
+    // application/ics for the attachment
+    let ics_attach_ct = ContentType::parse("application/ics")
+        .map_err(|e| AppError::Other(format!("Invalid ICS attachment content type: {}", e)))?;
+
+    let ics_bytes = ics_content.as_bytes().to_vec();
+
+    let email = Message::builder()
+        .from(from_mailbox)
+        .to(to_mailbox)
+        .subject(subject)
+        .multipart(
+            MultiPart::mixed()
+                // FIRST child: multipart/alternative (Outlook iMIP requirement)
+                .multipart(
+                    MultiPart::alternative()
+                        .singlepart(SinglePart::plain(plain_text.to_string()))
+                        .singlepart(SinglePart::html(html_body.to_string()))
+                        .singlepart(
+                            SinglePart::builder()
+                                .header(cal_ct)
+                                .body(ics_content.to_string())
+                        )
+                )
+                // SECOND child: application/ics attachment (Gmail, Outlook attachment view)
+                .singlepart(
+                    Attachment::new(String::from("einladung.ics"))
+                        .body(ics_bytes, ics_attach_ct)
+                )
+        )?;
+
+    Ok(email)
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
+/// Check if any event members have blockers overlapping with the event time.
+///
+/// Returns a list of members (non-Manager, active) who have conflicts.
+/// Used by the frontend send dialog to display a yellow conflict warning.
+#[tauri::command]
+pub async fn check_send_conflicts(
+    state: State<'_, AppState>,
+    event_id: i64,
+) -> Result<Vec<ConflictMember>> {
+    use sqlx::Row;
+
+    // Get event time range
+    let event_row = sqlx::query("SELECT start_at, end_at FROM events WHERE id = ?")
+        .bind(event_id)
+        .fetch_one(&state.db)
+        .await?;
+
+    let start_at: String = event_row.get("start_at");
+    let end_at: String   = event_row.get("end_at");
+
+    let rows = sqlx::query(
+        "SELECT DISTINCT m.id, m.name \
+         FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         JOIN blockers b ON b.member_id = m.id \
+         WHERE em.event_id = ? \
+           AND b.start_at < ? \
+           AND b.end_at > ? \
+           AND m.role != 'Manager' \
+           AND m.active = 1"
+    )
+    .bind(event_id)
+    .bind(&end_at)
+    .bind(&start_at)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(rows.into_iter().map(|r| ConflictMember {
+        id:   r.get("id"),
+        name: r.get("name"),
+    }).collect())
+}
+
+/// Get the send status for all members linked to an event.
+///
+/// Returns per-recipient status (sent/failed/ausstehend), timestamps, and a
+/// `has_pending_update` flag that is true when the event was modified after
+/// the last successful send.
+#[tauri::command]
+pub async fn get_event_send_status(
+    state: State<'_, AppState>,
+    event_id: i64,
+) -> Result<EventSendStatus> {
+    use sqlx::Row;
+
+    // Load all event members (non-Manager, active)
+    let members = sqlx::query(
+        "SELECT m.id, m.name FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         WHERE em.event_id = ? AND m.active = 1"
+    )
+    .bind(event_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    // For each member, find their latest send log entry
+    let mut recipients: Vec<RecipientStatus> = Vec::new();
+    let mut last_sent_at_global: Option<String> = None;
+    let mut last_method: Option<String> = None;
+
+    for member in &members {
+        let member_id: i64 = member.get("id");
+        let member_name: String = member.get("name");
+
+        // Get latest log row for this member + event
+        let log_row = sqlx::query(
+            "SELECT status, sent_at, error, method FROM event_send_log \
+             WHERE event_id = ? AND member_id = ? \
+             ORDER BY sent_at DESC LIMIT 1"
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .fetch_optional(&state.db)
+        .await?;
+
+        let (status, sent_at, error, method) = match log_row {
+            Some(row) => (
+                row.get::<String, _>("status"),
+                Some(row.get::<String, _>("sent_at")),
+                row.get::<Option<String>, _>("error"),
+                Some(row.get::<String, _>("method")),
+            ),
+            None => ("ausstehend".to_string(), None, None, None),
+        };
+
+        // Track global last sent and method
+        if let Some(ref ts) = sent_at {
+            match &last_sent_at_global {
+                None => { last_sent_at_global = Some(ts.clone()); }
+                Some(current) if ts > current => { last_sent_at_global = Some(ts.clone()); }
+                _ => {}
+            }
+        }
+        if last_method.is_none() {
+            last_method = method;
+        }
+
+        recipients.push(RecipientStatus {
+            member_id,
+            member_name,
+            status,
+            sent_at,
+            error,
+        });
+    }
+
+    // Check if the event was updated after the last successful send
+    let has_pending_update = {
+        let row = sqlx::query(
+            "SELECT e.updated_at, COALESCE(MAX(l.sent_at), '') AS last_sent \
+             FROM events e \
+             LEFT JOIN event_send_log l ON l.event_id = e.id AND l.status = 'sent' \
+             WHERE e.id = ? \
+             GROUP BY e.id"
+        )
+        .bind(event_id)
+        .fetch_optional(&state.db)
+        .await?;
+
+        match row {
+            None => false,
+            Some(r) => {
+                let updated_at: String = r.get("updated_at");
+                let last_sent: String  = r.get("last_sent");
+                !last_sent.is_empty() && updated_at > last_sent
+            }
+        }
+    };
+
+    Ok(EventSendStatus {
+        last_sent_at: last_sent_at_global,
+        has_pending_update,
+        recipients,
+        method: last_method,
+    })
+}
+
+/// Send event invitations (METHOD:REQUEST) to all non-Manager active members.
+///
+/// For each recipient:
+/// 1. Builds a per-recipient ICS via crate::ics::build_ics
+/// 2. Builds subject, plain text, and HTML email
+/// 3. Sends via SMTP transport
+/// 4. Inserts a row into event_send_log
+/// 5. Emits "send_progress" Tauri event
+///
+/// Returns SendResult with success/failure counts.
+#[tauri::command]
+pub async fn send_event_invitation(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    event_id: i64,
+) -> Result<SendResult> {
+    use tauri::Emitter;
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+    use lettre::transport::smtp::authentication::Credentials;
+    use sqlx::Row;
+    use crate::ics::{build_ics, AttendeeInfo};
+    use crate::commands::settings::get_settings_inner;
+
+    let settings = get_settings_inner(&state.db).await?;
+
+    // Validate SMTP config
+    if settings.smtp_host.trim().is_empty() {
+        return Err(AppError::Other("SMTP-Host ist nicht konfiguriert".to_string()));
+    }
+
+    // Load event
+    let event = sqlx::query(
+        "SELECT id, uid, title, start_at, end_at, location, description, \
+         event_type, status, sequence FROM events WHERE id = ?"
+    )
+    .bind(event_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    let event_uid: String     = event.get("uid");
+    let event_title: String   = event.get("title");
+    let event_start: String   = event.get("start_at");
+    let event_end: String     = event.get("end_at");
+    let event_location: Option<String> = event.get("location");
+    let event_desc: Option<String>     = event.get("description");
+    let event_type: String    = event.get("event_type");
+    let event_status: String  = event.get("status");
+    let event_seq: i64        = event.get("sequence");
+
+    // Map DB status to ICS STATUS
+    let ics_status = match event_status.to_lowercase().as_str() {
+        "option" | "tentative" => "TENTATIVE",
+        "abgesagt" | "cancelled" => "CANCELLED",
+        _ => "CONFIRMED",
+    };
+
+    // Load all non-Manager active event members
+    let members = sqlx::query(
+        "SELECT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1"
+    )
+    .bind(event_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    // Also load ALL active event members for ATTENDEE list in ICS (including full list)
+    let all_members = sqlx::query(
+        "SELECT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         WHERE em.event_id = ? AND m.active = 1"
+    )
+    .bind(event_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    // Determine if this is an update (prior successful REQUEST send exists)
+    let prior_send = sqlx::query(
+        "SELECT COUNT(*) as cnt FROM event_send_log \
+         WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'"
+    )
+    .bind(event_id)
+    .fetch_one(&state.db)
+    .await?;
+    let prior_count: i64 = prior_send.get("cnt");
+    let is_update = prior_count > 0;
+
+    // Build SMTP transport
+    let creds = Credentials::new(
+        settings.smtp_user.clone(),
+        settings.smtp_password.clone(),
+    );
+    let host = settings.smtp_host.trim().to_string();
+    let port = settings.smtp_port as u16;
+
+    let mailer: AsyncSmtpTransport<Tokio1Executor> = match settings.smtp_encryption.as_str() {
+        "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
+        "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
+        _ => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
+            .port(port)
+            .credentials(creds)
+            .build(),
+    };
+
+    let total = members.len();
+    let mut succeeded = 0usize;
+    let mut failed    = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    // Build attendee list for ICS (all active members)
+    let attendees: Vec<AttendeeInfo> = all_members.iter().map(|m| AttendeeInfo {
+        email: m.get::<String, _>("email"),
+        name:  m.get::<String, _>("name"),
+        role:  m.get::<String, _>("role"),
+    }).collect();
+
+    for (i, member) in members.iter().enumerate() {
+        let member_id:   i64    = member.get("id");
+        let member_name: String = member.get("name");
+        let member_email: String = member.get("email");
+
+        // Build ICS for this send
+        let ics = build_ics(
+            "REQUEST",
+            &event_uid,
+            event_seq,
+            ics_status,
+            &event_title,
+            event_desc.as_deref(),
+            event_location.as_deref(),
+            &event_start,
+            &event_end,
+            &settings.organizer_name,
+            &settings.organizer_email,
+            &attendees,
+        );
+
+        let subject = build_subject("REQUEST", &event_type, &event_title, is_update);
+        let plain   = build_plain_text(
+            &event_title, &event_type, &event_status,
+            &event_start, &event_end,
+            event_location.as_deref(), event_desc.as_deref(),
+            &settings.organizer_name, &settings.organizer_email,
+            "REQUEST", None,
+        );
+        let html = build_html_email(
+            &settings.band_name,
+            &event_title, &event_type, &event_status,
+            &event_start, &event_end,
+            event_location.as_deref(), event_desc.as_deref(),
+            &settings.organizer_name, &settings.organizer_email,
+            "REQUEST", None, None,
+        );
+
+        let send_result = match build_mime_email(
+            &settings.organizer_email,
+            &settings.organizer_name,
+            &member_email,
+            &member_name,
+            &subject,
+            &plain,
+            &html,
+            &ics,
+            "REQUEST",
+        ) {
+            Ok(email) => mailer.send(email).await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+
+        let (log_status, log_error) = match &send_result {
+            Ok(_)  => ("sent",   None),
+            Err(e) => ("failed", Some(e.clone())),
+        };
+
+        // Insert send log
+        sqlx::query(
+            "INSERT INTO event_send_log \
+             (event_id, member_id, sequence_sent, method, status, error) \
+             VALUES (?, ?, ?, 'REQUEST', ?, ?)"
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(event_seq)
+        .bind(log_status)
+        .bind(log_error.as_deref())
+        .execute(&state.db)
+        .await?;
+
+        // Update counters
+        if send_result.is_ok() {
+            succeeded += 1;
+        } else {
+            failed += 1;
+            if let Err(e) = send_result {
+                errors.push(format!("{}: {}", member_name, e));
+            }
+        }
+
+        // Emit progress event
+        let _ = app.emit("send_progress", SendProgress {
+            current: i + 1,
+            total,
+            member_name: member_name.clone(),
+            success: log_status == "sent",
+        });
+    }
+
+    Ok(SendResult { succeeded, failed, errors })
+}
+
+/// Send cancellation emails (METHOD:CANCEL) to all non-Manager active event members.
+///
+/// Also updates the event status to 'abgesagt' and increments SEQUENCE before sending.
+/// Sends METHOD:CANCEL ICS with red HTML template variant.
+#[tauri::command]
+pub async fn send_event_cancel(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    event_id: i64,
+    cancel_reason: Option<String>,
+) -> Result<SendResult> {
+    use tauri::Emitter;
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+    use lettre::transport::smtp::authentication::Credentials;
+    use sqlx::Row;
+    use crate::ics::{build_ics, AttendeeInfo};
+    use crate::commands::settings::get_settings_inner;
+
+    let settings = get_settings_inner(&state.db).await?;
+
+    if settings.smtp_host.trim().is_empty() {
+        return Err(AppError::Other("SMTP-Host ist nicht konfiguriert".to_string()));
+    }
+
+    // Update event status to 'abgesagt' and increment SEQUENCE
+    sqlx::query(
+        "UPDATE events SET status = 'abgesagt', sequence = sequence + 1, \
+         updated_at = datetime('now') WHERE id = ?"
+    )
+    .bind(event_id)
+    .execute(&state.db)
+    .await?;
+
+    // Load updated event (with new sequence)
+    let event = sqlx::query(
+        "SELECT id, uid, title, start_at, end_at, location, description, \
+         event_type, status, sequence FROM events WHERE id = ?"
+    )
+    .bind(event_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    let event_uid: String     = event.get("uid");
+    let event_title: String   = event.get("title");
+    let event_start: String   = event.get("start_at");
+    let event_end: String     = event.get("end_at");
+    let event_location: Option<String> = event.get("location");
+    let event_desc: Option<String>     = event.get("description");
+    let event_type: String    = event.get("event_type");
+    let event_seq: i64        = event.get("sequence");
+
+    // Load all non-Manager active event members (recipients)
+    let members = sqlx::query(
+        "SELECT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1"
+    )
+    .bind(event_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    // All active members for ATTENDEE list in ICS
+    let all_members = sqlx::query(
+        "SELECT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         WHERE em.event_id = ? AND m.active = 1"
+    )
+    .bind(event_id)
+    .fetch_all(&state.db)
+    .await?;
+
+    // Build SMTP transport
+    let creds = Credentials::new(
+        settings.smtp_user.clone(),
+        settings.smtp_password.clone(),
+    );
+    let host = settings.smtp_host.trim().to_string();
+    let port = settings.smtp_port as u16;
+
+    let mailer: AsyncSmtpTransport<Tokio1Executor> = match settings.smtp_encryption.as_str() {
+        "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
+        "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
+        _ => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
+            .port(port)
+            .credentials(creds)
+            .build(),
+    };
+
+    let total = members.len();
+    let mut succeeded = 0usize;
+    let mut failed    = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    // Build attendee list for ICS
+    let attendees: Vec<AttendeeInfo> = all_members.iter().map(|m| AttendeeInfo {
+        email: m.get::<String, _>("email"),
+        name:  m.get::<String, _>("name"),
+        role:  m.get::<String, _>("role"),
+    }).collect();
+
+    let reason_str = cancel_reason.as_deref();
+
+    for (i, member) in members.iter().enumerate() {
+        let member_id:    i64    = member.get("id");
+        let member_name:  String = member.get("name");
+        let member_email: String = member.get("email");
+
+        // Build CANCEL ICS
+        let ics = build_ics(
+            "CANCEL",
+            &event_uid,
+            event_seq,
+            "CANCELLED",
+            &event_title,
+            event_desc.as_deref(),
+            event_location.as_deref(),
+            &event_start,
+            &event_end,
+            &settings.organizer_name,
+            &settings.organizer_email,
+            &attendees,
+        );
+
+        let subject = build_subject("CANCEL", &event_type, &event_title, false);
+        let plain   = build_plain_text(
+            &event_title, &event_type, "abgesagt",
+            &event_start, &event_end,
+            event_location.as_deref(), event_desc.as_deref(),
+            &settings.organizer_name, &settings.organizer_email,
+            "CANCEL", reason_str,
+        );
+        let html = build_html_email(
+            &settings.band_name,
+            &event_title, &event_type, "abgesagt",
+            &event_start, &event_end,
+            event_location.as_deref(), event_desc.as_deref(),
+            &settings.organizer_name, &settings.organizer_email,
+            "CANCEL", reason_str, None,
+        );
+
+        let send_result = match build_mime_email(
+            &settings.organizer_email,
+            &settings.organizer_name,
+            &member_email,
+            &member_name,
+            &subject,
+            &plain,
+            &html,
+            &ics,
+            "CANCEL",
+        ) {
+            Ok(email) => mailer.send(email).await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+
+        let (log_status, log_error) = match &send_result {
+            Ok(_)  => ("sent",   None),
+            Err(e) => ("failed", Some(e.clone())),
+        };
+
+        // Insert cancel send log
+        sqlx::query(
+            "INSERT INTO event_send_log \
+             (event_id, member_id, sequence_sent, method, status, error) \
+             VALUES (?, ?, ?, 'CANCEL', ?, ?)"
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(event_seq)
+        .bind(log_status)
+        .bind(log_error.as_deref())
+        .execute(&state.db)
+        .await?;
+
+        if send_result.is_ok() {
+            succeeded += 1;
+        } else {
+            failed += 1;
+            if let Err(e) = send_result {
+                errors.push(format!("{}: {}", member_name, e));
+            }
+        }
+
+        // Emit progress event
+        let _ = app.emit("send_progress", SendProgress {
+            current: i + 1,
+            total,
+            member_name: member_name.clone(),
+            success: log_status == "sent",
+        });
+    }
+
+    Ok(SendResult { succeeded, failed, errors })
+}
