@@ -136,7 +136,7 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh }
 
             {/* Send status badge */}
             <div className="mb-4">
-              <SendStatusBadge eventId={event.id} />
+              <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} />
             </div>
 
             {/* Action buttons */}

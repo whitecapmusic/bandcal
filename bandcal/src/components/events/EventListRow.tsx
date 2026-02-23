@@ -88,7 +88,7 @@ export function EventListRow({ event, onEdit, onStatusChange }: EventListRowProp
         className="flex-shrink-0"
         onClick={(e) => e.stopPropagation()}
       >
-        <SendStatusBadge eventId={event.id} />
+        <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} />
       </div>
     </div>
   );

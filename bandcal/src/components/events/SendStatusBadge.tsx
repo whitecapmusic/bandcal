@@ -5,10 +5,12 @@ import { cn } from '@/lib/utils';
 
 interface SendStatusBadgeProps {
   eventId: number;
+  /** Pass event.updated_at so the badge re-fetches when the event is saved */
+  updatedAt?: string;
   className?: string;
 }
 
-export function SendStatusBadge({ eventId, className }: SendStatusBadgeProps) {
+export function SendStatusBadge({ eventId, updatedAt, className }: SendStatusBadgeProps) {
   const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
 
   useEffect(() => {
@@ -17,7 +19,7 @@ export function SendStatusBadge({ eventId, className }: SendStatusBadgeProps) {
       .catch((err) => {
         console.error(`[BandCal] getEventSendStatus(${eventId}) failed:`, err);
       });
-  }, [eventId]);
+  }, [eventId, updatedAt]);
 
   if (!sendStatus) return null;
 
