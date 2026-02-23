@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { Dialog, AlertDialog } from 'radix-ui';
 import { X, Send } from 'lucide-react';
 import { format, parseISO, addDays } from 'date-fns';
-import { api, type BandEvent, type EventType, type EventStatus, EVENT_TYPE_COLORS } from '@/lib/api';
+import { api, type BandEvent, type EventType, type EventStatus, type EventSendStatus, EVENT_TYPE_COLORS } from '@/lib/api';
 import { Input } from '@/components/ui/input';
 import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
@@ -66,6 +66,9 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
 
+  // Send status for button label (edit mode only)
+  const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
+
   // Reset form on open/close
   useEffect(() => {
     if (open) {
@@ -102,6 +105,14 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
       }
       setTitleError(null);
       setSaveError(null);
+      setSendStatus(null);
+
+      // Load send status in edit mode to determine button label
+      if (event) {
+        api.getEventSendStatus(event.id)
+          .then((s) => setSendStatus(s))
+          .catch(() => { /* non-critical — button falls back to default label */ });
+      }
     }
   }, [open, event, eventMemberIds, initialDate]);
 
@@ -383,7 +394,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50"
                   >
                     <Send size={14} />
-                    Einladung senden
+                    {sendStatus?.last_sent_at ? 'Update senden' : 'Einladung senden'}
                   </button>
                 )}
                 {isEdit && event && event.status === 'CANCELLED' && (
