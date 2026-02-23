@@ -27,6 +27,7 @@ pub struct Blocker {
 
 /// Progress event emitted during feed sync.
 #[derive(Debug, serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncProgress {
     pub done: usize,
     pub total: usize,
@@ -37,6 +38,7 @@ pub struct SyncProgress {
 
 /// Aggregate result returned by sync_all_feeds / sync_single_member_feed.
 #[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncResult {
     pub succeeded: usize,
     pub failed: Vec<SyncError>,
@@ -44,6 +46,7 @@ pub struct SyncResult {
 }
 
 #[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncError {
     pub member_name: String,
     pub error: String,
