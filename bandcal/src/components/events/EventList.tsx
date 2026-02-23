@@ -22,9 +22,9 @@ interface EventListProps {
 }
 
 export function EventList({ events, onEdit, onStatusChange }: EventListProps) {
-  // Filter state — default: show Option + Bestaetigt, hide Abgesagt
+  // Filter state — default: show all statuses including Abgesagt
   const [activeStatuses, setActiveStatuses] = useState<Set<EventStatus>>(
-    new Set(['TENTATIVE', 'CONFIRMED']),
+    new Set(['TENTATIVE', 'CONFIRMED', 'CANCELLED']),
   );
   const [activeTypes, setActiveTypes] = useState<Set<EventType>>(
     new Set(ALL_TYPES),
