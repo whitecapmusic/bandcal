@@ -5,6 +5,7 @@ import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
 import { EventDetailPopup } from '@/components/events/EventDetailPopup';
+import { CancelDialog } from '@/components/events/CancelDialog';
 import { cn } from '@/lib/utils';
 
 export default function Events() {
@@ -18,6 +19,9 @@ export default function Events() {
   // Detail popup state
   const [popupEvent, setPopupEvent] = useState<BandEvent | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
+
+  // Cancel dialog state — shown automatically when status changes to CANCELLED
+  const [cancelDialogEvent, setCancelDialogEvent] = useState<BandEvent | null>(null);
 
   const loadEvents = useCallback(async () => {
     try {
@@ -62,6 +66,15 @@ export default function Events() {
     try {
       await api.updateEventStatus(id, status);
       await loadEvents();
+
+      // Prompt to send cancel emails immediately when an event is marked cancelled
+      if (status === 'CANCELLED') {
+        const updatedEvents = await api.listEvents();
+        const cancelledEvent = updatedEvents.find((e) => e.id === id) ?? null;
+        if (cancelledEvent) {
+          setCancelDialogEvent(cancelledEvent);
+        }
+      }
     } catch (err) {
       console.error('[BandCal] updateEventStatus failed:', err);
     }
@@ -186,6 +199,19 @@ export default function Events() {
         onSaved={handleSaved}
         initialDate={modalInitialDate}
       />
+
+      {/* Cancel dialog — auto-shown after status change to CANCELLED */}
+      {cancelDialogEvent && (
+        <CancelDialog
+          open={cancelDialogEvent !== null}
+          onOpenChange={(open) => { if (!open) setCancelDialogEvent(null); }}
+          event={cancelDialogEvent}
+          onCancelled={() => {
+            setCancelDialogEvent(null);
+            void loadEvents();
+          }}
+        />
+      )}
     </div>
   );
 }
