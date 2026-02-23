@@ -7,6 +7,9 @@
 /// - Line folding at 75 octets (RFC 5545 §3.1)
 /// - Text escaping (RFC 5545 §3.3.11)
 
+use chrono::{DateTime, Utc};
+use chrono_tz::Europe::Berlin;
+
 /// Static VTIMEZONE Europe/Berlin block.
 /// Source: RFC 5545 §3.6.5 + IANA TZDB; RRULE-based form covers all future dates.
 /// Verified via web search 2026-02-23.
@@ -42,7 +45,9 @@ pub struct AttendeeInfo {
 /// Example: "2026-03-15T18:00:00Z" -> "20260315T190000" (CET = UTC+1)
 ///          "2026-07-15T17:00:00Z" -> "20260715T190000" (CEST = UTC+2)
 pub fn to_berlin_local(utc_iso: &str) -> String {
-    todo!("implement to_berlin_local")
+    let utc: DateTime<Utc> = utc_iso.parse().expect("valid ISO 8601 UTC datetime");
+    let berlin = utc.with_timezone(&Berlin);
+    berlin.format("%Y%m%dT%H%M%S").to_string()
 }
 
 /// Fold a single ICS property line per RFC 5545 §3.1.
@@ -52,14 +57,56 @@ pub fn to_berlin_local(utc_iso: &str) -> String {
 /// (continuation segments, accounting for leading SPACE). Returns the full
 /// folded string including final CRLF. Does not split mid-UTF-8 codepoint.
 pub fn fold_line(line: &str) -> String {
-    todo!("implement fold_line")
+    let max_first = 75usize;
+    let max_cont = 74usize; // 74 content bytes + 1 leading SPACE = 75 total
+
+    if line.len() <= max_first {
+        return format!("{}\r\n", line);
+    }
+
+    let mut result = String::with_capacity(line.len() + 16);
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut first = true;
+
+    while pos < bytes.len() {
+        let limit = if first { max_first } else { max_cont };
+        let raw_end = (pos + limit).min(bytes.len());
+
+        // Walk back from raw_end until we land on a valid UTF-8 char boundary.
+        // This prevents splitting a multi-byte codepoint.
+        let end = (pos..=raw_end)
+            .rev()
+            .find(|&i| std::str::from_utf8(&bytes[pos..i]).is_ok())
+            .unwrap_or(raw_end);
+
+        // Safety: we found a valid boundary above.
+        let slice = std::str::from_utf8(&bytes[pos..end]).unwrap();
+
+        if !first {
+            result.push(' '); // RFC 5545 §3.1: continuation line starts with SPACE
+        }
+        result.push_str(slice);
+        result.push_str("\r\n");
+
+        pos = end;
+        first = false;
+    }
+
+    result
 }
 
 /// Escape special characters in ICS text values per RFC 5545 §3.3.11.
 ///
 /// Escapes: backslash -> \\, semicolon -> \;, comma -> \,, newline/CR -> \n
 pub fn escape_text(text: &str) -> String {
-    todo!("implement escape_text")
+    // Order matters: escape backslash first to avoid double-escaping
+    text.replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+        .replace("\r\n", "\\n")
+        .replace('\r', "\\n")
+        .replace('\n', "\\n")
 }
 
 /// Assert that the ICS string has no bare LF — every \n must be preceded by \r.
@@ -67,7 +114,18 @@ pub fn escape_text(text: &str) -> String {
 /// Panics with a descriptive message if a bare LF is found.
 /// Use in unit tests to enforce RFC 5545 CRLF requirement.
 pub fn assert_crlf(ics: &str) {
-    todo!("implement assert_crlf")
+    let bytes = ics.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            assert!(
+                i > 0 && bytes[i - 1] == b'\r',
+                "Bare \\n at byte position {} — ICS violates RFC 5545 CRLF requirement. \
+                 Context: {:?}",
+                i,
+                &ics[i.saturating_sub(20)..std::cmp::min(i + 20, ics.len())]
+            );
+        }
+    }
 }
 
 /// Build a complete RFC 5545-compliant VCALENDAR string.
@@ -106,7 +164,79 @@ pub fn build_ics(
     organizer_email: &str,
     attendees: &[AttendeeInfo],
 ) -> String {
-    todo!("implement build_ics")
+    let dtstamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+
+    let mut ics = String::new();
+
+    // VCALENDAR header
+    ics.push_str("BEGIN:VCALENDAR\r\n");
+    ics.push_str("VERSION:2.0\r\n");
+    ics.push_str("PRODID:-//BandCal//BandCal 1.0//DE\r\n");
+    ics.push_str("CALSCALE:GREGORIAN\r\n");
+    ics.push_str(&format!("METHOD:{}\r\n", method));
+
+    // VTIMEZONE block (must come before VEVENT per RFC 5545 §3.6)
+    ics.push_str(VTIMEZONE_BERLIN);
+
+    // VEVENT
+    ics.push_str("BEGIN:VEVENT\r\n");
+    ics.push_str(&format!("UID:{}@bandcal.app\r\n", uid));
+    ics.push_str(&format!("SEQUENCE:{}\r\n", sequence));
+    ics.push_str(&format!("DTSTAMP:{}\r\n", dtstamp));
+    ics.push_str(&format!(
+        "DTSTART;TZID=Europe/Berlin:{}\r\n",
+        to_berlin_local(dtstart)
+    ));
+    ics.push_str(&format!(
+        "DTEND;TZID=Europe/Berlin:{}\r\n",
+        to_berlin_local(dtend)
+    ));
+
+    // SUMMARY — fold if needed
+    let summary_escaped = escape_text(summary);
+    ics.push_str(&fold_line(&format!("SUMMARY:{}", summary_escaped)));
+
+    // STATUS
+    ics.push_str(&format!("STATUS:{}\r\n", status));
+
+    // Optional LOCATION
+    if let Some(loc) = location {
+        let loc_escaped = escape_text(loc);
+        ics.push_str(&fold_line(&format!("LOCATION:{}", loc_escaped)));
+    }
+
+    // Optional DESCRIPTION
+    if let Some(desc) = description {
+        let desc_escaped = escape_text(desc);
+        ics.push_str(&fold_line(&format!("DESCRIPTION:{}", desc_escaped)));
+    }
+
+    // ORGANIZER
+    ics.push_str(&format!(
+        "ORGANIZER;CN={}:mailto:{}\r\n",
+        organizer_name, organizer_email
+    ));
+
+    // ATTENDEEs — exclude Manager role (RFC 5546 §3.2: organizer must not also be attendee)
+    for att in attendees {
+        if att.role == "Manager" {
+            continue;
+        }
+        let ics_role = match att.role.as_str() {
+            "Musiker" => "REQ-PARTICIPANT",
+            "Crew" => "OPT-PARTICIPANT",
+            _ => "NON-PARTICIPANT",
+        };
+        ics.push_str(&format!(
+            "ATTENDEE;ROLE={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN={}:mailto:{}\r\n",
+            ics_role, att.name, att.email
+        ));
+    }
+
+    ics.push_str("END:VEVENT\r\n");
+    ics.push_str("END:VCALENDAR\r\n");
+
+    ics
 }
 
 // ---------------------------------------------------------------------------
