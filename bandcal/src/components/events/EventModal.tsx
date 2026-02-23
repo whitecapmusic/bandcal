@@ -1,12 +1,14 @@
 import { useState, useEffect } from 'react';
 import { Dialog, AlertDialog } from 'radix-ui';
-import { X } from 'lucide-react';
+import { X, Send } from 'lucide-react';
 import { format, parseISO, addDays } from 'date-fns';
 import { api, type BandEvent, type EventType, type EventStatus, EVENT_TYPE_COLORS } from '@/lib/api';
 import { Input } from '@/components/ui/input';
 import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
 import { RecipientPicker } from './RecipientPicker';
+import { SendDialog } from './SendDialog';
+import { CancelDialog } from './CancelDialog';
 import { cn } from '@/lib/utils';
 
 interface EventModalProps {
@@ -59,6 +61,10 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
 
   // Delete confirmation dialog
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+
+  // Send / cancel dialogs (edit mode only)
+  const [sendDialogOpen, setSendDialogOpen] = useState(false);
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
 
   // Reset form on open/close
   useEffect(() => {
@@ -368,6 +374,29 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                 >
                   {saving ? 'Speichern...' : 'Speichern'}
                 </button>
+                {/* Send / cancel buttons — edit mode only */}
+                {isEdit && event && event.status !== 'CANCELLED' && (
+                  <button
+                    type="button"
+                    onClick={() => setSendDialogOpen(true)}
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50"
+                  >
+                    <Send size={14} />
+                    Einladung senden
+                  </button>
+                )}
+                {isEdit && event && event.status === 'CANCELLED' && (
+                  <button
+                    type="button"
+                    onClick={() => setCancelDialogOpen(true)}
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                  >
+                    <Send size={14} />
+                    Absage senden
+                  </button>
+                )}
               </div>
             </div>
           </Dialog.Content>
@@ -407,6 +436,33 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog.Root>
+
+      {/* Send invitation dialog */}
+      {isEdit && event && (
+        <SendDialog
+          open={sendDialogOpen}
+          onOpenChange={setSendDialogOpen}
+          event={event}
+          onSent={() => {
+            setSendDialogOpen(false);
+            onSaved();
+          }}
+        />
+      )}
+
+      {/* Cancel dialog */}
+      {isEdit && event && (
+        <CancelDialog
+          open={cancelDialogOpen}
+          onOpenChange={setCancelDialogOpen}
+          event={event}
+          onCancelled={() => {
+            setCancelDialogOpen(false);
+            onSaved();
+            onOpenChange(false);
+          }}
+        />
+      )}
     </>
   );
 }

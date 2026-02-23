@@ -3,6 +3,7 @@ import { de } from 'date-fns/locale';
 import { MapPin } from 'lucide-react';
 import { type BandEvent, type EventStatus, EVENT_TYPE_COLORS } from '@/lib/api';
 import { StatusBadge } from './StatusBadge';
+import { SendStatusBadge } from './SendStatusBadge';
 import { cn } from '@/lib/utils';
 
 interface EventListRowProps {
@@ -80,6 +81,14 @@ export function EventListRow({ event, onEdit, onStatusChange }: EventListRowProp
           onStatusChange={(newStatus) => onStatusChange(event.id, newStatus)}
           disabled={false}
         />
+      </div>
+
+      {/* Send status badge */}
+      <div
+        className="flex-shrink-0"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <SendStatusBadge eventId={event.id} />
       </div>
     </div>
   );

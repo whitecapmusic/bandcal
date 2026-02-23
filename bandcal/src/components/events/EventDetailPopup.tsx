@@ -1,6 +1,6 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Popover } from 'radix-ui';
-import { MapPin, X } from 'lucide-react';
+import { MapPin, X, Send } from 'lucide-react';
 import { format } from 'date-fns';
 import { de } from 'date-fns/locale';
 import {
@@ -9,17 +9,24 @@ import {
   STATUS_LABELS,
   STATUS_COLORS,
 } from '@/lib/api';
+import { SendDialog } from './SendDialog';
+import { CancelDialog } from './CancelDialog';
+import { SendStatusBadge } from './SendStatusBadge';
 
 interface EventDetailPopupProps {
   event: BandEvent | null;
   anchorEl: HTMLElement | null;
   onClose: () => void;
   onEdit: (event: BandEvent) => void;
+  onRefresh?: () => void;
 }
 
-export function EventDetailPopup({ event, anchorEl, onClose, onEdit }: EventDetailPopupProps) {
+export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh }: EventDetailPopupProps) {
   const isOpen = event !== null;
   const anchorRef = useRef<HTMLSpanElement | null>(null);
+
+  const [sendDialogOpen, setSendDialogOpen] = useState(false);
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
 
   // Position the virtual anchor near the clicked element
   useEffect(() => {
@@ -34,6 +41,14 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit }: EventDeta
     }
   }, [anchorEl]);
 
+  // Close send/cancel dialogs when popup closes
+  useEffect(() => {
+    if (!isOpen) {
+      setSendDialogOpen(false);
+      setCancelDialogOpen(false);
+    }
+  }, [isOpen]);
+
   if (!event) return null;
 
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
@@ -42,6 +57,8 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit }: EventDeta
   const dateStr = format(startDate, 'dd.MM.yyyy', { locale: de });
   const startTime = format(startDate, 'HH:mm');
   const endTime = format(endDate, 'HH:mm');
+
+  const isCancelled = event.status === 'CANCELLED';
 
   function handleEdit() {
     onClose();
@@ -108,7 +125,7 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit }: EventDeta
             )}
 
             {/* Status badge (read-only) */}
-            <div className="mb-4">
+            <div className="mb-2">
               <span
                 className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium text-white"
                 style={{ backgroundColor: STATUS_COLORS[event.status] }}
@@ -117,17 +134,71 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit }: EventDeta
               </span>
             </div>
 
-            {/* Edit button */}
-            <button
-              type="button"
-              onClick={handleEdit}
-              className="w-full px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
-            >
-              Bearbeiten
-            </button>
+            {/* Send status badge */}
+            <div className="mb-4">
+              <SendStatusBadge eventId={event.id} />
+            </div>
+
+            {/* Action buttons */}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={handleEdit}
+                className="flex-1 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+              >
+                Bearbeiten
+              </button>
+
+              {!isCancelled && (
+                <button
+                  type="button"
+                  onClick={() => setSendDialogOpen(true)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+                  title="Einladung senden"
+                >
+                  <Send size={13} />
+                  Senden
+                </button>
+              )}
+
+              {isCancelled && (
+                <button
+                  type="button"
+                  onClick={() => setCancelDialogOpen(true)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  title="Absage senden"
+                >
+                  <Send size={13} />
+                  Absage
+                </button>
+              )}
+            </div>
           </Popover.Content>
         </Popover.Portal>
       </Popover.Root>
+
+      {/* Send invitation dialog */}
+      <SendDialog
+        open={sendDialogOpen}
+        onOpenChange={setSendDialogOpen}
+        event={event}
+        onSent={() => {
+          setSendDialogOpen(false);
+          onRefresh?.();
+        }}
+      />
+
+      {/* Cancel dialog */}
+      <CancelDialog
+        open={cancelDialogOpen}
+        onOpenChange={setCancelDialogOpen}
+        event={event}
+        onCancelled={() => {
+          setCancelDialogOpen(false);
+          onRefresh?.();
+          onClose();
+        }}
+      />
     </>
   );
 }

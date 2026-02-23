@@ -174,6 +174,7 @@ export default function Events() {
         anchorEl={popupAnchor}
         onClose={handlePopupClose}
         onEdit={handlePopupEdit}
+        onRefresh={loadEvents}
       />
 
       {/* Create/Edit modal */}
