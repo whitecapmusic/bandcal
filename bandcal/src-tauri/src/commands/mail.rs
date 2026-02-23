@@ -499,11 +499,11 @@ pub async fn get_event_send_status(
 ) -> Result<EventSendStatus> {
     use sqlx::Row;
 
-    // Load all event members (non-Manager, active)
+    // Load non-Manager active event members (these are the actual email recipients)
     let members = sqlx::query(
         "SELECT m.id, m.name FROM members m \
          JOIN event_members em ON em.member_id = m.id \
-         WHERE em.event_id = ? AND m.active = 1"
+         WHERE em.event_id = ? AND m.active = 1 AND m.role != 'Manager'"
     )
     .bind(event_id)
     .fetch_all(&state.db)
