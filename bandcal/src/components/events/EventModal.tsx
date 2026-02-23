@@ -132,6 +132,12 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
       const startAt = combineDateAndTime(startDate, startTime);
       const endAt = combineDateAndTime(endDate, endTime);
 
+      if (endAt <= startAt) {
+        setSaveError('Enddatum muss nach dem Startdatum liegen');
+        setSaving(false);
+        return;
+      }
+
       if (isEdit && event) {
         await api.updateEvent(
           event.id,
