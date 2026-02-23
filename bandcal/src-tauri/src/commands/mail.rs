@@ -58,20 +58,25 @@ pub struct SendResult {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/// Convert a UTC ISO 8601 string to German date/time format.
+/// Format a DB datetime string as a German date/time string.
 ///
-/// Example: "2026-03-15T18:00:00Z" -> "Samstag, 15. März 2026, 19:00 Uhr"
-fn format_german_datetime(utc_iso: &str) -> String {
-    use chrono::{DateTime, Utc, Datelike, Timelike};
-    use chrono_tz::Europe::Berlin;
+/// The BandCal UI stores local Berlin times with a spurious `Z` suffix
+/// (no UTC conversion is applied on save).  This function therefore does NOT
+/// convert from UTC to Berlin — it parses the wall-clock time directly and
+/// formats it in German.
+///
+/// Example: "2026-02-28T01:00:00.000Z" -> "Samstag, 28. Februar 2026, 01:00 Uhr"
+fn format_german_datetime(db_datetime: &str) -> String {
+    use chrono::{NaiveDateTime, Datelike, Timelike};
 
-    let utc: DateTime<Utc> = match utc_iso.parse() {
-        Ok(dt) => dt,
-        Err(_) => return utc_iso.to_string(),
-    };
-    let berlin = utc.with_timezone(&Berlin);
+    // Strip trailing Z (and milliseconds) to obtain a plain naive datetime.
+    let base = db_datetime.trim_end_matches(|c: char| c == 'Z' || c == 'z');
 
-    let weekday = match berlin.weekday() {
+    let naive = NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S"))
+        .unwrap_or_else(|_| return NaiveDateTime::parse_from_str("2000-01-01T00:00:00", "%Y-%m-%dT%H:%M:%S").expect("fallback"));
+
+    let weekday = match naive.weekday() {
         chrono::Weekday::Mon => "Montag",
         chrono::Weekday::Tue => "Dienstag",
         chrono::Weekday::Wed => "Mittwoch",
@@ -80,7 +85,7 @@ fn format_german_datetime(utc_iso: &str) -> String {
         chrono::Weekday::Sat => "Samstag",
         chrono::Weekday::Sun => "Sonntag",
     };
-    let month = match berlin.month() {
+    let month = match naive.month() {
         1  => "Januar",
         2  => "Februar",
         3  => "März",
@@ -99,11 +104,11 @@ fn format_german_datetime(utc_iso: &str) -> String {
     format!(
         "{}, {}. {} {}, {:02}:{:02} Uhr",
         weekday,
-        berlin.day(),
+        naive.day(),
         month,
-        berlin.year(),
-        berlin.hour(),
-        berlin.minute(),
+        naive.year(),
+        naive.hour(),
+        naive.minute(),
     )
 }
 

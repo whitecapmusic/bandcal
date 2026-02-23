@@ -40,14 +40,44 @@ pub struct AttendeeInfo {
     pub role: String,
 }
 
-/// Convert a UTC ISO 8601 string to Europe/Berlin local time formatted as YYYYMMDDTHHmmSS.
+/// Format a DB datetime string as an ICS local-time string (YYYYMMDDTHHmmSS).
 ///
-/// Example: "2026-03-15T18:00:00Z" -> "20260315T190000" (CET = UTC+1)
-///          "2026-07-15T17:00:00Z" -> "20260715T190000" (CEST = UTC+2)
-pub fn to_berlin_local(utc_iso: &str) -> String {
-    let utc: DateTime<Utc> = utc_iso.parse().expect("valid ISO 8601 UTC datetime");
-    let berlin = utc.with_timezone(&Berlin);
-    berlin.format("%Y%m%dT%H%M%S").to_string()
+/// The BandCal UI stores times by appending a literal `Z` suffix to the
+/// user-entered local time (Europe/Berlin) without UTC conversion.  For
+/// example, a user entering 01:00 Berlin time produces the DB value
+/// `2026-02-28T01:00:00.000Z`.  The `Z` is technically incorrect (the value
+/// is NOT UTC), but it is an established app-wide convention.
+///
+/// Therefore this function does NOT perform a UTC→Berlin conversion.  It
+/// simply parses the date/time components and formats them as `YYYYMMDDTHHMMSS`
+/// for use with `DTSTART;TZID=Europe/Berlin`.
+///
+/// Example: "2026-02-28T01:00:00.000Z" -> "20260228T010000"
+///          "2026-03-15T18:00:00Z"     -> "20260315T180000"
+pub fn to_berlin_local(db_datetime: &str) -> String {
+    use chrono::NaiveDateTime;
+
+    // DB values are "YYYY-MM-DDTHH:MM:SS.sssZ" or "YYYY-MM-DDTHH:MM:SSZ".
+    // Strip the trailing 'Z' (and any milliseconds) to get a plain datetime.
+    // The T separator is kept for parsing.
+    let base = db_datetime
+        .trim_end_matches(|c: char| c == 'Z' || c == 'z');
+
+    // Try with fractional seconds (.sss) first, then without.
+    let naive = NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S"))
+        .unwrap_or_else(|_| {
+            // Last-resort fallback: parse as a proper UTC instant and use its
+            // wall-clock time (maintains correctness for any future UTC values).
+            let utc: DateTime<Utc> = db_datetime
+                .parse()
+                .unwrap_or_else(|_| {
+                    DateTime::from_timestamp(0, 0).expect("epoch fallback")
+                });
+            utc.with_timezone(&Berlin).naive_local()
+        });
+
+    naive.format("%Y%m%dT%H%M%S").to_string()
 }
 
 /// Fold a single ICS property line per RFC 5545 §3.1.
@@ -391,17 +421,19 @@ mod tests {
     }
 
     #[test]
-    fn test_to_berlin_local_cet() {
-        // March 15 = CET (UTC+1), so 18:00 UTC -> 19:00 Berlin
+    fn test_to_berlin_local_no_conversion() {
+        // The DB stores local Berlin time with a spurious Z suffix.
+        // to_berlin_local must NOT apply UTC→Berlin conversion; it must
+        // preserve the wall-clock time as-is.
         let result = to_berlin_local("2026-03-15T18:00:00Z");
-        assert_eq!(result, "20260315T190000", "CET: 18:00 UTC should be 19:00 Berlin");
+        assert_eq!(result, "20260315T180000", "Wall-clock time must be preserved (no UTC offset)");
     }
 
     #[test]
-    fn test_to_berlin_local_cest() {
-        // July 15 = CEST (UTC+2), so 17:00 UTC -> 19:00 Berlin
-        let result = to_berlin_local("2026-07-15T17:00:00Z");
-        assert_eq!(result, "20260715T190000", "CEST: 17:00 UTC should be 19:00 Berlin");
+    fn test_to_berlin_local_with_millis() {
+        // UI produces millisecond precision: "2026-02-28T01:00:00.000Z"
+        let result = to_berlin_local("2026-02-28T01:00:00.000Z");
+        assert_eq!(result, "20260228T010000", "Millisecond suffix must be stripped, time preserved");
     }
 
     #[test]
@@ -508,14 +540,15 @@ mod tests {
     #[test]
     fn test_dtstart_berlin_tzid() {
         let ics = build_request_ics();
-        // 2026-03-15T18:00:00Z -> Berlin CET (+1) -> 19:00
+        // DB stores local Berlin time with spurious Z: "2026-03-15T18:00:00Z" means 18:00 Berlin.
+        // to_berlin_local must NOT add UTC offset — time must stay at 18:00 / 20:00.
         assert!(
-            ics.contains("DTSTART;TZID=Europe/Berlin:20260315T190000\r\n"),
-            "DTSTART must use TZID=Europe/Berlin with converted local time"
+            ics.contains("DTSTART;TZID=Europe/Berlin:20260315T180000\r\n"),
+            "DTSTART must use TZID=Europe/Berlin with the DB wall-clock time (no UTC conversion)"
         );
         assert!(
-            ics.contains("DTEND;TZID=Europe/Berlin:20260315T210000\r\n"),
-            "DTEND must use TZID=Europe/Berlin with converted local time"
+            ics.contains("DTEND;TZID=Europe/Berlin:20260315T200000\r\n"),
+            "DTEND must use TZID=Europe/Berlin with the DB wall-clock time (no UTC conversion)"
         );
     }
 }
