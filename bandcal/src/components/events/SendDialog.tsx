@@ -1,0 +1,223 @@
+import { useState, useEffect, useRef } from 'react';
+import { AlertDialog } from 'radix-ui';
+import { Send, TriangleAlert } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { format, parseISO } from 'date-fns';
+import { de } from 'date-fns/locale';
+import { toast } from 'sonner';
+import { api, type BandEvent, type ConflictMember, type EventSendStatus, type SendProgress } from '@/lib/api';
+
+interface SendDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  event: BandEvent;
+  onSent: () => void;
+}
+
+export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProps) {
+  const [conflicts, setConflicts] = useState<ConflictMember[]>([]);
+  const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const [isSending, setIsSending] = useState(false);
+  const [progress, setProgress] = useState<{ current: number; total: number; memberName: string } | null>(null);
+
+  const unlistenRef = useRef<(() => void) | null>(null);
+
+  // Load conflict data and send status when dialog opens
+  useEffect(() => {
+    if (!open) return;
+
+    setConflicts([]);
+    setSendStatus(null);
+    setProgress(null);
+    setIsSending(false);
+    setLoading(true);
+
+    Promise.all([
+      api.checkSendConflicts(event.id),
+      api.getEventSendStatus(event.id),
+    ])
+      .then(([conflictsResult, statusResult]) => {
+        setConflicts(conflictsResult);
+        setSendStatus(statusResult);
+      })
+      .catch((err) => {
+        console.error('[BandCal] SendDialog load failed:', err);
+      })
+      .finally(() => {
+        setLoading(false);
+      });
+  }, [open, event.id]);
+
+  // Cleanup unlisten on unmount
+  useEffect(() => {
+    return () => {
+      if (unlistenRef.current) {
+        unlistenRef.current();
+        unlistenRef.current = null;
+      }
+    };
+  }, []);
+
+  async function retrySend() {
+    await handleSend();
+  }
+
+  async function handleSend() {
+    setIsSending(true);
+    setProgress({ current: 0, total: 0, memberName: '' });
+
+    // Register Tauri event listener for send progress
+    const unlisten = await listen<SendProgress>('send_progress', (ev) => {
+      const p = ev.payload;
+      setProgress({ current: p.current, total: p.total, memberName: p.member_name });
+    });
+    unlistenRef.current = unlisten;
+
+    try {
+      const result = await api.sendEventInvitation(event.id);
+      const { succeeded, failed, errors } = result;
+      const total = succeeded + failed;
+
+      if (failed === 0) {
+        toast.success(`${succeeded}/${total} Einladungen gesendet`);
+      } else if (succeeded > 0) {
+        toast.warning(`${succeeded}/${total} gesendet, ${failed} fehlgeschlagen`, {
+          action: {
+            label: 'Erneut senden',
+            onClick: () => void retrySend(),
+          },
+        });
+      } else {
+        toast.error(`Versand fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`);
+      }
+
+      onSent();
+      onOpenChange(false);
+    } catch (err) {
+      toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`);
+    } finally {
+      setIsSending(false);
+      if (unlistenRef.current) {
+        unlistenRef.current();
+        unlistenRef.current = null;
+      }
+    }
+  }
+
+  function handleClose() {
+    if (isSending) return;
+    if (unlistenRef.current) {
+      unlistenRef.current();
+      unlistenRef.current = null;
+    }
+    onOpenChange(false);
+  }
+
+  const isUpdate = sendStatus?.has_pending_update ?? false;
+  const failedRecipients = sendStatus?.recipients.filter((r) => r.status === 'failed') ?? [];
+
+  const startDate = parseISO(event.start_at);
+  const formattedDate = format(startDate, "EEEE, d. MMMM yyyy, HH:mm 'Uhr'", { locale: de });
+
+  // Count non-manager recipients from sendStatus if available, otherwise show all
+  const recipientCount = sendStatus?.recipients.length ?? 0;
+
+  const progressPercent =
+    progress && progress.total > 0
+      ? Math.round((progress.current / progress.total) * 100)
+      : 0;
+
+  return (
+    <AlertDialog.Root open={open} onOpenChange={(val) => { if (!val) handleClose(); }}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
+        <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Title className="text-base font-semibold mb-1">
+            {isUpdate ? 'Einladung erneut senden' : 'Einladung senden'}
+          </AlertDialog.Title>
+
+          {loading ? (
+            <p className="text-sm text-muted-foreground mt-3">Lade...</p>
+          ) : (
+            <div className="mt-3 space-y-3">
+              {/* Event info */}
+              <div>
+                <p className="text-sm font-semibold">{event.title}</p>
+                <p className="text-xs text-muted-foreground mt-0.5">{formattedDate}</p>
+                <p className="text-xs text-muted-foreground">
+                  {recipientCount} Empfaenger
+                </p>
+              </div>
+
+              {/* Conflict warning */}
+              {conflicts.length > 0 && (
+                <div className="flex items-start gap-2 rounded-md border border-amber-400 bg-amber-50 px-3 py-2 text-amber-800 dark:bg-amber-900/20 dark:border-amber-600 dark:text-amber-200">
+                  <TriangleAlert size={15} className="mt-0.5 flex-shrink-0" />
+                  <p className="text-xs leading-snug">
+                    <span className="font-medium">Warnung:</span>{' '}
+                    {conflicts.map((c) => c.name).join(', ')} haben Sperrterminkonflikte
+                  </p>
+                </div>
+              )}
+
+              {/* Pending update info */}
+              {isUpdate && (
+                <p className="text-xs text-muted-foreground">
+                  Aenderungen seit letztem Versand vorhanden
+                </p>
+              )}
+
+              {/* Failed recipients retry info */}
+              {failedRecipients.length > 0 && !isSending && (
+                <p className="text-xs text-destructive">
+                  {failedRecipients.length} fehlgeschlagen — erneut senden?
+                </p>
+              )}
+
+              {/* Send progress */}
+              {isSending && progress && (
+                <div className="space-y-1.5">
+                  <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-primary transition-all duration-300"
+                      style={{ width: `${progressPercent}%` }}
+                    />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {progress.current}/{progress.total} gesendet
+                    {progress.memberName ? ` — ${progress.memberName}` : ''}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Actions */}
+          <div className="mt-5 flex justify-end gap-2">
+            <AlertDialog.Cancel asChild>
+              <button
+                type="button"
+                onClick={handleClose}
+                disabled={isSending}
+                className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50"
+              >
+                Abbrechen
+              </button>
+            </AlertDialog.Cancel>
+            <button
+              type="button"
+              onClick={() => void handleSend()}
+              disabled={isSending || loading}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
+            >
+              <Send size={14} />
+              {isSending ? 'Sende...' : 'Senden'}
+            </button>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+}

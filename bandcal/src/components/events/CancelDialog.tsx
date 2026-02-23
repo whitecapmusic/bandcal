@@ -1,0 +1,151 @@
+import { useState, useRef, useEffect } from 'react';
+import { AlertDialog } from 'radix-ui';
+import { listen } from '@tauri-apps/api/event';
+import { toast } from 'sonner';
+import { api, type BandEvent, type SendProgress } from '@/lib/api';
+
+interface CancelDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  event: BandEvent;
+  onCancelled: () => void;
+}
+
+export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelDialogProps) {
+  const [cancelReason, setCancelReason] = useState('');
+  const [isCancelling, setIsCancelling] = useState(false);
+  const [progress, setProgress] = useState<{ current: number; total: number; memberName: string } | null>(null);
+
+  const unlistenRef = useRef<(() => void) | null>(null);
+
+  // Reset state on open
+  useEffect(() => {
+    if (open) {
+      setCancelReason('');
+      setProgress(null);
+      setIsCancelling(false);
+    }
+  }, [open]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      if (unlistenRef.current) {
+        unlistenRef.current();
+        unlistenRef.current = null;
+      }
+    };
+  }, []);
+
+  async function handleCancel() {
+    setIsCancelling(true);
+    setProgress({ current: 0, total: 0, memberName: '' });
+
+    const unlisten = await listen<SendProgress>('send_progress', (ev) => {
+      const p = ev.payload;
+      setProgress({ current: p.current, total: p.total, memberName: p.member_name });
+    });
+    unlistenRef.current = unlisten;
+
+    try {
+      await api.sendEventCancel(event.id, cancelReason.trim() || undefined);
+      toast.success('Absage gesendet');
+      onCancelled();
+      onOpenChange(false);
+    } catch (err) {
+      toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`);
+    } finally {
+      setIsCancelling(false);
+      if (unlistenRef.current) {
+        unlistenRef.current();
+        unlistenRef.current = null;
+      }
+    }
+  }
+
+  function handleClose() {
+    if (isCancelling) return;
+    onOpenChange(false);
+  }
+
+  const progressPercent =
+    progress && progress.total > 0
+      ? Math.round((progress.current / progress.total) * 100)
+      : 0;
+
+  return (
+    <AlertDialog.Root open={open} onOpenChange={(val) => { if (!val) handleClose(); }}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
+        <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Title className="text-base font-semibold mb-1">
+            Termin absagen
+          </AlertDialog.Title>
+
+          <AlertDialog.Description className="text-sm text-muted-foreground mt-2">
+            Moechtest du den Termin &lsquo;{event.title}&rsquo; absagen? Eine Absage-E-Mail wird an
+            alle Empfaenger gesendet.
+          </AlertDialog.Description>
+
+          <div className="mt-4 space-y-3">
+            {/* Reason textarea */}
+            <div className="space-y-1.5">
+              <label htmlFor="cancel-reason" className="text-sm font-medium">
+                Absagegrund{' '}
+                <span className="text-muted-foreground text-xs font-normal">(optional)</span>
+              </label>
+              <textarea
+                id="cancel-reason"
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="z.B. Krankheit, Termin verschoben..."
+                rows={3}
+                disabled={isCancelling}
+                className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] resize-none disabled:opacity-50"
+              />
+            </div>
+
+            {/* Progress */}
+            {isCancelling && progress && (
+              <div className="space-y-1.5">
+                <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-destructive transition-all duration-300"
+                    style={{ width: `${progressPercent}%` }}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {progress.current}/{progress.total} gesendet
+                  {progress.memberName ? ` — ${progress.memberName}` : ''}
+                </p>
+              </div>
+            )}
+          </div>
+
+          <div className="mt-5 flex justify-end gap-2">
+            <AlertDialog.Cancel asChild>
+              <button
+                type="button"
+                onClick={handleClose}
+                disabled={isCancelling}
+                className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50"
+              >
+                Abbrechen
+              </button>
+            </AlertDialog.Cancel>
+            <AlertDialog.Action asChild>
+              <button
+                type="button"
+                onClick={() => void handleCancel()}
+                disabled={isCancelling}
+                className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50"
+              >
+                {isCancelling ? 'Sende...' : 'Absagen'}
+              </button>
+            </AlertDialog.Action>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  );
+}

@@ -1,0 +1,74 @@
+import { useState, useEffect } from 'react';
+import { AlertCircle, Check } from 'lucide-react';
+import { api, type EventSendStatus } from '@/lib/api';
+import { cn } from '@/lib/utils';
+
+interface SendStatusBadgeProps {
+  eventId: number;
+  className?: string;
+}
+
+export function SendStatusBadge({ eventId, className }: SendStatusBadgeProps) {
+  const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
+
+  useEffect(() => {
+    api.getEventSendStatus(eventId)
+      .then((status) => setSendStatus(status))
+      .catch((err) => {
+        console.error(`[BandCal] getEventSendStatus(${eventId}) failed:`, err);
+      });
+  }, [eventId]);
+
+  if (!sendStatus) return null;
+
+  // No send log rows at all — never sent, show nothing
+  const hasAnySendLog = sendStatus.last_sent_at !== null || sendStatus.recipients.length > 0;
+  if (!hasAnySendLog) return null;
+
+  const failedCount = sendStatus.recipients.filter((r) => r.status === 'failed').length;
+  const failedSuffix = failedCount > 0 ? ` (${failedCount} fehlgeschlagen)` : '';
+
+  // Determine badge type
+  if (sendStatus.method === 'CANCEL') {
+    return (
+      <span
+        className={cn(
+          'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium',
+          'bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300',
+          className,
+        )}
+      >
+        Abgesagt{failedSuffix}
+      </span>
+    );
+  }
+
+  if (sendStatus.has_pending_update) {
+    return (
+      <span
+        className={cn(
+          'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium',
+          'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300',
+          className,
+        )}
+      >
+        <AlertCircle size={10} className="flex-shrink-0" />
+        Nicht gesendet{failedSuffix}
+      </span>
+    );
+  }
+
+  // Last method is REQUEST and no pending update => sent
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium',
+        'bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300',
+        className,
+      )}
+    >
+      <Check size={10} className="flex-shrink-0" />
+      Gesendet{failedSuffix}
+    </span>
+  );
+}
