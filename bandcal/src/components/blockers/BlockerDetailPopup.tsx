@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Popover, AlertDialog } from 'radix-ui';
 import { X, Rss, PenLine, Lock } from 'lucide-react';
 import { format, parseISO, isSameDay } from 'date-fns';
@@ -39,38 +39,64 @@ export function BlockerDetailPopup({
 }: BlockerDetailPopupProps) {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
-  const isOpen = blocker !== null;
+  // Keep a ref to the last non-null blocker so we can use it in delete callbacks
+  // even after the parent has cleared the blocker prop
+  const blockerRef = useRef<Blocker | null>(null);
+  if (blocker) blockerRef.current = blocker;
 
-  if (!blocker) return null;
+  const isOpen = blocker !== null && anchorEl !== null;
 
-  const isManual = blocker.source === 'manual';
-  const dateRange = formatDateRange(blocker.start_at, blocker.end_at);
+  // Use current blocker for display, fall back to ref for stale callbacks
+  const displayBlocker = blocker ?? blockerRef.current;
+  const isManual = displayBlocker?.source === 'manual';
+  const dateRange = displayBlocker
+    ? formatDateRange(displayBlocker.start_at, displayBlocker.end_at)
+    : '';
 
   function handleEdit() {
+    if (!blockerRef.current) return;
+    const b = blockerRef.current;
     onClose();
-    onEdit(blocker!);
+    onEdit(b);
   }
 
   function handleDeleteRequest() {
-    if (blocker!.recurrence_group_id) {
+    if (!blockerRef.current) return;
+    const b = blockerRef.current;
+    if (b.recurrence_group_id) {
       setDeleteConfirmOpen(true);
     } else {
-      const b = blocker!;
       onClose();
       onDelete(b, false);
     }
   }
 
+  function handleDeleteSingle() {
+    if (!blockerRef.current) return;
+    const b = blockerRef.current;
+    setDeleteConfirmOpen(false);
+    onClose();
+    onDelete(b, false);
+  }
+
+  function handleDeleteAll() {
+    if (!blockerRef.current) return;
+    const b = blockerRef.current;
+    setDeleteConfirmOpen(false);
+    onClose();
+    onDelete(b, true);
+  }
+
   return (
     <>
-      {/* Virtual anchor pattern — position near the clicked element */}
+      {/* Always render Popover — never unmount. Control via open prop only. */}
       <Popover.Root open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
         <Popover.Anchor asChild>
           <span
             style={{
               position: 'fixed',
-              top: anchorEl ? anchorEl.getBoundingClientRect().bottom : 0,
-              left: anchorEl ? anchorEl.getBoundingClientRect().left : 0,
+              top: anchorEl ? anchorEl.getBoundingClientRect().bottom : -9999,
+              left: anchorEl ? anchorEl.getBoundingClientRect().left : -9999,
               width: anchorEl ? anchorEl.getBoundingClientRect().width : 0,
               height: 0,
               pointerEvents: 'none',
@@ -86,77 +112,81 @@ export function BlockerDetailPopup({
             avoidCollisions
             onOpenAutoFocus={(e) => e.preventDefault()}
           >
-            {/* Header: color dot + title + close */}
-            <div className="flex items-start gap-2 mb-3">
-              <span
-                className="mt-0.5 flex-shrink-0 w-3 h-3 rounded-full"
-                style={{ backgroundColor: memberColor }}
-              />
-              <div className="flex-1 min-w-0">
-                <span className="font-semibold text-sm leading-tight block truncate">
-                  {blocker.title}
-                </span>
-                <span className="text-xs text-muted-foreground">{memberName}</span>
-              </div>
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-                aria-label="Schliessen"
-              >
-                <X size={14} />
-              </button>
-            </div>
+            {displayBlocker && (
+              <>
+                {/* Header: color dot + title + close */}
+                <div className="flex items-start gap-2 mb-3">
+                  <span
+                    className="mt-0.5 flex-shrink-0 w-3 h-3 rounded-full"
+                    style={{ backgroundColor: memberColor }}
+                  />
+                  <div className="flex-1 min-w-0">
+                    <span className="font-semibold text-sm leading-tight block truncate">
+                      {displayBlocker.title}
+                    </span>
+                    <span className="text-xs text-muted-foreground">{memberName}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                    aria-label="Schliessen"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
 
-            {/* Date range */}
-            <div className="text-xs text-muted-foreground mb-2">
-              {dateRange}
-              {blocker.all_day === 1 && (
-                <span className="ml-2 px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px]">
-                  ganztaegig
-                </span>
-              )}
-            </div>
+                {/* Date range */}
+                <div className="text-xs text-muted-foreground mb-2">
+                  {dateRange}
+                  {displayBlocker.all_day === 1 && (
+                    <span className="ml-2 px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px]">
+                      ganztaegig
+                    </span>
+                  )}
+                </div>
 
-            {/* Source badge */}
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
-              {isManual ? <PenLine size={12} /> : <Rss size={12} />}
-              <span>{isManual ? 'Manuell erstellt' : 'Importiert aus Feed'}</span>
-            </div>
+                {/* Source badge */}
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
+                  {isManual ? <PenLine size={12} /> : <Rss size={12} />}
+                  <span>{isManual ? 'Manuell erstellt' : 'Importiert aus Feed'}</span>
+                </div>
 
-            {/* Note */}
-            {blocker.note && (
-              <p className="text-xs text-muted-foreground mb-3 border-l-2 border-border pl-2">
-                {blocker.note}
-              </p>
-            )}
+                {/* Note */}
+                {displayBlocker.note && (
+                  <p className="text-xs text-muted-foreground mb-3 border-l-2 border-border pl-2">
+                    {displayBlocker.note}
+                  </p>
+                )}
 
-            {/* Feed read-only hint */}
-            {!isManual && (
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-3">
-                <Lock size={11} />
-                <span>Nur ueber Feed-Sync aktualisierbar</span>
-              </div>
-            )}
+                {/* Feed read-only hint */}
+                {!isManual && (
+                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-3">
+                    <Lock size={11} />
+                    <span>Nur ueber Feed-Sync aktualisierbar</span>
+                  </div>
+                )}
 
-            {/* Actions (manual only) */}
-            {isManual && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleEdit}
-                  className="flex-1 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
-                >
-                  Bearbeiten
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDeleteRequest}
-                  className="px-3 py-1.5 rounded-md border border-destructive/40 text-destructive text-sm hover:bg-destructive/10 transition-colors"
-                >
-                  Loeschen
-                </button>
-              </div>
+                {/* Actions (manual only) */}
+                {isManual && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleEdit}
+                      className="flex-1 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+                    >
+                      Bearbeiten
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDeleteRequest}
+                      className="px-3 py-1.5 rounded-md border border-destructive/40 text-destructive text-sm hover:bg-destructive/10 transition-colors"
+                    >
+                      Loeschen
+                    </button>
+                  </div>
+                )}
+              </>
             )}
           </Popover.Content>
         </Popover.Portal>
@@ -184,22 +214,14 @@ export function BlockerDetailPopup({
               </AlertDialog.Cancel>
               <button
                 type="button"
-                onClick={() => {
-                  setDeleteConfirmOpen(false);
-                  onClose();
-                  onDelete(blocker!, false);
-                }}
+                onClick={handleDeleteSingle}
                 className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
               >
                 Nur diesen
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  setDeleteConfirmOpen(false);
-                  onClose();
-                  onDelete(blocker!, true);
-                }}
+                onClick={handleDeleteAll}
                 className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
               >
                 Alle Wiederholungen
