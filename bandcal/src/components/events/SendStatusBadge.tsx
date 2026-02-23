@@ -24,8 +24,7 @@ export function SendStatusBadge({ eventId, updatedAt, className }: SendStatusBad
   if (!sendStatus) return null;
 
   // No send log rows at all — never sent, show nothing
-  const hasAnySendLog = sendStatus.last_sent_at !== null || sendStatus.recipients.length > 0;
-  if (!hasAnySendLog) return null;
+  if (!sendStatus.last_sent_at) return null;
 
   const failedCount = sendStatus.recipients.filter((r) => r.status === 'failed').length;
   const failedSuffix = failedCount > 0 ? ` (${failedCount} fehlgeschlagen)` : '';
