@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, List, Calendar } from 'lucide-react';
 import { api, type BandEvent, type EventStatus } from '@/lib/api';
 import { EventList } from '@/components/events/EventList';
@@ -15,6 +15,10 @@ export default function Events() {
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
   const [view, setView] = useState<'list' | 'calendar'>('list');
+  // Counter incremented on every loadEvents() so SendStatusBadge re-fetches even
+  // when event.updated_at hasn't changed (e.g. after sending invitation emails)
+  const refreshCounterRef = useRef(0);
+  const [refreshCounter, setRefreshCounter] = useState(0);
 
   // Detail popup state
   const [popupEvent, setPopupEvent] = useState<BandEvent | null>(null);
@@ -41,6 +45,11 @@ export default function Events() {
         }),
       );
       setMemberMap(map);
+
+      // Increment refreshCounter so SendStatusBadges re-fetch on every reload,
+      // including after sending emails (where event.updated_at doesn't change).
+      refreshCounterRef.current += 1;
+      setRefreshCounter(refreshCounterRef.current);
     } catch (err) {
       console.error('[BandCal] loadEvents failed:', err);
     }
@@ -172,6 +181,7 @@ export default function Events() {
           events={events}
           onEdit={handleEdit}
           onStatusChange={handleStatusChange}
+          refreshCounter={refreshCounter}
         />
       ) : (
         <CalendarView
@@ -188,6 +198,7 @@ export default function Events() {
         onClose={handlePopupClose}
         onEdit={handlePopupEdit}
         onRefresh={loadEvents}
+        refreshCounter={refreshCounter}
       />
 
       {/* Create/Edit modal */}

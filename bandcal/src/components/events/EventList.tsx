@@ -19,9 +19,11 @@ interface EventListProps {
   events: BandEvent[];
   onEdit: (event: BandEvent) => void;
   onStatusChange: (id: number, status: EventStatus) => void;
+  /** Increment to force all SendStatusBadges to re-fetch after a send */
+  refreshCounter?: number;
 }
 
-export function EventList({ events, onEdit, onStatusChange }: EventListProps) {
+export function EventList({ events, onEdit, onStatusChange, refreshCounter }: EventListProps) {
   // Filter state — default: show all statuses including Abgesagt
   const [activeStatuses, setActiveStatuses] = useState<Set<EventStatus>>(
     new Set(['TENTATIVE', 'CONFIRMED', 'CANCELLED']),
@@ -149,6 +151,7 @@ export function EventList({ events, onEdit, onStatusChange }: EventListProps) {
               event={event}
               onEdit={onEdit}
               onStatusChange={onStatusChange}
+              refreshCounter={refreshCounter}
             />
           ))}
         </div>

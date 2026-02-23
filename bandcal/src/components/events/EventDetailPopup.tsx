@@ -19,9 +19,11 @@ interface EventDetailPopupProps {
   onClose: () => void;
   onEdit: (event: BandEvent) => void;
   onRefresh?: () => void;
+  /** Increment to force SendStatusBadge to re-fetch after a send */
+  refreshCounter?: number;
 }
 
-export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh }: EventDetailPopupProps) {
+export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, refreshCounter }: EventDetailPopupProps) {
   const isOpen = event !== null;
   const anchorRef = useRef<HTMLSpanElement | null>(null);
 
@@ -136,7 +138,7 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh }
 
             {/* Send status badge */}
             <div className="mb-4">
-              <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} />
+              <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} refreshCounter={refreshCounter} />
             </div>
 
             {/* Action buttons */}

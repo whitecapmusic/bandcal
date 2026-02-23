@@ -10,9 +10,11 @@ interface EventListRowProps {
   event: BandEvent;
   onEdit: (event: BandEvent) => void;
   onStatusChange: (id: number, status: EventStatus) => void;
+  /** Increment to force SendStatusBadge to re-fetch after a send */
+  refreshCounter?: number;
 }
 
-export function EventListRow({ event, onEdit, onStatusChange }: EventListRowProps) {
+export function EventListRow({ event, onEdit, onStatusChange, refreshCounter }: EventListRowProps) {
   const isCancelled = event.status === 'CANCELLED';
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
 
@@ -88,7 +90,7 @@ export function EventListRow({ event, onEdit, onStatusChange }: EventListRowProp
         className="flex-shrink-0"
         onClick={(e) => e.stopPropagation()}
       >
-        <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} />
+        <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} refreshCounter={refreshCounter} />
       </div>
     </div>
   );
