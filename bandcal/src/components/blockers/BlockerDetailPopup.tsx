@@ -55,7 +55,9 @@ export function BlockerDetailPopup({
     if (blocker!.recurrence_group_id) {
       setDeleteConfirmOpen(true);
     } else {
-      onDelete(blocker!, false);
+      const b = blocker!;
+      onClose();
+      onDelete(b, false);
     }
   }
 

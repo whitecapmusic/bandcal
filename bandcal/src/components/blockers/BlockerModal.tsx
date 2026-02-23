@@ -417,7 +417,7 @@ export function BlockerModal({
                           name="rec-end"
                           checked={recurrenceEndType === 'count'}
                           onChange={() => setRecurrenceEndType('count')}
-                          className="text-primary"
+                          style={{ accentColor: 'hsl(var(--primary))' }}
                         />
                         Anzahl
                       </label>
@@ -427,7 +427,7 @@ export function BlockerModal({
                           name="rec-end"
                           checked={recurrenceEndType === 'date'}
                           onChange={() => setRecurrenceEndType('date')}
-                          className="text-primary"
+                          style={{ accentColor: 'hsl(var(--primary))' }}
                         />
                         Bis Datum
                       </label>
