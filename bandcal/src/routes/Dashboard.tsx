@@ -205,7 +205,7 @@ export default function Dashboard() {
         </p>
         <button
           type="button"
-          onClick={() => navigate('/events')}
+          onClick={() => navigate('/events?new=true')}
           className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition-colors"
         >
           <Plus size={18} />
@@ -252,7 +252,7 @@ export default function Dashboard() {
         </div>
         <button
           type="button"
-          onClick={() => navigate('/events')}
+          onClick={() => navigate('/events?new=true')}
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium hover:bg-muted transition-colors"
         >
           <Plus size={15} />
