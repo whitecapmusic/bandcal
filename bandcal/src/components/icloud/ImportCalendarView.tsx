@@ -1,4 +1,30 @@
-import { type ICloudEvent } from '@/lib/api';
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import {
+  startOfMonth,
+  endOfMonth,
+  startOfWeek,
+  endOfWeek,
+  eachDayOfInterval,
+  isSameMonth,
+  isToday,
+  parseISO,
+  startOfDay,
+  endOfDay,
+  format,
+  addMonths,
+  subMonths,
+} from 'date-fns';
+import { de } from 'date-fns/locale';
+import { ChevronLeft, ChevronRight, Eye, EyeOff, Check } from 'lucide-react';
+import {
+  api,
+  type ICloudEvent,
+  type BandEvent,
+  type Blocker,
+  type Member,
+  EVENT_TYPE_COLORS,
+} from '@/lib/api';
+import { cn } from '@/lib/utils';
 
 interface ImportCalendarViewProps {
   events: ICloudEvent[];
@@ -7,7 +33,359 @@ interface ImportCalendarViewProps {
   onForwardSingle: (event: ICloudEvent) => void;
 }
 
-// Stub — full implementation in Task 2
-export function ImportCalendarView(_props: ImportCalendarViewProps) {
-  return <div>Calendar view placeholder</div>;
+const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+const MAX_VISIBLE_EVENTS = 3;
+const ICLOUD_EVENT_COLOR = '#0EA5E9'; // sky-500 — distinct cyan/blue for iCloud events
+
+function chunkArray<T>(arr: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) {
+    chunks.push(arr.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function getICloudEventsForDay(events: ICloudEvent[], day: Date): ICloudEvent[] {
+  const dayStart = startOfDay(day);
+  const dayEnd = endOfDay(day);
+  return events.filter((e) => {
+    try {
+      const start = parseISO(e.startAt);
+      const end = parseISO(e.endAt);
+      return start <= dayEnd && end >= dayStart;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function getBandEventsForDay(events: BandEvent[], day: Date): BandEvent[] {
+  const dayStart = startOfDay(day);
+  const dayEnd = endOfDay(day);
+  return events.filter((e) => {
+    try {
+      const start = parseISO(e.start_at);
+      const end = parseISO(e.end_at);
+      return start <= dayEnd && end >= dayStart;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function getBlockersForDay(blockers: Blocker[], day: Date): Blocker[] {
+  const dayStart = startOfDay(day);
+  const dayEnd = endOfDay(day);
+  return blockers.filter((b) => {
+    try {
+      const start = parseISO(b.start_at);
+      const end = parseISO(b.end_at);
+      return start <= dayEnd && end >= dayStart;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function ImportCalendarView({
+  events,
+  selectedIds,
+  onToggleSelect,
+  onForwardSingle,
+}: ImportCalendarViewProps) {
+  const [currentDate, setCurrentDate] = useState<Date>(new Date());
+  const [showBandCal, setShowBandCal] = useState(true);
+  const [showBlockers, setShowBlockers] = useState(true);
+
+  // Overlay data
+  const [bandEvents, setBandEvents] = useState<BandEvent[]>([]);
+  const [blockers, setBlockers] = useState<Blocker[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
+
+  const loadOverlayData = useCallback(async () => {
+    try {
+      const [evts, blkrs, mbrs] = await Promise.all([
+        api.listEvents(),
+        api.listBlockers(undefined, true),
+        api.listMembers(),
+      ]);
+      setBandEvents(evts);
+      setBlockers(blkrs);
+      setMembers(mbrs);
+    } catch (err) {
+      console.error('[BandCal] ImportCalendarView overlay load failed:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadOverlayData();
+  }, [loadOverlayData]);
+
+  // Build member name map for blocker labels
+  const memberNameMap = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const m of members) {
+      map.set(m.id, m.name);
+    }
+    return map;
+  }, [members]);
+
+  // Calendar grid setup
+  const monthStart = startOfMonth(currentDate);
+  const monthEnd = endOfMonth(currentDate);
+  const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
+  const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
+  const allDays = eachDayOfInterval({ start: calStart, end: calEnd });
+  const weeks = chunkArray(allDays, 7);
+
+  const periodLabel = format(currentDate, 'MMMM yyyy', { locale: de });
+
+  function handlePrev() {
+    setCurrentDate((prev) => subMonths(prev, 1));
+  }
+
+  function handleNext() {
+    setCurrentDate((prev) => addMonths(prev, 1));
+  }
+
+  function handleToday() {
+    setCurrentDate(new Date());
+  }
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0 border border-border rounded-lg overflow-hidden">
+      {/* Calendar header */}
+      <div className="flex items-center justify-between px-4 py-2 border-b border-border bg-card flex-shrink-0 flex-wrap gap-2">
+        {/* Left: Heute + navigation arrows */}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={handleToday}
+            className="px-3 py-1 text-sm rounded-md border border-border hover:bg-accent transition-colors font-medium"
+          >
+            Heute
+          </button>
+          <button
+            type="button"
+            onClick={handlePrev}
+            className="p-1.5 rounded-md hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+            aria-label="Zurück"
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <button
+            type="button"
+            onClick={handleNext}
+            className="p-1.5 rounded-md hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+            aria-label="Vor"
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
+
+        {/* Center: Period label */}
+        <span className="text-sm font-semibold capitalize">{periodLabel}</span>
+
+        {/* Right: Overlay toggles */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowBandCal((prev) => !prev)}
+            className={cn(
+              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors border',
+              showBandCal
+                ? 'bg-primary/10 text-primary border-primary/30'
+                : 'text-muted-foreground border-border hover:border-muted-foreground',
+            )}
+          >
+            {showBandCal ? <Eye size={12} /> : <EyeOff size={12} />}
+            BandCal-Termine
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowBlockers((prev) => !prev)}
+            className={cn(
+              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors border',
+              showBlockers
+                ? 'bg-red-500/10 text-red-500 border-red-500/30'
+                : 'text-muted-foreground border-border hover:border-muted-foreground',
+            )}
+          >
+            {showBlockers ? <Eye size={12} /> : <EyeOff size={12} />}
+            Blocker
+          </button>
+        </div>
+      </div>
+
+      {/* Weekday header */}
+      <div className="grid grid-cols-7 border-b border-border">
+        {WEEKDAYS.map((wd) => (
+          <div
+            key={wd}
+            className="py-2 text-center text-xs font-medium text-muted-foreground"
+          >
+            {wd}
+          </div>
+        ))}
+      </div>
+
+      {/* Day grid */}
+      <div
+        className="flex-1 grid"
+        style={{ gridTemplateRows: `repeat(${weeks.length}, minmax(100px, 1fr))` }}
+      >
+        {weeks.map((week, wi) => (
+          <div key={wi} className="grid grid-cols-7">
+            {week.map((day) => {
+              const isCurrentMonth = isSameMonth(day, currentDate);
+              const isTodayDay = isToday(day);
+              const dayICloudEvents = getICloudEventsForDay(events, day);
+              const dayBandEvents = showBandCal ? getBandEventsForDay(bandEvents, day) : [];
+              const dayBlockers = showBlockers ? getBlockersForDay(blockers, day) : [];
+
+              // Unique blocker member names for this day
+              const blockerMembers = dayBlockers.length > 0
+                ? [...new Set(dayBlockers.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
+                : [];
+
+              const visibleICloud = dayICloudEvents.slice(0, MAX_VISIBLE_EVENTS);
+              const hiddenCount = dayICloudEvents.length - visibleICloud.length;
+
+              return (
+                <div
+                  key={day.toISOString()}
+                  className={cn(
+                    'border-b border-r border-border p-1',
+                    'flex flex-col gap-0.5 min-h-[100px] relative',
+                    !isCurrentMonth && 'bg-muted/30',
+                  )}
+                >
+                  {/* Day number */}
+                  <div className="flex items-center justify-center w-full mb-0.5">
+                    <span
+                      className={cn(
+                        'text-xs font-medium w-6 h-6 flex items-center justify-center rounded-full',
+                        !isCurrentMonth && 'text-muted-foreground/30',
+                        isCurrentMonth && !isTodayDay && 'text-foreground',
+                        isTodayDay && 'bg-primary text-primary-foreground ring-2 ring-primary',
+                      )}
+                    >
+                      {format(day, 'd')}
+                    </span>
+                  </div>
+
+                  {/* Blocker bars (red, semi-transparent) — topmost layer */}
+                  {blockerMembers.length > 0 && (
+                    <div className="flex flex-col gap-px mb-0.5">
+                      {blockerMembers.map((name) => (
+                        <div
+                          key={name}
+                          className="h-2 rounded-sm"
+                          style={{ backgroundColor: '#DC2626', opacity: 0.35 }}
+                          title={`Blocker: ${name}`}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {/* BandCal events overlay (semi-transparent background) */}
+                  {dayBandEvents.length > 0 && (
+                    <div className="flex flex-col gap-0.5 mb-0.5">
+                      {dayBandEvents.slice(0, 2).map((be) => (
+                        <div
+                          key={be.id}
+                          className="px-1 py-0.5 rounded-sm text-[10px] truncate"
+                          style={{
+                            backgroundColor: EVENT_TYPE_COLORS[be.event_type] + '40',
+                            color: EVENT_TYPE_COLORS[be.event_type],
+                            opacity: 0.4,
+                          }}
+                          title={`BandCal: ${be.title}`}
+                        >
+                          {be.title}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* iCloud events (primary content) */}
+                  <div className="flex flex-col gap-0.5 flex-1 min-h-0">
+                    {visibleICloud.map((event) => {
+                      const isForwarded = event.forwardedEventId !== null;
+                      const isSelected = selectedIds.has(event.id);
+
+                      return (
+                        <div
+                          key={event.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!isForwarded) {
+                              onForwardSingle(event);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.stopPropagation();
+                              if (!isForwarded) onForwardSingle(event);
+                            }
+                          }}
+                          className={cn(
+                            'relative px-1 py-0.5 rounded-sm cursor-pointer select-none',
+                            'min-w-0 w-full overflow-hidden flex items-center gap-0.5',
+                            'transition-[filter] hover:brightness-110',
+                            isForwarded && 'opacity-40 cursor-default',
+                          )}
+                          style={{
+                            backgroundColor: isForwarded
+                              ? '#9CA3AF80'
+                              : ICLOUD_EVENT_COLOR + 'D9',
+                          }}
+                          title={event.title}
+                        >
+                          {/* Checkbox overlay for batch select */}
+                          {!isForwarded && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleSelect(event.id);
+                              }}
+                              className={cn(
+                                'w-3.5 h-3.5 rounded-sm border flex-shrink-0 flex items-center justify-center',
+                                isSelected
+                                  ? 'bg-primary border-primary text-primary-foreground'
+                                  : 'border-white/60 hover:border-white',
+                              )}
+                              aria-label={isSelected ? 'Abwählen' : 'Auswählen'}
+                            >
+                              {isSelected && <Check size={8} />}
+                            </button>
+                          )}
+                          <span
+                            className={cn(
+                              'text-white text-xs leading-tight truncate flex-1 min-w-0',
+                              isForwarded && 'line-through',
+                            )}
+                          >
+                            {event.title}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    {hiddenCount > 0 && (
+                      <span className="text-xs text-muted-foreground px-1">
+                        +{hiddenCount} weitere
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
 }

@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router';
-import { Plus, List, Calendar } from 'lucide-react';
+import { Plus, List, Calendar, Cloud } from 'lucide-react';
 import { isPast, parseISO } from 'date-fns';
 import {
   api,
   type BandEvent,
+  type ICloudEvent,
   type EventStatus,
   type EventType,
   type EventConflict,
@@ -18,10 +19,13 @@ import { EventModal } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
 import { EventDetailPopup } from '@/components/events/EventDetailPopup';
 import { CancelDialog } from '@/components/events/CancelDialog';
+import { ImportTab } from '@/components/icloud/ImportTab';
 import { cn } from '@/lib/utils';
 
 const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'CONFIRMED', 'CANCELLED'];
 const ALL_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
+
+type ViewMode = 'list' | 'calendar' | 'icloud';
 
 interface EventsProps {
   /** Pre-select a view mode (used by /calendar route) */
@@ -35,7 +39,7 @@ export default function Events({ defaultView }: EventsProps) {
   const [editEvent, setEditEvent] = useState<BandEvent | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
-  const [view, setView] = useState<'list' | 'calendar'>(defaultView ?? 'list');
+  const [view, setView] = useState<ViewMode>(defaultView ?? 'list');
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Shared filter state (applied to both list and calendar views)
@@ -71,8 +75,8 @@ export default function Events({ defaultView }: EventsProps) {
       .filter((e) => activeStatuses.has(e.status))
       .filter((e) => activeTypes.has(e.event_type))
       .filter((e) => {
-        // Calendar always shows events for visible period; list hides past by default
-        if (view === 'calendar' || showPast) return true;
+        // Calendar/iCloud always shows events for visible period; list hides past by default
+        if (view === 'calendar' || view === 'icloud' || showPast) return true;
         return !isPast(parseISO(e.end_at));
       })
       .sort((a, b) => a.start_at.localeCompare(b.start_at));
@@ -258,6 +262,19 @@ export default function Events({ defaultView }: EventsProps) {
               <Calendar size={14} />
               Kalender
             </button>
+            <button
+              type="button"
+              onClick={() => setView('icloud')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-colors',
+                view === 'icloud'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <Cloud size={14} />
+              iCloud-Import
+            </button>
           </div>
 
           <button
@@ -271,72 +288,74 @@ export default function Events({ defaultView }: EventsProps) {
         </div>
       </div>
 
-      {/* Shared filter bar */}
-      <div className="flex flex-wrap items-center gap-3">
-        {/* Status filters */}
-        <div className="flex items-center gap-1.5">
-          {ALL_STATUSES.map((status) => {
-            const isActive = activeStatuses.has(status);
-            return (
-              <button
-                key={status}
-                type="button"
-                onClick={() => toggleStatus(status)}
-                className={cn(
-                  'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
-                  isActive
-                    ? 'text-white border-transparent'
-                    : 'border-border text-muted-foreground hover:border-muted-foreground',
-                )}
-                style={isActive ? { backgroundColor: STATUS_COLORS[status], borderColor: STATUS_COLORS[status] } : undefined}
-              >
-                {STATUS_LABELS[status]}
-              </button>
-            );
-          })}
+      {/* Shared filter bar — hidden when iCloud-Import tab is active */}
+      {view !== 'icloud' && (
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Status filters */}
+          <div className="flex items-center gap-1.5">
+            {ALL_STATUSES.map((status) => {
+              const isActive = activeStatuses.has(status);
+              return (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => toggleStatus(status)}
+                  className={cn(
+                    'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+                    isActive
+                      ? 'text-white border-transparent'
+                      : 'border-border text-muted-foreground hover:border-muted-foreground',
+                  )}
+                  style={isActive ? { backgroundColor: STATUS_COLORS[status], borderColor: STATUS_COLORS[status] } : undefined}
+                >
+                  {STATUS_LABELS[status]}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="w-px h-5 bg-border" />
+
+          {/* Type filters */}
+          <div className="flex items-center gap-1.5">
+            {ALL_TYPES.map((type) => {
+              const isActive = activeTypes.has(type);
+              return (
+                <button
+                  key={type}
+                  type="button"
+                  onClick={() => toggleType(type)}
+                  className={cn(
+                    'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+                    isActive
+                      ? 'text-white border-transparent'
+                      : 'border-border text-muted-foreground hover:border-muted-foreground',
+                  )}
+                  style={isActive ? { backgroundColor: EVENT_TYPE_COLORS[type], borderColor: EVENT_TYPE_COLORS[type] } : undefined}
+                >
+                  {EVENT_TYPE_LABELS[type]}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex-1" />
+
+          {/* Past events toggle (only relevant for list view, but always visible) */}
+          <button
+            type="button"
+            onClick={() => setShowPast((prev) => !prev)}
+            className={cn(
+              'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+              showPast
+                ? 'bg-primary text-primary-foreground border-primary'
+                : 'border-border text-muted-foreground hover:border-muted-foreground',
+            )}
+          >
+            Vergangene anzeigen
+          </button>
         </div>
-
-        <div className="w-px h-5 bg-border" />
-
-        {/* Type filters */}
-        <div className="flex items-center gap-1.5">
-          {ALL_TYPES.map((type) => {
-            const isActive = activeTypes.has(type);
-            return (
-              <button
-                key={type}
-                type="button"
-                onClick={() => toggleType(type)}
-                className={cn(
-                  'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
-                  isActive
-                    ? 'text-white border-transparent'
-                    : 'border-border text-muted-foreground hover:border-muted-foreground',
-                )}
-                style={isActive ? { backgroundColor: EVENT_TYPE_COLORS[type], borderColor: EVENT_TYPE_COLORS[type] } : undefined}
-              >
-                {EVENT_TYPE_LABELS[type]}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex-1" />
-
-        {/* Past events toggle (only relevant for list view, but always visible) */}
-        <button
-          type="button"
-          onClick={() => setShowPast((prev) => !prev)}
-          className={cn(
-            'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
-            showPast
-              ? 'bg-primary text-primary-foreground border-primary'
-              : 'border-border text-muted-foreground hover:border-muted-foreground',
-          )}
-        >
-          Vergangene anzeigen
-        </button>
-      </div>
+      )}
 
       {/* Main content area */}
       {view === 'list' ? (
@@ -347,12 +366,23 @@ export default function Events({ defaultView }: EventsProps) {
           refreshCounter={refreshCounter}
           conflictMap={conflictMap}
         />
-      ) : (
+      ) : view === 'calendar' ? (
         <CalendarView
           events={filteredEvents}
           onDayClick={handleCalendarDayClick}
           onEventClick={handleCalendarEventClick}
           conflictMap={conflictMap}
+        />
+      ) : (
+        <ImportTab
+          onForwardSingle={(event: ICloudEvent) => {
+            // Stub — Plan 04 implements actual forwarding logic
+            console.log('[BandCal] Forward single iCloud event:', event.title, event.id);
+          }}
+          onForwardBatch={(events: ICloudEvent[]) => {
+            // Stub — Plan 04 implements actual batch forwarding dialog
+            console.log('[BandCal] Forward batch iCloud events:', events.map((e) => e.title));
+          }}
         />
       )}
 
