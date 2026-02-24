@@ -14,6 +14,8 @@ interface BlockerModalProps {
   initialDate: Date | null;
   members: Member[];
   onSaved: () => void;
+  /** Pre-select this member ID in create mode (used for matrix day-click flow) */
+  prefilledMemberId?: number;
 }
 
 type RecurrencePattern = 'Weekly' | 'Monthly';
@@ -30,6 +32,7 @@ export function BlockerModal({
   initialDate,
   members,
   onSaved,
+  prefilledMemberId,
 }: BlockerModalProps) {
   const isEdit = !!editBlocker;
 
@@ -85,7 +88,8 @@ export function BlockerModal({
         setStartTime('09:00');
         setEndDate(baseDate);
         setEndTime('18:00');
-        setSelectedMemberIds([]);
+        // Pre-select member if coming from matrix day-click
+        setSelectedMemberIds(prefilledMemberId != null ? [prefilledMemberId] : []);
         setRecurrencePattern('');
         setRecurrenceEndType('count');
         setRecurrenceEndDate(null);
@@ -95,7 +99,7 @@ export function BlockerModal({
       setMemberError(null);
       setSaveError(null);
     }
-  }, [open, editBlocker, initialDate]);
+  }, [open, editBlocker, initialDate, prefilledMemberId]);
 
   function toggleMember(memberId: number) {
     setSelectedMemberIds((prev) => {

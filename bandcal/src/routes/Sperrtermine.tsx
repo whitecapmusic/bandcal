@@ -1,5 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Plus, RefreshCw } from 'lucide-react';
+import { Plus, RefreshCw, CalendarDays, LayoutGrid } from 'lucide-react';
+import { addMonths, subMonths, format } from 'date-fns';
+import { de } from 'date-fns/locale';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { api, type Blocker, type BandEvent, type Member, getMemberColor } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
 import {
@@ -12,12 +15,22 @@ import { MemberLegend } from '@/components/blockers/MemberLegend';
 import { BlockerList, type BlockerListHandle } from '@/components/blockers/BlockerList';
 import { BlockerModal } from '@/components/blockers/BlockerModal';
 import { BlockerDetailPopup } from '@/components/blockers/BlockerDetailPopup';
+import { AvailabilityMatrix } from '@/components/blockers/AvailabilityMatrix';
+import { cn } from '@/lib/utils';
+
+type ViewMode = 'calendar' | 'matrix';
 
 export default function Sperrtermine() {
   const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [bandEvents, setBandEvents] = useState<BandEvent[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // View mode toggle
+  const [viewMode, setViewMode] = useState<ViewMode>('calendar');
+
+  // Shared month navigation (used by both calendar and matrix views)
+  const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
 
   // Member color map: member.id -> color
   const [memberColorMap, setMemberColorMap] = useState<Record<number, string>>({});
@@ -29,6 +42,11 @@ export default function Sperrtermine() {
   const [includePast, setIncludePast] = useState(false);
   const [memberFilter, setMemberFilter] = useState<number | null>(null);
 
+  // Matrix-specific filters
+  const [matrixRoleFilter, setMatrixRoleFilter] = useState<string>('');
+  const [matrixTagFilter, setMatrixTagFilter] = useState<string>('');
+  const [showInactiveMembers, setShowInactiveMembers] = useState(false);
+
   // Detail popup state
   const [popupBlocker, setPopupBlocker] = useState<Blocker | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
@@ -37,6 +55,7 @@ export default function Sperrtermine() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editBlocker, setEditBlocker] = useState<Blocker | null>(null);
   const [modalInitialDate, setModalInitialDate] = useState<Date | null>(null);
+  const [modalPrefilledMemberId, setModalPrefilledMemberId] = useState<number | undefined>(undefined);
 
   const listRef = useRef<BlockerListHandle>(null);
   const { triggerSync } = useSyncState();
@@ -107,6 +126,7 @@ export default function Sperrtermine() {
     setPopupAnchor(null);
     setEditBlocker(blocker);
     setModalInitialDate(null);
+    setModalPrefilledMemberId(undefined);
     setModalOpen(true);
   }
 
@@ -121,18 +141,29 @@ export default function Sperrtermine() {
     }
   }
 
-  function handleDayClick(date: Date) {
+  /** Calendar view: day click just pre-fills date (no member pre-selection) */
+  function handleCalendarDayClick(date: Date) {
     // Scroll list to this date
     listRef.current?.scrollToDate(date);
     // Open modal with pre-filled date
     setEditBlocker(null);
     setModalInitialDate(date);
+    setModalPrefilledMemberId(undefined);
+    setModalOpen(true);
+  }
+
+  /** Matrix view: day click pre-fills both date AND member */
+  function handleMatrixDayClick(date: Date, memberId: number) {
+    setEditBlocker(null);
+    setModalInitialDate(date);
+    setModalPrefilledMemberId(memberId);
     setModalOpen(true);
   }
 
   function handleNewBlocker() {
     setEditBlocker(null);
     setModalInitialDate(null);
+    setModalPrefilledMemberId(undefined);
     setModalOpen(true);
   }
 
@@ -141,11 +172,25 @@ export default function Sperrtermine() {
     if (!open) {
       setEditBlocker(null);
       setModalInitialDate(null);
+      setModalPrefilledMemberId(undefined);
     }
   }
 
   async function handleModalSaved() {
     await loadData();
+  }
+
+  // Month navigation handlers (shared between calendar and matrix)
+  function handlePrevMonth() {
+    setCurrentMonth((prev) => subMonths(prev, 1));
+  }
+
+  function handleNextMonth() {
+    setCurrentMonth((prev) => addMonths(prev, 1));
+  }
+
+  function handleToday() {
+    setCurrentMonth(new Date());
   }
 
   // Blockers filtered for calendar display (apply visibleMembers client-side)
@@ -157,6 +202,16 @@ export default function Sperrtermine() {
 
   const activeMembers = members.filter((m) => m.active === 1);
 
+  // Collect unique roles and tags for filter dropdowns
+  const uniqueRoles = Array.from(new Set(members.map((m) => m.role))).sort();
+  const uniqueTags = Array.from(
+    new Set(
+      members.flatMap((m) => {
+        try { return JSON.parse(m.tags ?? '[]') as string[]; } catch { return []; }
+      }),
+    ),
+  ).sort();
+
   // Empty state: no blockers AND not loading
   const isEmpty = !loading && blockers.length === 0;
 
@@ -164,7 +219,40 @@ export default function Sperrtermine() {
     <div className="flex flex-col h-full overflow-hidden">
       {/* Page header */}
       <div className="flex items-center justify-between px-6 py-4 border-b border-border shrink-0">
-        <h1 className="text-2xl font-bold">Sperrtermine</h1>
+        <div className="flex items-center gap-3">
+          <h1 className="text-2xl font-bold">Sperrtermine</h1>
+
+          {/* View mode toggle (segmented control) */}
+          <div className="flex items-center rounded-md border border-border bg-muted p-0.5 gap-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('calendar')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm font-medium transition-colors',
+                viewMode === 'calendar'
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <CalendarDays size={14} />
+              Kalender
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('matrix')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm font-medium transition-colors',
+                viewMode === 'matrix'
+                  ? 'bg-background text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <LayoutGrid size={14} />
+              Matrix
+            </button>
+          </div>
+        </div>
+
         <button
           type="button"
           onClick={handleNewBlocker}
@@ -190,8 +278,8 @@ export default function Sperrtermine() {
             Feeds synchen
           </button>
         </div>
-      ) : (
-        /* Split-pane layout */
+      ) : viewMode === 'calendar' ? (
+        /* Calendar view: existing split-pane layout */
         <ResizablePanelGroup orientation="horizontal" className="flex-1 min-h-0">
           {/* Left panel: Calendar + Legend */}
           <ResizablePanel defaultSize={60} minSize={40}>
@@ -203,7 +291,7 @@ export default function Sperrtermine() {
                   memberColorMap={memberColorMap}
                   visibleMembers={visibleMembers}
                   onBlockerClick={handleBlockerClick}
-                  onDayClick={handleDayClick}
+                  onDayClick={handleCalendarDayClick}
                   className="h-full"
                 />
               </div>
@@ -237,9 +325,109 @@ export default function Sperrtermine() {
             />
           </ResizablePanel>
         </ResizablePanelGroup>
+      ) : (
+        /* Matrix view: full-width availability matrix */
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          {/* Matrix toolbar: month nav + filters */}
+          <div className="flex flex-wrap items-center gap-3 px-4 py-2 border-b border-border shrink-0">
+            {/* Month navigation */}
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handlePrevMonth}
+                className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                aria-label="Vorheriger Monat"
+              >
+                <ChevronLeft size={16} />
+              </button>
+              <span className="text-sm font-semibold capitalize min-w-[110px] text-center">
+                {format(currentMonth, 'MMMM yyyy', { locale: de })}
+              </span>
+              <button
+                type="button"
+                onClick={handleNextMonth}
+                className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                aria-label="Naechster Monat"
+              >
+                <ChevronRight size={16} />
+              </button>
+              <button
+                type="button"
+                onClick={handleToday}
+                className="px-2 py-0.5 text-xs rounded border border-border hover:bg-accent transition-colors text-muted-foreground hover:text-foreground ml-1"
+              >
+                Heute
+              </button>
+            </div>
+
+            {/* Separator */}
+            <div className="h-5 w-px bg-border" />
+
+            {/* Role filter */}
+            <div className="flex items-center gap-1.5">
+              <label className="text-xs text-muted-foreground font-medium">Rolle:</label>
+              <select
+                value={matrixRoleFilter}
+                onChange={(e) => setMatrixRoleFilter(e.target.value)}
+                className="h-7 text-xs rounded border border-input bg-background px-2 focus:outline-none focus:ring-1 focus:ring-ring"
+              >
+                <option value="">Alle</option>
+                {uniqueRoles.map((r) => (
+                  <option key={r} value={r}>{r}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Tag filter */}
+            {uniqueTags.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <label className="text-xs text-muted-foreground font-medium">Tag:</label>
+                <select
+                  value={matrixTagFilter}
+                  onChange={(e) => setMatrixTagFilter(e.target.value)}
+                  className="h-7 text-xs rounded border border-input bg-background px-2 focus:outline-none focus:ring-1 focus:ring-ring"
+                >
+                  <option value="">Alle</option>
+                  {uniqueTags.map((t) => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Separator */}
+            <div className="h-5 w-px bg-border" />
+
+            {/* Show inactive toggle */}
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={showInactiveMembers}
+                onChange={(e) => setShowInactiveMembers(e.target.checked)}
+                className="rounded"
+                style={{ accentColor: 'hsl(var(--primary))' }}
+              />
+              Deaktivierte anzeigen
+            </label>
+          </div>
+
+          {/* Matrix content (scrollable) */}
+          <div className="flex-1 overflow-auto p-3">
+            <AvailabilityMatrix
+              members={members}
+              blockers={blockers}
+              currentMonth={currentMonth}
+              onBlockerClick={handleBlockerClick}
+              onDayClick={handleMatrixDayClick}
+              roleFilter={matrixRoleFilter || undefined}
+              tagFilter={matrixTagFilter || undefined}
+              showInactive={showInactiveMembers}
+            />
+          </div>
+        </div>
       )}
 
-      {/* Detail popup */}
+      {/* Detail popup (shared between views) */}
       <BlockerDetailPopup
         blocker={popupBlocker}
         memberName={popupBlocker ? memberName(popupBlocker.member_id) : ''}
@@ -258,6 +446,7 @@ export default function Sperrtermine() {
         initialDate={modalInitialDate}
         members={activeMembers}
         onSaved={handleModalSaved}
+        prefilledMemberId={modalPrefilledMemberId}
       />
     </div>
   );
