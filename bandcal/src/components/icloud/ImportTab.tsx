@@ -1,0 +1,191 @@
+import { useState, useEffect, useCallback } from 'react';
+import { List, Calendar, Send, AlertTriangle } from 'lucide-react';
+import { api, type ICloudEvent } from '@/lib/api';
+import { useSyncState } from '@/hooks/useSyncState';
+import { ICloudEmptyState } from './ICloudEmptyState';
+import { ImportListView } from './ImportListView';
+import { ImportCalendarView } from './ImportCalendarView';
+import { cn } from '@/lib/utils';
+
+interface ImportTabProps {
+  onForwardSingle: (event: ICloudEvent) => void;
+  onForwardBatch: (events: ICloudEvent[]) => void;
+}
+
+export function ImportTab({ onForwardSingle, onForwardBatch }: ImportTabProps) {
+  const [events, setEvents] = useState<ICloudEvent[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [subView, setSubView] = useState<'list' | 'calendar'>('list');
+  const [loading, setLoading] = useState(true);
+  const [connected, setConnected] = useState<boolean | null>(null);
+  const [calendarName, setCalendarName] = useState<string>('');
+
+  const { caldavSyncError } = useSyncState();
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const settings = await api.getSettings();
+      const isConnected = settings.caldav_connected === 1;
+      setConnected(isConnected);
+      setCalendarName(settings.caldav_calendar_name || '');
+
+      if (isConnected) {
+        const icloudEvents = await api.listIcloudEvents();
+        setEvents(icloudEvents);
+      } else {
+        setEvents([]);
+      }
+    } catch (err) {
+      console.error('[BandCal] ImportTab loadData failed:', err);
+      setConnected(false);
+      setEvents([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  function handleToggleSelect(id: number) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }
+
+  function handleSelectAll() {
+    const selectableIds = events
+      .filter((e) => e.forwardedEventId === null)
+      .map((e) => e.id);
+    setSelectedIds(new Set(selectableIds));
+  }
+
+  function handleDeselectAll() {
+    setSelectedIds(new Set());
+  }
+
+  function handleForwardBatch() {
+    const selectedEvents = events.filter((e) => selectedIds.has(e.id));
+    if (selectedEvents.length > 0) {
+      onForwardBatch(selectedEvents);
+    }
+  }
+
+  // Loading skeleton
+  if (loading) {
+    return (
+      <div className="flex flex-col gap-3 animate-pulse">
+        {[...Array(5)].map((_, i) => (
+          <div key={i} className="h-14 bg-muted rounded-lg" />
+        ))}
+      </div>
+    );
+  }
+
+  // Not connected
+  if (connected === false) {
+    return <ICloudEmptyState variant="not-connected" />;
+  }
+
+  // Connected but no events
+  if (events.length === 0) {
+    return <ICloudEmptyState variant="empty-calendar" calendarName={calendarName} />;
+  }
+
+  return (
+    <div className="flex flex-col gap-3 flex-1 min-h-0">
+      {/* Header: calendar name, sub-view toggle, selection info, forward button */}
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <div className="flex items-center gap-3">
+          <span className="text-sm text-muted-foreground">
+            iCloud-Kalender: <span className="font-medium text-foreground">{calendarName}</span>
+          </span>
+          {caldavSyncError && (
+            <span className="inline-flex items-center gap-1 text-xs text-amber-500 font-medium">
+              <AlertTriangle size={12} />
+              Sync-Fehler
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {/* Sub-view toggle (Liste/Kalender) */}
+          <div className="flex items-center gap-1 bg-muted rounded-lg p-1">
+            <button
+              type="button"
+              onClick={() => setSubView('list')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors',
+                subView === 'list'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <List size={12} />
+              Liste
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubView('calendar')}
+              className={cn(
+                'inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors',
+                subView === 'calendar'
+                  ? 'bg-card text-foreground shadow-sm'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <Calendar size={12} />
+              Kalender
+            </button>
+          </div>
+
+          {/* Selection count + forward button */}
+          {selectedIds.size > 0 && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {selectedIds.size} ausgewählt
+              </span>
+              <button
+                type="button"
+                onClick={handleForwardBatch}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 transition-colors"
+              >
+                <Send size={12} />
+                Weiterleiten
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Sub-view content */}
+      <div className="flex-1 min-h-0">
+        {subView === 'list' ? (
+          <ImportListView
+            events={events}
+            selectedIds={selectedIds}
+            onToggleSelect={handleToggleSelect}
+            onSelectAll={handleSelectAll}
+            onDeselectAll={handleDeselectAll}
+            onForwardSingle={onForwardSingle}
+          />
+        ) : (
+          <ImportCalendarView
+            events={events}
+            selectedIds={selectedIds}
+            onToggleSelect={handleToggleSelect}
+            onForwardSingle={onForwardSingle}
+          />
+        )}
+      </div>
+    </div>
+  );
+}
