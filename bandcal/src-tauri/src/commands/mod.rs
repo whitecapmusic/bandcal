@@ -5,3 +5,4 @@ pub mod events;
 pub mod blockers;
 pub mod mail;
 pub mod conflicts;
+pub mod caldav;

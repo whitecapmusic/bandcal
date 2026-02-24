@@ -86,6 +86,17 @@ pub struct Settings {
     pub smtp_last_test_ok: i64,
     pub sidebar_collapsed: i64,
     pub band_name: String,
+    // CalDAV / iCloud fields (added in migration 20260224000005)
+    pub caldav_url: String,
+    pub caldav_username: String,
+    pub caldav_password: String,
+    pub caldav_calendar_path: String,
+    pub caldav_calendar_name: String,
+    pub caldav_server_url: String,
+    pub caldav_principal_path: String,
+    pub caldav_last_test_at: Option<String>,
+    pub caldav_last_test_ok: i64,
+    pub caldav_connected: i64,
 }
 
 /// Internal helper: fetch settings without needing a Tauri State wrapper.
@@ -94,7 +105,10 @@ pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
     let settings = sqlx::query_as::<_, Settings>(
         "SELECT id, theme, timezone, organizer_name, organizer_email, \
          smtp_host, smtp_port, smtp_user, smtp_password, smtp_encryption, \
-         smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed, band_name \
+         smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed, band_name, \
+         caldav_url, caldav_username, caldav_password, caldav_calendar_path, \
+         caldav_calendar_name, caldav_server_url, caldav_principal_path, \
+         caldav_last_test_at, caldav_last_test_ok, caldav_connected \
          FROM settings WHERE id = 1"
     )
     .fetch_one(db)
@@ -134,7 +148,14 @@ pub async fn update_setting(
         | "smtp_host"
         | "smtp_user"
         | "smtp_password"
-        | "smtp_encryption" => {
+        | "smtp_encryption"
+        | "caldav_url"
+        | "caldav_username"
+        | "caldav_password"
+        | "caldav_calendar_path"
+        | "caldav_calendar_name"
+        | "caldav_server_url"
+        | "caldav_principal_path" => {
             sqlx::query(&format!(
                 "UPDATE settings SET {} = ? WHERE id = 1",
                 key
@@ -191,15 +212,36 @@ pub async fn update_setting(
                 .await?;
         }
 
-        "smtp_last_test_at" => {
+        "smtp_last_test_at" | "caldav_last_test_at" => {
             // Value is an ISO 8601 datetime string or empty string (to clear)
             let stored_value: Option<&str> = if value.is_empty() {
                 None
             } else {
                 Some(&value)
             };
-            sqlx::query("UPDATE settings SET smtp_last_test_at = ? WHERE id = 1")
+            sqlx::query(&format!(
+                "UPDATE settings SET {} = ? WHERE id = 1",
+                key
+            ))
                 .bind(stored_value)
+                .execute(&state.db)
+                .await?;
+        }
+
+        "caldav_last_test_ok" | "caldav_connected" => {
+            let val: i64 = value.parse().map_err(|_| {
+                AppError::Other(format!("Invalid {} value: '{}'", key, value))
+            })?;
+            if val != 0 && val != 1 {
+                return Err(AppError::Other(
+                    format!("{} must be 0 or 1", key),
+                ));
+            }
+            sqlx::query(&format!(
+                "UPDATE settings SET {} = ? WHERE id = 1",
+                key
+            ))
+                .bind(val)
                 .execute(&state.db)
                 .await?;
         }
