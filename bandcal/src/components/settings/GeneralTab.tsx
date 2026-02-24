@@ -2,6 +2,7 @@ import { Sun, Moon } from 'lucide-react';
 import { Settings } from '@/lib/api';
 import { SettingsField } from './SettingsField';
 import { useTheme } from '@/hooks/useTheme';
+import { FactoryResetSection } from './FactoryResetSection';
 
 interface GeneralTabProps {
   settings: Settings;
@@ -97,6 +98,8 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
           />
         </div>
       </section>
+
+      <FactoryResetSection />
     </div>
   );
 }
