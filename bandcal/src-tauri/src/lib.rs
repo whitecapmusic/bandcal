@@ -31,6 +31,9 @@ pub fn run() {
             // Register the opener plugin (for opening URLs/files)
             app.handle().plugin(tauri_plugin_opener::init())?;
 
+            // Register the process plugin (for app restart after factory reset)
+            app.handle().plugin(tauri_plugin_process::init())?;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -67,6 +70,8 @@ pub fn run() {
             commands::conflicts::check_conflicts,
             commands::conflicts::get_dashboard_stats,
             commands::conflicts::get_conflicts_for_events,
+            commands::settings::get_reset_counts,
+            commands::settings::factory_reset,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,6 +1,73 @@
 use tauri::State;
 use crate::{db::AppState, error::{AppError, Result}};
 
+/// Data counts shown in the factory reset confirmation dialog.
+#[derive(Debug, serde::Serialize)]
+pub struct ResetCounts {
+    pub members: i64,
+    pub events: i64,
+    pub blockers: i64,
+    pub feeds: i64,
+}
+
+/// Returns the count of all data records that will be deleted on factory reset.
+/// Used by the confirmation dialog to show the user what will be lost.
+#[tauri::command]
+pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts> {
+    use sqlx::Row;
+    let row = sqlx::query(
+        "SELECT \
+          (SELECT COUNT(*) FROM members) AS member_count, \
+          (SELECT COUNT(*) FROM events) AS event_count, \
+          (SELECT COUNT(*) FROM blockers) AS blocker_count, \
+          (SELECT COUNT(*) FROM member_feeds) AS feed_count"
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(ResetCounts {
+        members: row.get("member_count"),
+        events: row.get("event_count"),
+        blockers: row.get("blocker_count"),
+        feeds: row.get("feed_count"),
+    })
+}
+
+/// Performs a full factory reset: closes the DB pool, deletes the entire app
+/// data directory (DB file + any other files), and restarts the app.
+///
+/// After restart the app initializes a fresh database via migrations, and the
+/// user lands on an empty dashboard — identical to a first-run experience.
+///
+/// IMPORTANT: `app_handle.restart()` has return type `!` (never) — the OS
+/// kills the current process and launches a new instance. Code after it is
+/// unreachable, so no `Ok(())` is needed.
+#[tauri::command]
+pub async fn factory_reset(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    use tauri::Manager;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+
+    // Close the SQLite pool FIRST — releases WAL file locks on Windows
+    state.db.close().await;
+
+    // Delete entire app data directory (DB + logs + cache + any other files)
+    if data_dir.exists() {
+        std::fs::remove_dir_all(&data_dir)
+            .map_err(|e| AppError::Other(format!("Datenlöschen fehlgeschlagen: {}", e)))?;
+    }
+
+    // Restart the app — process plugin spawns new instance, current exits.
+    // This call does not return; the OS kills this process.
+    app_handle.restart();
+}
+
 /// Mirrors the `settings` table schema exactly.
 /// All columns are present; nullable columns use `Option<String>`.
 #[derive(Debug, serde::Serialize, serde::Deserialize, sqlx::FromRow)]

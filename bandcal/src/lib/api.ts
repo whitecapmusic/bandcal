@@ -167,6 +167,8 @@ export const api = {
     invoke('update_setting', { key, value }),
   sendTestEmail: (recipient: string) =>
     invoke<string>('send_test_email', { recipient }),
+  getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
+  factoryReset: () => invoke('factory_reset'),
 
   // Member commands
   listMembers: (): Promise<Member[]> =>
@@ -288,6 +290,13 @@ export interface DashboardStats {
   options: number;
   confirmed: number;
   cancelled: number;
+}
+
+export interface ResetCounts {
+  members: number;
+  events: number;
+  blockers: number;
+  feeds: number;
 }
 
 export interface EventConflict {
