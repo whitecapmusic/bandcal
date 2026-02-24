@@ -135,7 +135,7 @@ export function BlockerModal({
       return;
     }
     if (!isEdit && selectedMemberIds.length === 0) {
-      setMemberError('Mindestens ein Mitglied auswaehlen');
+      setMemberError('Mindestens ein Mitglied auswählen');
       return;
     }
     if (!startDate || !endDate) {
@@ -225,7 +225,7 @@ export function BlockerModal({
               <button
                 type="button"
                 className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground"
-                aria-label="Schliessen"
+                aria-label="Schließen"
               >
                 <X size={16} />
               </button>
@@ -326,7 +326,7 @@ export function BlockerModal({
                 <span className="text-sm font-medium">Mitglied</span>
                 <p className="text-sm text-muted-foreground">
                   {members.find((m) => m.id === editBlocker.member_id)?.name ?? 'Unbekannt'}
-                  <span className="text-xs ml-2">(nicht aenderbar)</span>
+                  <span className="text-xs ml-2">(nicht änderbar)</span>
                 </p>
               </div>
             )}
@@ -350,7 +350,7 @@ export function BlockerModal({
                   )}
                 />
               </button>
-              <span className="text-sm font-medium">Ganztaegig</span>
+              <span className="text-sm font-medium">Ganztägig</span>
             </div>
 
             {/* Date fields */}
@@ -406,7 +406,7 @@ export function BlockerModal({
                     className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
                   >
                     <option value="">Keine</option>
-                    <option value="Weekly">Woechentlich</option>
+                    <option value="Weekly">Wöchentlich</option>
                     <option value="Monthly">Monatlich</option>
                   </select>
                 </div>

@@ -199,12 +199,12 @@ export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(funct
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
           <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
             <AlertDialog.Title className="text-base font-semibold mb-2">
-              Blocker loeschen?
+              Blocker löschen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
               {deleteTarget?.recurrence_group_id
-                ? 'Dieser Blocker gehoert zu einer Wiederholungsserie. Moechten Sie nur diesen Blocker oder alle Wiederholungen loeschen?'
-                : 'Der Blocker wird dauerhaft geloescht. Diese Aktion kann nicht rueckgaengig gemacht werden.'}
+                ? 'Dieser Blocker gehört zu einer Wiederholungsserie. Möchten Sie nur diesen Blocker oder alle Wiederholungen löschen?'
+                : 'Der Blocker wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'}
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>
@@ -239,7 +239,7 @@ export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(funct
                     onClick={() => void handleDeleteConfirm(false)}
                     className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
                   >
-                    Loeschen
+                    Löschen
                   </button>
                 </AlertDialog.Action>
               )}

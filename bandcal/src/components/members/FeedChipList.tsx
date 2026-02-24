@@ -40,7 +40,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
     return (
       <div className="space-y-2">
         <p className="text-sm text-muted-foreground italic">
-          Zuerst Mitglied speichern, dann Feeds hinzufugen
+          Zuerst Mitglied speichern, dann Feeds hinzufügen
         </p>
       </div>
     );
@@ -259,7 +259,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
           className="inline-flex items-center gap-1 text-xs text-primary hover:text-primary/80 font-medium transition-colors"
         >
           <Plus size={14} />
-          Feed hinzufugen
+          Feed hinzufügen
         </button>
       )}
 

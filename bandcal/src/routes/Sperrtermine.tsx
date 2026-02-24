@@ -259,7 +259,7 @@ export default function Sperrtermine() {
           className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
         >
           <Plus size={16} />
-          Blocker hinzufuegen
+          Blocker hinzufügen
         </button>
       </div>
 
@@ -347,7 +347,7 @@ export default function Sperrtermine() {
                 type="button"
                 onClick={handleNextMonth}
                 className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-                aria-label="Naechster Monat"
+                aria-label="Nächster Monat"
               >
                 <ChevronRight size={16} />
               </button>

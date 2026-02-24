@@ -182,7 +182,7 @@ export function BlockerDetailPopup({
                       onClick={handleDeleteRequest}
                       className="px-3 py-1.5 rounded-md border border-destructive/40 text-destructive text-sm hover:bg-destructive/10 transition-colors"
                     >
-                      Loeschen
+                      Löschen
                     </button>
                   </div>
                 )}
@@ -198,10 +198,10 @@ export function BlockerDetailPopup({
           <AlertDialog.Overlay className="fixed inset-0 z-[100] bg-black/50" />
           <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[100] -translate-x-1/2 -translate-y-1/2 w-[420px] rounded-lg border border-border bg-card p-6 shadow-xl">
             <AlertDialog.Title className="text-base font-semibold mb-2">
-              Blocker loeschen?
+              Blocker löschen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Dieser Blocker gehoert zu einer Wiederholungsserie. Moechten Sie nur diesen Blocker oder alle Wiederholungen loeschen?
+              Dieser Blocker gehört zu einer Wiederholungsserie. Möchten Sie nur diesen Blocker oder alle Wiederholungen löschen?
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>

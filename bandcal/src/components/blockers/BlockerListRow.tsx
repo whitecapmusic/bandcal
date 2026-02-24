@@ -125,7 +125,7 @@ export function BlockerListRow({ blocker, memberName, memberColor, onEdit, onDel
                 }}
                 className="px-2.5 py-1 text-xs rounded border border-destructive/40 text-destructive hover:bg-destructive/10 transition-colors"
               >
-                Loeschen
+                Löschen
               </button>
             </div>
           )}

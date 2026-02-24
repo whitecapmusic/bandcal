@@ -266,7 +266,7 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
 
       {/* Counter */}
       <p className="text-xs text-muted-foreground">
-        {selectedIds.length}/{activeIds.length} Mitglieder ausgewaehlt
+        {selectedIds.length}/{activeIds.length} Mitglieder ausgewählt
       </p>
 
       {/* Diff display (edit mode only) */}
@@ -274,7 +274,7 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
         <div className="space-y-0.5 text-xs">
           {addedMembers.map((m) => (
             <p key={m.id} className="text-green-600 dark:text-green-400">
-              +{m.name} hinzugefuegt
+              +{m.name} hinzugefügt
             </p>
           ))}
           {removedMembers.map((m) => (

@@ -237,7 +237,7 @@ export default function Dashboard() {
         <div>
           <h1 className="text-3xl font-bold text-foreground">Dashboard</h1>
           <p className="text-muted-foreground text-sm mt-1">
-            Uebersicht aller Bandtermine und Konflikte
+            Übersicht aller Bandtermine und Konflikte
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -276,7 +276,7 @@ export default function Dashboard() {
             color="#EAB308"
           />
           <StatsCard
-            label="Bestaetigt"
+            label="Bestätigt"
             value={stats.confirmed}
             icon={<CircleCheck size={18} />}
             color="#22C55E"
@@ -294,7 +294,7 @@ export default function Dashboard() {
       <div>
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-lg font-semibold text-foreground">
-            Naechste Termine
+            Nächste Termine
           </h2>
           <button
             type="button"

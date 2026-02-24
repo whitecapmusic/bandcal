@@ -62,7 +62,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   async function triggerSync(): Promise<void> {
     if (isSyncing) return;
     setIsSyncing(true);
-    toast.loading('Syncing Feeds...', { id: 'sync' });
+    toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
     try {
       const result: SyncResult = await api.syncAllFeeds();
       const { message, description } = formatSyncResult(result);
@@ -71,7 +71,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         toast.error(message, {
           id: 'sync',
           description,
-          duration: 8000,
+          duration: Infinity,
         });
       } else {
         toast.success(message, {
@@ -83,7 +83,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       persistLastSync(new Date().toISOString());
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
-      toast.error(msg, { id: 'sync', duration: 8000 });
+      toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
       setIsSyncing(false);
     }
@@ -92,7 +92,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   async function triggerMemberSync(memberId: number): Promise<void> {
     if (isSyncing) return;
     setIsSyncing(true);
-    toast.loading('Syncing Feed...', { id: 'sync' });
+    toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
     try {
       const result: SyncResult = await api.syncSingleMemberFeed(memberId);
       const { message, description } = formatSyncResult(result);
@@ -101,7 +101,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         toast.error(message, {
           id: 'sync',
           description,
-          duration: 8000,
+          duration: Infinity,
         });
       } else {
         toast.success(message, {
@@ -113,7 +113,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       persistLastSync(new Date().toISOString());
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
-      toast.error(msg, { id: 'sync', duration: 8000 });
+      toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
       setIsSyncing(false);
     }
@@ -130,7 +130,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
     listen<SyncProgress>('sync_progress', (event) => {
       const { done, total, memberName } = event.payload;
-      toast.loading(`Syncing ${done}/${total} Feeds... (${memberName})`, { id: 'sync' });
+      toast.loading(`${done}/${total} Feeds synchronisiert... (${memberName})`, { id: 'sync' });
     })
       .then((fn) => {
         unlisten = fn;

@@ -81,22 +81,23 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
       const total = succeeded + failed;
 
       if (failed === 0) {
-        toast.success(`${succeeded}/${total} Einladungen gesendet`);
+        toast.success(`${succeeded}/${total} Einladungen gesendet`, { duration: 4000 });
       } else if (succeeded > 0) {
         toast.warning(`${succeeded}/${total} gesendet, ${failed} fehlgeschlagen`, {
+          duration: Infinity,
           action: {
             label: 'Erneut senden',
             onClick: () => void retrySend(),
           },
         });
       } else {
-        toast.error(`Versand fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`);
+        toast.error(`Versand fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, { duration: Infinity });
       }
 
       onSent();
       onOpenChange(false);
     } catch (err) {
-      toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`);
+      toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, { duration: Infinity });
     } finally {
       setIsSending(false);
       if (unlistenRef.current) {
@@ -147,7 +148,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
                 <p className="text-sm font-semibold">{event.title}</p>
                 <p className="text-xs text-muted-foreground mt-0.5">{formattedDate}</p>
                 <p className="text-xs text-muted-foreground">
-                  {recipientCount} Empfaenger
+                  {recipientCount} Empfänger
                 </p>
               </div>
 
@@ -165,7 +166,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
               {/* Pending update info */}
               {isUpdate && (
                 <p className="text-xs text-muted-foreground">
-                  Aenderungen seit letztem Versand vorhanden
+                  Änderungen seit letztem Versand vorhanden
                 </p>
               )}
 

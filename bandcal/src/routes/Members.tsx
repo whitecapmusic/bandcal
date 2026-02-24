@@ -138,7 +138,7 @@ export default function Members() {
           className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
         >
           <Plus size={16} />
-          Mitglied hinzufugen
+          Mitglied hinzufügen
         </button>
       </div>
 

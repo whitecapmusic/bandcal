@@ -180,7 +180,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
       onSaved();
       onOpenChange(false);
     } catch (err) {
-      setSaveError(typeof err === 'string' ? err : 'Loeschen fehlgeschlagen');
+      setSaveError(typeof err === 'string' ? err : 'Löschen fehlgeschlagen');
     } finally {
       setSaving(false);
       setDeleteConfirmOpen(false);
@@ -231,7 +231,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                 <button
                   type="button"
                   className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground"
-                  aria-label="Schliessen"
+                  aria-label="Schließen"
                 >
                   <X size={16} />
                 </button>
@@ -376,7 +376,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                     disabled={saving}
                     className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50"
                   >
-                    Termin loeschen
+                    Termin löschen
                   </button>
                 )}
               </div>
@@ -434,10 +434,10 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
           <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
             <AlertDialog.Title className="text-base font-semibold mb-2">
-              Termin loeschen?
+              Termin löschen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Der Termin wird dauerhaft geloescht. Diese Aktion kann nicht rueckgaengig gemacht werden.
+              Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>
@@ -454,7 +454,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                   onClick={handleDelete}
                   className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
                 >
-                  Loeschen
+                  Löschen
                 </button>
               </AlertDialog.Action>
             </div>

@@ -117,7 +117,7 @@ export function TagsInput({ value, onChange }: TagsInputProps) {
           onFocus={handleInputFocus}
           onKeyDown={handleKeyDown}
           className="flex-1 min-w-24 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-          placeholder={value.length === 0 ? 'Tags hinzufugen...' : ''}
+          placeholder={value.length === 0 ? 'Tags hinzufügen...' : ''}
         />
       </div>
 
@@ -151,7 +151,7 @@ export function TagsInput({ value, onChange }: TagsInputProps) {
                 }}
                 className="w-full text-left text-sm px-2 py-1.5 rounded-sm hover:bg-accent hover:text-accent-foreground cursor-pointer text-muted-foreground"
               >
-                &ldquo;{inputVal}&rdquo; hinzufugen
+                &ldquo;{inputVal}&rdquo; hinzufügen
               </button>
             )}
           </div>

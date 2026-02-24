@@ -152,7 +152,7 @@ export function BlockerCalendar({
           type="button"
           onClick={handleNextMonth}
           className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-          aria-label="Naechster Monat"
+          aria-label="Nächster Monat"
         >
           <ChevronRight size={16} />
         </button>

@@ -167,7 +167,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
             {/* Header */}
             <div className="flex items-center justify-between px-6 pt-6 pb-4 border-b border-border sticky top-0 bg-card z-10">
               <Dialog.Title className="text-lg font-semibold">
-                {isEdit ? 'Mitglied bearbeiten' : 'Mitglied hinzufugen'}
+                {isEdit ? 'Mitglied bearbeiten' : 'Mitglied hinzufügen'}
               </Dialog.Title>
               <Dialog.Close asChild>
                 <button

@@ -49,11 +49,11 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
 
     try {
       await api.sendEventCancel(event.id, cancelReason.trim() || undefined);
-      toast.success('Absage gesendet');
+      toast.success('Absage gesendet', { duration: 4000 });
       onCancelled();
       onOpenChange(false);
     } catch (err) {
-      toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`);
+      toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, { duration: Infinity });
     } finally {
       setIsCancelling(false);
       if (unlistenRef.current) {
@@ -83,8 +83,8 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
           </AlertDialog.Title>
 
           <AlertDialog.Description className="text-sm text-muted-foreground mt-2">
-            Moechtest du den Termin &lsquo;{event.title}&rsquo; absagen? Eine Absage-E-Mail wird an
-            alle Empfaenger gesendet.
+            Möchtest du den Termin &lsquo;{event.title}&rsquo; absagen? Eine Absage-E-Mail wird an
+            alle Empfänger gesendet.
           </AlertDialog.Description>
 
           <div className="mt-4 space-y-3">

@@ -96,7 +96,7 @@ export function DatePickerPopover({ value, onChange, placeholder = 'Datum waehle
               type="button"
               onClick={handleNextMonth}
               className="p-1 rounded hover:bg-accent transition-colors"
-              aria-label="Naechster Monat"
+              aria-label="Nächster Monat"
             >
               <ChevronRight size={14} />
             </button>
