@@ -104,9 +104,9 @@ pub async fn get_dashboard_stats(state: State<'_, AppState>) -> Result<Dashboard
     let row = sqlx::query(
         "SELECT \
            COUNT(*) AS total, \
-           SUM(CASE WHEN status = 'TENTATIVE'  THEN 1 ELSE 0 END) AS options, \
-           SUM(CASE WHEN status = 'CONFIRMED'  THEN 1 ELSE 0 END) AS confirmed, \
-           SUM(CASE WHEN status = 'CANCELLED'  THEN 1 ELSE 0 END) AS cancelled \
+           COALESCE(SUM(CASE WHEN status = 'TENTATIVE'  THEN 1 ELSE 0 END), 0) AS options, \
+           COALESCE(SUM(CASE WHEN status = 'CONFIRMED'  THEN 1 ELSE 0 END), 0) AS confirmed, \
+           COALESCE(SUM(CASE WHEN status = 'CANCELLED'  THEN 1 ELSE 0 END), 0) AS cancelled \
          FROM events"
     )
     .fetch_one(&state.db)

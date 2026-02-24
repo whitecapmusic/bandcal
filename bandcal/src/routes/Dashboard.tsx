@@ -8,7 +8,6 @@ import {
   CircleDashed,
   CircleX,
   Plus,
-  RefreshCw,
   TriangleAlert,
 } from 'lucide-react';
 import {
@@ -21,7 +20,6 @@ import {
   STATUS_LABELS,
 } from '@/lib/api';
 import { ConflictBadge } from '@/components/events/ConflictBadge';
-import { useSyncState } from '@/hooks/useSyncState';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -89,7 +87,6 @@ function StatsCard({ label, value, icon, color }: StatsCardProps) {
 
 export default function Dashboard() {
   const navigate = useNavigate();
-  const { triggerSync, isSyncing } = useSyncState();
 
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState<DashboardStats | null>(null);
@@ -106,11 +103,21 @@ export default function Dashboard() {
 
     async function loadDashboard() {
       try {
-        // Parallel fetch for stats and events
-        const [statsResult, allEvents] = await Promise.all([
-          api.getDashboardStats(),
-          api.listEvents(),
-        ]);
+        // Fetch stats and events separately so one failure doesn't block the other
+        let statsResult: DashboardStats | null = null;
+        let allEvents: BandEvent[] = [];
+
+        try {
+          statsResult = await api.getDashboardStats();
+        } catch (err) {
+          console.error('[BandCal] getDashboardStats failed:', err);
+        }
+
+        try {
+          allEvents = await api.listEvents();
+        } catch (err) {
+          console.error('[BandCal] listEvents failed:', err);
+        }
 
         if (!isMounted.current) return;
 
@@ -131,11 +138,15 @@ export default function Dashboard() {
           })
           .slice(0, 5);
 
-        // Fetch conflicts for ALL event IDs (including past/cancelled per locked decision)
+        // Fetch conflicts for ALL event IDs (including past/cancelled)
         const allEventIds = allEvents.map((e) => e.id);
         let conflicts: EventConflict[] = [];
         if (allEventIds.length > 0) {
-          conflicts = await api.getConflictsForEvents(allEventIds);
+          try {
+            conflicts = await api.getConflictsForEvents(allEventIds);
+          } catch (err) {
+            console.error('[BandCal] getConflictsForEvents failed:', err);
+          }
         }
 
         if (!isMounted.current) return;
@@ -157,9 +168,8 @@ export default function Dashboard() {
         setUpcomingEvents(upcoming);
         setConflictMap(cMap);
         setAllConflictEvents(conflictEvents);
-      } catch {
-        // Poll failures are silently ignored; initial load errors fall through
-        // (loading state stays true only on initial load — set to false regardless)
+      } catch (err) {
+        console.error('[BandCal] Dashboard loadDashboard failed:', err);
       } finally {
         if (isMounted.current) {
           setLoading(false);
@@ -240,25 +250,14 @@ export default function Dashboard() {
             Übersicht aller Bandtermine und Konflikte
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => navigate('/events')}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium hover:bg-muted transition-colors"
-          >
-            <Plus size={15} />
-            Neuer Termin
-          </button>
-          <button
-            type="button"
-            onClick={() => void triggerSync()}
-            disabled={isSyncing}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium hover:bg-muted transition-colors disabled:opacity-50"
-          >
-            <RefreshCw size={15} className={isSyncing ? 'animate-spin' : undefined} />
-            Feeds synchen
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => navigate('/events')}
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium hover:bg-muted transition-colors"
+        >
+          <Plus size={15} />
+          Neuer Termin
+        </button>
       </div>
 
       {/* Stats cards */}

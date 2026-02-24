@@ -1,13 +1,27 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router';
 import { Plus, List, Calendar } from 'lucide-react';
-import { api, type BandEvent, type EventStatus, type EventConflict } from '@/lib/api';
+import { isPast, parseISO } from 'date-fns';
+import {
+  api,
+  type BandEvent,
+  type EventStatus,
+  type EventType,
+  type EventConflict,
+  STATUS_LABELS,
+  STATUS_COLORS,
+  EVENT_TYPE_COLORS,
+  EVENT_TYPE_LABELS,
+} from '@/lib/api';
 import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
 import { EventDetailPopup } from '@/components/events/EventDetailPopup';
 import { CancelDialog } from '@/components/events/CancelDialog';
 import { cn } from '@/lib/utils';
+
+const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'CONFIRMED', 'CANCELLED'];
+const ALL_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
 
 interface EventsProps {
   /** Pre-select a view mode (used by /calendar route) */
@@ -23,6 +37,46 @@ export default function Events({ defaultView }: EventsProps) {
   const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
   const [view, setView] = useState<'list' | 'calendar'>(defaultView ?? 'list');
   const [searchParams, setSearchParams] = useSearchParams();
+
+  // Shared filter state (applied to both list and calendar views)
+  const [activeStatuses, setActiveStatuses] = useState<Set<EventStatus>>(
+    new Set(['TENTATIVE', 'CONFIRMED', 'CANCELLED']),
+  );
+  const [activeTypes, setActiveTypes] = useState<Set<EventType>>(
+    new Set(ALL_TYPES),
+  );
+  const [showPast, setShowPast] = useState(false);
+
+  function toggleStatus(status: EventStatus) {
+    setActiveStatuses((prev) => {
+      const next = new Set(prev);
+      if (next.has(status)) next.delete(status);
+      else next.add(status);
+      return next;
+    });
+  }
+
+  function toggleType(type: EventType) {
+    setActiveTypes((prev) => {
+      const next = new Set(prev);
+      if (next.has(type)) next.delete(type);
+      else next.add(type);
+      return next;
+    });
+  }
+
+  // Apply shared status + type filters; past filter only applies to list view
+  const filteredEvents = useMemo(() => {
+    return events
+      .filter((e) => activeStatuses.has(e.status))
+      .filter((e) => activeTypes.has(e.event_type))
+      .filter((e) => {
+        // Calendar always shows events for visible period; list hides past by default
+        if (view === 'calendar' || showPast) return true;
+        return !isPast(parseISO(e.end_at));
+      })
+      .sort((a, b) => a.start_at.localeCompare(b.start_at));
+  }, [events, activeStatuses, activeTypes, showPast, view]);
   // Counter incremented on every loadEvents() so SendStatusBadge re-fetches even
   // when event.updated_at hasn't changed (e.g. after sending invitation emails)
   const refreshCounterRef = useRef(0);
@@ -217,10 +271,77 @@ export default function Events({ defaultView }: EventsProps) {
         </div>
       </div>
 
+      {/* Shared filter bar */}
+      <div className="flex flex-wrap items-center gap-3">
+        {/* Status filters */}
+        <div className="flex items-center gap-1.5">
+          {ALL_STATUSES.map((status) => {
+            const isActive = activeStatuses.has(status);
+            return (
+              <button
+                key={status}
+                type="button"
+                onClick={() => toggleStatus(status)}
+                className={cn(
+                  'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+                  isActive
+                    ? 'text-white border-transparent'
+                    : 'border-border text-muted-foreground hover:border-muted-foreground',
+                )}
+                style={isActive ? { backgroundColor: STATUS_COLORS[status], borderColor: STATUS_COLORS[status] } : undefined}
+              >
+                {STATUS_LABELS[status]}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="w-px h-5 bg-border" />
+
+        {/* Type filters */}
+        <div className="flex items-center gap-1.5">
+          {ALL_TYPES.map((type) => {
+            const isActive = activeTypes.has(type);
+            return (
+              <button
+                key={type}
+                type="button"
+                onClick={() => toggleType(type)}
+                className={cn(
+                  'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+                  isActive
+                    ? 'text-white border-transparent'
+                    : 'border-border text-muted-foreground hover:border-muted-foreground',
+                )}
+                style={isActive ? { backgroundColor: EVENT_TYPE_COLORS[type], borderColor: EVENT_TYPE_COLORS[type] } : undefined}
+              >
+                {EVENT_TYPE_LABELS[type]}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex-1" />
+
+        {/* Past events toggle (only relevant for list view, but always visible) */}
+        <button
+          type="button"
+          onClick={() => setShowPast((prev) => !prev)}
+          className={cn(
+            'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+            showPast
+              ? 'bg-primary text-primary-foreground border-primary'
+              : 'border-border text-muted-foreground hover:border-muted-foreground',
+          )}
+        >
+          Vergangene anzeigen
+        </button>
+      </div>
+
       {/* Main content area */}
       {view === 'list' ? (
         <EventList
-          events={events}
+          events={filteredEvents}
           onEdit={handleEdit}
           onStatusChange={handleStatusChange}
           refreshCounter={refreshCounter}
@@ -228,7 +349,7 @@ export default function Events({ defaultView }: EventsProps) {
         />
       ) : (
         <CalendarView
-          events={events}
+          events={filteredEvents}
           onDayClick={handleCalendarDayClick}
           onEventClick={handleCalendarEventClick}
           conflictMap={conflictMap}
