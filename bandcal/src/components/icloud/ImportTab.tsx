@@ -10,9 +10,11 @@ import { cn } from '@/lib/utils';
 interface ImportTabProps {
   onForwardSingle: (event: ICloudEvent) => void;
   onForwardBatch: (events: ICloudEvent[]) => void;
+  /** Register a refresh callback so the parent can trigger reload after forward */
+  onRefresh?: (refreshFn: () => void) => void;
 }
 
-export function ImportTab({ onForwardSingle, onForwardBatch }: ImportTabProps) {
+export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: ImportTabProps) {
   const [events, setEvents] = useState<ICloudEvent[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [subView, setSubView] = useState<'list' | 'calendar'>('list');
@@ -48,6 +50,13 @@ export function ImportTab({ onForwardSingle, onForwardBatch }: ImportTabProps) {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Register refresh callback so parent can trigger reload after forward
+  useEffect(() => {
+    if (onRefresh) {
+      onRefresh(() => void loadData());
+    }
+  }, [onRefresh, loadData]);
 
   function handleToggleSelect(id: number) {
     setSelectedIds((prev) => {

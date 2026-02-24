@@ -15,11 +15,12 @@ import {
   EVENT_TYPE_LABELS,
 } from '@/lib/api';
 import { EventList } from '@/components/events/EventList';
-import { EventModal } from '@/components/events/EventModal';
+import { EventModal, type EventPrefill } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
 import { EventDetailPopup } from '@/components/events/EventDetailPopup';
 import { CancelDialog } from '@/components/events/CancelDialog';
 import { ImportTab } from '@/components/icloud/ImportTab';
+import { BatchForwardDialog } from '@/components/icloud/BatchForwardDialog';
 import { cn } from '@/lib/utils';
 
 const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'CONFIRMED', 'CANCELLED'];
@@ -39,6 +40,14 @@ export default function Events({ defaultView }: EventsProps) {
   const [editEvent, setEditEvent] = useState<BandEvent | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
+  const [modalPrefill, setModalPrefill] = useState<EventPrefill | null>(null);
+
+  // Batch forward dialog state
+  const [batchDialogOpen, setBatchDialogOpen] = useState(false);
+  const [batchEvents, setBatchEvents] = useState<ICloudEvent[]>([]);
+
+  // Ref to ImportTab's refresh function
+  const importTabRefreshRef = useRef<(() => void) | null>(null);
   const [view, setView] = useState<ViewMode>(defaultView ?? 'list');
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -154,6 +163,7 @@ export default function Events({ defaultView }: EventsProps) {
     if (searchParams.get('new') === 'true') {
       setEditEvent(null);
       setModalInitialDate(undefined);
+      setModalPrefill(null);
       setModalOpen(true);
       setSearchParams({});
     }
@@ -162,12 +172,14 @@ export default function Events({ defaultView }: EventsProps) {
   function handleNewEvent() {
     setEditEvent(null);
     setModalInitialDate(undefined);
+    setModalPrefill(null);
     setModalOpen(true);
   }
 
   function handleEdit(event: BandEvent) {
     setEditEvent(event);
     setModalInitialDate(undefined);
+    setModalPrefill(null);
     setModalOpen(true);
   }
 
@@ -198,12 +210,14 @@ export default function Events({ defaultView }: EventsProps) {
     if (!open) {
       setEditEvent(null);
       setModalInitialDate(undefined);
+      setModalPrefill(null);
     }
   }
 
   // Calendar: clicking empty day opens create modal with date pre-filled
   function handleCalendarDayClick(date: Date) {
     setEditEvent(null);
+    setModalPrefill(null);
     // Pre-fill date at 19:00
     const d = new Date(date);
     d.setHours(19, 0, 0, 0);
@@ -375,13 +389,26 @@ export default function Events({ defaultView }: EventsProps) {
         />
       ) : (
         <ImportTab
-          onForwardSingle={(event: ICloudEvent) => {
-            // Stub — Plan 04 implements actual forwarding logic
-            console.log('[BandCal] Forward single iCloud event:', event.title, event.id);
+          onForwardSingle={(icloudEvent: ICloudEvent) => {
+            // Open EventModal with pre-filled iCloud event data
+            setEditEvent(null);
+            setModalInitialDate(undefined);
+            setModalPrefill({
+              title: icloudEvent.title,
+              startAt: icloudEvent.startAt,
+              endAt: icloudEvent.endAt,
+              location: icloudEvent.location ?? '',
+              description: icloudEvent.description ?? '',
+              icloudEventId: icloudEvent.id,
+            });
+            setModalOpen(true);
           }}
-          onForwardBatch={(events: ICloudEvent[]) => {
-            // Stub — Plan 04 implements actual batch forwarding dialog
-            console.log('[BandCal] Forward batch iCloud events:', events.map((e) => e.title));
+          onForwardBatch={(selectedEvents: ICloudEvent[]) => {
+            setBatchEvents(selectedEvents);
+            setBatchDialogOpen(true);
+          }}
+          onRefresh={(refreshFn) => {
+            importTabRefreshRef.current = refreshFn;
           }}
         />
       )}
@@ -403,8 +430,13 @@ export default function Events({ defaultView }: EventsProps) {
         onOpenChange={handleModalOpenChange}
         event={editEvent}
         eventMemberIds={editEvent ? (memberMap[editEvent.id] ?? []) : undefined}
-        onSaved={handleSaved}
+        onSaved={() => {
+          void handleSaved();
+          // Refresh ImportTab to update forwarded status
+          importTabRefreshRef.current?.();
+        }}
         initialDate={modalInitialDate}
+        prefill={modalPrefill}
       />
 
       {/* Cancel dialog — auto-shown after status change to CANCELLED */}
@@ -419,6 +451,19 @@ export default function Events({ defaultView }: EventsProps) {
           }}
         />
       )}
+
+      {/* Batch forward dialog for iCloud events */}
+      <BatchForwardDialog
+        open={batchDialogOpen}
+        onOpenChange={setBatchDialogOpen}
+        events={batchEvents}
+        onForwarded={() => {
+          setBatchDialogOpen(false);
+          setBatchEvents([]);
+          void loadEvents();
+          importTabRefreshRef.current?.();
+        }}
+      />
     </div>
   );
 }

@@ -79,6 +79,8 @@ pub fn run() {
             commands::caldav::disconnect_caldav,
             commands::caldav::sync_caldav,
             commands::caldav::list_icloud_events,
+            commands::caldav::forward_icloud_event,
+            commands::caldav::check_icloud_changes,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

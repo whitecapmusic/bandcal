@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Dialog, AlertDialog } from 'radix-ui';
-import { X, Send } from 'lucide-react';
+import { X, Send, Cloud } from 'lucide-react';
 import { format, parseISO, addDays } from 'date-fns';
 import { api, type BandEvent, type EventType, type EventStatus, type EventSendStatus, type ConflictInfo, EVENT_TYPE_COLORS } from '@/lib/api';
 import { Input } from '@/components/ui/input';
@@ -12,6 +12,16 @@ import { CancelDialog } from './CancelDialog';
 import { useConflicts } from '@/hooks/useConflicts';
 import { cn } from '@/lib/utils';
 
+/** Pre-fill data from an iCloud event for the forward flow */
+export interface EventPrefill {
+  title: string;
+  startAt: string;
+  endAt: string;
+  location: string;
+  description: string;
+  icloudEventId: number;
+}
+
 interface EventModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -20,6 +30,8 @@ interface EventModalProps {
   onSaved: () => void;
   /** Pre-fill start date (and derive time) when opening in create mode from calendar */
   initialDate?: Date;
+  /** Pre-fill from iCloud event for forward flow */
+  prefill?: EventPrefill | null;
 }
 
 function getDefaultDate(): Date {
@@ -41,11 +53,11 @@ function combineDateAndTime(date: Date | null, time: string): string {
   return `${dateStr}T${time}:00.000Z`;
 }
 
-export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved, initialDate }: EventModalProps) {
+export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved, initialDate, prefill }: EventModalProps) {
   const isEdit = !!event;
 
-  // Form fields
-  const [eventType, setEventType] = useState<EventType>('Probe');
+  // Form fields — eventType can be null when prefill forces user to pick (iCloud forward mode)
+  const [eventType, setEventType] = useState<EventType | null>('Probe');
   const [title, setTitle] = useState('');
   const [startDate, setStartDate] = useState<Date | null>(null);
   const [startTime, setStartTime] = useState('19:00');
@@ -86,6 +98,19 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
         const recipients = eventMemberIds ?? [];
         setRecipientIds(recipients);
         setOriginalRecipientIds(recipients);
+      } else if (prefill) {
+        // iCloud forward mode: pre-fill from iCloud event data
+        // Event type left unset — force user to select (per locked decision)
+        setEventType(null as unknown as EventType);
+        setTitle(prefill.title);
+        setStartDate(parseDateFromISO(prefill.startAt));
+        setStartTime(parseTimeFromISO(prefill.startAt));
+        setEndDate(parseDateFromISO(prefill.endAt));
+        setEndTime(parseTimeFromISO(prefill.endAt));
+        setLocation(prefill.location);
+        setDescription(prefill.description);
+        setRecipientIds([]);
+        setOriginalRecipientIds([]);
       } else {
         // Create mode: use initialDate (from calendar click) or tomorrow default
         const baseDate = initialDate ?? getDefaultDate();
@@ -115,9 +140,13 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
           .catch(() => { /* non-critical — button falls back to default label */ });
       }
     }
-  }, [open, event, eventMemberIds, initialDate]);
+  }, [open, event, eventMemberIds, initialDate, prefill]);
 
   async function handleSave() {
+    if (!eventType) {
+      setSaveError('Bitte einen Termin-Typ auswählen');
+      return;
+    }
     if (!title.trim()) {
       setTitleError('Pflichtfeld');
       return;
@@ -152,7 +181,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
           recipientIds,
         );
       } else {
-        await api.createEvent(
+        const newEventId = await api.createEvent(
           title.trim(),
           startAt,
           endAt,
@@ -162,6 +191,11 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
           'TENTATIVE' as EventStatus,
           recipientIds,
         );
+
+        // Track the forward if this was an iCloud event forwarding
+        if (prefill?.icloudEventId) {
+          await api.forwardIcloudEvent(prefill.icloudEventId, newEventId);
+        }
       }
       onSaved();
       onOpenChange(false);
@@ -193,7 +227,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
   const conflictEndAt = endDate ? combineDateAndTime(endDate, endTime) : null;
   const conflicts: ConflictInfo[] = useConflicts(conflictStartAt, conflictEndAt, recipientIds);
 
-  const accentColor = EVENT_TYPE_COLORS[eventType];
+  const accentColor = eventType ? EVENT_TYPE_COLORS[eventType] : 'hsl(var(--primary))';
 
   return (
     <>
@@ -240,6 +274,15 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
 
             {/* Two-column body */}
             <div className="px-6 py-5">
+              {/* iCloud import info banner */}
+              {!isEdit && prefill && (
+                <div className="mb-4 flex items-center gap-2 rounded-md border border-sky-400/30 bg-sky-50 px-3 py-2 text-sky-800 dark:bg-sky-900/20 dark:border-sky-600 dark:text-sky-200">
+                  <Cloud size={15} className="flex-shrink-0" />
+                  <p className="text-xs leading-snug font-medium">
+                    Termin aus iCloud-Kalender importieren
+                  </p>
+                </div>
+              )}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 {/* Left column */}
                 <div className="space-y-4">

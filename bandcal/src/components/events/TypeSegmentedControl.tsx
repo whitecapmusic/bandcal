@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils';
 const EVENT_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
 
 interface TypeSegmentedControlProps {
-  value: EventType;
+  value: EventType | null;
   onChange: (type: EventType) => void;
 }
 

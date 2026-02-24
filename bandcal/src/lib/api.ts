@@ -207,6 +207,13 @@ export interface SyncCaldavResult {
   errors: string[];
 }
 
+export interface ICloudChangeInfo {
+  icloudEventId: number;
+  bandcalEventId: number;
+  changeType: 'modified' | 'deleted';
+  changedFields: string[];
+}
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSetting: (key: string, value: string) =>
@@ -331,6 +338,10 @@ export const api = {
     invoke('sync_caldav'),
   listIcloudEvents: (): Promise<ICloudEvent[]> =>
     invoke('list_icloud_events'),
+  forwardIcloudEvent: (icloudEventId: number, bandcalEventId: number): Promise<void> =>
+    invoke('forward_icloud_event', { icloudEventId, bandcalEventId }),
+  checkIcloudChanges: (): Promise<ICloudChangeInfo[]> =>
+    invoke('check_icloud_changes'),
 };
 
 // ---------------------------------------------------------------------------

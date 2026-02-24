@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { format, parseISO } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { Check, MapPin } from 'lucide-react';
+import { toast } from 'sonner';
 import { type ICloudEvent } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
@@ -85,7 +86,9 @@ export function ImportListView({
                     : 'bg-card border-border hover:bg-accent/30',
               )}
               onClick={() => {
-                if (!isForwarded) {
+                if (isForwarded) {
+                  toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
+                } else {
                   onForwardSingle(event);
                 }
               }}

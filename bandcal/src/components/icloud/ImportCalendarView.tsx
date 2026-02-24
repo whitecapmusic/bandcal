@@ -16,6 +16,7 @@ import {
 } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { ChevronLeft, ChevronRight, Eye, EyeOff, Check } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   api,
   type ICloudEvent,
@@ -321,14 +322,20 @@ export function ImportCalendarView({
                           tabIndex={0}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (!isForwarded) {
+                            if (isForwarded) {
+                              toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
+                            } else {
                               onForwardSingle(event);
                             }
                           }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.stopPropagation();
-                              if (!isForwarded) onForwardSingle(event);
+                              if (isForwarded) {
+                                toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
+                              } else {
+                                onForwardSingle(event);
+                              }
                             }
                           }}
                           className={cn(
