@@ -1,9 +1,9 @@
 import { useMemo } from 'react';
 import { format, parseISO } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { Check, MapPin } from 'lucide-react';
+import { Check, MapPin, TriangleAlert, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { type ICloudEvent } from '@/lib/api';
+import { type ICloudEvent, type ICloudChangeInfo } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 interface ImportListViewProps {
@@ -13,6 +13,7 @@ interface ImportListViewProps {
   onSelectAll: () => void;
   onDeselectAll: () => void;
   onForwardSingle: (event: ICloudEvent) => void;
+  changeMap: Map<number, ICloudChangeInfo>;
 }
 
 function formatEventTime(startAt: string, endAt: string): string {
@@ -35,6 +36,7 @@ export function ImportListView({
   onSelectAll,
   onDeselectAll,
   onForwardSingle,
+  changeMap,
 }: ImportListViewProps) {
   const sortedEvents = useMemo(
     () => [...events].sort((a, b) => a.startAt.localeCompare(b.startAt)),
@@ -73,6 +75,8 @@ export function ImportListView({
         {sortedEvents.map((event) => {
           const isForwarded = event.forwardedEventId !== null;
           const isSelected = selectedIds.has(event.id);
+
+          const changeInfo = changeMap.get(event.id);
 
           return (
             <div
@@ -131,6 +135,19 @@ export function ImportListView({
                   >
                     {event.title}
                   </span>
+                  {/* Change detection badges */}
+                  {changeInfo?.changeType === 'modified' && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-medium flex-shrink-0">
+                      <TriangleAlert size={10} />
+                      Aenderung erkannt
+                    </span>
+                  )}
+                  {changeInfo?.changeType === 'deleted' && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-500/15 text-red-600 dark:text-red-400 text-[10px] font-medium flex-shrink-0">
+                      <Trash2 size={10} />
+                      Im Quellkalender geloescht
+                    </span>
+                  )}
                 </div>
                 <div className="flex items-center gap-3 mt-0.5">
                   <span className="text-xs text-muted-foreground">

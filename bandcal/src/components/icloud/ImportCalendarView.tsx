@@ -15,11 +15,12 @@ import {
   subMonths,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { ChevronLeft, ChevronRight, Eye, EyeOff, Check } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Eye, EyeOff, Check, TriangleAlert, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   api,
   type ICloudEvent,
+  type ICloudChangeInfo,
   type BandEvent,
   type Blocker,
   type Member,
@@ -32,6 +33,7 @@ interface ImportCalendarViewProps {
   selectedIds: Set<number>;
   onToggleSelect: (id: number) => void;
   onForwardSingle: (event: ICloudEvent) => void;
+  changeMap: Map<number, ICloudChangeInfo>;
 }
 
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
@@ -93,6 +95,7 @@ export function ImportCalendarView({
   selectedIds,
   onToggleSelect,
   onForwardSingle,
+  changeMap,
 }: ImportCalendarViewProps) {
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [showBandCal, setShowBandCal] = useState(true);
@@ -314,6 +317,7 @@ export function ImportCalendarView({
                     {visibleICloud.map((event) => {
                       const isForwarded = event.forwardedEventId !== null;
                       const isSelected = selectedIds.has(event.id);
+                      const eventChangeInfo = changeMap.get(event.id);
 
                       return (
                         <div
@@ -378,6 +382,17 @@ export function ImportCalendarView({
                           >
                             {event.title}
                           </span>
+                          {/* Change detection icon overlay */}
+                          {eventChangeInfo?.changeType === 'modified' && (
+                            <span title="Aenderung erkannt" className="flex-shrink-0">
+                              <TriangleAlert size={10} className="text-amber-300" />
+                            </span>
+                          )}
+                          {eventChangeInfo?.changeType === 'deleted' && (
+                            <span title="Im Quellkalender geloescht" className="flex-shrink-0">
+                              <Trash2 size={10} className="text-red-300" />
+                            </span>
+                          )}
                         </div>
                       );
                     })}

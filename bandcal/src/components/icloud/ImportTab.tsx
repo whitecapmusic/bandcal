@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { List, Calendar, Send, AlertTriangle } from 'lucide-react';
-import { api, type ICloudEvent } from '@/lib/api';
+import { api, type ICloudEvent, type ICloudChangeInfo } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
 import { ICloudEmptyState } from './ICloudEmptyState';
 import { ImportListView } from './ImportListView';
@@ -21,6 +21,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
   const [loading, setLoading] = useState(true);
   const [connected, setConnected] = useState<boolean | null>(null);
   const [calendarName, setCalendarName] = useState<string>('');
+  const [changeMap, setChangeMap] = useState<Map<number, ICloudChangeInfo>>(new Map());
 
   const { caldavSyncError } = useSyncState();
 
@@ -35,8 +36,22 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
       if (isConnected) {
         const icloudEvents = await api.listIcloudEvents();
         setEvents(icloudEvents);
+
+        // Load change detection info for forwarded events
+        try {
+          const changes = await api.checkIcloudChanges();
+          const cMap = new Map<number, ICloudChangeInfo>();
+          for (const change of changes) {
+            cMap.set(change.icloudEventId, change);
+          }
+          setChangeMap(cMap);
+        } catch (err) {
+          console.error('[BandCal] checkIcloudChanges failed:', err);
+          setChangeMap(new Map());
+        }
       } else {
         setEvents([]);
+        setChangeMap(new Map());
       }
     } catch (err) {
       console.error('[BandCal] ImportTab loadData failed:', err);
@@ -176,7 +191,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
       </div>
 
       {/* Sub-view content */}
-      <div className="flex-1 min-h-0">
+      <div className="flex-1 min-h-0 relative">
         {subView === 'list' ? (
           <ImportListView
             events={events}
@@ -185,6 +200,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
             onSelectAll={handleSelectAll}
             onDeselectAll={handleDeselectAll}
             onForwardSingle={onForwardSingle}
+            changeMap={changeMap}
           />
         ) : (
           <ImportCalendarView
@@ -192,7 +208,32 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
             selectedIds={selectedIds}
             onToggleSelect={handleToggleSelect}
             onForwardSingle={onForwardSingle}
+            changeMap={changeMap}
           />
+        )}
+
+        {/* Floating batch action bar */}
+        {selectedIds.size > 0 && (
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-3 px-4 py-2.5 rounded-lg border border-border bg-card shadow-lg z-10">
+            <span className="text-sm font-medium">
+              {selectedIds.size} Termine ausgewaehlt
+            </span>
+            <button
+              type="button"
+              onClick={handleForwardBatch}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+            >
+              <Send size={14} />
+              Weiterleiten
+            </button>
+            <button
+              type="button"
+              onClick={handleDeselectAll}
+              className="px-3 py-1.5 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+            >
+              Auswahl aufheben
+            </button>
+          </div>
         )}
       </div>
     </div>
