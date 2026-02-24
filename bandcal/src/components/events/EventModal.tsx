@@ -2,13 +2,14 @@ import { useState, useEffect } from 'react';
 import { Dialog, AlertDialog } from 'radix-ui';
 import { X, Send } from 'lucide-react';
 import { format, parseISO, addDays } from 'date-fns';
-import { api, type BandEvent, type EventType, type EventStatus, type EventSendStatus, EVENT_TYPE_COLORS } from '@/lib/api';
+import { api, type BandEvent, type EventType, type EventStatus, type EventSendStatus, type ConflictInfo, EVENT_TYPE_COLORS } from '@/lib/api';
 import { Input } from '@/components/ui/input';
 import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
 import { RecipientPicker } from './RecipientPicker';
 import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
+import { useConflicts } from '@/hooks/useConflicts';
 import { cn } from '@/lib/utils';
 
 interface EventModalProps {
@@ -186,6 +187,12 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
     }
   }
 
+  // Live conflict check — fires on mount (when modal opens) and on every date/recipient change.
+  // startAt/endAt are derived from form state; empty string when date is not yet selected.
+  const conflictStartAt = startDate ? combineDateAndTime(startDate, startTime) : null;
+  const conflictEndAt = endDate ? combineDateAndTime(endDate, endTime) : null;
+  const conflicts: ConflictInfo[] = useConflicts(conflictStartAt, conflictEndAt, recipientIds);
+
   const accentColor = EVENT_TYPE_COLORS[eventType];
 
   return (
@@ -344,6 +351,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                       onChange={setRecipientIds}
                       editMode={isEdit}
                       originalIds={originalRecipientIds}
+                      conflicts={conflicts}
                     />
                   </div>
                 </div>

@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
-import { api, type Member, parseTags } from '@/lib/api';
+import { TriangleAlert } from 'lucide-react';
+import { api, type Member, type ConflictInfo, parseTags } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 const ROLE_COLORS: Record<string, string> = {
@@ -15,9 +16,11 @@ interface RecipientPickerProps {
   onChange: (ids: number[]) => void;
   editMode?: boolean;
   originalIds?: number[];
+  /** Live conflict data from useConflicts — per-member warning icons are shown when a member has a conflict */
+  conflicts?: ConflictInfo[];
 }
 
-export function RecipientPicker({ selectedIds, onChange, editMode, originalIds }: RecipientPickerProps) {
+export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, conflicts = [] }: RecipientPickerProps) {
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -115,6 +118,11 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds }
     }
   }
 
+  // Conflict lookup: returns conflicts for a given member ID
+  function getMemberConflicts(memberId: number): ConflictInfo[] {
+    return conflicts.filter((c) => c.memberId === memberId);
+  }
+
   // Diff computation (edit mode)
   const addedIds = editMode && originalIds
     ? selectedIds.filter((id) => !originalIds.includes(id))
@@ -202,29 +210,53 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds }
             <div className="flex flex-wrap gap-1.5">
               {roleMembers.map((member) => {
                 const isSelected = selectedIds.includes(member.id);
+                const memberConflicts = getMemberConflicts(member.id);
+                const hasConflict = memberConflicts.length > 0;
+
+                // Build conflict label: "Lisa -- Urlaub" or "Lisa -- Urlaub +2 weitere"
+                const conflictLabel = hasConflict
+                  ? memberConflicts[0].blockerTitle
+                    ? `${memberConflicts[0].memberName} \u2013\u2013 ${memberConflicts[0].blockerTitle}${memberConflicts.length > 1 ? ` +${memberConflicts.length - 1} weitere` : ''}`
+                    : memberConflicts[0].memberName
+                  : null;
+
                 return (
-                  <button
-                    key={member.id}
-                    type="button"
-                    onClick={() => toggleMember(member.id)}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
-                      isSelected
-                        ? 'text-white border-transparent'
-                        : 'border-border text-muted-foreground hover:border-muted-foreground',
+                  <div key={member.id} className="flex flex-col gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleMember(member.id)}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+                        isSelected
+                          ? 'text-white border-transparent'
+                          : 'border-border text-muted-foreground hover:border-muted-foreground',
+                      )}
+                      style={
+                        isSelected
+                          ? { backgroundColor: ROLE_COLORS[member.role] ?? '#6B7280', borderColor: ROLE_COLORS[member.role] ?? '#6B7280' }
+                          : undefined
+                      }
+                    >
+                      <span
+                        className="w-1.5 h-1.5 rounded-full flex-shrink-0"
+                        style={{ backgroundColor: ROLE_COLORS[member.role] ?? '#6B7280' }}
+                      />
+                      {member.name}
+                      {hasConflict && (
+                        <TriangleAlert
+                          size={14}
+                          aria-label="Konflikt"
+                          style={{ color: '#EAB308' }}
+                          className="flex-shrink-0"
+                        />
+                      )}
+                    </button>
+                    {hasConflict && conflictLabel && (
+                      <p className="text-[10px] pl-1" style={{ color: '#EAB308' }}>
+                        {conflictLabel}
+                      </p>
                     )}
-                    style={
-                      isSelected
-                        ? { backgroundColor: ROLE_COLORS[member.role] ?? '#6B7280', borderColor: ROLE_COLORS[member.role] ?? '#6B7280' }
-                        : undefined
-                    }
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full flex-shrink-0"
-                      style={{ backgroundColor: ROLE_COLORS[member.role] ?? '#6B7280' }}
-                    />
-                    {member.name}
-                  </button>
+                  </div>
                 );
               })}
             </div>
