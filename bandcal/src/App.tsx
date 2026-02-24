@@ -14,6 +14,7 @@ const router = createHashRouter([
       { index: true, element: <Dashboard /> },
       { path: 'members', element: <Members /> },
       { path: 'events', element: <Events /> },
+      { path: 'calendar', element: <Events defaultView="calendar" /> },
       { path: 'blockers', element: <Sperrtermine /> },
       { path: 'settings', element: <Settings /> },
     ],

@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useSearchParams } from 'react-router';
 import { Plus, List, Calendar } from 'lucide-react';
 import { api, type BandEvent, type EventStatus, type EventConflict } from '@/lib/api';
 import { EventList } from '@/components/events/EventList';
@@ -8,14 +9,20 @@ import { EventDetailPopup } from '@/components/events/EventDetailPopup';
 import { CancelDialog } from '@/components/events/CancelDialog';
 import { cn } from '@/lib/utils';
 
-export default function Events() {
+interface EventsProps {
+  /** Pre-select a view mode (used by /calendar route) */
+  defaultView?: 'list' | 'calendar';
+}
+
+export default function Events({ defaultView }: EventsProps) {
   const [events, setEvents] = useState<BandEvent[]>([]);
   const [memberMap, setMemberMap] = useState<Record<number, number[]>>({});
   const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
   const [editEvent, setEditEvent] = useState<BandEvent | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
-  const [view, setView] = useState<'list' | 'calendar'>('list');
+  const [view, setView] = useState<'list' | 'calendar'>(defaultView ?? 'list');
+  const [searchParams, setSearchParams] = useSearchParams();
   // Counter incremented on every loadEvents() so SendStatusBadge re-fetches even
   // when event.updated_at hasn't changed (e.g. after sending invitation emails)
   const refreshCounterRef = useRef(0);
@@ -83,6 +90,16 @@ export default function Events() {
   useEffect(() => {
     void loadEvents();
   }, [loadEvents]);
+
+  // Handle Ctrl+N shortcut from AppShell: ?new=true opens new event modal
+  useEffect(() => {
+    if (searchParams.get('new') === 'true') {
+      setEditEvent(null);
+      setModalInitialDate(undefined);
+      setModalOpen(true);
+      setSearchParams({});
+    }
+  }, [searchParams, setSearchParams]);
 
   function handleNewEvent() {
     setEditEvent(null);

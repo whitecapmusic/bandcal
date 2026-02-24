@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router';
-import { LayoutDashboard, Users, Calendar, Settings, ChevronLeft, ChevronRight, CalendarOff } from 'lucide-react';
+import { LayoutDashboard, Users, Calendar, Settings, ChevronLeft, ChevronRight, CalendarOff, CalendarDays } from 'lucide-react';
 import { useSidebar } from '../../hooks/useSidebar';
 import {
   Tooltip,
@@ -10,11 +10,12 @@ import {
 import { cn } from '../../lib/utils';
 
 const navItems = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/members', label: 'Mitglieder', icon: Users, end: false },
-  { to: '/events', label: 'Termine', icon: Calendar, end: false },
-  { to: '/blockers', label: 'Sperrtermine', icon: CalendarOff, end: false },
-  { to: '/settings', label: 'Einstellungen', icon: Settings, end: false },
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true, shortcut: 'Ctrl+1' },
+  { to: '/members', label: 'Mitglieder', icon: Users, end: false, shortcut: 'Ctrl+2' },
+  { to: '/blockers', label: 'Sperrtermine', icon: CalendarOff, end: false, shortcut: 'Ctrl+3' },
+  { to: '/events', label: 'Termine', icon: Calendar, end: false, shortcut: 'Ctrl+4' },
+  { to: '/calendar', label: 'Kalender', icon: CalendarDays, end: false, shortcut: 'Ctrl+5' },
+  { to: '/settings', label: 'Einstellungen', icon: Settings, end: false, shortcut: 'Ctrl+6' },
 ];
 
 export default function Sidebar() {
@@ -40,7 +41,7 @@ export default function Sidebar() {
 
         {/* Nav items */}
         <nav className="flex-1 py-3 space-y-1 overflow-hidden">
-          {navItems.map(({ to, label, icon: Icon, end }) => (
+          {navItems.map(({ to, label, icon: Icon, end, shortcut }) => (
             <Tooltip key={to}>
               <TooltipTrigger asChild>
                 <NavLink
@@ -71,11 +72,9 @@ export default function Sidebar() {
                   )}
                 </NavLink>
               </TooltipTrigger>
-              {collapsed && (
-                <TooltipContent side="right" sideOffset={8}>
-                  {label}
-                </TooltipContent>
-              )}
+              <TooltipContent side="right" sideOffset={8}>
+                {collapsed ? `${label} (${shortcut})` : shortcut}
+              </TooltipContent>
             </Tooltip>
           ))}
         </nav>
