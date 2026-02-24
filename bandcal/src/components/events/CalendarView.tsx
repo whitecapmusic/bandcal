@@ -13,7 +13,7 @@ import {
   getYear,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { type BandEvent } from '@/lib/api';
+import { type BandEvent, type EventConflict } from '@/lib/api';
 import { CalendarMonth } from './CalendarMonth';
 import { CalendarWeek } from './CalendarWeek';
 import { CalendarYear } from './CalendarYear';
@@ -26,6 +26,8 @@ interface CalendarViewProps {
   onDayClick: (date: Date) => void;
   onEventClick: (event: BandEvent, el: HTMLElement) => void;
   onMonthClick?: (date: Date) => void;
+  /** Map of eventId -> EventConflict[] passed down to month/week views for conflict indicators */
+  conflictMap?: Map<number, EventConflict[]>;
 }
 
 function getPeriodLabel(viewMode: ViewMode, currentDate: Date): string {
@@ -57,7 +59,7 @@ const VIEW_LABELS: Record<ViewMode, string> = {
 };
 const VIEW_ORDER: ViewMode[] = ['week', 'month', 'year'];
 
-export function CalendarView({ events, onDayClick, onEventClick }: CalendarViewProps) {
+export function CalendarView({ events, onDayClick, onEventClick, conflictMap }: CalendarViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('month');
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
 
@@ -142,6 +144,7 @@ export function CalendarView({ events, onDayClick, onEventClick }: CalendarViewP
             events={events}
             onDayClick={onDayClick}
             onEventClick={onEventClick}
+            conflictMap={conflictMap}
           />
         )}
         {viewMode === 'week' && (
@@ -150,6 +153,7 @@ export function CalendarView({ events, onDayClick, onEventClick }: CalendarViewP
             events={events}
             onSlotClick={onDayClick}
             onEventClick={onEventClick}
+            conflictMap={conflictMap}
           />
         )}
         {viewMode === 'year' && (

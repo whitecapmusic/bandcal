@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, List, Calendar } from 'lucide-react';
-import { api, type BandEvent, type EventStatus } from '@/lib/api';
+import { api, type BandEvent, type EventStatus, type EventConflict } from '@/lib/api';
 import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils';
 export default function Events() {
   const [events, setEvents] = useState<BandEvent[]>([]);
   const [memberMap, setMemberMap] = useState<Record<number, number[]>>({});
+  const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
   const [editEvent, setEditEvent] = useState<BandEvent | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
@@ -45,6 +46,30 @@ export default function Events() {
         }),
       );
       setMemberMap(map);
+
+      // Batch-load conflicts for ALL events (including past and cancelled per design decision)
+      if (list.length > 0) {
+        try {
+          const eventIds = list.map((e) => e.id);
+          const allConflicts = await api.getConflictsForEvents(eventIds);
+          // Build Map<eventId, EventConflict[]> for O(1) lookup by event
+          const cMap = new Map<number, EventConflict[]>();
+          for (const conflict of allConflicts) {
+            const existing = cMap.get(conflict.eventId);
+            if (existing) {
+              existing.push(conflict);
+            } else {
+              cMap.set(conflict.eventId, [conflict]);
+            }
+          }
+          setConflictMap(cMap);
+        } catch (err) {
+          console.error('[BandCal] getConflictsForEvents failed:', err);
+          setConflictMap(new Map());
+        }
+      } else {
+        setConflictMap(new Map());
+      }
 
       // Increment refreshCounter so SendStatusBadges re-fetch on every reload,
       // including after sending emails (where event.updated_at doesn't change).
@@ -182,12 +207,14 @@ export default function Events() {
           onEdit={handleEdit}
           onStatusChange={handleStatusChange}
           refreshCounter={refreshCounter}
+          conflictMap={conflictMap}
         />
       ) : (
         <CalendarView
           events={events}
           onDayClick={handleCalendarDayClick}
           onEventClick={handleCalendarEventClick}
+          conflictMap={conflictMap}
         />
       )}
 
@@ -199,6 +226,7 @@ export default function Events() {
         onEdit={handlePopupEdit}
         onRefresh={loadEvents}
         refreshCounter={refreshCounter}
+        conflicts={popupEvent ? (conflictMap.get(popupEvent.id) ?? []) : []}
       />
 
       {/* Create/Edit modal */}

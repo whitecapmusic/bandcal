@@ -1,3 +1,4 @@
+import { TriangleAlert } from 'lucide-react';
 import { type BandEvent, EVENT_TYPE_COLORS } from '@/lib/api';
 import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
@@ -9,9 +10,11 @@ interface CalendarEventBarProps {
   compact?: boolean;
   /** block: fills full height of container, Google Calendar style (for week view) */
   block?: boolean;
+  /** hasConflict: show small conflict warn icon on the bar */
+  hasConflict?: boolean;
 }
 
-export function CalendarEventBar({ event, onClick, compact = false, block = false }: CalendarEventBarProps) {
+export function CalendarEventBar({ event, onClick, compact = false, block = false, hasConflict = false }: CalendarEventBarProps) {
   const color = EVENT_TYPE_COLORS[event.event_type];
   const startTime = format(new Date(event.start_at), 'HH:mm');
   const endTime = format(new Date(event.end_at), 'HH:mm');
@@ -47,15 +50,25 @@ export function CalendarEventBar({ event, onClick, compact = false, block = fals
     >
       {block ? (
         <>
-          <span
-            className={cn(
-              'text-xs font-semibold leading-tight truncate',
-              event.status === 'CANCELLED' && 'line-through',
+          <div className="flex items-center gap-1 min-w-0">
+            <span
+              className={cn(
+                'text-xs font-semibold leading-tight truncate flex-1 min-w-0',
+                event.status === 'CANCELLED' && 'line-through',
+              )}
+              style={{ color }}
+            >
+              {event.title}
+            </span>
+            {hasConflict && (
+              <TriangleAlert
+                size={11}
+                aria-label="Konflikt"
+                className="flex-shrink-0"
+                style={{ color: '#EAB308' }}
+              />
             )}
-            style={{ color }}
-          >
-            {event.title}
-          </span>
+          </div>
           <span className="text-[10px] leading-tight text-muted-foreground">
             {startTime} – {endTime}
           </span>
@@ -63,7 +76,7 @@ export function CalendarEventBar({ event, onClick, compact = false, block = fals
       ) : (
         <span
           className={cn(
-            'text-white text-xs leading-tight truncate flex-1 min-w-0',
+            'text-white text-xs leading-tight truncate flex-1 min-w-0 inline-flex items-center gap-0.5',
             event.status === 'CANCELLED' && 'line-through',
           )}
         >
@@ -71,6 +84,14 @@ export function CalendarEventBar({ event, onClick, compact = false, block = fals
             <span className="mr-1 opacity-90">{startTime}</span>
           )}
           {event.title}
+          {hasConflict && (
+            <TriangleAlert
+              size={10}
+              aria-label="Konflikt"
+              className="flex-shrink-0 ml-0.5"
+              style={{ color: '#EAB308' }}
+            />
+          )}
         </span>
       )}
     </div>

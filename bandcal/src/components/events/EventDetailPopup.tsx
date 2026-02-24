@@ -5,6 +5,7 @@ import { format } from 'date-fns';
 import { de } from 'date-fns/locale';
 import {
   type BandEvent,
+  type EventConflict,
   EVENT_TYPE_COLORS,
   STATUS_LABELS,
   STATUS_COLORS,
@@ -12,6 +13,7 @@ import {
 import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
 import { SendStatusBadge } from './SendStatusBadge';
+import { ConflictBadge } from './ConflictBadge';
 
 interface EventDetailPopupProps {
   event: BandEvent | null;
@@ -21,9 +23,11 @@ interface EventDetailPopupProps {
   onRefresh?: () => void;
   /** Increment to force SendStatusBadge to re-fetch after a send */
   refreshCounter?: number;
+  /** Conflicts for the currently shown event */
+  conflicts?: EventConflict[];
 }
 
-export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, refreshCounter }: EventDetailPopupProps) {
+export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, refreshCounter, conflicts = [] }: EventDetailPopupProps) {
   const isOpen = event !== null;
   const anchorRef = useRef<HTMLSpanElement | null>(null);
 
@@ -137,9 +141,28 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, 
             </div>
 
             {/* Send status badge */}
-            <div className="mb-4">
+            <div className="mb-2">
               <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} refreshCounter={refreshCounter} />
             </div>
+
+            {/* Conflict section */}
+            {conflicts.length > 0 && (
+              <div
+                className="mb-3 px-2.5 py-2 rounded-md text-xs space-y-1"
+                style={{ backgroundColor: '#EAB30820', borderLeft: '2px solid #EAB308' }}
+              >
+                <div className="flex items-center gap-1.5">
+                  <ConflictBadge conflicts={conflicts.map((c) => ({ memberName: c.memberName, blockerTitle: c.blockerTitle }))} />
+                </div>
+                <div className="space-y-0.5 pl-0.5">
+                  {conflicts.map((c, i) => (
+                    <p key={i} className="text-muted-foreground">
+                      {c.memberName}{c.blockerTitle ? ` (${c.blockerTitle})` : ''}
+                    </p>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Action buttons */}
             <div className="flex gap-2">

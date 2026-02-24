@@ -10,7 +10,7 @@ import {
   getMinutes,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { type BandEvent } from '@/lib/api';
+import { type BandEvent, type EventConflict } from '@/lib/api';
 import { CalendarEventBar } from './CalendarEventBar';
 import { cn } from '@/lib/utils';
 
@@ -19,6 +19,8 @@ interface CalendarWeekProps {
   events: BandEvent[];
   onSlotClick: (date: Date) => void;
   onEventClick: (event: BandEvent, el: HTMLElement) => void;
+  /** Map of eventId -> EventConflict[] for rendering conflict indicators on event bars */
+  conflictMap?: Map<number, EventConflict[]>;
 }
 
 const HOUR_HEIGHT = 60; // px per hour
@@ -135,7 +137,7 @@ function getCurrentTimeTop(): number {
   return (h - START_HOUR) * HOUR_HEIGHT + m;
 }
 
-export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick }: CalendarWeekProps) {
+export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, conflictMap }: CalendarWeekProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const weekDays = getWeekDays(currentDate);
   const isCurrentWeek = weekDays.some((d) => isToday(d));
@@ -261,6 +263,7 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick }:
                         event={event}
                         onClick={onEventClick}
                         block={true}
+                        hasConflict={conflictMap ? conflictMap.has(event.id) : false}
                       />
                     </div>
                   );

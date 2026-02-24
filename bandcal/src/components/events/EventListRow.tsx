@@ -1,9 +1,10 @@
 import { format, parseISO } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { MapPin } from 'lucide-react';
-import { type BandEvent, type EventStatus, EVENT_TYPE_COLORS } from '@/lib/api';
+import { type BandEvent, type EventStatus, type EventConflict, EVENT_TYPE_COLORS } from '@/lib/api';
 import { StatusBadge } from './StatusBadge';
 import { SendStatusBadge } from './SendStatusBadge';
+import { ConflictBadge } from './ConflictBadge';
 import { cn } from '@/lib/utils';
 
 interface EventListRowProps {
@@ -12,9 +13,11 @@ interface EventListRowProps {
   onStatusChange: (id: number, status: EventStatus) => void;
   /** Increment to force SendStatusBadge to re-fetch after a send */
   refreshCounter?: number;
+  /** Conflicts for this event — shown as a ConflictBadge */
+  conflicts?: EventConflict[];
 }
 
-export function EventListRow({ event, onEdit, onStatusChange, refreshCounter }: EventListRowProps) {
+export function EventListRow({ event, onEdit, onStatusChange, refreshCounter, conflicts = [] }: EventListRowProps) {
   const isCancelled = event.status === 'CANCELLED';
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
 
@@ -84,6 +87,16 @@ export function EventListRow({ event, onEdit, onStatusChange, refreshCounter }: 
           disabled={false}
         />
       </div>
+
+      {/* Conflict badge */}
+      {conflicts.length > 0 && (
+        <div
+          className="flex-shrink-0"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <ConflictBadge conflicts={conflicts.map((c) => ({ memberName: c.memberName, blockerTitle: c.blockerTitle }))} />
+        </div>
+      )}
 
       {/* Send status badge */}
       <div

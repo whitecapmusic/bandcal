@@ -11,7 +11,7 @@ import {
   endOfDay,
   format,
 } from 'date-fns';
-import { type BandEvent } from '@/lib/api';
+import { type BandEvent, type EventConflict } from '@/lib/api';
 import { CalendarEventBar } from './CalendarEventBar';
 import { cn } from '@/lib/utils';
 
@@ -20,6 +20,8 @@ interface CalendarMonthProps {
   events: BandEvent[];
   onDayClick: (date: Date) => void;
   onEventClick: (event: BandEvent, el: HTMLElement) => void;
+  /** Map of eventId -> EventConflict[] for rendering conflict indicators on event bars */
+  conflictMap?: Map<number, EventConflict[]>;
 }
 
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
@@ -48,7 +50,7 @@ function getEventsForDay(events: BandEvent[], day: Date): BandEvent[] {
   });
 }
 
-export function CalendarMonth({ currentDate, events, onDayClick, onEventClick }: CalendarMonthProps) {
+export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, conflictMap }: CalendarMonthProps) {
   const monthStart = startOfMonth(currentDate);
   const monthEnd = endOfMonth(currentDate);
   const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
@@ -113,6 +115,7 @@ export function CalendarMonth({ currentDate, events, onDayClick, onEventClick }:
                         event={event}
                         onClick={onEventClick}
                         compact
+                        hasConflict={conflictMap ? conflictMap.has(event.id) : false}
                       />
                     ))}
                     {hiddenCount > 0 && (
