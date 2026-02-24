@@ -64,6 +64,9 @@ pub fn run() {
             commands::mail::get_event_send_status,
             commands::mail::send_event_invitation,
             commands::mail::send_event_cancel,
+            commands::conflicts::check_conflicts,
+            commands::conflicts::get_dashboard_stats,
+            commands::conflicts::get_conflicts_for_events,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

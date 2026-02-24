@@ -243,6 +243,14 @@ export const api = {
   sendEventCancel: (eventId: number, cancelReason?: string): Promise<SendResult> =>
     invoke('send_event_cancel', { eventId, cancelReason: cancelReason ?? null }),
 
+  // Conflict / Dashboard commands
+  checkConflicts: (startAt: string, endAt: string, memberIds: number[]): Promise<ConflictInfo[]> =>
+    invoke('check_conflicts', { start_at: startAt, end_at: endAt, member_ids: memberIds }),
+  getDashboardStats: (): Promise<DashboardStats> =>
+    invoke('get_dashboard_stats'),
+  getConflictsForEvents: (eventIds: number[]): Promise<EventConflict[]> =>
+    invoke('get_conflicts_for_events', { event_ids: eventIds }),
+
   // Event commands
   listEvents: (): Promise<BandEvent[]> => invoke('list_events'),
   createEvent: (
@@ -264,6 +272,30 @@ export const api = {
   deleteEvent: (id: number): Promise<void> =>
     invoke('delete_event', { id }),
 };
+
+// ---------------------------------------------------------------------------
+// Conflict / Dashboard interfaces
+// ---------------------------------------------------------------------------
+
+export interface ConflictInfo {
+  memberId: number;
+  memberName: string;
+  blockerTitle: string;
+}
+
+export interface DashboardStats {
+  total: number;
+  options: number;
+  confirmed: number;
+  cancelled: number;
+}
+
+export interface EventConflict {
+  eventId: number;
+  memberId: number;
+  memberName: string;
+  blockerTitle: string;
+}
 
 // ---------------------------------------------------------------------------
 // Member color palette (Pattern 6 from RESEARCH.md)
