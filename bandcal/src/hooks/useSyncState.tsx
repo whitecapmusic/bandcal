@@ -1,11 +1,12 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { api, type SyncProgress, type SyncResult } from '../lib/api';
+import { api, type SyncProgress, type SyncResult, type SyncCaldavResult } from '../lib/api';
 
 interface SyncState {
   isSyncing: boolean;
   lastSyncAt: string | null; // ISO string
+  caldavSyncError: string | null;
   triggerSync: () => Promise<void>;
   triggerMemberSync: (memberId: number) => Promise<void>;
   cancel: () => void;
@@ -47,6 +48,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     }
   });
 
+  // CalDAV sync error state (for badge in Import tab, per locked decision)
+  const [caldavSyncError, setCaldavSyncError] = useState<string | null>(null);
+
   // Track whether auto-sync on mount has already been triggered
   const autoSyncFired = useRef(false);
 
@@ -62,19 +66,44 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   async function triggerSync(): Promise<void> {
     if (isSyncing) return;
     setIsSyncing(true);
+    setCaldavSyncError(null);
     toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
     try {
       const result: SyncResult = await api.syncAllFeeds();
+
+      // Sync iCloud CalDAV if connected
+      let caldavResult: SyncCaldavResult | null = null;
+      try {
+        const settings = await api.getSettings();
+        if (settings.caldav_connected) {
+          toast.loading('iCloud-Kalender wird synchronisiert...', { id: 'sync' });
+          caldavResult = await api.syncCaldav();
+        }
+      } catch (err) {
+        // Sync-Fehler beim App-Start: kein Toast (per locked decision)
+        // Only log, set state flag for Import Tab badge
+        const errMsg = typeof err === 'string' ? err : 'iCloud-Sync fehlgeschlagen';
+        console.error('[BandCal] CalDAV sync error:', errMsg);
+        setCaldavSyncError(errMsg);
+      }
+
       const { message, description } = formatSyncResult(result);
       const hasErrors = result.failed.length > 0;
+
+      // Build combined message including CalDAV results
+      let combinedMessage = message;
+      if (caldavResult && caldavResult.synced > 0) {
+        combinedMessage += ` + ${caldavResult.synced} iCloud-Termine`;
+      }
+
       if (hasErrors) {
-        toast.error(message, {
+        toast.error(combinedMessage, {
           id: 'sync',
           description,
           duration: Infinity,
         });
       } else {
-        toast.success(message, {
+        toast.success(combinedMessage, {
           id: 'sync',
           description,
           duration: 5000,
@@ -151,7 +180,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <SyncContext.Provider value={{ isSyncing, lastSyncAt, triggerSync, triggerMemberSync, cancel }}>
+    <SyncContext.Provider value={{ isSyncing, lastSyncAt, caldavSyncError, triggerSync, triggerMemberSync, cancel }}>
       {children}
     </SyncContext.Provider>
   );

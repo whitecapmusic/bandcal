@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Settings as SettingsIcon, Mail } from 'lucide-react';
+import { Settings as SettingsIcon, Mail, Cloud } from 'lucide-react';
 import { api, Settings } from '@/lib/api';
 import { GeneralTab } from '@/components/settings/GeneralTab';
 import { EmailTab } from '@/components/settings/EmailTab';
+import { CalDavSection } from '@/components/settings/CalDavSection';
 
-type TabId = 'allgemein' | 'email';
+type TabId = 'allgemein' | 'email' | 'icloud';
 
 interface NavTab {
   id: TabId;
@@ -15,6 +16,7 @@ interface NavTab {
 const TABS: NavTab[] = [
   { id: 'allgemein', label: 'Allgemein', icon: <SettingsIcon size={16} /> },
   { id: 'email', label: 'E-Mail', icon: <Mail size={16} /> },
+  { id: 'icloud', label: 'iCloud', icon: <Cloud size={16} /> },
 ];
 
 export default function SettingsPage() {
@@ -86,6 +88,9 @@ export default function SettingsPage() {
             )}
             {activeTab === 'email' && (
               <EmailTab settings={settings} refresh={loadSettings} />
+            )}
+            {activeTab === 'icloud' && (
+              <CalDavSection settings={settings} onRefresh={loadSettings} />
             )}
           </>
         )}

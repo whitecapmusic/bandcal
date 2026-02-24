@@ -15,6 +15,17 @@ export interface Settings {
   smtp_last_test_at: string | null;
   smtp_last_test_ok: number;
   sidebar_collapsed: number;
+  // CalDAV / iCloud fields
+  caldav_url: string;
+  caldav_username: string;
+  caldav_password: string;
+  caldav_calendar_path: string;
+  caldav_calendar_name: string;
+  caldav_server_url: string;
+  caldav_principal_path: string;
+  caldav_last_test_at: string | null;
+  caldav_last_test_ok: number;
+  caldav_connected: number;
 }
 
 export interface Member {
@@ -161,6 +172,41 @@ export interface SendResult {
   errors: string[];
 }
 
+// ---------------------------------------------------------------------------
+// CalDAV / iCloud interfaces
+// ---------------------------------------------------------------------------
+
+export interface ICloudEvent {
+  id: number;
+  uid: string;
+  etag: string | null;
+  href: string | null;
+  title: string;
+  startAt: string;
+  endAt: string;
+  location: string | null;
+  description: string | null;
+  allDay: number;
+  rawIcs: string | null;
+  lastSyncedAt: string;
+  createdAt: string;
+  forwardedEventId: number | null;
+}
+
+export interface CalendarInfo {
+  href: string;
+  displayName: string;
+  supportsVevent: boolean;
+  color: string | null;
+  ctag: string | null;
+}
+
+export interface SyncCaldavResult {
+  synced: number;
+  deleted: number;
+  errors: string[];
+}
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSetting: (key: string, value: string) =>
@@ -273,6 +319,18 @@ export const api = {
     invoke('get_event_members', { eventId }),
   deleteEvent: (id: number): Promise<void> =>
     invoke('delete_event', { id }),
+
+  // CalDAV / iCloud commands
+  testCaldavConnection: (caldavUrl: string, username: string, password: string): Promise<CalendarInfo[]> =>
+    invoke('test_caldav_connection', { caldavUrl, username, password }),
+  selectCaldavCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
+    invoke('select_caldav_calendar', { calendarPath, calendarName }),
+  disconnectCaldav: (): Promise<void> =>
+    invoke('disconnect_caldav'),
+  syncCaldav: (): Promise<SyncCaldavResult> =>
+    invoke('sync_caldav'),
+  listIcloudEvents: (): Promise<ICloudEvent[]> =>
+    invoke('list_icloud_events'),
 };
 
 // ---------------------------------------------------------------------------

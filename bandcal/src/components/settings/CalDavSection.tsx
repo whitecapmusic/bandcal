@@ -1,0 +1,400 @@
+import { useState } from 'react';
+import { AlertDialog } from 'radix-ui';
+import { Cloud, Check, Loader2, ExternalLink, Unplug } from 'lucide-react';
+import { toast } from 'sonner';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { api, type Settings, type CalendarInfo } from '@/lib/api';
+import { SettingsField } from './SettingsField';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+
+interface CalDavSectionProps {
+  settings: Settings;
+  onRefresh: () => void;
+}
+
+export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
+  const isConnected = settings.caldav_connected === 1;
+
+  // Local state for input fields (not-connected mode)
+  const [caldavUrl, setCaldavUrl] = useState(settings.caldav_url || 'https://caldav.icloud.com');
+  const [username, setUsername] = useState(settings.caldav_username);
+  const [password, setPassword] = useState(settings.caldav_password);
+
+  // Test state
+  const [isTesting, setIsTesting] = useState(false);
+  const [calendars, setCalendars] = useState<CalendarInfo[] | null>(null);
+  const [selectedCalendar, setSelectedCalendar] = useState<string | null>(null);
+  const [isConnecting, setIsConnecting] = useState(false);
+
+  // Disconnect dialog
+  const [disconnectOpen, setDisconnectOpen] = useState(false);
+  const [isDisconnecting, setIsDisconnecting] = useState(false);
+
+  // Format last test date (same pattern as SMTP)
+  const lastTestDisplay = settings.caldav_last_test_at
+    ? new Date(settings.caldav_last_test_at).toLocaleString('de-DE', {
+        dateStyle: 'short',
+        timeStyle: 'short',
+      })
+    : null;
+
+  // ---- Not connected: test + connect flow ----
+
+  async function handleTest() {
+    if (!caldavUrl.trim() || !username.trim() || !password.trim()) return;
+    setIsTesting(true);
+    setCalendars(null);
+    setSelectedCalendar(null);
+
+    try {
+      const result = await api.testCaldavConnection(caldavUrl, username, password);
+      // Filter to only calendars that support VEVENT
+      const veventCalendars = result.filter((c) => c.supportsVevent);
+      setCalendars(veventCalendars);
+      if (veventCalendars.length === 1) {
+        setSelectedCalendar(veventCalendars[0].href);
+      }
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Verbindung fehlgeschlagen';
+      toast.error(msg, { duration: Infinity });
+    } finally {
+      setIsTesting(false);
+    }
+  }
+
+  async function handleConnect() {
+    if (!selectedCalendar || !calendars) return;
+    const cal = calendars.find((c) => c.href === selectedCalendar);
+    if (!cal) return;
+
+    setIsConnecting(true);
+    try {
+      await api.selectCaldavCalendar(cal.href, cal.displayName);
+      toast.success(`Kalender "${cal.displayName}" verbunden`, { duration: 5000 });
+      onRefresh();
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Kalender konnte nicht verbunden werden';
+      toast.error(msg, { duration: Infinity });
+    } finally {
+      setIsConnecting(false);
+    }
+  }
+
+  // ---- Connected: disconnect flow ----
+
+  async function handleDisconnect() {
+    setIsDisconnecting(true);
+    try {
+      await api.disconnectCaldav();
+      toast.success('iCloud-Kalender getrennt', { duration: 5000 });
+      setCalendars(null);
+      setSelectedCalendar(null);
+      setDisconnectOpen(false);
+      onRefresh();
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Trennen fehlgeschlagen';
+      toast.error(msg, { duration: Infinity });
+    } finally {
+      setIsDisconnecting(false);
+    }
+  }
+
+  // ---- Connected: re-test to switch calendar ----
+
+  async function handleRetest() {
+    setIsTesting(true);
+    setCalendars(null);
+    setSelectedCalendar(null);
+
+    try {
+      const result = await api.testCaldavConnection(
+        settings.caldav_url,
+        settings.caldav_username,
+        settings.caldav_password,
+      );
+      const veventCalendars = result.filter((c) => c.supportsVevent);
+      setCalendars(veventCalendars);
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';
+      toast.error(msg, { duration: Infinity });
+    } finally {
+      setIsTesting(false);
+    }
+  }
+
+  const canTest = caldavUrl.trim() !== '' && username.trim() !== '' && password.trim() !== '';
+
+  return (
+    <section className="space-y-6">
+      {/* Section header */}
+      <div className="flex items-center gap-2">
+        <Cloud size={16} className="text-primary" />
+        <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider">
+          iCloud-Kalender
+        </h3>
+      </div>
+
+      {isConnected ? (
+        /* ================================================================ */
+        /* CONNECTED STATE                                                  */
+        /* ================================================================ */
+        <div className="max-w-sm space-y-4">
+          {/* Connected indicator */}
+          <div className="flex items-center gap-2 rounded-md border border-green-600/30 bg-green-950/10 px-3 py-2.5">
+            <Check size={16} className="text-green-400 shrink-0" />
+            <span className="text-sm font-medium text-foreground">
+              Verbunden: {settings.caldav_calendar_name || 'Kalender'}
+            </span>
+          </div>
+
+          {/* Last test timestamp */}
+          {lastTestDisplay && (
+            <p className="text-xs text-muted-foreground">
+              Letzter erfolgreicher Test: {lastTestDisplay}
+            </p>
+          )}
+
+          {/* Calendar switcher */}
+          {calendars && calendars.length > 0 ? (
+            <div className="space-y-3">
+              <Label className="text-sm font-medium text-foreground">Kalender wechseln</Label>
+              <div className="space-y-1.5">
+                {calendars.map((cal) => (
+                  <label
+                    key={cal.href}
+                    className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer hover:bg-secondary transition-colors"
+                  >
+                    <input
+                      type="radio"
+                      name="caldav-calendar-switch"
+                      value={cal.href}
+                      checked={selectedCalendar === cal.href}
+                      onChange={() => setSelectedCalendar(cal.href)}
+                      className="shrink-0"
+                      style={{ accentColor: 'hsl(var(--primary))' }}
+                    />
+                    {cal.color && (
+                      <span
+                        className="w-3 h-3 rounded-full shrink-0"
+                        style={{ backgroundColor: cal.color.slice(0, 7) }}
+                      />
+                    )}
+                    <span className="text-sm text-foreground">{cal.displayName}</span>
+                  </label>
+                ))}
+              </div>
+              <Button
+                onClick={handleConnect}
+                disabled={!selectedCalendar || isConnecting}
+                className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40"
+              >
+                {isConnecting ? (
+                  <span className="flex items-center gap-2">
+                    <Loader2 size={15} className="animate-spin" />
+                    Wechsle...
+                  </span>
+                ) : (
+                  'Kalender wechseln'
+                )}
+              </Button>
+            </div>
+          ) : (
+            <Button
+              variant="outline"
+              onClick={handleRetest}
+              disabled={isTesting}
+              className="w-full"
+            >
+              {isTesting ? (
+                <span className="flex items-center gap-2">
+                  <Loader2 size={15} className="animate-spin" />
+                  Lade Kalender...
+                </span>
+              ) : (
+                'Kalender wechseln'
+              )}
+            </Button>
+          )}
+
+          {/* Disconnect button */}
+          <Button
+            variant="outline"
+            onClick={() => setDisconnectOpen(true)}
+            className="w-full border-red-600/30 text-red-400 hover:bg-red-600/10 hover:text-red-400"
+          >
+            <Unplug size={15} className="mr-2" />
+            Verbindung trennen
+          </Button>
+        </div>
+      ) : (
+        /* ================================================================ */
+        /* NOT CONNECTED STATE                                              */
+        /* ================================================================ */
+        <div className="max-w-sm space-y-4">
+          {/* CalDAV URL */}
+          <SettingsField
+            label="CalDAV-URL"
+            settingsKey="caldav_url"
+            value={caldavUrl}
+            placeholder="https://caldav.icloud.com"
+            onValueChange={setCaldavUrl}
+          />
+
+          {/* Username */}
+          <SettingsField
+            label="Benutzername (Apple-ID E-Mail)"
+            settingsKey="caldav_username"
+            value={username}
+            placeholder="name@icloud.com"
+            onValueChange={setUsername}
+          />
+
+          {/* App-specific password */}
+          <div className="space-y-1.5">
+            <SettingsField
+              label="App-Passwort"
+              settingsKey="caldav_password"
+              value={password}
+              type="password"
+              placeholder="xxxx-xxxx-xxxx-xxxx"
+              onValueChange={setPassword}
+            />
+            <button
+              type="button"
+              onClick={() => openUrl('https://support.apple.com/en-us/102654')}
+              className="text-xs text-primary hover:underline flex items-center gap-1"
+            >
+              So erstellen Sie ein App-spezifisches Passwort
+              <ExternalLink size={10} />
+            </button>
+          </div>
+
+          {/* Test button */}
+          <Button
+            onClick={handleTest}
+            disabled={!canTest || isTesting}
+            className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {isTesting ? (
+              <span className="flex items-center gap-2">
+                <Loader2 size={15} className="animate-spin" />
+                Verbinde...
+              </span>
+            ) : (
+              'Verbindung testen'
+            )}
+          </Button>
+
+          {/* Hint when button is disabled */}
+          {!canTest && (
+            <p className="text-xs text-muted-foreground">
+              Alle Felder (URL, Benutzername, App-Passwort) muessen ausgefuellt sein.
+            </p>
+          )}
+
+          {/* Calendar list after successful test */}
+          {calendars && calendars.length > 0 && (
+            <div className="space-y-3 pt-2">
+              <Label className="text-sm font-medium text-foreground">
+                Kalender auswaehlen ({calendars.length} gefunden)
+              </Label>
+              <div className="space-y-1.5">
+                {calendars.map((cal) => (
+                  <label
+                    key={cal.href}
+                    className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer hover:bg-secondary transition-colors"
+                  >
+                    <input
+                      type="radio"
+                      name="caldav-calendar"
+                      value={cal.href}
+                      checked={selectedCalendar === cal.href}
+                      onChange={() => setSelectedCalendar(cal.href)}
+                      className="shrink-0"
+                      style={{ accentColor: 'hsl(var(--primary))' }}
+                    />
+                    {cal.color && (
+                      <span
+                        className="w-3 h-3 rounded-full shrink-0"
+                        style={{ backgroundColor: cal.color.slice(0, 7) }}
+                      />
+                    )}
+                    <span className="text-sm text-foreground">{cal.displayName}</span>
+                  </label>
+                ))}
+              </div>
+              <Button
+                onClick={handleConnect}
+                disabled={!selectedCalendar || isConnecting}
+                className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40"
+              >
+                {isConnecting ? (
+                  <span className="flex items-center gap-2">
+                    <Loader2 size={15} className="animate-spin" />
+                    Verbinde...
+                  </span>
+                ) : (
+                  'Kalender verbinden'
+                )}
+              </Button>
+            </div>
+          )}
+
+          {calendars && calendars.length === 0 && (
+            <p className="text-xs text-amber-400">
+              Keine Kalender mit Termin-Unterstuetzung gefunden. Bitte pruefen Sie die Zugangsdaten.
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================ */}
+      {/* Disconnect Confirmation AlertDialog                               */}
+      {/* ================================================================ */}
+      <AlertDialog.Root open={disconnectOpen} onOpenChange={setDisconnectOpen}>
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
+          <AlertDialog.Content
+            className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[420px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
+            aria-describedby="disconnect-caldav-description"
+          >
+            <AlertDialog.Title className="text-base font-semibold mb-1">
+              iCloud-Kalender trennen
+            </AlertDialog.Title>
+            <AlertDialog.Description
+              id="disconnect-caldav-description"
+              className="text-sm text-muted-foreground mt-2"
+            >
+              Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden geloescht.
+              Bereits weitergeleitete Termine bleiben erhalten.
+            </AlertDialog.Description>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <AlertDialog.Cancel asChild>
+                <button
+                  type="button"
+                  disabled={isDisconnecting}
+                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50"
+                >
+                  Abbrechen
+                </button>
+              </AlertDialog.Cancel>
+              <AlertDialog.Action asChild>
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnect()}
+                  disabled={isDisconnecting}
+                  className="px-4 py-2 rounded-md bg-red-600 text-white text-sm font-medium hover:bg-red-700 transition-colors flex items-center gap-2 disabled:opacity-50"
+                >
+                  {isDisconnecting && <Loader2 size={14} className="animate-spin" />}
+                  Trennen
+                </button>
+              </AlertDialog.Action>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+    </section>
+  );
+}
