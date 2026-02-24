@@ -1,0 +1,343 @@
+//! CalDAV HTTP client for iCloud calendar integration.
+//!
+//! Provides the full iCloud discovery sequence:
+//!   1. PROPFIND caldav_url → current-user-principal
+//!   2. PROPFIND principal → calendar-home-set (with partition host)
+//!   3. PROPFIND calendar-home → list calendars
+//!   4. REPORT calendar → fetch events with time-range filter
+//!
+//! Uses custom HTTP methods (PROPFIND, REPORT) via `reqwest::Method::from_bytes`.
+
+use std::sync::OnceLock;
+use reqwest::Method;
+use base64::Engine;
+use icalendar::{Calendar, CalendarComponent, Component, EventLike};
+
+use super::types::{CalendarInfo, DiscoveryResult, ICloudEvent};
+use super::xml;
+use crate::dateutil::date_perhaps_time_to_utc;
+
+// ---------------------------------------------------------------------------
+// Custom HTTP Method Singletons (per RESEARCH.md Pitfall 4)
+// ---------------------------------------------------------------------------
+
+fn propfind_method() -> &'static Method {
+    static METHOD: OnceLock<Method> = OnceLock::new();
+    METHOD.get_or_init(|| Method::from_bytes(b"PROPFIND").expect("PROPFIND is valid"))
+}
+
+fn report_method() -> &'static Method {
+    static METHOD: OnceLock<Method> = OnceLock::new();
+    METHOD.get_or_init(|| Method::from_bytes(b"REPORT").expect("REPORT is valid"))
+}
+
+// ---------------------------------------------------------------------------
+// Auth Helper
+// ---------------------------------------------------------------------------
+
+/// Encode Basic Auth credentials as a base64 string.
+fn auth_header(username: &str, password: &str) -> String {
+    let credentials = format!("{}:{}", username, password);
+    base64::engine::general_purpose::STANDARD.encode(credentials)
+}
+
+// ---------------------------------------------------------------------------
+// Core CalDAV Request
+// ---------------------------------------------------------------------------
+
+/// Send a CalDAV request with the given method, URL, auth, body, and Depth header.
+///
+/// Handles:
+/// - 207 Multi-Status as success (per CalDAV spec)
+/// - 401 → German error message (per locked decision)
+/// - Other status codes → formatted error
+pub async fn caldav_request(
+    client: &reqwest::Client,
+    method: &Method,
+    url: &str,
+    username: &str,
+    password: &str,
+    body: &str,
+    depth: &str,
+) -> Result<String, String> {
+    let auth = auth_header(username, password);
+
+    let response = client
+        .request(method.clone(), url)
+        .header("Authorization", format!("Basic {}", auth))
+        .header("Content-Type", "application/xml; charset=utf-8")
+        .header("Depth", depth)
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("CalDAV-Anfrage fehlgeschlagen: {}", e))?;
+
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|e| format!("Antwort konnte nicht gelesen werden: {}", e))?;
+
+    if status.as_u16() == 207 || status.is_success() {
+        Ok(text)
+    } else if status.as_u16() == 401 {
+        Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
+    } else {
+        Err(format!("CalDAV-Fehler {}: {}", status, text))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery: Principal + Calendar-Home
+// ---------------------------------------------------------------------------
+
+/// Run the iCloud CalDAV discovery sequence:
+///   Step 1: PROPFIND caldav_url Depth:0 → current-user-principal
+///   Step 2: PROPFIND principal Depth:0 → calendar-home-set
+///
+/// Returns a `DiscoveryResult` with the principal path and full calendar-home URL.
+///
+/// NOTE: The calendar-home-set from iCloud contains the FULL URL including the
+/// partition host (e.g., `https://p34-caldav.icloud.com:443/12345/calendars/`).
+/// This must be used directly — do NOT reconstruct from the original host (Pitfall 1).
+pub async fn discover(
+    client: &reqwest::Client,
+    caldav_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<DiscoveryResult, String> {
+    // Step 1: Get current-user-principal
+    let resp = caldav_request(
+        client,
+        propfind_method(),
+        caldav_url,
+        username,
+        password,
+        xml::PROPFIND_PRINCIPAL,
+        "0",
+    )
+    .await?;
+
+    let principal_path = xml::parse_principal(&resp)?;
+
+    // Step 2: Construct principal URL (resolve relative href against caldav_url host)
+    let principal_url = resolve_url(caldav_url, &principal_path)?;
+
+    // Step 3: Get calendar-home-set from principal
+    let resp = caldav_request(
+        client,
+        propfind_method(),
+        &principal_url,
+        username,
+        password,
+        xml::PROPFIND_CALENDAR_HOME,
+        "0",
+    )
+    .await?;
+
+    let calendar_home_url = xml::parse_calendar_home(&resp)?;
+
+    Ok(DiscoveryResult {
+        principal_path,
+        calendar_home_url,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// List Calendars
+// ---------------------------------------------------------------------------
+
+/// List all calendars that support VEVENT under the given calendar-home URL.
+pub async fn list_calendars(
+    client: &reqwest::Client,
+    calendar_home_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<Vec<CalendarInfo>, String> {
+    let resp = caldav_request(
+        client,
+        propfind_method(),
+        calendar_home_url,
+        username,
+        password,
+        xml::PROPFIND_LIST_CALENDARS,
+        "1",
+    )
+    .await?;
+
+    Ok(xml::parse_calendar_list(&resp))
+}
+
+// ---------------------------------------------------------------------------
+// Fetch Events
+// ---------------------------------------------------------------------------
+
+/// Fetch events from a specific calendar within a time range.
+///
+/// `calendar_url` is the full URL to the calendar resource
+/// (e.g., `https://p34-caldav.icloud.com/12345/calendars/ABC-DEF/`).
+///
+/// `start_utc` and `end_utc` must be in CalDAV format: `YYYYMMDDTHHMMSSZ`.
+///
+/// Parses the VCALENDAR/VEVENT data from each response entry using the
+/// `icalendar` crate (same pattern as feed sync in blockers.rs).
+pub async fn fetch_events(
+    client: &reqwest::Client,
+    calendar_url: &str,
+    username: &str,
+    password: &str,
+    start_utc: &str,
+    end_utc: &str,
+) -> Result<Vec<ICloudEvent>, String> {
+    let query_body = xml::build_calendar_query(start_utc, end_utc);
+
+    let resp = caldav_request(
+        client,
+        report_method(),
+        calendar_url,
+        username,
+        password,
+        &query_body,
+        "1",
+    )
+    .await?;
+
+    let raw_events = xml::parse_calendar_events(&resp);
+    let mut events = Vec::new();
+
+    for (href, etag, ics_data) in raw_events {
+        match parse_ics_event(&ics_data) {
+            Some(mut ev) => {
+                ev.href = Some(href);
+                ev.etag = Some(etag);
+                ev.raw_ics = Some(ics_data);
+                events.push(ev);
+            }
+            None => {
+                // Skip entries that don't contain a parseable VEVENT
+                continue;
+            }
+        }
+    }
+
+    Ok(events)
+}
+
+// ---------------------------------------------------------------------------
+// ICS Parsing Helper
+// ---------------------------------------------------------------------------
+
+/// Parse a single VCALENDAR/VEVENT ICS string into an `ICloudEvent`.
+///
+/// Uses the `icalendar` crate's parser (same approach as blockers.rs feed sync).
+/// Extracts SUMMARY, DTSTART, DTEND, LOCATION, DESCRIPTION, UID.
+fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
+    let calendar: Calendar = ics_data.parse().ok()?;
+
+    for component in &calendar.components {
+        if let CalendarComponent::Event(event) = component {
+            // Get UID (required)
+            let uid = event.get_uid()?.to_string();
+
+            // Get DTSTART (required)
+            let dtstart = event.get_start()?;
+            let all_day = matches!(dtstart, icalendar::DatePerhapsTime::Date(_));
+            let start_at = date_perhaps_time_to_utc(dtstart.clone(), false);
+
+            // Get DTEND (or compute default)
+            let end_at = match event.get_end() {
+                Some(dtend) => date_perhaps_time_to_utc(dtend, true),
+                None => {
+                    if all_day {
+                        // All-day without DTEND: same day at 23:59:59
+                        if let icalendar::DatePerhapsTime::Date(d) = dtstart {
+                            use chrono::{NaiveTime, TimeZone, Utc};
+                            use chrono_tz::Europe::Berlin;
+                            let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
+                            Berlin.from_local_datetime(&dt)
+                                .unwrap()
+                                .with_timezone(&Utc)
+                                .to_rfc3339()
+                        } else {
+                            start_at.clone()
+                        }
+                    } else {
+                        // Timed without DTEND: start + 1 hour
+                        use chrono::{DateTime, FixedOffset};
+                        let s: DateTime<FixedOffset> =
+                            DateTime::parse_from_rfc3339(&start_at).unwrap_or_else(|_| {
+                                DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()
+                            });
+                        (s + chrono::Duration::hours(1)).to_rfc3339()
+                    }
+                }
+            };
+
+            // Get optional properties
+            let title = event
+                .get_summary()
+                .unwrap_or("Kein Titel")
+                .to_string();
+
+            let location = event.get_location().map(|s| s.to_string());
+            let description = event.get_description().map(|s| s.to_string());
+
+            return Some(ICloudEvent {
+                uid,
+                etag: None,    // filled by caller
+                href: None,    // filled by caller
+                title,
+                start_at,
+                end_at,
+                location,
+                description,
+                all_day,
+                raw_ics: None, // filled by caller
+            });
+        }
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// URL Resolution Helper
+// ---------------------------------------------------------------------------
+
+/// Resolve a relative path against a base URL.
+///
+/// If `path` is already a full URL (starts with `http`), return it as-is.
+/// Otherwise, extract the scheme + host from `base_url` and prepend it.
+fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return Ok(path.to_string());
+    }
+
+    // Extract scheme + host from base_url
+    // e.g., "https://caldav.icloud.com/foo" → "https://caldav.icloud.com"
+    let url_parts: Vec<&str> = base_url.splitn(4, '/').collect();
+    if url_parts.len() < 3 {
+        return Err(format!("Ungueltige CalDAV-URL: {}", base_url));
+    }
+    let base = format!("{}//{}", url_parts[0], url_parts[2]);
+
+    // Ensure path starts with /
+    if path.starts_with('/') {
+        Ok(format!("{}{}", base, path))
+    } else {
+        Ok(format!("{}/{}", base, path))
+    }
+}
+
+/// Build a reqwest Client configured for CalDAV requests.
+///
+/// Uses `redirect::Policy::none()` per RESEARCH.md recommendation:
+/// iCloud returns partition server URLs in XML content (not via HTTP redirects),
+/// so we handle routing manually.
+pub fn build_caldav_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("HTTP-Client-Fehler: {}", e))
+}

@@ -2,6 +2,8 @@ mod db;
 mod error;
 mod commands;
 pub mod ics;
+pub mod caldav;
+pub mod dateutil;
 
 use db::{AppState, setup_db};
 use tauri::Manager;
