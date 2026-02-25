@@ -300,11 +300,11 @@ export const api = {
 
   // Conflict / Dashboard commands
   checkConflicts: (startAt: string, endAt: string, memberIds: number[]): Promise<ConflictInfo[]> =>
-    invoke('check_conflicts', { start_at: startAt, end_at: endAt, member_ids: memberIds }),
+    invoke('check_conflicts', { startAt, endAt, memberIds }),
   getDashboardStats: (): Promise<DashboardStats> =>
     invoke('get_dashboard_stats'),
   getConflictsForEvents: (eventIds: number[]): Promise<EventConflict[]> =>
-    invoke('get_conflicts_for_events', { event_ids: eventIds }),
+    invoke('get_conflicts_for_events', { eventIds }),
 
   // Event commands
   listEvents: (): Promise<BandEvent[]> => invoke('list_events'),
