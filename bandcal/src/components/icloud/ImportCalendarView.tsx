@@ -27,6 +27,7 @@ import {
   EVENT_TYPE_COLORS,
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 interface ImportCalendarViewProps {
   events: ICloudEvent[];
@@ -117,7 +118,7 @@ export function ImportCalendarView({
       setBlockers(blkrs);
       setMembers(mbrs);
     } catch (err) {
-      console.error('[BandCal] ImportCalendarView overlay load failed:', err);
+      showApiError(err, 'Kalender-Overlay konnte nicht geladen werden');
     }
   }, []);
 

@@ -6,6 +6,7 @@ import { format, parseISO } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { toast } from 'sonner';
 import { api, type BandEvent, type ConflictMember, type EventSendStatus, type SendProgress } from '@/lib/api';
+import { showApiError } from '@/lib/errors';
 
 interface SendDialogProps {
   open: boolean;
@@ -43,7 +44,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
         setSendStatus(statusResult);
       })
       .catch((err) => {
-        console.error('[BandCal] SendDialog load failed:', err);
+        showApiError(err, 'Sende-Dialog konnte nicht geladen werden');
       })
       .finally(() => {
         setLoading(false);
