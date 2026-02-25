@@ -83,6 +83,7 @@ export function SettingsField({
             'pr-8',
             type === 'password' ? 'pr-16' : '',
             'focus-visible:ring-[var(--color-mint)] focus-visible:ring-offset-0',
+            error ? 'border-red-500' : '',
           ].join(' ')}
         />
         {/* Password eye toggle */}
