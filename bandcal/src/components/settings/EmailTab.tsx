@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Check, Info, Loader2 } from 'lucide-react';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { Settings, api } from '@/lib/api';
 import { SettingsField } from './SettingsField';
 import { smtpPresets } from './SmtpPresets';
@@ -232,22 +233,20 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
                 normalen Login-Passworts.
               </p>
               <div className="mt-1.5 space-y-0.5">
-                <a
-                  href="https://appleid.apple.com/account/manage"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="underline hover:no-underline block"
+                <button
+                  type="button"
+                  onClick={() => openUrl('https://appleid.apple.com/account/manage')}
+                  className="underline hover:no-underline block text-left cursor-pointer"
                 >
                   iCloud App-Passwort erstellen
-                </a>
-                <a
-                  href="https://myaccount.google.com/apppasswords"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="underline hover:no-underline block"
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openUrl('https://myaccount.google.com/apppasswords')}
+                  className="underline hover:no-underline block text-left cursor-pointer"
                 >
                   Gmail App-Passwort erstellen
-                </a>
+                </button>
               </div>
             </div>
           </div>
