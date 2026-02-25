@@ -1,5 +1,7 @@
-import { Sun, Moon } from 'lucide-react';
-import { Settings } from '@/lib/api';
+import { Sun, Moon, Upload, Trash2 } from 'lucide-react';
+import { useRef, useState, useEffect } from 'react';
+import { Settings, api } from '@/lib/api';
+import { showApiError } from '@/lib/errors';
 import { SettingsField } from './SettingsField';
 import { useTheme } from '@/hooks/useTheme';
 import { FactoryResetSection } from './FactoryResetSection';
@@ -11,6 +13,46 @@ interface GeneralTabProps {
 
 export function GeneralTab({ settings, refresh }: GeneralTabProps) {
   const { theme, toggle } = useTheme();
+  const [logoPreview, setLogoPreview] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    api.getBandLogo().then((data) => {
+      if (data) setLogoPreview('data:image/png;base64,' + data);
+    }).catch(() => { /* non-critical */ });
+  }, []);
+
+  function handleLogoUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = reader.result as string;
+      const base64 = dataUrl.split(',')[1];
+      try {
+        await api.uploadBandLogo(base64);
+        setLogoPreview(dataUrl);
+        window.dispatchEvent(new Event('bandcal:logo-changed'));
+        refresh();
+      } catch (err) {
+        showApiError(err, 'Logo-Upload');
+      }
+    };
+    reader.readAsDataURL(file);
+    // Reset input so same file can be re-selected
+    e.target.value = '';
+  }
+
+  async function handleLogoRemove() {
+    try {
+      await api.removeBandLogo();
+      setLogoPreview(null);
+      window.dispatchEvent(new Event('bandcal:logo-changed'));
+      refresh();
+    } catch (err) {
+      showApiError(err, 'Logo entfernen');
+    }
+  }
 
   async function handleThemeToggle() {
     toggle(); // toggles DOM class + persists to DB via useTheme
@@ -20,6 +62,44 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
 
   return (
     <div className="space-y-8">
+      {/* Section: Band-Logo */}
+      <section>
+        <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">
+          Band-Logo
+        </h3>
+        <div className="flex items-center gap-4">
+          {logoPreview ? (
+            <img src={logoPreview} alt="Band-Logo" className="h-16 w-16 rounded-md object-cover border border-border" />
+          ) : (
+            <div className="h-16 w-16 rounded-md border border-dashed border-border flex items-center justify-center text-muted-foreground">
+              <Upload size={20} />
+            </div>
+          )}
+          <div className="space-y-2">
+            <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={handleLogoUpload} />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-card hover:bg-secondary transition-colors text-sm font-medium text-foreground"
+            >
+              <Upload size={15} />
+              {logoPreview ? 'Logo ersetzen' : 'Logo hochladen'}
+            </button>
+            {logoPreview && (
+              <button
+                type="button"
+                onClick={handleLogoRemove}
+                className="flex items-center gap-2 px-3 py-1.5 rounded-md text-sm text-destructive hover:bg-destructive/10 transition-colors"
+              >
+                <Trash2 size={14} />
+                Entfernen
+              </button>
+            )}
+            <p className="text-xs text-muted-foreground">PNG, JPEG oder WebP. Wird in der Seitenleiste angezeigt.</p>
+          </div>
+        </div>
+      </section>
+
       {/* Section: Darstellung */}
       <section>
         <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">

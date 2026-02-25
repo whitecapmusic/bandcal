@@ -1,6 +1,8 @@
+import { useState, useEffect } from 'react';
 import { NavLink } from 'react-router';
 import { LayoutDashboard, Users, Calendar, Settings, ChevronLeft, ChevronRight, CalendarOff, CalendarDays } from 'lucide-react';
 import { useSidebar } from '../../hooks/useSidebar';
+import { api } from '../../lib/api';
 import {
   Tooltip,
   TooltipContent,
@@ -20,6 +22,18 @@ const navItems = [
 
 export default function Sidebar() {
   const { collapsed, toggle } = useSidebar();
+  const [logoData, setLogoData] = useState<string | null>(null);
+
+  useEffect(() => {
+    function loadLogo() {
+      api.getBandLogo().then((data) => {
+        setLogoData(data ? 'data:image/png;base64,' + data : null);
+      }).catch(() => { /* silent — non-critical */ });
+    }
+    loadLogo();
+    window.addEventListener('bandcal:logo-changed', loadLogo);
+    return () => window.removeEventListener('bandcal:logo-changed', loadLogo);
+  }, []);
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -33,9 +47,18 @@ export default function Sidebar() {
         {/* Logo */}
         <div className="flex items-center h-14 px-4 border-b border-sidebar-border shrink-0 overflow-hidden">
           {collapsed ? (
-            <span className="text-primary font-bold text-lg tracking-wider w-full text-center">BC</span>
+            logoData ? (
+              <img src={logoData} alt="Logo" className="h-7 w-7 rounded object-cover mx-auto" />
+            ) : (
+              <span className="text-primary font-bold text-lg tracking-wider w-full text-center">BC</span>
+            )
           ) : (
-            <span className="text-primary font-bold text-xl tracking-wide whitespace-nowrap">BandCal</span>
+            <div className="flex items-center gap-2">
+              {logoData && (
+                <img src={logoData} alt="Logo" className="h-7 w-7 rounded object-cover shrink-0" />
+              )}
+              <span className="text-primary font-bold text-xl tracking-wide whitespace-nowrap">BandCal</span>
+            </div>
           )}
         </div>
 
