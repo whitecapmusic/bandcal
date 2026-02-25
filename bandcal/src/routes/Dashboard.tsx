@@ -404,9 +404,9 @@ export default function Dashboard() {
                       {formatEventDate(event.start_at)}
                     </p>
                     <div className="flex flex-wrap gap-x-3 gap-y-1">
-                      {conflicts.map((c, i) => (
+                      {conflicts.map((c) => (
                         <span
-                          key={i}
+                          key={`${c.memberId}-${c.blockerTitle}`}
                           className="text-xs font-medium"
                           style={{ color: '#EAB308' }}
                         >

@@ -71,8 +71,8 @@ export function ConflictBadge({ conflicts, compact = false }: ConflictBadgeProps
         </TooltipTrigger>
         <TooltipContent>
           <ul className="space-y-0.5">
-            {tooltipLines.map((line, i) => (
-              <li key={i}>{line}</li>
+            {tooltipLines.map((line) => (
+              <li key={line}>{line}</li>
             ))}
           </ul>
         </TooltipContent>

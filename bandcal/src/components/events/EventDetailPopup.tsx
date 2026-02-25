@@ -155,8 +155,8 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, 
                   <ConflictBadge conflicts={conflicts.map((c) => ({ memberName: c.memberName, blockerTitle: c.blockerTitle }))} />
                 </div>
                 <div className="space-y-0.5 pl-0.5">
-                  {conflicts.map((c, i) => (
-                    <p key={i} className="text-muted-foreground">
+                  {conflicts.map((c) => (
+                    <p key={`${c.memberId}-${c.blockerTitle}`} className="text-muted-foreground">
                       {c.memberName}{c.blockerTitle ? ` (${c.blockerTitle})` : ''}
                     </p>
                   ))}

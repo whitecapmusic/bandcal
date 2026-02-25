@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Check, Loader2 } from 'lucide-react';
+import { Check, Info, Loader2 } from 'lucide-react';
 import { Settings, api } from '@/lib/api';
 import { SettingsField } from './SettingsField';
 import { smtpPresets } from './SmtpPresets';
@@ -207,6 +207,38 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             placeholder="App-Passwort oder SMTP-Passwort"
             onValueChange={setSmtpPasswordLocal}
           />
+
+          {/* App-Passwort Hinweis */}
+          <div className="flex items-start gap-2 rounded-md border border-sky-400/30 bg-sky-50 px-3 py-2.5 text-sky-800 dark:bg-sky-900/20 dark:border-sky-600 dark:text-sky-200">
+            <Info size={15} className="flex-shrink-0 mt-0.5" />
+            <div className="text-xs leading-relaxed">
+              <p className="font-medium mb-1">
+                Verwende ein App-spezifisches Passwort
+              </p>
+              <p>
+                Die meisten E-Mail-Anbieter erfordern ein spezielles App-Passwort
+                statt deines normalen Login-Passworts.
+              </p>
+              <div className="mt-1.5 space-y-0.5">
+                <a
+                  href="https://appleid.apple.com/account/manage"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline hover:no-underline block"
+                >
+                  iCloud App-Passwort erstellen
+                </a>
+                <a
+                  href="https://myaccount.google.com/apppasswords"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline hover:no-underline block"
+                >
+                  Gmail App-Passwort erstellen
+                </a>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

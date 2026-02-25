@@ -239,8 +239,8 @@ export function ImportCalendarView({
         className="flex-1 grid"
         style={{ gridTemplateRows: `repeat(${weeks.length}, minmax(100px, 1fr))` }}
       >
-        {weeks.map((week, wi) => (
-          <div key={wi} className="grid grid-cols-7">
+        {weeks.map((week) => (
+          <div key={week[0].toISOString()} className="grid grid-cols-7">
             {week.map((day) => {
               const isCurrentMonth = isSameMonth(day, currentDate);
               const isTodayDay = isToday(day);
