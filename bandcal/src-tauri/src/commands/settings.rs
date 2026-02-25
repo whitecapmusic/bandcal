@@ -1,4 +1,5 @@
 use tauri::State;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use crate::{db::AppState, error::{AppError, Result}};
 
 /// Data counts shown in the factory reset confirmation dialog.
@@ -107,6 +108,7 @@ pub struct Settings {
     pub caldav_last_test_at: Option<String>,
     pub caldav_last_test_ok: i64,
     pub caldav_connected: i64,
+    pub band_logo: String,
 }
 
 /// Internal helper: fetch settings without needing a Tauri State wrapper.
@@ -118,7 +120,8 @@ pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
          smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed, band_name, \
          caldav_url, caldav_username, caldav_password, caldav_calendar_path, \
          caldav_calendar_name, caldav_server_url, caldav_principal_path, \
-         caldav_last_test_at, caldav_last_test_ok, caldav_connected \
+         caldav_last_test_at, caldav_last_test_ok, caldav_connected, \
+         band_logo \
          FROM settings WHERE id = 1"
     )
     .fetch_one(db)
@@ -218,6 +221,7 @@ pub async fn update_setting(
         "timezone"
         | "organizer_name"
         | "band_name"
+        | "band_logo"
         | "smtp_user"
         | "smtp_password"
         | "caldav_url"
@@ -422,7 +426,108 @@ pub async fn send_test_email(
     mailer.send(email).await?;
 
     Ok(format!(
-        "Erfolgreich uber {} an {}:{} gesendet",
-        settings.smtp_encryption, host, port
+        "Test-E-Mail von {} an {} gesendet ({}://{}:{})",
+        settings.organizer_email, recipient, settings.smtp_encryption, host, port
     ))
+}
+
+/// Upload a band logo image (base64-encoded) and store it in the app data directory.
+///
+/// The decoded bytes are written to `{app_data_dir}/band_logo.png` and the
+/// `band_logo` setting in the database is set to `"band_logo.png"`.
+#[tauri::command]
+pub async fn upload_band_logo(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    data: String,
+) -> Result<()> {
+    use tauri::Manager;
+
+    let bytes = STANDARD.decode(&data).map_err(|e| {
+        AppError::Other(format!("Logo konnte nicht dekodiert werden: {}", e))
+    })?;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+
+    std::fs::create_dir_all(&data_dir).map_err(|e| {
+        AppError::Other(format!("Logo konnte nicht gespeichert werden: {}", e))
+    })?;
+
+    let logo_path = data_dir.join("band_logo.png");
+    std::fs::write(&logo_path, &bytes).map_err(|e| {
+        AppError::Other(format!("Logo konnte nicht gespeichert werden: {}", e))
+    })?;
+
+    sqlx::query("UPDATE settings SET band_logo = ? WHERE id = 1")
+        .bind("band_logo.png")
+        .execute(&state.db)
+        .await?;
+
+    Ok(())
+}
+
+/// Retrieve the band logo as a base64-encoded string, or None if no logo is set.
+///
+/// Reads the `band_logo` setting from the database. If non-empty and the file
+/// exists on disk, returns the base64-encoded image data. Otherwise returns None.
+#[tauri::command]
+pub async fn get_band_logo(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>> {
+    use tauri::Manager;
+
+    let band_logo: String = sqlx::query_scalar("SELECT band_logo FROM settings WHERE id = 1")
+        .fetch_one(&state.db)
+        .await?;
+
+    if band_logo.is_empty() {
+        return Ok(None);
+    }
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+
+    let logo_path = data_dir.join("band_logo.png");
+
+    if !logo_path.exists() {
+        return Ok(None);
+    }
+
+    let bytes = std::fs::read(&logo_path).map_err(|e| {
+        AppError::Other(format!("Logo konnte nicht gelesen werden: {}", e))
+    })?;
+
+    Ok(Some(STANDARD.encode(&bytes)))
+}
+
+/// Remove the band logo: clears the database setting and deletes the file from disk.
+#[tauri::command]
+pub async fn remove_band_logo(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    use tauri::Manager;
+
+    sqlx::query("UPDATE settings SET band_logo = '' WHERE id = 1")
+        .execute(&state.db)
+        .await?;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+
+    let logo_path = data_dir.join("band_logo.png");
+
+    if logo_path.exists() {
+        let _ = std::fs::remove_file(&logo_path);
+    }
+
+    Ok(())
 }

@@ -26,6 +26,7 @@ export interface Settings {
   caldav_last_test_at: string | null;
   caldav_last_test_ok: number;
   caldav_connected: number;
+  band_logo: string;
 }
 
 export interface Member {
@@ -222,6 +223,9 @@ export const api = {
     invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
   factoryReset: () => invoke('factory_reset'),
+  uploadBandLogo: (data: string) => invoke('upload_band_logo', { data }),
+  getBandLogo: () => invoke<string | null>('get_band_logo'),
+  removeBandLogo: () => invoke('remove_band_logo'),
 
   // Member commands
   listMembers: (): Promise<Member[]> =>

@@ -1,0 +1,1 @@
+ALTER TABLE settings ADD COLUMN band_logo TEXT NOT NULL DEFAULT '';
