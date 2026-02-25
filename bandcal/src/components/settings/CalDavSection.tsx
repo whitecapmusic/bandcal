@@ -262,7 +262,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             />
             <button
               type="button"
-              onClick={() => openUrl('https://support.apple.com/en-us/102654')}
+              onClick={() => openUrl('https://support.apple.com/de-de/102654')}
               className="text-xs text-primary hover:underline flex items-center gap-1"
             >
               So erstellen Sie ein App-spezifisches Passwort

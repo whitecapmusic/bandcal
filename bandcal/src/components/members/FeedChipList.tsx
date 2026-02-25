@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Plus, X, Loader2, CheckCircle, AlertCircle, RefreshCw } from 'lucide-react';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { api, type MemberFeed, type FeedValidationResult } from '@/lib/api';
@@ -362,14 +363,13 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
           <li><span className="font-medium">Outlook:</span> Einstellungen → Geteilte Kalender → ICS-Link veröffentlichen</li>
         </ul>
         <p>
-          <a
-            href="https://www.onecal.io/de/blog/how-to-get-an-ics-url-for-your-calendar"
-            target="_blank"
-            rel="noopener noreferrer"
+          <button
+            type="button"
+            onClick={() => openUrl('https://www.onecal.io/de/blog/how-to-get-an-ics-url-for-your-calendar')}
             className="text-primary hover:underline"
           >
             Ausführliche Anleitung für alle Kalender-Anbieter →
-          </a>
+          </button>
         </p>
       </div>
     </div>
