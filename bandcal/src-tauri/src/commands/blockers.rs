@@ -458,6 +458,18 @@ pub async fn create_blocker(
 ) -> Result<i64> {
     use chrono::NaiveDate;
 
+    // Validate date input length before string slicing (INTG-06)
+    if start_at.len() < 10 {
+        return Err(AppError::Other(
+            format!("Ungueltiges Startdatum-Format: '{}' (erwartet mind. 10 Zeichen, z.B. 2026-03-01T19:00:00.000Z)", start_at)
+        ));
+    }
+    if end_at.len() < 10 {
+        return Err(AppError::Other(
+            format!("Ungueltiges Enddatum-Format: '{}' (erwartet mind. 10 Zeichen, z.B. 2026-03-01T21:00:00.000Z)", end_at)
+        ));
+    }
+
     let mut total_inserted: i64 = 0;
 
     // Determine date instances to create
@@ -547,7 +559,9 @@ pub async fn create_blocker(
         None
     };
 
-    // Insert one row per member x per instance
+    // Insert one row per member x per instance (wrapped in transaction for atomicity)
+    let mut tx = state.db.begin().await?;
+
     for member_id in &member_ids {
         for (s, e) in &instances {
             sqlx::query(
@@ -562,12 +576,14 @@ pub async fn create_blocker(
             .bind(e)
             .bind(if all_day { 1i64 } else { 0i64 })
             .bind(&recurrence_group_id)
-            .execute(&state.db)
+            .execute(&mut *tx)
             .await?;
 
             total_inserted += 1;
         }
     }
+
+    tx.commit().await?;
 
     Ok(total_inserted)
 }
