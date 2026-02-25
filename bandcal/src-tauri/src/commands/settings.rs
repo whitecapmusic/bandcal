@@ -3,11 +3,15 @@ use crate::{db::AppState, error::{AppError, Result}};
 
 /// Data counts shown in the factory reset confirmation dialog.
 #[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResetCounts {
     pub members: i64,
     pub events: i64,
     pub blockers: i64,
     pub feeds: i64,
+    pub icloud_events: i64,
+    pub icloud_event_forwards: i64,
+    pub event_send_log: i64,
 }
 
 /// Returns the count of all data records that will be deleted on factory reset.
@@ -20,7 +24,10 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
           (SELECT COUNT(*) FROM members) AS member_count, \
           (SELECT COUNT(*) FROM events) AS event_count, \
           (SELECT COUNT(*) FROM blockers) AS blocker_count, \
-          (SELECT COUNT(*) FROM member_feeds) AS feed_count"
+          (SELECT COUNT(*) FROM member_feeds) AS feed_count, \
+          (SELECT COUNT(*) FROM icloud_events) AS icloud_event_count, \
+          (SELECT COUNT(*) FROM icloud_event_forwards) AS icloud_forward_count, \
+          (SELECT COUNT(*) FROM event_send_log) AS send_log_count"
     )
     .fetch_one(&state.db)
     .await?;
@@ -30,6 +37,9 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
         events: row.get("event_count"),
         blockers: row.get("blocker_count"),
         feeds: row.get("feed_count"),
+        icloud_events: row.get("icloud_event_count"),
+        icloud_event_forwards: row.get("icloud_forward_count"),
+        event_send_log: row.get("send_log_count"),
     })
 }
 
@@ -250,7 +260,10 @@ pub async fn update_setting(
             return Err(AppError::Other(format!(
                 "Unknown settings key: '{}'. Valid keys: theme, timezone, organizer_name, \
                  organizer_email, band_name, smtp_host, smtp_port, smtp_user, smtp_password, \
-                 smtp_encryption, smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed",
+                 smtp_encryption, smtp_last_test_at, smtp_last_test_ok, sidebar_collapsed, \
+                 caldav_url, caldav_username, caldav_password, caldav_calendar_path, \
+                 caldav_calendar_name, caldav_server_url, caldav_principal_path, \
+                 caldav_last_test_at, caldav_last_test_ok, caldav_connected",
                 unknown
             )));
         }

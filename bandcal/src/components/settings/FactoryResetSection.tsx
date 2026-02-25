@@ -134,7 +134,7 @@ export function FactoryResetSection() {
                   ) : counts === null ? (
                     /* Loading skeleton */
                     <div className="space-y-1.5">
-                      {[1, 2, 3, 4, 5].map((i) => (
+                      {[1, 2, 3, 4, 5, 6, 7, 8].map((i) => (
                         <div
                           key={i}
                           className="h-3.5 rounded bg-muted animate-pulse"
@@ -148,6 +148,9 @@ export function FactoryResetSection() {
                       <li>{counts.events} Termine</li>
                       <li>{counts.blockers} Sperrtermine</li>
                       <li>{counts.feeds} Kalender-Feeds</li>
+                      <li>{counts.icloudEvents} iCloud-Termine</li>
+                      <li>{counts.icloudEventForwards} Weiterleitungen</li>
+                      <li>{counts.eventSendLog} E-Mail-Protokoll</li>
                       <li className="text-muted-foreground text-xs mt-1">
                         Alle Einstellungen (SMTP, Zeitzone, Absender)
                       </li>

@@ -366,6 +366,9 @@ export interface ResetCounts {
   events: number;
   blockers: number;
   feeds: number;
+  icloudEvents: number;
+  icloudEventForwards: number;
+  eventSendLog: number;
 }
 
 export interface EventConflict {

@@ -392,7 +392,7 @@ pub async fn forward_icloud_event(
         "INSERT INTO icloud_event_forwards \
          (icloud_event_id, bandcal_event_id, source_etag, source_title, source_start_at, source_end_at, source_location, source_description) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT(icloud_event_id) DO UPDATE SET \
+         ON CONFLICT(icloud_event_id, bandcal_event_id) DO UPDATE SET \
            bandcal_event_id=excluded.bandcal_event_id, \
            source_etag=excluded.source_etag, source_title=excluded.source_title, \
            source_start_at=excluded.source_start_at, source_end_at=excluded.source_end_at, \
