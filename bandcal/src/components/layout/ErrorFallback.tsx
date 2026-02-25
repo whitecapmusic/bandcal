@@ -1,13 +1,12 @@
 import { useState } from 'react';
+import type { FallbackProps } from 'react-error-boundary';
 import { AlertTriangle, RotateCcw, ChevronDown, ChevronUp } from 'lucide-react';
 
-interface ErrorFallbackProps {
-  error: Error;
-  resetErrorBoundary: () => void;
-}
-
-export function ErrorFallback({ error, resetErrorBoundary }: ErrorFallbackProps) {
+export function ErrorFallback({ error, resetErrorBoundary }: FallbackProps) {
   const [showDetails, setShowDetails] = useState(false);
+
+  const errorMessage = error instanceof Error ? error.message : String(error);
+  const errorStack = error instanceof Error ? error.stack : undefined;
 
   return (
     <div className="flex flex-col items-center justify-center h-full p-8 text-center gap-4">
@@ -35,9 +34,8 @@ export function ErrorFallback({ error, resetErrorBoundary }: ErrorFallbackProps)
       </button>
       {showDetails && (
         <pre className="mt-2 max-w-lg max-h-48 overflow-auto text-left text-xs bg-muted p-4 rounded-md font-mono whitespace-pre-wrap break-words">
-          {error.message}
-          {'\n\n'}
-          {error.stack}
+          {errorMessage}
+          {errorStack && `\n\n${errorStack}`}
         </pre>
       )}
     </div>

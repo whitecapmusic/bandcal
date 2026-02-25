@@ -1,7 +1,9 @@
 import { useEffect } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router';
+import { ErrorBoundary } from 'react-error-boundary';
 import Sidebar from './Sidebar';
 import Header from './Header';
+import { ErrorFallback } from './ErrorFallback';
 import { Toaster } from '../ui/sonner';
 import { SyncProvider } from '../../hooks/useSyncState';
 import { useSyncState } from '../../hooks/useSyncState';
@@ -53,7 +55,13 @@ function AppShellInner() {
         <Header />
         {/* key causes remount on route change, triggering the page-enter CSS animation */}
         <main key={location.pathname} className="flex-1 overflow-y-auto page-enter">
-          <Outlet />
+          <ErrorBoundary
+            FallbackComponent={ErrorFallback}
+            onReset={() => window.location.reload()}
+            resetKeys={[location.pathname]}
+          >
+            <Outlet />
+          </ErrorBoundary>
         </main>
       </div>
     </div>

@@ -780,7 +780,9 @@ pub async fn send_event_invitation(
             Err(e) => ("failed", Some(e.clone())),
         };
 
-        // Insert send log
+        // Send log INSERT: single statement, inherently atomic in SQLite.
+        // Intentionally NOT wrapped in a multi-statement transaction because
+        // the SMTP send above is an irreversible external side effect (INTG-04).
         sqlx::query(
             "INSERT INTO event_send_log \
              (event_id, member_id, sequence_sent, method, status, error) \
@@ -987,7 +989,9 @@ pub async fn send_event_cancel(
             Err(e) => ("failed", Some(e.clone())),
         };
 
-        // Insert cancel send log
+        // Send log INSERT: single statement, inherently atomic in SQLite.
+        // Intentionally NOT wrapped in a multi-statement transaction because
+        // the SMTP send above is an irreversible external side effect (INTG-04).
         sqlx::query(
             "INSERT INTO event_send_log \
              (event_id, member_id, sequence_sent, method, status, error) \
