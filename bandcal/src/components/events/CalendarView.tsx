@@ -66,9 +66,17 @@ const VIEW_ORDER: ViewMode[] = ['week', 'month', 'year'];
 export function CalendarView({ events, onDayClick, onEventClick, conflictMap, blockers, members }: CalendarViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('month');
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
+  const [focusedDate, setFocusedDate] = useState<Date>(new Date());
+
+  function handleMonthChangeFromKeyboard(newDate: Date) {
+    setCurrentDate(newDate);
+    setFocusedDate(newDate);
+  }
 
   function handleToday() {
-    setCurrentDate(new Date());
+    const today = new Date();
+    setCurrentDate(today);
+    setFocusedDate(today);
   }
 
   function handlePrev() {
@@ -145,6 +153,9 @@ export function CalendarView({ events, onDayClick, onEventClick, conflictMap, bl
         {viewMode === 'month' && (
           <CalendarMonth
             currentDate={currentDate}
+            focusedDate={focusedDate}
+            onFocusedDateChange={setFocusedDate}
+            onMonthChange={handleMonthChangeFromKeyboard}
             events={events}
             onDayClick={onDayClick}
             onEventClick={onEventClick}

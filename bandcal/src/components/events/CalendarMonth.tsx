@@ -1,3 +1,4 @@
+import { useRef, useEffect } from 'react';
 import {
   startOfMonth,
   endOfMonth,
@@ -5,18 +6,29 @@ import {
   endOfWeek,
   eachDayOfInterval,
   isSameMonth,
+  isSameDay,
   isToday,
   parseISO,
   startOfDay,
   endOfDay,
   format,
+  addDays,
+  addMonths,
+  subMonths,
 } from 'date-fns';
+import { de } from 'date-fns/locale';
 import { type BandEvent, type Blocker, type Member, type EventConflict } from '@/lib/api';
 import { CalendarEventBar } from './CalendarEventBar';
 import { cn } from '@/lib/utils';
 
 interface CalendarMonthProps {
   currentDate: Date;
+  /** Currently focused date for roving tabindex (keyboard navigation) */
+  focusedDate?: Date;
+  /** Callback when focused date changes via keyboard */
+  onFocusedDateChange?: (date: Date) => void;
+  /** Callback when keyboard navigation crosses a month boundary */
+  onMonthChange?: (date: Date) => void;
   events: BandEvent[];
   onDayClick: (date: Date) => void;
   onEventClick: (event: BandEvent, el: HTMLElement) => void;
@@ -68,7 +80,46 @@ function getBlockersForDay(blockers: Blocker[], day: Date): Blocker[] {
   });
 }
 
-export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, conflictMap, blockers, members }: CalendarMonthProps) {
+export function CalendarMonth({ currentDate, focusedDate, onFocusedDateChange, onMonthChange, events, onDayClick, onEventClick, conflictMap, blockers, members }: CalendarMonthProps) {
+  const gridRef = useRef<HTMLDivElement>(null);
+  const focusedCellRef = useRef<HTMLDivElement>(null);
+
+  // Auto-focus the cell after focusedDate changes, but only if grid has focus
+  useEffect(() => {
+    if (focusedCellRef.current && gridRef.current?.contains(document.activeElement)) {
+      focusedCellRef.current.focus();
+    }
+  }, [focusedDate]);
+
+  function handleKeyDown(e: React.KeyboardEvent) {
+    if (!focusedDate || !onFocusedDateChange) return;
+
+    let newDate: Date | null = null;
+    switch (e.key) {
+      case 'ArrowRight': newDate = addDays(focusedDate, 1); break;
+      case 'ArrowLeft':  newDate = addDays(focusedDate, -1); break;
+      case 'ArrowDown':  newDate = addDays(focusedDate, 7); break;
+      case 'ArrowUp':    newDate = addDays(focusedDate, -7); break;
+      case 'PageDown':   newDate = addMonths(focusedDate, 1); break;
+      case 'PageUp':     newDate = subMonths(focusedDate, 1); break;
+      case 'Home':       newDate = startOfDay(new Date()); break;
+      case 'Enter':
+      case ' ':
+        e.preventDefault();
+        onDayClick(focusedDate);
+        return;
+      default: return;
+    }
+    e.preventDefault();
+    if (newDate) {
+      onFocusedDateChange(newDate);
+      // If new date is outside current month, trigger month navigation
+      if (onMonthChange && !isSameMonth(newDate, currentDate)) {
+        onMonthChange(newDate);
+      }
+    }
+  }
+
   // Build member name map for blocker labels
   const memberNameMap = new Map<number, string>();
   if (members) {
@@ -86,10 +137,11 @@ export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, c
   return (
     <div className="flex flex-col flex-1 min-h-0">
       {/* Weekday header */}
-      <div className="grid grid-cols-7 border-b border-border">
+      <div role="row" className="grid grid-cols-7 border-b border-border">
         {WEEKDAYS.map((wd) => (
           <div
             key={wd}
+            role="columnheader"
             className="py-2 text-center text-xs font-medium text-muted-foreground"
           >
             {wd}
@@ -98,9 +150,16 @@ export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, c
       </div>
 
       {/* Day grid */}
-      <div className="flex-1 grid" style={{ gridTemplateRows: `repeat(${weeks.length}, minmax(100px, 1fr))` }}>
-        {weeks.map((week, wi) => (
-          <div key={wi} className="grid grid-cols-7">
+      <div
+        ref={gridRef}
+        role="grid"
+        aria-label="Kalender"
+        onKeyDown={handleKeyDown}
+        className="flex-1 grid"
+        style={{ gridTemplateRows: `repeat(${weeks.length}, minmax(100px, 1fr))` }}
+      >
+        {weeks.map((week) => (
+          <div key={week[0].toISOString()} role="row" className="grid grid-cols-7">
             {week.map((day) => {
               const isCurrentMonth = isSameMonth(day, currentDate);
               const isTodayDay = isToday(day);
@@ -114,14 +173,21 @@ export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, c
                 ? [...new Set(dayBlockers.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
                 : [];
 
+              const isFocused = focusedDate ? isSameDay(day, focusedDate) : false;
+
               return (
                 <div
                   key={day.toISOString()}
+                  role="gridcell"
+                  tabIndex={isFocused ? 0 : -1}
+                  ref={isFocused ? focusedCellRef : undefined}
                   onClick={() => onDayClick(day)}
+                  aria-label={format(day, 'd. MMMM yyyy', { locale: de })}
                   className={cn(
                     'border-b border-r border-border p-1 cursor-pointer',
                     'hover:bg-accent/20 transition-colors',
                     'flex flex-col gap-0.5 min-h-[100px]',
+                    'outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-card',
                   )}
                 >
                   {/* Day number */}
