@@ -1,0 +1,17 @@
+cd bandcal
+npx lint-staged
+
+# Check if any Rust files are staged
+RS_STAGED=$(git diff --cached --name-only --diff-filter=ACM -- 'bandcal/src-tauri/src/**/*.rs')
+if [ -n "$RS_STAGED" ]; then
+  cd src-tauri
+  cargo fmt -- --check
+  if [ $? -ne 0 ]; then
+    cargo fmt
+    cd ..
+    git add src-tauri/src/
+    cd src-tauri
+    cargo fmt -- --check || exit 1
+  fi
+  cargo clippy -- -D warnings || exit 1
+fi
