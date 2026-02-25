@@ -308,6 +308,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                       setTags(newTags);
                       markDirty();
                     }}
+                    ariaLabel="Tags"
                   />
                 </div>
               </fieldset>

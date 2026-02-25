@@ -21,9 +21,10 @@ interface DatePickerPopoverProps {
   value: Date | null;
   onChange: (date: Date) => void;
   placeholder?: string;
+  ariaLabel?: string;
 }
 
-export function DatePickerPopover({ value, onChange, placeholder = 'Datum waehlen' }: DatePickerPopoverProps) {
+export function DatePickerPopover({ value, onChange, placeholder = 'Datum waehlen', ariaLabel }: DatePickerPopoverProps) {
   const [open, setOpen] = useState(false);
   const [viewMonth, setViewMonth] = useState<Date>(value ?? new Date());
 
@@ -61,6 +62,7 @@ export function DatePickerPopover({ value, onChange, placeholder = 'Datum waehle
       <Popover.Trigger asChild>
         <button
           type="button"
+          aria-label={ariaLabel}
           className={cn(
             'flex items-center justify-between w-full h-9 px-3 rounded-md border border-input bg-transparent text-sm',
             'hover:border-ring/50 focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] transition-colors',

@@ -339,6 +339,7 @@ export function BlockerModal({
                 type="button"
                 role="switch"
                 aria-checked={allDay}
+                aria-label="Ganztaegig"
                 onClick={() => setAllDay((prev) => !prev)}
                 className={cn(
                   'relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-1',
@@ -367,12 +368,14 @@ export function BlockerModal({
                     if (!endDate || d > endDate) setEndDate(d);
                   }}
                   placeholder="Startdatum"
+                  ariaLabel="Startdatum"
                 />
                 {!allDay && (
                   <input
                     type="time"
                     value={startTime}
                     onChange={(e) => setStartTime(e.target.value)}
+                    aria-label="Startzeit"
                     className="w-full h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
                   />
                 )}
@@ -385,12 +388,14 @@ export function BlockerModal({
                   value={endDate}
                   onChange={setEndDate}
                   placeholder="Enddatum"
+                  ariaLabel="Enddatum"
                 />
                 {!allDay && (
                   <input
                     type="time"
                     value={endTime}
                     onChange={(e) => setEndTime(e.target.value)}
+                    aria-label="Endzeit"
                     className="w-full h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
                   />
                 )}
@@ -405,6 +410,7 @@ export function BlockerModal({
                   <select
                     value={recurrencePattern}
                     onChange={(e) => setRecurrencePattern(e.target.value as RecurrencePattern | '')}
+                    aria-label="Wiederholung"
                     className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
                   >
                     <option value="">Keine</option>
@@ -447,6 +453,7 @@ export function BlockerModal({
                           max={52}
                           value={recurrenceCount}
                           onChange={(e) => setRecurrenceCount(Number(e.target.value))}
+                          aria-label="Anzahl Wiederholungen"
                           className="w-20 h-8 rounded-md border border-input bg-transparent px-2 text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px]"
                         />
                         <span className="text-sm text-muted-foreground">Wiederholungen</span>
@@ -456,6 +463,7 @@ export function BlockerModal({
                         value={recurrenceEndDate}
                         onChange={setRecurrenceEndDate}
                         placeholder="Enddatum der Serie"
+                        ariaLabel="Bis-Datum"
                       />
                     )}
                   </div>

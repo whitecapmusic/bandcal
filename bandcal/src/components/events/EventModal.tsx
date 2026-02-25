@@ -330,12 +330,14 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                           value={startDate}
                           onChange={setStartDate}
                           placeholder="Startdatum"
+                          ariaLabel="Startdatum"
                         />
                       </div>
                       <input
                         type="time"
                         value={startTime}
                         onChange={(e) => setStartTime(e.target.value)}
+                        aria-label="Startzeit"
                         className="h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
                       />
                     </div>
@@ -350,12 +352,14 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                           value={endDate}
                           onChange={setEndDate}
                           placeholder="Enddatum"
+                          ariaLabel="Enddatum"
                         />
                       </div>
                       <input
                         type="time"
                         value={endTime}
                         onChange={(e) => setEndTime(e.target.value)}
+                        aria-label="Endzeit"
                         className="h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
                       />
                     </div>

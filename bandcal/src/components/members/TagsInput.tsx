@@ -17,9 +17,10 @@ const PRESET_TAGS = [
 interface TagsInputProps {
   value: string[];
   onChange: (tags: string[]) => void;
+  ariaLabel?: string;
 }
 
-export function TagsInput({ value, onChange }: TagsInputProps) {
+export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
   const [inputVal, setInputVal] = useState('');
   const [open, setOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -116,6 +117,7 @@ export function TagsInput({ value, onChange }: TagsInputProps) {
           onChange={handleInputChange}
           onFocus={handleInputFocus}
           onKeyDown={handleKeyDown}
+          aria-label={ariaLabel}
           className="flex-1 min-w-24 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
           placeholder={value.length === 0 ? 'Tags hinzufügen...' : ''}
         />
