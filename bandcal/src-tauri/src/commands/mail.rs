@@ -497,6 +497,9 @@ pub async fn check_send_conflicts(
 /// Returns per-recipient status (sent/failed/ausstehend), timestamps, and a
 /// `has_pending_update` flag that is true when the event was modified after
 /// the last successful send.
+///
+/// Uses a single LEFT JOIN with ROW_NUMBER() to fetch per-member latest send
+/// log in one query instead of N+1 individual queries.
 #[tauri::command]
 pub async fn get_event_send_status(
     state: State<'_, AppState>,
@@ -504,45 +507,38 @@ pub async fn get_event_send_status(
 ) -> Result<EventSendStatus> {
     use sqlx::Row;
 
-    // Load non-Manager active event members (these are the actual email recipients)
-    let members = sqlx::query(
-        "SELECT m.id, m.name FROM members m \
+    // Single query: join members with their latest send log entry via ROW_NUMBER()
+    let rows = sqlx::query(
+        "SELECT m.id AS member_id, m.name AS member_name, \
+                l.status AS log_status, l.sent_at, l.error, l.method \
+         FROM members m \
          JOIN event_members em ON em.member_id = m.id \
+         LEFT JOIN ( \
+           SELECT event_id, member_id, status, sent_at, error, method, \
+                  ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY sent_at DESC) AS rn \
+           FROM event_send_log \
+           WHERE event_id = ? \
+         ) l ON l.member_id = m.id AND l.rn = 1 \
          WHERE em.event_id = ? AND m.active = 1 AND m.role != 'Manager'"
     )
+    .bind(event_id)
     .bind(event_id)
     .fetch_all(&state.db)
     .await?;
 
-    // For each member, find their latest send log entry
     let mut recipients: Vec<RecipientStatus> = Vec::new();
     let mut last_sent_at_global: Option<String> = None;
     let mut last_method: Option<String> = None;
 
-    for member in &members {
-        let member_id: i64 = member.get("id");
-        let member_name: String = member.get("name");
+    for row in &rows {
+        let member_id: i64 = row.get("member_id");
+        let member_name: String = row.get("member_name");
+        let log_status: Option<String> = row.get("log_status");
+        let sent_at: Option<String> = row.get("sent_at");
+        let error: Option<String> = row.get("error");
+        let method: Option<String> = row.get("method");
 
-        // Get latest log row for this member + event
-        let log_row = sqlx::query(
-            "SELECT status, sent_at, error, method FROM event_send_log \
-             WHERE event_id = ? AND member_id = ? \
-             ORDER BY sent_at DESC LIMIT 1"
-        )
-        .bind(event_id)
-        .bind(member_id)
-        .fetch_optional(&state.db)
-        .await?;
-
-        let (status, sent_at, error, method) = match log_row {
-            Some(row) => (
-                row.get::<String, _>("status"),
-                Some(row.get::<String, _>("sent_at")),
-                row.get::<Option<String>, _>("error"),
-                Some(row.get::<String, _>("method")),
-            ),
-            None => ("ausstehend".to_string(), None, None, None),
-        };
+        let status = log_status.unwrap_or_else(|| "ausstehend".to_string());
 
         // Track global last sent and method
         if let Some(ref ts) = sent_at {
@@ -553,7 +549,9 @@ pub async fn get_event_send_status(
             }
         }
         if last_method.is_none() {
-            last_method = method;
+            if let Some(ref m) = method {
+                last_method = Some(m.clone());
+            }
         }
 
         recipients.push(RecipientStatus {

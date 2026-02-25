@@ -597,24 +597,34 @@ pub async fn list_blockers(
 ) -> Result<Vec<Blocker>> {
     let include_past = include_past.unwrap_or(false);
 
-    let mut query_str = String::from(
-        "SELECT id, member_id, start_at, end_at, title, note, all_day, \
-         feed_uid, source, recurrence_group_id, created_at FROM blockers WHERE 1=1"
-    );
+    let query_str = match (member_id.is_some(), include_past) {
+        (true, true) => {
+            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             WHERE member_id = ? ORDER BY start_at ASC"
+        }
+        (true, false) => {
+            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             WHERE member_id = ? AND end_at >= datetime('now') ORDER BY start_at ASC"
+        }
+        (false, true) => {
+            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             ORDER BY start_at ASC"
+        }
+        (false, false) => {
+            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             WHERE end_at >= datetime('now') ORDER BY start_at ASC"
+        }
+    };
 
+    let mut q = sqlx::query_as::<_, Blocker>(query_str);
     if let Some(mid) = member_id {
-        query_str.push_str(&format!(" AND member_id = {}", mid));
+        q = q.bind(mid);
     }
-
-    if !include_past {
-        query_str.push_str(" AND end_at >= datetime('now')");
-    }
-
-    query_str.push_str(" ORDER BY start_at ASC");
-
-    let blockers = sqlx::query_as::<_, Blocker>(&query_str)
-        .fetch_all(&state.db)
-        .await?;
+    let blockers = q.fetch_all(&state.db).await?;
 
     Ok(blockers)
 }
