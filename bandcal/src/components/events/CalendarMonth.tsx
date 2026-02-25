@@ -11,7 +11,7 @@ import {
   endOfDay,
   format,
 } from 'date-fns';
-import { type BandEvent, type EventConflict } from '@/lib/api';
+import { type BandEvent, type Blocker, type Member, type EventConflict } from '@/lib/api';
 import { CalendarEventBar } from './CalendarEventBar';
 import { cn } from '@/lib/utils';
 
@@ -22,6 +22,10 @@ interface CalendarMonthProps {
   onEventClick: (event: BandEvent, el: HTMLElement) => void;
   /** Map of eventId -> EventConflict[] for rendering conflict indicators on event bars */
   conflictMap?: Map<number, EventConflict[]>;
+  /** Blocker data for rendering member availability bars */
+  blockers?: Blocker[];
+  /** Member data for resolving blocker member names */
+  members?: Member[];
 }
 
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
@@ -50,7 +54,28 @@ function getEventsForDay(events: BandEvent[], day: Date): BandEvent[] {
   });
 }
 
-export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, conflictMap }: CalendarMonthProps) {
+function getBlockersForDay(blockers: Blocker[], day: Date): Blocker[] {
+  const dayStart = startOfDay(day);
+  const dayEnd = endOfDay(day);
+  return blockers.filter((b) => {
+    try {
+      const start = parseISO(b.start_at);
+      const end = parseISO(b.end_at);
+      return start <= dayEnd && end >= dayStart;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, conflictMap, blockers, members }: CalendarMonthProps) {
+  // Build member name map for blocker labels
+  const memberNameMap = new Map<number, string>();
+  if (members) {
+    for (const m of members) {
+      memberNameMap.set(m.id, m.name);
+    }
+  }
   const monthStart = startOfMonth(currentDate);
   const monthEnd = endOfMonth(currentDate);
   const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
@@ -80,8 +105,14 @@ export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, c
               const isCurrentMonth = isSameMonth(day, currentDate);
               const isTodayDay = isToday(day);
               const dayEvents = getEventsForDay(events, day);
+              const dayBlockers = blockers ? getBlockersForDay(blockers, day) : [];
               const visibleEvents = dayEvents.slice(0, MAX_VISIBLE_EVENTS);
               const hiddenCount = dayEvents.length - visibleEvents.length;
+
+              // Unique blocker member names for this day
+              const blockerMembers = dayBlockers.length > 0
+                ? [...new Set(dayBlockers.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
+                : [];
 
               return (
                 <div
@@ -106,6 +137,20 @@ export function CalendarMonth({ currentDate, events, onDayClick, onEventClick, c
                       {format(day, 'd')}
                     </span>
                   </div>
+
+                  {/* Blocker bars (red, semi-transparent) */}
+                  {blockerMembers.length > 0 && (
+                    <div className="flex flex-col gap-px mb-0.5">
+                      {blockerMembers.map((name) => (
+                        <div
+                          key={name}
+                          className="h-2 rounded-sm"
+                          style={{ backgroundColor: '#DC2626', opacity: 0.35 }}
+                          title={`Sperrtermin: ${name}`}
+                        />
+                      ))}
+                    </div>
+                  )}
 
                   {/* Event bars */}
                   <div className="flex flex-col gap-0.5 flex-1 min-h-0">

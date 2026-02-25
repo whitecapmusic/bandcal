@@ -6,6 +6,8 @@ import {
   api,
   type BandEvent,
   type ICloudEvent,
+  type Blocker,
+  type Member,
   type EventStatus,
   type EventType,
   type EventConflict,
@@ -37,6 +39,8 @@ export default function Events({ defaultView }: EventsProps) {
   const [events, setEvents] = useState<BandEvent[]>([]);
   const [memberMap, setMemberMap] = useState<Record<number, number[]>>({});
   const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
+  const [blockers, setBlockers] = useState<Blocker[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
   const [editEvent, setEditEvent] = useState<BandEvent | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitialDate, setModalInitialDate] = useState<Date | undefined>(undefined);
@@ -107,19 +111,25 @@ export default function Events({ defaultView }: EventsProps) {
       const list = await api.listEvents();
       setEvents(list);
 
-      // Load member IDs per event in parallel
+      // Load member IDs per event + blockers + members in parallel
       const map: Record<number, number[]> = {};
-      await Promise.all(
-        list.map(async (e) => {
-          try {
-            map[e.id] = await api.getEventMembers(e.id);
-          } catch (err) {
-            console.error(`[BandCal] getEventMembers(${e.id}) failed:`, err);
-            map[e.id] = [];
-          }
-        }),
-      );
+      const [, blkrs, mbrs] = await Promise.all([
+        Promise.all(
+          list.map(async (e) => {
+            try {
+              map[e.id] = await api.getEventMembers(e.id);
+            } catch (err) {
+              console.error(`[BandCal] getEventMembers(${e.id}) failed:`, err);
+              map[e.id] = [];
+            }
+          }),
+        ),
+        api.listBlockers(undefined, false).catch(() => [] as Blocker[]),
+        api.listMembers().catch(() => [] as Member[]),
+      ]);
       setMemberMap(map);
+      setBlockers(blkrs);
+      setMembers(mbrs);
 
       // Batch-load conflicts for ALL events (including past and cancelled per design decision)
       if (list.length > 0) {
@@ -386,6 +396,8 @@ export default function Events({ defaultView }: EventsProps) {
           onDayClick={handleCalendarDayClick}
           onEventClick={handleCalendarEventClick}
           conflictMap={conflictMap}
+          blockers={blockers}
+          members={members}
         />
       ) : (
         <ImportTab

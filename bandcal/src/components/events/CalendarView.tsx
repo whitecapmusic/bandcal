@@ -13,7 +13,7 @@ import {
   getYear,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { type BandEvent, type EventConflict } from '@/lib/api';
+import { type BandEvent, type Blocker, type Member, type EventConflict } from '@/lib/api';
 import { CalendarMonth } from './CalendarMonth';
 import { CalendarWeek } from './CalendarWeek';
 import { CalendarYear } from './CalendarYear';
@@ -28,6 +28,10 @@ interface CalendarViewProps {
   onMonthClick?: (date: Date) => void;
   /** Map of eventId -> EventConflict[] passed down to month/week views for conflict indicators */
   conflictMap?: Map<number, EventConflict[]>;
+  /** Blocker data for rendering member availability bars */
+  blockers?: Blocker[];
+  /** Member data for resolving blocker member names */
+  members?: Member[];
 }
 
 function getPeriodLabel(viewMode: ViewMode, currentDate: Date): string {
@@ -59,7 +63,7 @@ const VIEW_LABELS: Record<ViewMode, string> = {
 };
 const VIEW_ORDER: ViewMode[] = ['week', 'month', 'year'];
 
-export function CalendarView({ events, onDayClick, onEventClick, conflictMap }: CalendarViewProps) {
+export function CalendarView({ events, onDayClick, onEventClick, conflictMap, blockers, members }: CalendarViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('month');
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
 
@@ -145,6 +149,8 @@ export function CalendarView({ events, onDayClick, onEventClick, conflictMap }: 
             onDayClick={onDayClick}
             onEventClick={onEventClick}
             conflictMap={conflictMap}
+            blockers={blockers}
+            members={members}
           />
         )}
         {viewMode === 'week' && (
@@ -154,6 +160,8 @@ export function CalendarView({ events, onDayClick, onEventClick, conflictMap }: 
             onSlotClick={onDayClick}
             onEventClick={onEventClick}
             conflictMap={conflictMap}
+            blockers={blockers}
+            members={members}
           />
         )}
         {viewMode === 'year' && (

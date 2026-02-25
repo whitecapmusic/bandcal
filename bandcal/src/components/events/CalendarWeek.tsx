@@ -10,7 +10,7 @@ import {
   getMinutes,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { type BandEvent, type EventConflict } from '@/lib/api';
+import { type BandEvent, type Blocker, type Member, type EventConflict } from '@/lib/api';
 import { CalendarEventBar } from './CalendarEventBar';
 import { cn } from '@/lib/utils';
 
@@ -21,6 +21,10 @@ interface CalendarWeekProps {
   onEventClick: (event: BandEvent, el: HTMLElement) => void;
   /** Map of eventId -> EventConflict[] for rendering conflict indicators on event bars */
   conflictMap?: Map<number, EventConflict[]>;
+  /** Blocker data for rendering member availability bars */
+  blockers?: Blocker[];
+  /** Member data for resolving blocker member names */
+  members?: Member[];
 }
 
 const HOUR_HEIGHT = 60; // px per hour
@@ -137,7 +141,30 @@ function getCurrentTimeTop(): number {
   return (h - START_HOUR) * HOUR_HEIGHT + m;
 }
 
-export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, conflictMap }: CalendarWeekProps) {
+function getDayBlockers(blockers: Blocker[], day: Date): Blocker[] {
+  return blockers.filter((b) => {
+    try {
+      const start = parseISO(b.start_at);
+      const end = parseISO(b.end_at);
+      const dayStart = new Date(day);
+      dayStart.setHours(0, 0, 0, 0);
+      const dayEnd = new Date(day);
+      dayEnd.setHours(23, 59, 59, 999);
+      return start <= dayEnd && end >= dayStart;
+    } catch {
+      return false;
+    }
+  });
+}
+
+export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, conflictMap, blockers, members }: CalendarWeekProps) {
+  // Build member name map for blocker labels
+  const memberNameMap = new Map<number, string>();
+  if (members) {
+    for (const m of members) {
+      memberNameMap.set(m.id, m.name);
+    }
+  }
   const scrollRef = useRef<HTMLDivElement>(null);
   const weekDays = getWeekDays(currentDate);
   const isCurrentWeek = weekDays.some((d) => isToday(d));
@@ -215,6 +242,12 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, c
           {weekDays.map((day) => {
             const dayEvents = getDayEvents(events, day);
             const positioned = layoutEvents(dayEvents, day);
+            const dayBlockerList = blockers ? getDayBlockers(blockers, day) : [];
+
+            // Unique blocker member names for this day
+            const blockerMembers = dayBlockerList.length > 0
+              ? [...new Set(dayBlockerList.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
+              : [];
 
             return (
               <div
@@ -231,6 +264,15 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, c
                     onClick={() => handleSlotClick(day, hour)}
                   />
                 ))}
+
+                {/* Blocker background bars (semi-transparent red overlay for entire day) */}
+                {blockerMembers.length > 0 && (
+                  <div
+                    className="absolute inset-0 pointer-events-none z-[1]"
+                    style={{ backgroundColor: '#DC2626', opacity: 0.08 }}
+                    title={`Sperrtermin: ${blockerMembers.join(', ')}`}
+                  />
+                )}
 
                 {/* Current time indicator */}
                 {isCurrentWeek && isToday(day) && currentTimeTop !== null && currentTimeTop >= 0 && currentTimeTop <= totalHeight && (
