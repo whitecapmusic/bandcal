@@ -7,6 +7,7 @@ import { TagsInput } from './TagsInput';
 import { FeedChipList } from './FeedChipList';
 import { RoleBadge } from './RoleBadge';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 type Role = 'Manager' | 'Musiker' | 'Crew';
 const ROLES: Role[] = ['Manager', 'Musiker', 'Crew'];
@@ -115,6 +116,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
       onOpenChange(false);
     } catch (err) {
       setSaveError(typeof err === 'string' ? err : 'Speichern fehlgeschlagen');
+      showApiError(err, 'Mitglied konnte nicht gespeichert werden');
     } finally {
       setSaving(false);
     }
@@ -144,7 +146,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
       const updated = await api.listMemberFeeds(member.id);
       setCurrentFeeds(updated);
     } catch (err) {
-      console.error('[BandCal] handleFeedsChanged / listMemberFeeds failed:', err);
+      showApiError(err, 'Feeds konnten nicht aktualisiert werden');
     }
   }
 

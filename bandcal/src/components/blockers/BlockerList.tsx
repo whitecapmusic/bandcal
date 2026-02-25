@@ -4,6 +4,7 @@ import { de } from 'date-fns/locale';
 import { AlertDialog } from 'radix-ui';
 import { type Blocker, type Member, api } from '@/lib/api';
 import { BlockerListRow } from './BlockerListRow';
+import { showApiError } from '@/lib/errors';
 
 export interface BlockerListHandle {
   scrollToDate: (date: Date) => void;
@@ -114,7 +115,7 @@ export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(funct
       setDeleteTarget(null);
       onDeleted?.();
     } catch (err) {
-      console.error('[BandCal] deleteBlocker from list failed:', err);
+      showApiError(err, 'Blocker konnte nicht geloescht werden');
     }
   }
 

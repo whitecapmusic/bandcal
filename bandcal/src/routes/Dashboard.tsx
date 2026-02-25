@@ -20,6 +20,7 @@ import {
   STATUS_LABELS,
 } from '@/lib/api';
 import { ConflictBadge } from '@/components/events/ConflictBadge';
+import { showApiError } from '@/lib/errors';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -110,13 +111,13 @@ export default function Dashboard() {
         try {
           statsResult = await api.getDashboardStats();
         } catch (err) {
-          console.error('[BandCal] getDashboardStats failed:', err);
+          showApiError(err, 'Dashboard-Statistiken konnten nicht geladen werden');
         }
 
         try {
           allEvents = await api.listEvents();
         } catch (err) {
-          console.error('[BandCal] listEvents failed:', err);
+          showApiError(err, 'Termine konnten nicht geladen werden');
         }
 
         if (!isMounted.current) return;
@@ -145,7 +146,7 @@ export default function Dashboard() {
           try {
             conflicts = await api.getConflictsForEvents(allEventIds);
           } catch (err) {
-            console.error('[BandCal] getConflictsForEvents failed:', err);
+            showApiError(err, 'Konflikte konnten nicht geladen werden');
           }
         }
 
@@ -169,7 +170,7 @@ export default function Dashboard() {
         setConflictMap(cMap);
         setAllConflictEvents(conflictEvents);
       } catch (err) {
-        console.error('[BandCal] Dashboard loadDashboard failed:', err);
+        showApiError(err, 'Dashboard konnte nicht geladen werden');
       } finally {
         if (isMounted.current) {
           setLoading(false);

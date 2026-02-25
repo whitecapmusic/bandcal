@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { AlertCircle, Check } from 'lucide-react';
 import { api, type EventSendStatus } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 interface SendStatusBadgeProps {
   eventId: number;
@@ -19,7 +20,7 @@ export function SendStatusBadge({ eventId, updatedAt, refreshCounter, className 
     api.getEventSendStatus(eventId)
       .then((status) => setSendStatus(status))
       .catch((err) => {
-        console.error(`[BandCal] getEventSendStatus(${eventId}) failed:`, err);
+        showApiError(err, 'Sendestatus konnte nicht geladen werden');
       });
   }, [eventId, updatedAt, refreshCounter]);
 

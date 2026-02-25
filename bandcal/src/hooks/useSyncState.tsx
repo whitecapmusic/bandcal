@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import { api, type SyncProgress, type SyncResult, type SyncCaldavResult } from '../lib/api';
+import { showApiError } from '@/lib/errors';
 
 interface SyncState {
   isSyncing: boolean;
@@ -149,7 +150,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }
 
   function cancel(): void {
-    api.cancelSync().catch(console.error);
+    api.cancelSync().catch((err) => showApiError(err, 'Sync konnte nicht abgebrochen werden'));
     toast.info('Sync wird abgebrochen...', { id: 'sync', duration: 3000 });
   }
 

@@ -17,6 +17,7 @@ import { BlockerModal } from '@/components/blockers/BlockerModal';
 import { BlockerDetailPopup } from '@/components/blockers/BlockerDetailPopup';
 import { AvailabilityMatrix } from '@/components/blockers/AvailabilityMatrix';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 type ViewMode = 'calendar' | 'matrix';
 
@@ -89,7 +90,7 @@ export default function Sperrtermine() {
         return prev;
       });
     } catch (err) {
-      console.error('[BandCal] Sperrtermine loadData failed:', err);
+      showApiError(err, 'Sperrtermine konnten nicht geladen werden');
     } finally {
       setLoading(false);
     }
@@ -137,7 +138,7 @@ export default function Sperrtermine() {
       setPopupAnchor(null);
       await loadData();
     } catch (err) {
-      console.error('[BandCal] deleteBlocker failed:', err);
+      showApiError(err, 'Blocker konnte nicht geloescht werden');
     }
   }
 

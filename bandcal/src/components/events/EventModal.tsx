@@ -11,6 +11,7 @@ import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
 import { useConflicts } from '@/hooks/useConflicts';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 /** Pre-fill data from an iCloud event for the forward flow */
 export interface EventPrefill {
@@ -204,6 +205,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
       onOpenChange(false);
     } catch (err) {
       setSaveError(typeof err === 'string' ? err : 'Speichern fehlgeschlagen');
+      showApiError(err, 'Termin konnte nicht gespeichert werden');
     } finally {
       setSaving(false);
     }
@@ -218,6 +220,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
       onOpenChange(false);
     } catch (err) {
       setSaveError(typeof err === 'string' ? err : 'Löschen fehlgeschlagen');
+      showApiError(err, 'Termin konnte nicht geloescht werden');
     } finally {
       setSaving(false);
       setDeleteConfirmOpen(false);

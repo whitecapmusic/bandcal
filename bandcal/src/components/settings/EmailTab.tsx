@@ -13,6 +13,7 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
+import { showApiError } from '@/lib/errors';
 
 interface EmailTabProps {
   settings: Settings;
@@ -72,9 +73,9 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     setSmtpEncryption(preset.encryption);
 
     // Persist to DB
-    await api.updateSetting('smtp_host', preset.host).catch(console.error);
-    await api.updateSetting('smtp_port', String(preset.port)).catch(console.error);
-    await api.updateSetting('smtp_encryption', preset.encryption).catch(console.error);
+    await api.updateSetting('smtp_host', preset.host).catch((err) => showApiError(err, 'SMTP-Host konnte nicht gespeichert werden'));
+    await api.updateSetting('smtp_port', String(preset.port)).catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
+    await api.updateSetting('smtp_encryption', preset.encryption).catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
     refresh();
   }
 
@@ -83,8 +84,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     // Auto-suggest port based on encryption
     const suggestedPort = enc === 'SSL' ? '465' : enc === 'STARTTLS' ? '587' : smtpPort;
     setSmtpPort(suggestedPort);
-    await api.updateSetting('smtp_encryption', enc).catch(console.error);
-    await api.updateSetting('smtp_port', suggestedPort).catch(console.error);
+    await api.updateSetting('smtp_encryption', enc).catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
+    await api.updateSetting('smtp_port', suggestedPort).catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
     refresh();
   }
 
@@ -104,8 +105,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
 
       // Persist last test metadata
       const now = new Date().toISOString();
-      await api.updateSetting('smtp_last_test_at', now).catch(console.error);
-      await api.updateSetting('smtp_last_test_ok', '1').catch(console.error);
+      await api.updateSetting('smtp_last_test_at', now).catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
+      await api.updateSetting('smtp_last_test_ok', '1').catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
       refresh();
     } catch (err) {
       clearTimeout(sendingTimer);

@@ -4,6 +4,7 @@ import { api, Settings } from '@/lib/api';
 import { GeneralTab } from '@/components/settings/GeneralTab';
 import { EmailTab } from '@/components/settings/EmailTab';
 import { CalDavSection } from '@/components/settings/CalDavSection';
+import { showApiError } from '@/lib/errors';
 
 type TabId = 'allgemein' | 'email' | 'icloud';
 
@@ -31,7 +32,9 @@ export default function SettingsPage() {
       setSettings(s);
       setError(null);
     } catch (err) {
-      setError(typeof err === 'string' ? err : 'Einstellungen konnten nicht geladen werden');
+      const msg = typeof err === 'string' ? err : 'Einstellungen konnten nicht geladen werden';
+      setError(msg);
+      showApiError(err, 'Einstellungen konnten nicht geladen werden');
     } finally {
       setLoading(false);
     }

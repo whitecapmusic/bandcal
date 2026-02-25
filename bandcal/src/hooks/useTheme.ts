@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { api } from '../lib/api';
+import { showApiError } from '@/lib/errors';
 
 type Theme = 'dark' | 'light';
 
@@ -36,7 +37,7 @@ export function useTheme() {
     try {
       localStorage.setItem('bandcal-theme', newTheme);
     } catch (_e) { /* ignore */ }
-    api.updateSetting('theme', newTheme).catch(console.error);
+    api.updateSetting('theme', newTheme).catch((err) => showApiError(err, 'Theme konnte nicht gespeichert werden'));
   }
 
   return { theme, toggle };

@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { TriangleAlert } from 'lucide-react';
 import { api, type Member, type ConflictInfo, parseTags } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 const ROLE_COLORS: Record<string, string> = {
   Musiker: '#8B5CF6',
@@ -34,7 +35,7 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
         }
       })
       .catch((err) => {
-        console.error('[BandCal] RecipientPicker: listMembers failed:', err);
+        showApiError(err, 'Mitglieder konnten nicht geladen werden');
         if (!cancelled) setLoading(false);
       });
     return () => { cancelled = true; };

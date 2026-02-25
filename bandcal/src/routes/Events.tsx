@@ -24,6 +24,7 @@ import { CancelDialog } from '@/components/events/CancelDialog';
 import { ImportTab } from '@/components/icloud/ImportTab';
 import { BatchForwardDialog } from '@/components/icloud/BatchForwardDialog';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'CONFIRMED', 'CANCELLED'];
 const ALL_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
@@ -119,13 +120,13 @@ export default function Events({ defaultView }: EventsProps) {
             try {
               map[e.id] = await api.getEventMembers(e.id);
             } catch (err) {
-              console.error(`[BandCal] getEventMembers(${e.id}) failed:`, err);
+              showApiError(err, `Teilnehmer fuer Termin ${e.id} konnten nicht geladen werden`);
               map[e.id] = [];
             }
           }),
         ),
-        api.listBlockers(undefined, false).catch(() => [] as Blocker[]),
-        api.listMembers().catch(() => [] as Member[]),
+        api.listBlockers(undefined, false).catch((err) => { showApiError(err, 'Sperrtermine konnten nicht geladen werden'); return [] as Blocker[]; }),
+        api.listMembers().catch((err) => { showApiError(err, 'Mitglieder konnten nicht geladen werden'); return [] as Member[]; }),
       ]);
       setMemberMap(map);
       setBlockers(blkrs);
@@ -148,7 +149,7 @@ export default function Events({ defaultView }: EventsProps) {
           }
           setConflictMap(cMap);
         } catch (err) {
-          console.error('[BandCal] getConflictsForEvents failed:', err);
+          showApiError(err, 'Konflikte konnten nicht geladen werden');
           setConflictMap(new Map());
         }
       } else {
@@ -160,7 +161,7 @@ export default function Events({ defaultView }: EventsProps) {
       refreshCounterRef.current += 1;
       setRefreshCounter(refreshCounterRef.current);
     } catch (err) {
-      console.error('[BandCal] loadEvents failed:', err);
+      showApiError(err, 'Termine konnten nicht geladen werden');
     }
   }, []);
 
@@ -207,7 +208,7 @@ export default function Events({ defaultView }: EventsProps) {
         }
       }
     } catch (err) {
-      console.error('[BandCal] updateEventStatus failed:', err);
+      showApiError(err, 'Status konnte nicht geaendert werden');
     }
   }
 

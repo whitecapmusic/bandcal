@@ -6,6 +6,7 @@ import { ICloudEmptyState } from './ICloudEmptyState';
 import { ImportListView } from './ImportListView';
 import { ImportCalendarView } from './ImportCalendarView';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 interface ImportTabProps {
   onForwardSingle: (event: ICloudEvent) => void;
@@ -46,7 +47,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
           }
           setChangeMap(cMap);
         } catch (err) {
-          console.error('[BandCal] checkIcloudChanges failed:', err);
+          showApiError(err, 'iCloud-Aenderungen konnten nicht geprueft werden');
           setChangeMap(new Map());
         }
       } else {
@@ -54,7 +55,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
         setChangeMap(new Map());
       }
     } catch (err) {
-      console.error('[BandCal] ImportTab loadData failed:', err);
+      showApiError(err, 'iCloud-Daten konnten nicht geladen werden');
       setConnected(false);
       setEvents([]);
     } finally {

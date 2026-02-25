@@ -5,6 +5,7 @@ import { MembersTable } from '@/components/members/MembersTable';
 import { MemberModal } from '@/components/members/MemberModal';
 import { MemberDetailPanel } from '@/components/members/MemberDetailPanel';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 type RoleFilter = 'Alle' | 'Manager' | 'Musiker' | 'Crew';
 type SortCol = 'name' | 'role' | 'instrument' | 'email';
@@ -39,14 +40,14 @@ export default function Members() {
           try {
             feedsMap[m.id] = await api.listMemberFeeds(m.id);
           } catch (err) {
-            console.error(`[BandCal] listMemberFeeds(${m.id}) failed:`, err);
+            showApiError(err, `Feeds fuer ${m.name} konnten nicht geladen werden`);
             feedsMap[m.id] = [];
           }
         }),
       );
       setFeedsByMember(feedsMap);
     } catch (err) {
-      console.error('[BandCal] loadMembers failed:', err);
+      showApiError(err, 'Mitglieder konnten nicht geladen werden');
     }
   }, []);
 
@@ -101,7 +102,7 @@ export default function Members() {
         );
       }
     } catch (err) {
-      console.error('[BandCal] toggleMemberActive failed:', err);
+      showApiError(err, 'Mitglied konnte nicht aktualisiert werden');
     }
   }
 

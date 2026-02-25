@@ -6,6 +6,7 @@ import { api, type Blocker, type Member } from '@/lib/api';
 import { Input } from '@/components/ui/input';
 import { DatePickerPopover } from '@/components/events/DatePickerPopover';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 interface BlockerModalProps {
   open: boolean;
@@ -189,6 +190,7 @@ export function BlockerModal({
       onOpenChange(false);
     } catch (err) {
       setSaveError(typeof err === 'string' ? err : 'Speichern fehlgeschlagen');
+      showApiError(err, 'Sperrtermin konnte nicht gespeichert werden');
     } finally {
       setSaving(false);
     }

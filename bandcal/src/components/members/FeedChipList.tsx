@@ -15,6 +15,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
+import { showApiError } from '@/lib/errors';
 
 interface FeedChipListProps {
   memberId: number | null;
@@ -80,7 +81,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
       setValidationError(null);
     } catch (err) {
       setAddError(typeof err === 'string' ? err : 'Feed konnte nicht gespeichert werden');
-      console.error('addMemberFeed error:', err);
+      showApiError(err, 'Feed konnte nicht gespeichert werden');
     } finally {
       setAdding(false);
     }
@@ -91,6 +92,8 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
     try {
       await api.toggleMemberFeed(feed.id, feed.enabled === 0);
       onFeedsChanged();
+    } catch (err) {
+      showApiError(err, 'Feed konnte nicht umgeschaltet werden');
     } finally {
       setToggling(null);
     }
@@ -101,6 +104,8 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
     try {
       await api.deleteMemberFeed(feedId);
       onFeedsChanged();
+    } catch (err) {
+      showApiError(err, 'Feed konnte nicht geloescht werden');
     } finally {
       setDeleting(null);
     }
@@ -112,7 +117,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
       await api.updateMemberFeedFilter(feedId, mode);
       onFeedsChanged();
     } catch (err) {
-      console.error('updateMemberFeedFilter error:', err);
+      showApiError(err, 'Feed-Filter konnte nicht aktualisiert werden');
     } finally {
       setUpdatingFilter(null);
     }
