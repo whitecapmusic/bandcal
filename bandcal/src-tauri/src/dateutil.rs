@@ -8,6 +8,14 @@
 /// - `CalendarDateTime::Utc`: direct conversion
 /// - `CalendarDateTime::Floating`: treat as Europe/Berlin local time
 /// - `CalendarDateTime::WithTimezone`: fallback to Europe/Berlin (icalendar crate limitation)
+/// Format a chrono UTC DateTime to canonical `.000Z` format that matches JS `toISOString()`.
+///
+/// This avoids the `+00:00` suffix produced by `to_rfc3339()` which breaks SQLite
+/// lexicographic date comparisons against JS-generated `.000Z` strings.
+fn format_utc_canonical(dt: chrono::DateTime<chrono::Utc>) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
 pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -> String {
     use icalendar::CalendarDateTime;
     use chrono::{NaiveTime, TimeZone, Utc};
@@ -20,27 +28,30 @@ pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -
                 // DTEND for all-day is exclusive per RFC 5545: subtract 1 day, store 23:59:59 Berlin -> UTC
                 let d = naive_date.pred_opt().unwrap_or(naive_date);
                 let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
-                Berlin.from_local_datetime(&dt)
-                    .unwrap()
-                    .with_timezone(&Utc)
-                    .to_rfc3339()
+                format_utc_canonical(
+                    Berlin.from_local_datetime(&dt)
+                        .unwrap()
+                        .with_timezone(&Utc)
+                )
             } else {
                 let dt = naive_date.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-                Berlin.from_local_datetime(&dt)
-                    .unwrap()
-                    .with_timezone(&Utc)
-                    .to_rfc3339()
+                format_utc_canonical(
+                    Berlin.from_local_datetime(&dt)
+                        .unwrap()
+                        .with_timezone(&Utc)
+                )
             }
         }
         icalendar::DatePerhapsTime::DateTime(cal_dt) => match cal_dt {
             // UTC datetime: direct conversion
-            CalendarDateTime::Utc(utc_dt) => utc_dt.to_rfc3339(),
+            CalendarDateTime::Utc(utc_dt) => format_utc_canonical(utc_dt),
             // Floating: treat as Europe/Berlin local time
             CalendarDateTime::Floating(naive_dt) => {
-                Berlin.from_local_datetime(&naive_dt)
-                    .unwrap()
-                    .with_timezone(&Utc)
-                    .to_rfc3339()
+                format_utc_canonical(
+                    Berlin.from_local_datetime(&naive_dt)
+                        .unwrap()
+                        .with_timezone(&Utc)
+                )
             }
             // WithTimezone: fallback to Berlin local (library limitation per RESEARCH.md Pitfall 2)
             CalendarDateTime::WithTimezone { date_time, tzid: _ } => {
@@ -48,10 +59,10 @@ pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -
                 Berlin.from_local_datetime(&date_time)
                     .latest()
                     .or_else(|| Berlin.from_local_datetime(&date_time).earliest())
-                    .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                    .map(|dt| format_utc_canonical(dt.with_timezone(&Utc)))
                     .unwrap_or_else(|| {
                         // Last resort: treat as UTC
-                        date_time.and_utc().to_rfc3339()
+                        format_utc_canonical(date_time.and_utc())
                     })
             }
         },

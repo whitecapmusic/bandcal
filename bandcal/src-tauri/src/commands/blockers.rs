@@ -137,7 +137,8 @@ async fn sync_member_feed_inner(
         .map_err(|_| "Ungultiges ICS-Format".to_string())?;
 
     // Cutoff: events whose DTSTART is more than 7 days in the past are skipped
-    let cutoff = (Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+    let cutoff = (Utc::now() - chrono::Duration::days(7))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
     let mut seen_uids: Vec<String> = Vec::new();
     let mut upsert_count: usize = 0;
@@ -185,7 +186,8 @@ async fn sync_member_feed_inner(
                             use chrono::{NaiveTime, TimeZone, Utc};
                             use chrono_tz::Europe::Berlin;
                             let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
-                            Berlin.from_local_datetime(&dt).unwrap().with_timezone(&Utc).to_rfc3339()
+                            Berlin.from_local_datetime(&dt).unwrap().with_timezone(&Utc)
+                                .format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
                         } else {
                             start_utc.clone()
                         }
@@ -194,7 +196,8 @@ async fn sync_member_feed_inner(
                         use chrono::{DateTime, FixedOffset};
                         let s: DateTime<FixedOffset> = DateTime::parse_from_rfc3339(&start_utc)
                             .unwrap_or_else(|_| DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap());
-                        (s + chrono::Duration::hours(1)).to_rfc3339()
+                        (s + chrono::Duration::hours(1)).to_utc()
+                            .format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
                     }
                 }
             };

@@ -38,6 +38,22 @@ pub struct EventConflict {
 // Tauri commands
 // ---------------------------------------------------------------------------
 
+/// Normalize a datetime string so that SQLite lexicographic comparison works reliably.
+///
+/// Both `2026-02-28T11:00:00.000Z` (JS toISOString) and `2026-02-27T23:00:00+00:00`
+/// (chrono to_rfc3339) represent valid UTC, but their suffixes differ in ASCII sort order.
+/// We parse and re-format to a canonical `YYYY-MM-DDTHH:MM:SS.000Z` form so that SQLite
+/// string comparisons produce correct chronological ordering.
+fn normalize_datetime(s: &str) -> String {
+    use chrono::DateTime;
+    // Try RFC 3339 (covers both +00:00 and Z variants)
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return dt.to_utc().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    }
+    // Fallback: return as-is (best effort)
+    s.to_string()
+}
+
 /// Check if any of the given members have blockers overlapping [start_at, end_at).
 ///
 /// Returns one ConflictInfo row per (member, blocker) overlap.
@@ -57,6 +73,11 @@ pub async fn check_conflicts(
 
     use sqlx::Row;
 
+    // Normalize input datetimes to canonical UTC format so that SQLite lexicographic
+    // comparison works correctly regardless of whether blocker dates use +00:00 or .000Z.
+    let start_at_norm = normalize_datetime(&start_at);
+    let end_at_norm = normalize_datetime(&end_at);
+
     // Build IN-list placeholders manually (sqlx does not support Vec binding for IN)
     let placeholders: String = member_ids
         .iter()
@@ -64,13 +85,14 @@ pub async fn check_conflicts(
         .map(|(i, _)| if i == 0 { "?".to_string() } else { ",?".to_string() })
         .collect();
 
+    // Use REPLACE to normalize stored blocker dates at query time so both formats compare correctly.
     let query_str = format!(
         "SELECT DISTINCT m.id AS member_id, m.name AS member_name, b.title AS blocker_title \
          FROM members m \
          JOIN blockers b ON b.member_id = m.id \
          WHERE m.id IN ({}) \
-           AND b.start_at < ? \
-           AND b.end_at > ? \
+           AND REPLACE(b.start_at, '+00:00', '.000Z') < ? \
+           AND REPLACE(b.end_at, '+00:00', '.000Z') > ? \
            AND m.active = 1",
         placeholders
     );
@@ -79,8 +101,8 @@ pub async fn check_conflicts(
     for id in &member_ids {
         q = q.bind(*id);
     }
-    q = q.bind(&end_at);
-    q = q.bind(&start_at);
+    q = q.bind(&end_at_norm);
+    q = q.bind(&start_at_norm);
 
     let rows = q.fetch_all(&state.db).await?;
 
@@ -142,6 +164,8 @@ pub async fn get_conflicts_for_events(
         .map(|(i, _)| if i == 0 { "?".to_string() } else { ",?".to_string() })
         .collect();
 
+    // Use REPLACE to normalize both blocker and event date formats so that SQLite
+    // lexicographic comparison works correctly ('+00:00' vs '.000Z' suffix mismatch).
     let query_str = format!(
         "SELECT DISTINCT \
            em.event_id, \
@@ -153,8 +177,8 @@ pub async fn get_conflicts_for_events(
          JOIN blockers b ON b.member_id = m.id \
          JOIN events e ON e.id = em.event_id \
          WHERE em.event_id IN ({}) \
-           AND b.start_at < e.end_at \
-           AND b.end_at > e.start_at \
+           AND REPLACE(b.start_at, '+00:00', '.000Z') < REPLACE(e.end_at, '+00:00', '.000Z') \
+           AND REPLACE(b.end_at, '+00:00', '.000Z') > REPLACE(e.start_at, '+00:00', '.000Z') \
            AND m.active = 1 \
            AND m.role != 'Manager'",
         placeholders

@@ -49,8 +49,11 @@ function parseTimeFromISO(isoString: string): string {
 
 function combineDateAndTime(date: Date | null, time: string): string {
   if (!date) return '';
-  const dateStr = format(date, 'yyyy-MM-dd');
-  return `${dateStr}T${time}:00.000Z`;
+  // Build a local Date from the calendar date + user time, then convert to proper UTC ISO string.
+  // This avoids the previous bug where local date was mixed with a Z (UTC) suffix.
+  const [hours, minutes] = time.split(':').map(Number);
+  const local = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hours, minutes, 0, 0);
+  return local.toISOString();
 }
 
 export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved, initialDate, prefill }: EventModalProps) {
