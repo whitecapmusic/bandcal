@@ -136,12 +136,28 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings> {
     get_settings_inner(&state.db).await
 }
 
+/// Check whether a string looks like a valid email address.
+///
+/// Minimal validation: requires exactly one `@`, non-empty local and domain
+/// parts, at least one `.` in the domain, and a TLD of at least 2 characters.
+fn is_valid_email(email: &str) -> bool {
+    let parts: Vec<&str> = email.splitn(2, '@').collect();
+    if parts.len() != 2 { return false; }
+    let (local, domain) = (parts[0], parts[1]);
+    if local.is_empty() || domain.is_empty() { return false; }
+    if !domain.contains('.') { return false; }
+    let domain_parts: Vec<&str> = domain.rsplitn(2, '.').collect();
+    domain_parts.len() == 2 && domain_parts[0].len() >= 2
+}
+
 /// Update a single setting by key name.
 ///
 /// Only known, safe column names are accepted. Unknown keys return an error
 /// rather than allowing arbitrary SQL injection through the key parameter.
 /// Numeric fields (smtp_port, sidebar_collapsed, smtp_last_test_ok) parse
 /// the string value to the correct integer type.
+/// Validated fields (theme, organizer_email, smtp_host, smtp_encryption)
+/// are checked before persisting and return German error messages on failure.
 #[tauri::command]
 pub async fn update_setting(
     state: State<'_, AppState>,
@@ -149,16 +165,61 @@ pub async fn update_setting(
     value: String,
 ) -> Result<()> {
     match key.as_str() {
-        // Text fields — value is stored as-is
-        "theme"
-        | "timezone"
+        // Validated text fields — checked before persisting
+        "theme" => {
+            if value != "light" && value != "dark" {
+                return Err(AppError::Other(format!(
+                    "Ungueltiger Theme-Wert: '{}'. Erlaubt: light, dark", value
+                )));
+            }
+            sqlx::query("UPDATE settings SET theme = ? WHERE id = 1")
+                .bind(&value)
+                .execute(&state.db)
+                .await?;
+        }
+
+        "organizer_email" => {
+            if !value.is_empty() && !is_valid_email(&value) {
+                return Err(AppError::Other(
+                    "Ungueltige E-Mail-Adresse -- bitte pruefen Sie das Format".to_string()
+                ));
+            }
+            sqlx::query("UPDATE settings SET organizer_email = ? WHERE id = 1")
+                .bind(&value)
+                .execute(&state.db)
+                .await?;
+        }
+
+        "smtp_host" => {
+            if !value.is_empty() && value.contains(char::is_whitespace) {
+                return Err(AppError::Other(
+                    "Ungueltiger SMTP-Host -- darf keine Leerzeichen enthalten".to_string()
+                ));
+            }
+            sqlx::query("UPDATE settings SET smtp_host = ? WHERE id = 1")
+                .bind(&value)
+                .execute(&state.db)
+                .await?;
+        }
+
+        "smtp_encryption" => {
+            if value != "SSL" && value != "STARTTLS" && value != "NONE" {
+                return Err(AppError::Other(format!(
+                    "Ungueltiger Verschluesselungs-Typ: '{}'. Erlaubt: SSL, STARTTLS, NONE", value
+                )));
+            }
+            sqlx::query("UPDATE settings SET smtp_encryption = ? WHERE id = 1")
+                .bind(&value)
+                .execute(&state.db)
+                .await?;
+        }
+
+        // Unvalidated text fields — value is stored as-is
+        "timezone"
         | "organizer_name"
-        | "organizer_email"
         | "band_name"
-        | "smtp_host"
         | "smtp_user"
         | "smtp_password"
-        | "smtp_encryption"
         | "caldav_url"
         | "caldav_username"
         | "caldav_password"
@@ -178,13 +239,12 @@ pub async fn update_setting(
         // Integer fields — parse and validate before storing
         "smtp_port" => {
             let port: i64 = value.parse().map_err(|_| {
-                AppError::Other(format!("Invalid port value: '{}'", value))
+                AppError::Other(format!("Ungueltiger SMTP-Port: '{}' ist keine gueltige Zahl", value))
             })?;
             if port < 1 || port > 65535 {
-                return Err(AppError::Other(format!(
-                    "Port must be between 1 and 65535, got {}",
-                    port
-                )));
+                return Err(AppError::Other(
+                    "Ungueltiger SMTP-Port: Muss zwischen 1 und 65535 liegen".to_string()
+                ));
             }
             sqlx::query("UPDATE settings SET smtp_port = ? WHERE id = 1")
                 .bind(port)
