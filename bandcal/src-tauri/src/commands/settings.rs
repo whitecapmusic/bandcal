@@ -366,6 +366,11 @@ pub async fn send_test_email(
     if recipient.trim().is_empty() {
         return Err(AppError::Other("Empfanger-E-Mail ist erforderlich".to_string()));
     }
+    if settings.organizer_email.trim().is_empty() {
+        return Err(AppError::Other(
+            "Absender-E-Mail ist erforderlich -- bitte unter Einstellungen > Allgemein konfigurieren".to_string(),
+        ));
+    }
 
     // Build From address — use organizer name if available
     let from_addr = if settings.organizer_name.trim().is_empty() {
