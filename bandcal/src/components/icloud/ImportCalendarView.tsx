@@ -225,10 +225,7 @@ export function ImportCalendarView({
       {/* Weekday header */}
       <div className="grid grid-cols-7 border-b border-border">
         {WEEKDAYS.map((wd) => (
-          <div
-            key={wd}
-            className="py-2 text-center text-xs font-medium text-muted-foreground"
-          >
+          <div key={wd} className="py-2 text-center text-xs font-medium text-muted-foreground">
             {wd}
           </div>
         ))}
@@ -249,9 +246,10 @@ export function ImportCalendarView({
               const dayBlockers = showBlockers ? getBlockersForDay(blockers, day) : [];
 
               // Unique blocker member names for this day
-              const blockerMembers = dayBlockers.length > 0
-                ? [...new Set(dayBlockers.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
-                : [];
+              const blockerMembers =
+                dayBlockers.length > 0
+                  ? [...new Set(dayBlockers.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
+                  : [];
 
               const visibleICloud = dayICloudEvents.slice(0, MAX_VISIBLE_EVENTS);
               const hiddenCount = dayICloudEvents.length - visibleICloud.length;
@@ -328,7 +326,9 @@ export function ImportCalendarView({
                           onClick={(e) => {
                             e.stopPropagation();
                             if (isForwarded) {
-                              toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
+                              toast.info('Dieser Termin wurde bereits weitergeleitet', {
+                                duration: 3000,
+                              });
                             } else {
                               onForwardSingle(event);
                             }
@@ -337,7 +337,9 @@ export function ImportCalendarView({
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.stopPropagation();
                               if (isForwarded) {
-                                toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
+                                toast.info('Dieser Termin wurde bereits weitergeleitet', {
+                                  duration: 3000,
+                                });
                               } else {
                                 onForwardSingle(event);
                               }
@@ -350,9 +352,7 @@ export function ImportCalendarView({
                             isForwarded && 'opacity-40 cursor-default',
                           )}
                           style={{
-                            backgroundColor: isForwarded
-                              ? '#9CA3AF80'
-                              : ICLOUD_EVENT_COLOR + 'D9',
+                            backgroundColor: isForwarded ? '#9CA3AF80' : ICLOUD_EVENT_COLOR + 'D9',
                           }}
                           title={event.title}
                         >

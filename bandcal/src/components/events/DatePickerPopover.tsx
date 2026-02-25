@@ -24,7 +24,12 @@ interface DatePickerPopoverProps {
   ariaLabel?: string;
 }
 
-export function DatePickerPopover({ value, onChange, placeholder = 'Datum waehlen', ariaLabel }: DatePickerPopoverProps) {
+export function DatePickerPopover({
+  value,
+  onChange,
+  placeholder = 'Datum waehlen',
+  ariaLabel,
+}: DatePickerPopoverProps) {
   const [open, setOpen] = useState(false);
   const [viewMonth, setViewMonth] = useState<Date>(value ?? new Date());
 
@@ -107,10 +112,7 @@ export function DatePickerPopover({ value, onChange, placeholder = 'Datum waehle
           {/* Weekday header */}
           <div className="grid grid-cols-7 mb-1">
             {weekdays.map((wd) => (
-              <div
-                key={wd}
-                className="text-center text-xs font-medium text-muted-foreground py-1"
-              >
+              <div key={wd} className="text-center text-xs font-medium text-muted-foreground py-1">
                 {wd}
               </div>
             ))}

@@ -19,13 +19,11 @@ const LS_KEY = 'bandcal-last-sync-at';
 
 function formatSyncResult(result: SyncResult): { message: string; description?: string } {
   const total = result.succeeded + result.failed.length + result.skippedNoFeed;
-  let message = `${result.succeeded} von ${total} Feeds erfolgreich`;
+  const message = `${result.succeeded} von ${total} Feeds erfolgreich`;
   const parts: string[] = [];
 
   if (result.failed.length > 0) {
-    const failList = result.failed
-      .map((f) => `${f.memberName} (${f.error})`)
-      .join(', ');
+    const failList = result.failed.map((f) => `${f.memberName} (${f.error})`).join(', ');
     parts.push(`Fehlgeschlagen: ${failList}`);
   }
 
@@ -176,12 +174,14 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (autoSyncFired.current) return;
     autoSyncFired.current = true;
-    triggerSync();
+    void triggerSync();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   return (
-    <SyncContext.Provider value={{ isSyncing, lastSyncAt, caldavSyncError, triggerSync, triggerMemberSync, cancel }}>
+    <SyncContext.Provider
+      value={{ isSyncing, lastSyncAt, caldavSyncError, triggerSync, triggerMemberSync, cancel }}
+    >
       {children}
     </SyncContext.Provider>
   );

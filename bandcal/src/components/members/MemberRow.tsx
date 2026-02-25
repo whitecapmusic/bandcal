@@ -20,7 +20,14 @@ function getFeedStatus(feeds: MemberFeed[]): 'none' | 'error' | 'active' {
   return 'none';
 }
 
-export function MemberRow({ member, feeds, onEdit, onToggleActive, onRowClick, onRoleClick }: MemberRowProps) {
+export function MemberRow({
+  member,
+  feeds,
+  onEdit,
+  onToggleActive,
+  onRowClick,
+  onRoleClick,
+}: MemberRowProps) {
   const isActive = member.active === 1;
   const feedStatus = getFeedStatus(feeds);
 
@@ -42,12 +49,8 @@ export function MemberRow({ member, feeds, onEdit, onToggleActive, onRowClick, o
       <td className="px-4 py-3">
         <div className="flex items-center gap-2">
           <span className="text-sm font-medium">{member.name}</span>
-          {feedStatus === 'active' && (
-            <CircleDot size={12} className="text-green-400 shrink-0" />
-          )}
-          {feedStatus === 'error' && (
-            <CircleDot size={12} className="text-red-400 shrink-0" />
-          )}
+          {feedStatus === 'active' && <CircleDot size={12} className="text-green-400 shrink-0" />}
+          {feedStatus === 'error' && <CircleDot size={12} className="text-red-400 shrink-0" />}
           {feedStatus === 'none' && (
             <CircleDot size={12} className="text-muted-foreground/40 shrink-0" />
           )}

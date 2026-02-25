@@ -2,7 +2,15 @@ import { useState, useEffect } from 'react';
 import { Dialog, AlertDialog } from 'radix-ui';
 import { X, Send, Cloud } from 'lucide-react';
 import { format, parseISO, addDays } from 'date-fns';
-import { api, type BandEvent, type EventType, type EventStatus, type EventSendStatus, type ConflictInfo, EVENT_TYPE_COLORS } from '@/lib/api';
+import {
+  api,
+  type BandEvent,
+  type EventType,
+  type EventStatus,
+  type EventSendStatus,
+  type ConflictInfo,
+  EVENT_TYPE_COLORS,
+} from '@/lib/api';
 import { Input } from '@/components/ui/input';
 import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
@@ -57,7 +65,15 @@ function combineDateAndTime(date: Date | null, time: string): string {
   return local.toISOString();
 }
 
-export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved, initialDate, prefill }: EventModalProps) {
+export function EventModal({
+  open,
+  onOpenChange,
+  event,
+  eventMemberIds,
+  onSaved,
+  initialDate,
+  prefill,
+}: EventModalProps) {
   const isEdit = !!event;
 
   // Form fields — eventType can be null when prefill forces user to pick (iCloud forward mode)
@@ -139,9 +155,12 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
 
       // Load send status in edit mode to determine button label
       if (event) {
-        api.getEventSendStatus(event.id)
+        api
+          .getEventSendStatus(event.id)
           .then((s) => setSendStatus(s))
-          .catch(() => { /* non-critical — button falls back to default label */ });
+          .catch(() => {
+            /* non-critical — button falls back to default label */
+          });
       }
     }
   }, [open, event, eventMemberIds, initialDate, prefill]);
@@ -316,9 +335,7 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                       placeholder="Titel eingeben"
                       aria-invalid={!!titleError}
                     />
-                    {titleError && (
-                      <p className="text-xs text-destructive">{titleError}</p>
-                    )}
+                    {titleError && <p className="text-xs text-destructive">{titleError}</p>}
                   </div>
 
                   {/* Start date + time */}
@@ -368,7 +385,8 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                   {/* Location (optional) */}
                   <div className="space-y-1.5">
                     <label htmlFor="event-location" className="text-sm font-medium">
-                      Ort <span className="text-muted-foreground text-xs font-normal">(optional)</span>
+                      Ort{' '}
+                      <span className="text-muted-foreground text-xs font-normal">(optional)</span>
                     </label>
                     <Input
                       id="event-location"
@@ -384,7 +402,8 @@ export function EventModal({ open, onOpenChange, event, eventMemberIds, onSaved,
                   {/* Description */}
                   <div className="space-y-1.5">
                     <label htmlFor="event-description" className="text-sm font-medium">
-                      Beschreibung <span className="text-muted-foreground text-xs font-normal">(optional)</span>
+                      Beschreibung{' '}
+                      <span className="text-muted-foreground text-xs font-normal">(optional)</span>
                     </label>
                     <textarea
                       id="event-description"

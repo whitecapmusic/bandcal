@@ -27,7 +27,15 @@ interface EventDetailPopupProps {
   conflicts?: EventConflict[];
 }
 
-export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, refreshCounter, conflicts = [] }: EventDetailPopupProps) {
+export function EventDetailPopup({
+  event,
+  anchorEl,
+  onClose,
+  onEdit,
+  onRefresh,
+  refreshCounter,
+  conflicts = [],
+}: EventDetailPopupProps) {
   const isOpen = event !== null;
   const anchorRef = useRef<HTMLSpanElement | null>(null);
 
@@ -76,7 +84,12 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, 
       {/* Virtual anchor element — positioned where the event bar was clicked */}
       <span ref={anchorRef} aria-hidden="true" />
 
-      <Popover.Root open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
+      <Popover.Root
+        open={isOpen}
+        onOpenChange={(open) => {
+          if (!open) onClose();
+        }}
+      >
         <Popover.Anchor asChild>
           <span
             style={{
@@ -104,9 +117,7 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, 
                 className="mt-0.5 flex-shrink-0 w-3 h-3 rounded-full"
                 style={{ backgroundColor: typeColor }}
               />
-              <span className="font-semibold text-sm flex-1 leading-tight">
-                {event.title}
-              </span>
+              <span className="font-semibold text-sm flex-1 leading-tight">{event.title}</span>
               <button
                 type="button"
                 onClick={onClose}
@@ -142,7 +153,11 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, 
 
             {/* Send status badge */}
             <div className="mb-2">
-              <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} refreshCounter={refreshCounter} />
+              <SendStatusBadge
+                eventId={event.id}
+                updatedAt={event.updated_at}
+                refreshCounter={refreshCounter}
+              />
             </div>
 
             {/* Conflict section */}
@@ -152,12 +167,18 @@ export function EventDetailPopup({ event, anchorEl, onClose, onEdit, onRefresh, 
                 style={{ backgroundColor: '#EAB30820', borderLeft: '2px solid #EAB308' }}
               >
                 <div className="flex items-center gap-1.5">
-                  <ConflictBadge conflicts={conflicts.map((c) => ({ memberName: c.memberName, blockerTitle: c.blockerTitle }))} />
+                  <ConflictBadge
+                    conflicts={conflicts.map((c) => ({
+                      memberName: c.memberName,
+                      blockerTitle: c.blockerTitle,
+                    }))}
+                  />
                 </div>
                 <div className="space-y-0.5 pl-0.5">
                   {conflicts.map((c) => (
                     <p key={`${c.memberId}-${c.blockerTitle}`} className="text-muted-foreground">
-                      {c.memberName}{c.blockerTitle ? ` (${c.blockerTitle})` : ''}
+                      {c.memberName}
+                      {c.blockerTitle ? ` (${c.blockerTitle})` : ''}
                     </p>
                   ))}
                 </div>

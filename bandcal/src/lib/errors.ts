@@ -17,10 +17,9 @@ export function showApiError(err: unknown, context?: string): void {
 
   if (hasDetails && context) {
     // Show short context message with expandable technical details
-    toast.custom(
-      (id) => createElement(ErrorToast, { id, message: context, details: raw }),
-      { duration: 10000 },
-    );
+    toast.custom((id) => createElement(ErrorToast, { id, message: context, details: raw }), {
+      duration: 10000,
+    });
   } else {
     toast.error(fullMessage, { duration: 10000 });
   }

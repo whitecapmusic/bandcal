@@ -41,7 +41,7 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    loadSettings();
+    void loadSettings();
   }, [loadSettings]);
 
   return (
@@ -78,20 +78,12 @@ export default function SettingsPage() {
 
       {/* Tab content */}
       <main className="flex-1 overflow-auto p-8">
-        {loading && (
-          <div className="text-muted-foreground text-sm">Lade Einstellungen...</div>
-        )}
-        {error && (
-          <div className="text-red-400 text-sm">{error}</div>
-        )}
+        {loading && <div className="text-muted-foreground text-sm">Lade Einstellungen...</div>}
+        {error && <div className="text-red-400 text-sm">{error}</div>}
         {!loading && !error && settings && (
           <>
-            {activeTab === 'allgemein' && (
-              <GeneralTab settings={settings} refresh={loadSettings} />
-            )}
-            {activeTab === 'email' && (
-              <EmailTab settings={settings} refresh={loadSettings} />
-            )}
+            {activeTab === 'allgemein' && <GeneralTab settings={settings} refresh={loadSettings} />}
+            {activeTab === 'email' && <EmailTab settings={settings} refresh={loadSettings} />}
             {activeTab === 'icloud' && (
               <CalDavSection settings={settings} onRefresh={loadSettings} />
             )}

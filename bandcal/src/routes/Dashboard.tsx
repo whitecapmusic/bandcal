@@ -2,14 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { format, parseISO } from 'date-fns';
 import { de } from 'date-fns/locale';
-import {
-  Calendar,
-  CircleCheck,
-  CircleDashed,
-  CircleX,
-  Plus,
-  TriangleAlert,
-} from 'lucide-react';
+import { Calendar, CircleCheck, CircleDashed, CircleX, Plus, TriangleAlert } from 'lucide-react';
 import {
   api,
   type BandEvent,
@@ -28,11 +21,9 @@ import { showApiError } from '@/lib/errors';
 
 function formatEventDate(isoString: string): string {
   // Strip trailing 'Z' to parse as local time (avoids phantom +1h UTC offset)
-  const normalized = isoString.endsWith('Z')
-    ? isoString.slice(0, -1)
-    : isoString;
+  const normalized = isoString.endsWith('Z') ? isoString.slice(0, -1) : isoString;
   const d = parseISO(normalized);
-  return format(d, "EEE, d. MMM yyyy, HH:mm", { locale: de });
+  return format(d, 'EEE, d. MMM yyyy, HH:mm', { locale: de });
 }
 
 // ---------------------------------------------------------------------------
@@ -92,9 +83,7 @@ export default function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [upcomingEvents, setUpcomingEvents] = useState<BandEvent[]>([]);
-  const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(
-    new Map(),
-  );
+  const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
   const [allConflictEvents, setAllConflictEvents] = useState<BandEvent[]>([]);
 
   const isMounted = useRef(true);
@@ -127,9 +116,7 @@ export default function Dashboard() {
         const upcoming = allEvents
           .filter((e) => {
             if (e.status === 'CANCELLED') return false;
-            const startNormalized = e.start_at.endsWith('Z')
-              ? e.start_at.slice(0, -1)
-              : e.start_at;
+            const startNormalized = e.start_at.endsWith('Z') ? e.start_at.slice(0, -1) : e.start_at;
             return parseISO(startNormalized) > now;
           })
           .sort((a, b) => {
@@ -161,9 +148,7 @@ export default function Dashboard() {
         }
 
         // All events that have at least one conflict
-        const conflictEvents = allEvents.filter(
-          (e) => (cMap.get(e.id)?.length ?? 0) > 0,
-        );
+        const conflictEvents = allEvents.filter((e) => (cMap.get(e.id)?.length ?? 0) > 0);
 
         setStats(statsResult);
         setUpcomingEvents(upcoming);
@@ -198,9 +183,7 @@ export default function Dashboard() {
     return (
       <div className="page-enter p-8 flex flex-col items-center justify-center min-h-[60vh] text-center">
         <Calendar className="size-16 text-muted-foreground mb-4" />
-        <h1 className="text-2xl font-bold text-foreground mb-2">
-          Willkommen bei BandCal!
-        </h1>
+        <h1 className="text-2xl font-bold text-foreground mb-2">Willkommen bei BandCal!</h1>
         <p className="text-muted-foreground text-base mb-6 max-w-sm">
           Erstelle deinen ersten Termin, um loszulegen.
         </p>
@@ -264,11 +247,7 @@ export default function Dashboard() {
       {/* Stats cards */}
       {stats && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <StatsCard
-            label="Gesamt"
-            value={stats.total}
-            icon={<Calendar size={18} />}
-          />
+          <StatsCard label="Gesamt" value={stats.total} icon={<Calendar size={18} />} />
           <StatsCard
             label="Optionen"
             value={stats.options}
@@ -293,9 +272,7 @@ export default function Dashboard() {
       {/* Upcoming events */}
       <div>
         <div className="flex items-center justify-between mb-4">
-          <h2 className="text-lg font-semibold text-foreground">
-            Nächste Termine
-          </h2>
+          <h2 className="text-lg font-semibold text-foreground">Nächste Termine</h2>
           <button
             type="button"
             onClick={() => navigate('/events')}
@@ -307,9 +284,7 @@ export default function Dashboard() {
 
         {upcomingEvents.length === 0 ? (
           <div className="rounded-lg border border-border bg-card p-6 text-center">
-            <p className="text-muted-foreground text-sm">
-              Keine bevorstehenden Termine.
-            </p>
+            <p className="text-muted-foreground text-sm">Keine bevorstehenden Termine.</p>
           </div>
         ) : (
           <div className="space-y-2">
@@ -327,15 +302,10 @@ export default function Dashboard() {
                   className="w-full text-left rounded-lg border border-border bg-card hover:bg-muted/50 transition-colors overflow-hidden flex items-stretch"
                 >
                   {/* Colored left border accent */}
-                  <div
-                    className="w-1 shrink-0"
-                    style={{ backgroundColor: typeColor }}
-                  />
+                  <div className="w-1 shrink-0" style={{ backgroundColor: typeColor }} />
                   <div className="flex-1 px-4 py-3 flex items-center justify-between gap-3 min-w-0">
                     <div className="min-w-0">
-                      <p className="font-medium text-sm text-foreground truncate">
-                        {event.title}
-                      </p>
+                      <p className="font-medium text-sm text-foreground truncate">{event.title}</p>
                       <p className="text-xs text-muted-foreground mt-0.5">
                         {formatEventDate(event.start_at)}
                         {event.location && (
@@ -392,14 +362,9 @@ export default function Dashboard() {
                   key={event.id}
                   className="rounded-lg border border-border bg-card overflow-hidden flex items-stretch"
                 >
-                  <div
-                    className="w-1 shrink-0"
-                    style={{ backgroundColor: typeColor }}
-                  />
+                  <div className="w-1 shrink-0" style={{ backgroundColor: typeColor }} />
                   <div className="flex-1 px-4 py-3">
-                    <p className="font-medium text-sm text-foreground">
-                      {event.title}
-                    </p>
+                    <p className="font-medium text-sm text-foreground">{event.title}</p>
                     <p className="text-xs text-muted-foreground mt-0.5 mb-2">
                       {formatEventDate(event.start_at)}
                     </p>

@@ -208,9 +208,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                     placeholder="Vollständiger Name"
                     aria-invalid={!!errors.name}
                   />
-                  {errors.name && (
-                    <p className="text-xs text-destructive">{errors.name}</p>
-                  )}
+                  {errors.name && <p className="text-xs text-destructive">{errors.name}</p>}
                 </div>
 
                 <div className="space-y-1.5">
@@ -236,9 +234,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                     placeholder="name@beispiel.de"
                     aria-invalid={!!errors.email}
                   />
-                  {errors.email && (
-                    <p className="text-xs text-destructive">{errors.email}</p>
-                  )}
+                  {errors.email && <p className="text-xs text-destructive">{errors.email}</p>}
                 </div>
               </fieldset>
 
@@ -272,17 +268,12 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                       >
                         <RoleBadge
                           role={r}
-                          className={cn(
-                            'w-full justify-center',
-                            role !== r && 'opacity-50',
-                          )}
+                          className={cn('w-full justify-center', role !== r && 'opacity-50')}
                         />
                       </button>
                     ))}
                   </div>
-                  {errors.role && (
-                    <p className="text-xs text-destructive">{errors.role}</p>
-                  )}
+                  {errors.role && <p className="text-xs text-destructive">{errors.role}</p>}
                 </div>
 
                 <div className="space-y-1.5">

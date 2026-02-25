@@ -1,8 +1,8 @@
-use sqlx::{Pool, Sqlite, SqlitePool, sqlite::SqliteConnectOptions};
-use tauri::{App, Manager};
+use sqlx::{sqlite::SqliteConnectOptions, Pool, Sqlite, SqlitePool};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tauri::{App, Manager};
 
 /// Shared application state managed by Tauri.
 /// All Tauri commands that access the database receive this via `State<'_, AppState>`.
@@ -28,14 +28,14 @@ pub async fn setup_db(app: &App) -> SqlitePool {
         .app_data_dir()
         .expect("Failed to resolve app data directory");
 
-    std::fs::create_dir_all(&path)
-        .expect("Failed to create app data directory");
+    std::fs::create_dir_all(&path).expect("Failed to create app data directory");
 
     path.push("bandcal.sqlite");
 
-    let options = SqliteConnectOptions::from_str(
-        &format!("sqlite:{}", path.to_str().expect("Path contains invalid UTF-8"))
-    )
+    let options = SqliteConnectOptions::from_str(&format!(
+        "sqlite:{}",
+        path.to_str().expect("Path contains invalid UTF-8")
+    ))
     .expect("Failed to parse SQLite connection string")
     .create_if_missing(true)
     .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);

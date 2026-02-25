@@ -28,8 +28,8 @@ interface CalendarWeekProps {
 }
 
 const HOUR_HEIGHT = 60; // px per hour
-const START_HOUR = 0;   // 00:00
-const END_HOUR = 24;    // 24:00 (inclusive of 23:00 slot)
+const START_HOUR = 0; // 00:00
+const END_HOUR = 24; // 24:00 (inclusive of 23:00 slot)
 const HOURS = Array.from({ length: END_HOUR - START_HOUR }, (_, i) => START_HOUR + i);
 
 interface PositionedEvent {
@@ -71,8 +71,8 @@ function layoutEvents(events: BandEvent[], day: Date): PositionedEvent[] {
   dayEnd.setHours(23, 59, 59, 999);
 
   // Sort by start time
-  const sorted = [...events].sort((a, b) =>
-    parseISO(a.start_at).getTime() - parseISO(b.start_at).getTime()
+  const sorted = [...events].sort(
+    (a, b) => parseISO(a.start_at).getTime() - parseISO(b.start_at).getTime(),
   );
 
   const result: PositionedEvent[] = [];
@@ -157,7 +157,15 @@ function getDayBlockers(blockers: Blocker[], day: Date): Blocker[] {
   });
 }
 
-export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, conflictMap, blockers, members }: CalendarWeekProps) {
+export function CalendarWeek({
+  currentDate,
+  events,
+  onSlotClick,
+  onEventClick,
+  conflictMap,
+  blockers,
+  members,
+}: CalendarWeekProps) {
   // Build member name map for blocker labels
   const memberNameMap = new Map<number, string>();
   if (members) {
@@ -200,11 +208,14 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, c
           return (
             <div
               key={day.toISOString()}
-              className={cn(
-                'flex-1 py-2 text-center border-l border-border',
-              )}
+              className={cn('flex-1 py-2 text-center border-l border-border')}
             >
-              <div className={cn('text-xs text-muted-foreground', isTodayDay && 'text-primary font-semibold')}>
+              <div
+                className={cn(
+                  'text-xs text-muted-foreground',
+                  isTodayDay && 'text-primary font-semibold',
+                )}
+              >
                 {format(day, 'EEE', { locale: de })}
               </div>
               <div
@@ -229,7 +240,10 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, c
               <div
                 key={hour}
                 className="absolute w-full flex items-start justify-end pr-2"
-                style={{ top: `${(hour - START_HOUR) * HOUR_HEIGHT}px`, height: `${HOUR_HEIGHT}px` }}
+                style={{
+                  top: `${(hour - START_HOUR) * HOUR_HEIGHT}px`,
+                  height: `${HOUR_HEIGHT}px`,
+                }}
               >
                 <span className="text-xs text-muted-foreground -mt-2">
                   {String(hour).padStart(2, '0')}:00
@@ -245,9 +259,10 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, c
             const dayBlockerList = blockers ? getDayBlockers(blockers, day) : [];
 
             // Unique blocker member names for this day
-            const blockerMembers = dayBlockerList.length > 0
-              ? [...new Set(dayBlockerList.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
-              : [];
+            const blockerMembers =
+              dayBlockerList.length > 0
+                ? [...new Set(dayBlockerList.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
+                : [];
 
             return (
               <div
@@ -259,9 +274,20 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, c
                 {HOURS.map((hour) => (
                   <div
                     key={hour}
+                    role="button"
+                    tabIndex={0}
                     className="absolute w-full border-t border-border/50 cursor-pointer hover:bg-accent/10 transition-colors"
-                    style={{ top: `${(hour - START_HOUR) * HOUR_HEIGHT}px`, height: `${HOUR_HEIGHT}px` }}
+                    style={{
+                      top: `${(hour - START_HOUR) * HOUR_HEIGHT}px`,
+                      height: `${HOUR_HEIGHT}px`,
+                    }}
                     onClick={() => handleSlotClick(day, hour)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleSlotClick(day, hour);
+                      }
+                    }}
                   />
                 ))}
 
@@ -275,15 +301,19 @@ export function CalendarWeek({ currentDate, events, onSlotClick, onEventClick, c
                 )}
 
                 {/* Current time indicator */}
-                {isCurrentWeek && isToday(day) && currentTimeTop !== null && currentTimeTop >= 0 && currentTimeTop <= totalHeight && (
-                  <div
-                    className="absolute left-0 right-0 flex items-center pointer-events-none z-10"
-                    style={{ top: `${currentTimeTop}px` }}
-                  >
-                    <div className="w-2 h-2 rounded-full bg-red-500 -ml-1 flex-shrink-0" />
-                    <div className="flex-1 h-px bg-red-500" />
-                  </div>
-                )}
+                {isCurrentWeek &&
+                  isToday(day) &&
+                  currentTimeTop !== null &&
+                  currentTimeTop >= 0 &&
+                  currentTimeTop <= totalHeight && (
+                    <div
+                      className="absolute left-0 right-0 flex items-center pointer-events-none z-10"
+                      style={{ top: `${currentTimeTop}px` }}
+                    >
+                      <div className="w-2 h-2 rounded-full bg-red-500 -ml-1 flex-shrink-0" />
+                      <div className="flex-1 h-px bg-red-500" />
+                    </div>
+                  )}
 
                 {/* Positioned events */}
                 {positioned.map(({ event, top, height, column, totalColumns }) => {

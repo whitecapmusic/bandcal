@@ -90,7 +90,12 @@ export function BlockerDetailPopup({
   return (
     <>
       {/* Always render Popover — never unmount. Control via open prop only. */}
-      <Popover.Root open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
+      <Popover.Root
+        open={isOpen}
+        onOpenChange={(open) => {
+          if (!open) onClose();
+        }}
+      >
         <Popover.Anchor asChild>
           <span
             style={{
@@ -201,7 +206,8 @@ export function BlockerDetailPopup({
               Blocker löschen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Dieser Blocker gehört zu einer Wiederholungsserie. Möchten Sie nur diesen Blocker oder alle Wiederholungen löschen?
+              Dieser Blocker gehört zu einer Wiederholungsserie. Möchten Sie nur diesen Blocker oder
+              alle Wiederholungen löschen?
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>

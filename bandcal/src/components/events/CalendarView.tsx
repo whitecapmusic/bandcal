@@ -63,7 +63,14 @@ const VIEW_LABELS: Record<ViewMode, string> = {
 };
 const VIEW_ORDER: ViewMode[] = ['week', 'month', 'year'];
 
-export function CalendarView({ events, onDayClick, onEventClick, conflictMap, blockers, members }: CalendarViewProps) {
+export function CalendarView({
+  events,
+  onDayClick,
+  onEventClick,
+  conflictMap,
+  blockers,
+  members,
+}: CalendarViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>('month');
   const [currentDate, setCurrentDate] = useState<Date>(new Date());
   const [focusedDate, setFocusedDate] = useState<Date>(new Date());

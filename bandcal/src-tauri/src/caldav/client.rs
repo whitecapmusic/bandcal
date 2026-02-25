@@ -8,10 +8,10 @@
 //!
 //! Uses custom HTTP methods (PROPFIND, REPORT) via `reqwest::Method::from_bytes`.
 
-use std::sync::OnceLock;
-use reqwest::Method;
 use base64::Engine;
 use icalendar::{Calendar, CalendarComponent, Component, EventLike};
+use reqwest::Method;
+use std::sync::OnceLock;
 
 use super::types::{CalendarInfo, DiscoveryResult, ICloudEvent};
 use super::xml;
@@ -254,7 +254,8 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
                             use chrono::{NaiveTime, TimeZone, Utc};
                             use chrono_tz::Europe::Berlin;
                             let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
-                            Berlin.from_local_datetime(&dt)
+                            Berlin
+                                .from_local_datetime(&dt)
                                 .unwrap()
                                 .with_timezone(&Utc)
                                 .to_rfc3339()
@@ -264,8 +265,8 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
                     } else {
                         // Timed without DTEND: start + 1 hour
                         use chrono::{DateTime, FixedOffset};
-                        let s: DateTime<FixedOffset> =
-                            DateTime::parse_from_rfc3339(&start_at).unwrap_or_else(|_| {
+                        let s: DateTime<FixedOffset> = DateTime::parse_from_rfc3339(&start_at)
+                            .unwrap_or_else(|_| {
                                 DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()
                             });
                         (s + chrono::Duration::hours(1)).to_rfc3339()
@@ -274,18 +275,15 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
             };
 
             // Get optional properties
-            let title = event
-                .get_summary()
-                .unwrap_or("Kein Titel")
-                .to_string();
+            let title = event.get_summary().unwrap_or("Kein Titel").to_string();
 
             let location = event.get_location().map(|s| s.to_string());
             let description = event.get_description().map(|s| s.to_string());
 
             return Some(ICloudEvent {
                 uid,
-                etag: None,    // filled by caller
-                href: None,    // filled by caller
+                etag: None, // filled by caller
+                href: None, // filled by caller
                 title,
                 start_at,
                 end_at,

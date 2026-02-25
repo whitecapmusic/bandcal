@@ -85,7 +85,8 @@ export function StatusBadge({ status, onStatusChange, disabled }: StatusBadgePro
               Termin wirklich absagen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Der Termin wird als abgesagt markiert. Diese Aktion kann rückgängig gemacht werden, indem du den Status erneut änderst.
+              Der Termin wird als abgesagt markiert. Diese Aktion kann rückgängig gemacht werden,
+              indem du den Status erneut änderst.
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>

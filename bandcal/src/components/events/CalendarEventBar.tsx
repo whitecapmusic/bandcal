@@ -14,7 +14,13 @@ interface CalendarEventBarProps {
   hasConflict?: boolean;
 }
 
-export function CalendarEventBar({ event, onClick, compact = false, block = false, hasConflict = false }: CalendarEventBarProps) {
+export function CalendarEventBar({
+  event,
+  onClick,
+  compact = false,
+  block = false,
+  hasConflict = false,
+}: CalendarEventBarProps) {
   const color = EVENT_TYPE_COLORS[event.event_type];
   const startTime = format(new Date(event.start_at), 'HH:mm');
   const endTime = format(new Date(event.end_at), 'HH:mm');
@@ -39,12 +45,15 @@ export function CalendarEventBar({ event, onClick, compact = false, block = fals
         'rounded-sm cursor-pointer select-none',
         'min-w-0 w-full overflow-hidden',
         'transition-[filter] hover:brightness-110',
-        block ? 'h-full px-2 py-1 flex flex-col border-l-[3px]' : 'px-1.5 py-0.5 flex items-center gap-1',
+        block
+          ? 'h-full px-2 py-1 flex flex-col border-l-[3px]'
+          : 'px-1.5 py-0.5 flex items-center gap-1',
         event.status === 'CANCELLED' && 'opacity-50',
       )}
-      style={block
-        ? { backgroundColor: color + '26', borderLeftColor: color } // light tinted bg + solid left border
-        : { backgroundColor: color + 'D9' } // ~85% opacity solid bar
+      style={
+        block
+          ? { backgroundColor: color + '26', borderLeftColor: color } // light tinted bg + solid left border
+          : { backgroundColor: color + 'D9' } // ~85% opacity solid bar
       }
       title={event.title}
     >
@@ -80,9 +89,7 @@ export function CalendarEventBar({ event, onClick, compact = false, block = fals
             event.status === 'CANCELLED' && 'line-through',
           )}
         >
-          {!compact && (
-            <span className="mr-1 opacity-90">{startTime}</span>
-          )}
+          {!compact && <span className="mr-1 opacity-90">{startTime}</span>}
           {event.title}
           {hasConflict && (
             <TriangleAlert

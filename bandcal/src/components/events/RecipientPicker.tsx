@@ -21,13 +21,20 @@ interface RecipientPickerProps {
   conflicts?: ConflictInfo[];
 }
 
-export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, conflicts = [] }: RecipientPickerProps) {
+export function RecipientPicker({
+  selectedIds,
+  onChange,
+  editMode,
+  originalIds,
+  conflicts = [],
+}: RecipientPickerProps) {
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
-    api.listMembers()
+    api
+      .listMembers()
       .then((list) => {
         if (!cancelled) {
           setMembers(list.filter((m) => m.active !== 0));
@@ -38,7 +45,9 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
         showApiError(err, 'Mitglieder konnten nicht geladen werden');
         if (!cancelled) setLoading(false);
       });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (loading) {
@@ -83,9 +92,7 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
   }
 
   // Tag quick-select
-  const allTags = Array.from(
-    new Set(members.flatMap((m) => parseTags(m.tags)))
-  );
+  const allTags = Array.from(new Set(members.flatMap((m) => parseTags(m.tags))));
 
   function getMembersWithTag(tag: string): Member[] {
     return members.filter((m) => parseTags(m.tags).includes(tag));
@@ -125,12 +132,10 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
   }
 
   // Diff computation (edit mode)
-  const addedIds = editMode && originalIds
-    ? selectedIds.filter((id) => !originalIds.includes(id))
-    : [];
-  const removedIds = editMode && originalIds
-    ? originalIds.filter((id) => !selectedIds.includes(id))
-    : [];
+  const addedIds =
+    editMode && originalIds ? selectedIds.filter((id) => !originalIds.includes(id)) : [];
+  const removedIds =
+    editMode && originalIds ? originalIds.filter((id) => !selectedIds.includes(id)) : [];
 
   const addedMembers = members.filter((m) => addedIds.includes(m.id));
   const removedMembers = members.filter((m) => removedIds.includes(m.id));
@@ -175,7 +180,11 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
                   ? 'text-white border-transparent'
                   : 'border-border text-muted-foreground hover:border-muted-foreground',
               )}
-              style={selected ? { backgroundColor: ROLE_COLORS[role], borderColor: ROLE_COLORS[role] } : undefined}
+              style={
+                selected
+                  ? { backgroundColor: ROLE_COLORS[role], borderColor: ROLE_COLORS[role] }
+                  : undefined
+              }
             >
               Alle {role}
             </button>
@@ -234,7 +243,10 @@ export function RecipientPicker({ selectedIds, onChange, editMode, originalIds, 
                       )}
                       style={
                         isSelected
-                          ? { backgroundColor: ROLE_COLORS[member.role] ?? '#6B7280', borderColor: ROLE_COLORS[member.role] ?? '#6B7280' }
+                          ? {
+                              backgroundColor: ROLE_COLORS[member.role] ?? '#6B7280',
+                              borderColor: ROLE_COLORS[member.role] ?? '#6B7280',
+                            }
                           : undefined
                       }
                     >

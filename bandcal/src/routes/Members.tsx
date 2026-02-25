@@ -66,8 +66,8 @@ export default function Members() {
       );
     }
     return [...list].sort((a, b) => {
-      const va = ((a[sortCol] as string | null) ?? '') as string;
-      const vb = ((b[sortCol] as string | null) ?? '') as string;
+      const va = a[sortCol] ?? '';
+      const vb = b[sortCol] ?? '';
       return sortDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
     });
   }, [members, search, roleFilter, sortCol, sortDir]);
@@ -97,9 +97,7 @@ export default function Members() {
       await loadMembers();
       // Update selected member if it's the same one
       if (selectedMember?.id === member.id) {
-        setSelectedMember((prev) =>
-          prev ? { ...prev, active: prev.active === 1 ? 0 : 1 } : null,
-        );
+        setSelectedMember((prev) => (prev ? { ...prev, active: prev.active === 1 ? 0 : 1 } : null));
       }
     } catch (err) {
       showApiError(err, 'Mitglied konnte nicht aktualisiert werden');

@@ -40,14 +40,23 @@ function formatCompactTime(startAt: string, endAt: string): string {
   }
 }
 
-function EventConflictWarning({ startAt, endAt, recipientIds }: { startAt: string; endAt: string; recipientIds: number[] }) {
+function EventConflictWarning({
+  startAt,
+  endAt,
+  recipientIds,
+}: {
+  startAt: string;
+  endAt: string;
+  recipientIds: number[];
+}) {
   const conflicts: ConflictInfo[] = useConflicts(startAt, endAt, recipientIds);
   if (conflicts.length === 0) return null;
 
   const names = [...new Set(conflicts.map((c) => c.memberName))];
-  const label = names.length <= 3
-    ? names.join(', ')
-    : `${names.slice(0, 2).join(', ')} +${names.length - 2} weitere`;
+  const label =
+    names.length <= 3
+      ? names.join(', ')
+      : `${names.slice(0, 2).join(', ')} +${names.length - 2} weitere`;
 
   return (
     <span className="inline-flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400">
@@ -57,12 +66,20 @@ function EventConflictWarning({ startAt, endAt, recipientIds }: { startAt: strin
   );
 }
 
-export function BatchForwardDialog({ open, onOpenChange, events, onForwarded }: BatchForwardDialogProps) {
+export function BatchForwardDialog({
+  open,
+  onOpenChange,
+  events,
+  onForwarded,
+}: BatchForwardDialogProps) {
   const [recipientIds, setRecipientIds] = useState<number[]>([]);
   const [sendImmediately, setSendImmediately] = useState(false);
   const [rowStates, setRowStates] = useState<Map<number, EventRowState>>(new Map());
   const [forwarding, setForwarding] = useState(false);
-  const [progress, setProgress] = useState<{ current: number; total: number }>({ current: 0, total: 0 });
+  const [progress, setProgress] = useState<{ current: number; total: number }>({
+    current: 0,
+    total: 0,
+  });
 
   // Reset state when dialog opens
   useEffect(() => {
@@ -129,7 +146,7 @@ export function BatchForwardDialog({ open, onOpenChange, events, onForwarded }: 
         if (sendImmediately) {
           try {
             await api.sendEventInvitation(newEventId);
-          } catch (sendErr) {
+          } catch {
             errors.push(`Versand fuer "${ev.title}" fehlgeschlagen`);
           }
         }
@@ -148,9 +165,13 @@ export function BatchForwardDialog({ open, onOpenChange, events, onForwarded }: 
     if (failed === 0) {
       toast.success(`${succeeded} Termine weitergeleitet`, { duration: 4000 });
     } else if (succeeded > 0) {
-      toast.warning(`${succeeded} von ${succeeded + failed} Termine weitergeleitet`, { duration: Infinity });
+      toast.warning(`${succeeded} von ${succeeded + failed} Termine weitergeleitet`, {
+        duration: Infinity,
+      });
     } else {
-      toast.error(`Weiterleitung fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, { duration: Infinity });
+      toast.error(`Weiterleitung fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
+        duration: Infinity,
+      });
     }
 
     onForwarded();
@@ -161,12 +182,16 @@ export function BatchForwardDialog({ open, onOpenChange, events, onForwarded }: 
     onOpenChange(false);
   }
 
-  const progressPercent = progress.total > 0
-    ? Math.round((progress.current / progress.total) * 100)
-    : 0;
+  const progressPercent =
+    progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 
   return (
-    <Dialog.Root open={open} onOpenChange={(val) => { if (!val) handleClose(); }}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(val) => {
+        if (!val) handleClose();
+      }}
+    >
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
         <Dialog.Content
@@ -200,15 +225,15 @@ export function BatchForwardDialog({ open, onOpenChange, events, onForwarded }: 
             {/* Shared settings: recipients */}
             <div className="space-y-2">
               <span className="text-sm font-medium">Teilnehmer</span>
-              <RecipientPicker
-                selectedIds={recipientIds}
-                onChange={setRecipientIds}
-              />
+              <RecipientPicker selectedIds={recipientIds} onChange={setRecipientIds} />
             </div>
 
             {/* Status info (read-only) */}
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span>Status: <span className="font-medium text-foreground">Option</span> (fuer alle Termine)</span>
+              <span>
+                Status: <span className="font-medium text-foreground">Option</span> (fuer alle
+                Termine)
+              </span>
             </div>
 
             {/* Send immediately checkbox */}
@@ -259,9 +284,13 @@ export function BatchForwardDialog({ open, onOpenChange, events, onForwarded }: 
                         disabled={forwarding}
                         className="h-8 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
                       >
-                        <option value="" disabled>Typ...</option>
+                        <option value="" disabled>
+                          Typ...
+                        </option>
                         {EVENT_TYPES.map((type) => (
-                          <option key={type} value={type}>{EVENT_TYPE_LABELS[type]}</option>
+                          <option key={type} value={type}>
+                            {EVENT_TYPE_LABELS[type]}
+                          </option>
                         ))}
                       </select>
                     </div>

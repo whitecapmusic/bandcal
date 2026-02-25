@@ -87,9 +87,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
   }
 
   function handleSelectAll() {
-    const selectableIds = events
-      .filter((e) => e.forwardedEventId === null)
-      .map((e) => e.id);
+    const selectableIds = events.filter((e) => e.forwardedEventId === null).map((e) => e.id);
     setSelectedIds(new Set(selectableIds));
   }
 
@@ -108,7 +106,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
   if (loading) {
     return (
       <div className="flex flex-col gap-3 animate-pulse">
-        {[...Array(5)].map((_, i) => (
+        {[...Array<unknown>(5)].map((_, i) => (
           <div key={i} className="h-14 bg-muted rounded-lg" />
         ))}
       </div>
@@ -216,9 +214,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
         {/* Floating batch action bar */}
         {selectedIds.size > 0 && (
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-3 px-4 py-2.5 rounded-lg border border-border bg-card shadow-lg z-10">
-            <span className="text-sm font-medium">
-              {selectedIds.size} Termine ausgewaehlt
-            </span>
+            <span className="text-sm font-medium">{selectedIds.size} Termine ausgewaehlt</span>
             <button
               type="button"
               onClick={handleForwardBatch}

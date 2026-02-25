@@ -5,11 +5,7 @@ import { de } from 'date-fns/locale';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { api, type Blocker, type BandEvent, type Member, getMemberColor } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
-import {
-  ResizablePanelGroup,
-  ResizablePanel,
-  ResizableHandle,
-} from '@/components/ui/resizable';
+import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { BlockerCalendar } from '@/components/blockers/BlockerCalendar';
 import { MemberLegend } from '@/components/blockers/MemberLegend';
 import { BlockerList, type BlockerListHandle } from '@/components/blockers/BlockerList';
@@ -56,7 +52,9 @@ export default function Sperrtermine() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editBlocker, setEditBlocker] = useState<Blocker | null>(null);
   const [modalInitialDate, setModalInitialDate] = useState<Date | null>(null);
-  const [modalPrefilledMemberId, setModalPrefilledMemberId] = useState<number | undefined>(undefined);
+  const [modalPrefilledMemberId, setModalPrefilledMemberId] = useState<number | undefined>(
+    undefined,
+  );
 
   const listRef = useRef<BlockerListHandle>(null);
   const { triggerSync } = useSyncState();
@@ -208,7 +206,11 @@ export default function Sperrtermine() {
   const uniqueTags = Array.from(
     new Set(
       members.flatMap((m) => {
-        try { return JSON.parse(m.tags ?? '[]') as string[]; } catch { return []; }
+        try {
+          return JSON.parse(m.tags ?? '[]') as string[];
+        } catch {
+          return [];
+        }
       }),
     ),
   ).sort();
@@ -366,15 +368,23 @@ export default function Sperrtermine() {
 
             {/* Role filter */}
             <div className="flex items-center gap-1.5">
-              <label className="text-xs text-muted-foreground font-medium">Rolle:</label>
+              <label
+                htmlFor="matrix-role-filter"
+                className="text-xs text-muted-foreground font-medium"
+              >
+                Rolle:
+              </label>
               <select
+                id="matrix-role-filter"
                 value={matrixRoleFilter}
                 onChange={(e) => setMatrixRoleFilter(e.target.value)}
                 className="h-7 text-xs rounded border border-input bg-background px-2 focus:outline-none focus:ring-1 focus:ring-ring"
               >
                 <option value="">Alle</option>
                 {uniqueRoles.map((r) => (
-                  <option key={r} value={r}>{r}</option>
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
                 ))}
               </select>
             </div>
@@ -382,15 +392,23 @@ export default function Sperrtermine() {
             {/* Tag filter */}
             {uniqueTags.length > 0 && (
               <div className="flex items-center gap-1.5">
-                <label className="text-xs text-muted-foreground font-medium">Tag:</label>
+                <label
+                  htmlFor="matrix-tag-filter"
+                  className="text-xs text-muted-foreground font-medium"
+                >
+                  Tag:
+                </label>
                 <select
+                  id="matrix-tag-filter"
                   value={matrixTagFilter}
                   onChange={(e) => setMatrixTagFilter(e.target.value)}
                   className="h-7 text-xs rounded border border-input bg-background px-2 focus:outline-none focus:ring-1 focus:ring-ring"
                 >
                   <option value="">Alle</option>
                   {uniqueTags.map((t) => (
-                    <option key={t} value={t}>{t}</option>
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -432,7 +450,9 @@ export default function Sperrtermine() {
       <BlockerDetailPopup
         blocker={popupBlocker}
         memberName={popupBlocker ? memberName(popupBlocker.member_id) : ''}
-        memberColor={popupBlocker ? (memberColorMap[popupBlocker.member_id] ?? '#6B7280') : '#6B7280'}
+        memberColor={
+          popupBlocker ? (memberColorMap[popupBlocker.member_id] ?? '#6B7280') : '#6B7280'
+        }
         anchorEl={popupAnchor}
         onClose={handlePopupClose}
         onEdit={handlePopupEdit}

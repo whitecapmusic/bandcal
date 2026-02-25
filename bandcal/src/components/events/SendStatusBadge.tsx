@@ -13,11 +13,17 @@ interface SendStatusBadgeProps {
   className?: string;
 }
 
-export function SendStatusBadge({ eventId, updatedAt, refreshCounter, className }: SendStatusBadgeProps) {
+export function SendStatusBadge({
+  eventId,
+  updatedAt,
+  refreshCounter,
+  className,
+}: SendStatusBadgeProps) {
   const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
 
   useEffect(() => {
-    api.getEventSendStatus(eventId)
+    api
+      .getEventSendStatus(eventId)
       .then((status) => setSendStatus(status))
       .catch((err) => {
         showApiError(err, 'Sendestatus konnte nicht geladen werden');

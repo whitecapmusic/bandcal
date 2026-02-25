@@ -273,9 +273,12 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
       {showAddSection && (
         <div className="space-y-2 rounded-md border border-border p-3 bg-muted/30">
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">Feed-URL</label>
+            <label htmlFor="feed-url-input" className="text-xs font-medium text-foreground">
+              Feed-URL
+            </label>
             <div className="flex gap-2">
               <Input
+                id="feed-url-input"
                 value={newUrl}
                 onChange={(e) => {
                   setNewUrl(e.target.value);
@@ -321,8 +324,11 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
           )}
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-foreground">Bezeichnung (optional)</label>
+            <label htmlFor="feed-label-input" className="text-xs font-medium text-foreground">
+              Bezeichnung (optional)
+            </label>
             <Input
+              id="feed-label-input"
               value={newLabel}
               onChange={(e) => setNewLabel(e.target.value)}
               placeholder="z.B. Google Kalender privat"
@@ -347,12 +353,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
               {adding ? <Loader2 size={14} className="animate-spin mr-1" /> : null}
               Hinzufugen
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleCancelAdd}
-            >
+            <Button type="button" variant="outline" size="sm" onClick={handleCancelAdd}>
               Abbrechen
             </Button>
           </div>
@@ -363,14 +364,25 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
       <div className="space-y-1 text-xs text-muted-foreground leading-relaxed">
         <p className="font-medium text-foreground/70">So findest du die ICS-URL:</p>
         <ul className="list-disc list-inside space-y-0.5 pl-1">
-          <li><span className="font-medium">Google Calendar:</span> Einstellungen → Kalender auswählen → &quot;Geheime Adresse im iCal-Format&quot; kopieren</li>
-          <li><span className="font-medium">Apple iCloud:</span> Kalender teilen → Öffentlicher Kalender → webcal:// Link kopieren (wird automatisch konvertiert)</li>
-          <li><span className="font-medium">Outlook:</span> Einstellungen → Geteilte Kalender → ICS-Link veröffentlichen</li>
+          <li>
+            <span className="font-medium">Google Calendar:</span> Einstellungen → Kalender auswählen
+            → &quot;Geheime Adresse im iCal-Format&quot; kopieren
+          </li>
+          <li>
+            <span className="font-medium">Apple iCloud:</span> Kalender teilen → Öffentlicher
+            Kalender → webcal:// Link kopieren (wird automatisch konvertiert)
+          </li>
+          <li>
+            <span className="font-medium">Outlook:</span> Einstellungen → Geteilte Kalender →
+            ICS-Link veröffentlichen
+          </li>
         </ul>
         <p>
           <button
             type="button"
-            onClick={() => openUrl('https://www.onecal.io/de/blog/how-to-get-an-ics-url-for-your-calendar')}
+            onClick={() =>
+              openUrl('https://www.onecal.io/de/blog/how-to-get-an-ics-url-for-your-calendar')
+            }
             className="text-primary hover:underline"
           >
             Ausführliche Anleitung für alle Kalender-Anbieter →

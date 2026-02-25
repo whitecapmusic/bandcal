@@ -1,5 +1,8 @@
+use crate::{
+    db::AppState,
+    error::{AppError, Result},
+};
 use tauri::State;
-use crate::{db::AppState, error::{AppError, Result}};
 
 /// Mirrors the `member_feeds` table schema.
 #[derive(Debug, serde::Serialize, sqlx::FromRow)]
@@ -12,7 +15,7 @@ pub struct MemberFeed {
     pub last_synced_at: Option<String>,
     pub event_count: Option<i64>,
     pub last_error: Option<String>,
-    pub filter_mode: String,  // 'all_day' | 'all'
+    pub filter_mode: String, // 'all_day' | 'all'
 }
 
 /// Result returned from feed URL validation.
@@ -90,14 +93,12 @@ pub async fn add_member_feed(
     url: String,
     label: String,
 ) -> Result<i64> {
-    let result = sqlx::query(
-        "INSERT INTO member_feeds (member_id, url, label) VALUES (?, ?, ?)"
-    )
-    .bind(member_id)
-    .bind(&url)
-    .bind(&label)
-    .execute(&state.db)
-    .await?;
+    let result = sqlx::query("INSERT INTO member_feeds (member_id, url, label) VALUES (?, ?, ?)")
+        .bind(member_id)
+        .bind(&url)
+        .bind(&label)
+        .execute(&state.db)
+        .await?;
 
     Ok(result.last_insert_rowid())
 }
@@ -139,17 +140,13 @@ pub async fn toggle_member_feed(
 
 /// Delete a feed by id and clean up its imported blockers.
 #[tauri::command]
-pub async fn delete_member_feed(
-    state: State<'_, AppState>,
-    feed_id: i64,
-) -> Result<()> {
+pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Result<()> {
     // Find the member_id before deleting so we can clean up orphaned blockers
-    let member_id: Option<i64> = sqlx::query_scalar(
-        "SELECT member_id FROM member_feeds WHERE id = ?"
-    )
-        .bind(feed_id)
-        .fetch_optional(&state.db)
-        .await?;
+    let member_id: Option<i64> =
+        sqlx::query_scalar("SELECT member_id FROM member_feeds WHERE id = ?")
+            .bind(feed_id)
+            .fetch_optional(&state.db)
+            .await?;
 
     sqlx::query("DELETE FROM member_feeds WHERE id = ?")
         .bind(feed_id)

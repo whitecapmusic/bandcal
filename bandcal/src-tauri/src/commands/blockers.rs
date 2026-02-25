@@ -1,9 +1,12 @@
-use tauri::State;
-use tauri::Emitter;
-use icalendar::Component;
+use crate::{
+    db::AppState,
+    error::{AppError, Result},
+};
 use chrono::Datelike;
-use crate::{db::AppState, error::{AppError, Result}};
+use icalendar::Component;
 use std::sync::atomic::Ordering;
+use tauri::Emitter;
+use tauri::State;
 
 // ---------------------------------------------------------------------------
 // Structs
@@ -18,7 +21,7 @@ pub struct Blocker {
     pub end_at: String,
     pub title: String,
     pub note: Option<String>,
-    pub all_day: i64,   // 0 = timed, 1 = all-day
+    pub all_day: i64, // 0 = timed, 1 = all-day
     pub feed_uid: Option<String>,
     pub source: String, // 'manual' | 'feed'
     pub recurrence_group_id: Option<String>,
@@ -62,8 +65,8 @@ pub enum RecurrencePattern {
 /// When a recurrence series ends — by date or by count.
 #[derive(Debug, serde::Deserialize)]
 pub enum RecurrenceEnd {
-    Date(String),    // ISO date string "YYYY-MM-DD"
-    Count(usize),    // number of occurrences
+    Date(String), // ISO date string "YYYY-MM-DD"
+    Count(usize), // number of occurrences
 }
 
 // ---------------------------------------------------------------------------
@@ -71,10 +74,10 @@ pub enum RecurrenceEnd {
 // ---------------------------------------------------------------------------
 
 fn normalize_feed_url(url: &str) -> String {
-    if url.starts_with("webcal://") {
-        format!("https://{}", &url[9..])
-    } else if url.starts_with("webcals://") {
-        format!("https://{}", &url[10..])
+    if let Some(stripped) = url.strip_prefix("webcal://") {
+        format!("https://{}", stripped)
+    } else if let Some(stripped) = url.strip_prefix("webcals://") {
+        format!("https://{}", stripped)
     } else {
         url.to_string()
     }
@@ -102,8 +105,8 @@ async fn sync_member_feed_inner(
     db: &sqlx::SqlitePool,
     feed: &FeedRow,
 ) -> std::result::Result<usize, String> {
-    use icalendar::{Calendar, CalendarComponent};
     use chrono::Utc;
+    use icalendar::{Calendar, CalendarComponent};
 
     // Normalize webcal:// → https://
     let normalized_url = normalize_feed_url(&feed.url);
@@ -123,7 +126,10 @@ async fn sync_member_feed_inner(
         .map_err(|e| format!("Feed-Abruf fehlgeschlagen: {}", e))?;
 
     if !response.status().is_success() {
-        return Err(format!("Feed-Server antwortete mit Fehler: {}", response.status()));
+        return Err(format!(
+            "Feed-Server antwortete mit Fehler: {}",
+            response.status()
+        ));
     }
 
     let body = response
@@ -138,7 +144,8 @@ async fn sync_member_feed_inner(
 
     // Cutoff: events whose DTSTART is more than 7 days in the past are skipped
     let cutoff = (Utc::now() - chrono::Duration::days(7))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
 
     let mut seen_uids: Vec<String> = Vec::new();
     let mut upsert_count: usize = 0;
@@ -186,8 +193,12 @@ async fn sync_member_feed_inner(
                             use chrono::{NaiveTime, TimeZone, Utc};
                             use chrono_tz::Europe::Berlin;
                             let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
-                            Berlin.from_local_datetime(&dt).unwrap().with_timezone(&Utc)
-                                .format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+                            Berlin
+                                .from_local_datetime(&dt)
+                                .unwrap()
+                                .with_timezone(&Utc)
+                                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                                .to_string()
                         } else {
                             start_utc.clone()
                         }
@@ -195,9 +206,13 @@ async fn sync_member_feed_inner(
                         // Timed: end = start + 1 hour
                         use chrono::{DateTime, FixedOffset};
                         let s: DateTime<FixedOffset> = DateTime::parse_from_rfc3339(&start_utc)
-                            .unwrap_or_else(|_| DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap());
-                        (s + chrono::Duration::hours(1)).to_utc()
-                            .format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+                            .unwrap_or_else(|_| {
+                                DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()
+                            });
+                        (s + chrono::Duration::hours(1))
+                            .to_utc()
+                            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                            .to_string()
                     }
                 }
             };
@@ -212,7 +227,7 @@ async fn sync_member_feed_inner(
                  VALUES (?, ?, 'feed', ?, NULL, ?, ?, ?, datetime('now')) \
                  ON CONFLICT(member_id, feed_uid) DO UPDATE SET \
                    title=excluded.title, start_at=excluded.start_at, \
-                   end_at=excluded.end_at, all_day=excluded.all_day"
+                   end_at=excluded.end_at, all_day=excluded.all_day",
             )
             .bind(feed.member_id)
             .bind(&uid)
@@ -232,18 +247,23 @@ async fn sync_member_feed_inner(
     // Delete removed feed events (blockers no longer in the feed)
     if seen_uids.is_empty() {
         // All feed events for this member were removed or filtered
-        sqlx::query(
-            "DELETE FROM blockers WHERE member_id = ? AND source = 'feed'"
-        )
-        .bind(feed.member_id)
-        .execute(db)
-        .await
-        .map_err(|e| format!("DB-Fehler beim Löschen: {}", e))?;
+        sqlx::query("DELETE FROM blockers WHERE member_id = ? AND source = 'feed'")
+            .bind(feed.member_id)
+            .execute(db)
+            .await
+            .map_err(|e| format!("DB-Fehler beim Löschen: {}", e))?;
     } else {
         // Build IN-list manually (sqlx does not support Vec binding for IN)
-        let placeholders: String = seen_uids.iter()
+        let placeholders: String = seen_uids
+            .iter()
             .enumerate()
-            .map(|(i, _)| if i == 0 { "?".to_string() } else { ",?".to_string() })
+            .map(|(i, _)| {
+                if i == 0 {
+                    "?".to_string()
+                } else {
+                    ",?".to_string()
+                }
+            })
             .collect();
         let query_str = format!(
             "DELETE FROM blockers WHERE member_id = ? AND source = 'feed' AND feed_uid NOT IN ({})",
@@ -253,7 +273,9 @@ async fn sync_member_feed_inner(
         for uid in &seen_uids {
             q = q.bind(uid);
         }
-        q.execute(db).await.map_err(|e| format!("DB-Fehler beim Löschen: {}", e))?;
+        q.execute(db)
+            .await
+            .map_err(|e| format!("DB-Fehler beim Löschen: {}", e))?;
     }
 
     // Update member_feeds row: last_synced_at, event_count, last_error = NULL
@@ -291,30 +313,31 @@ pub async fn sync_all_feeds(
         "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
-         WHERE mf.enabled = 1"
+         WHERE mf.enabled = 1",
     )
     .fetch_all(&state.db)
     .await?;
 
-    let feeds: Vec<FeedRow> = rows.into_iter().map(|r| FeedRow {
-        member_id: r.get("member_id"),
-        url: r.get("url"),
-        filter_mode: r.get("filter_mode"),
-        member_name: r.get("member_name"),
-    }).collect();
+    let feeds: Vec<FeedRow> = rows
+        .into_iter()
+        .map(|r| FeedRow {
+            member_id: r.get("member_id"),
+            url: r.get("url"),
+            filter_mode: r.get("filter_mode"),
+            member_name: r.get("member_name"),
+        })
+        .collect();
 
     // Count members with no enabled feeds (skipped)
-    let total_members: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT id) FROM members WHERE active = 1"
-    )
-    .fetch_one(&state.db)
-    .await?;
+    let total_members: i64 =
+        sqlx::query_scalar("SELECT COUNT(DISTINCT id) FROM members WHERE active = 1")
+            .fetch_one(&state.db)
+            .await?;
 
-    let members_with_feeds: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT member_id) FROM member_feeds WHERE enabled = 1"
-    )
-    .fetch_one(&state.db)
-    .await?;
+    let members_with_feeds: i64 =
+        sqlx::query_scalar("SELECT COUNT(DISTINCT member_id) FROM member_feeds WHERE enabled = 1")
+            .fetch_one(&state.db)
+            .await?;
 
     let skipped_no_feed = (total_members - members_with_feeds).max(0) as usize;
     let total = feeds.len();
@@ -329,11 +352,14 @@ pub async fn sync_all_feeds(
 
         let result = sync_member_feed_inner(&state.db, feed).await;
         let (success, error_msg) = match &result {
-            Ok(_) => { succeeded += 1; (true, None) }
+            Ok(_) => {
+                succeeded += 1;
+                (true, None)
+            }
             Err(e) => {
                 // Update last_error in member_feeds
                 let _ = sqlx::query(
-                    "UPDATE member_feeds SET last_error = ? WHERE member_id = ? AND url = ?"
+                    "UPDATE member_feeds SET last_error = ? WHERE member_id = ? AND url = ?",
                 )
                 .bind(e)
                 .bind(feed.member_id)
@@ -349,25 +375,32 @@ pub async fn sync_all_feeds(
             }
         };
 
-        let _ = app.emit("sync_progress", SyncProgress {
-            done: idx + 1,
-            total,
-            member_name: feed.member_name.clone(),
-            success,
-            error: error_msg,
-        });
+        let _ = app.emit(
+            "sync_progress",
+            SyncProgress {
+                done: idx + 1,
+                total,
+                member_name: feed.member_name.clone(),
+                success,
+                error: error_msg,
+            },
+        );
     }
 
     // Clean up orphaned feed blockers (from feeds that were deleted while app was closed)
     sqlx::query(
         "DELETE FROM blockers WHERE source = 'feed' \
-         AND member_id NOT IN (SELECT DISTINCT member_id FROM member_feeds)"
+         AND member_id NOT IN (SELECT DISTINCT member_id FROM member_feeds)",
     )
     .execute(&state.db)
     .await
     .ok();
 
-    Ok(SyncResult { succeeded, failed, skipped_no_feed })
+    Ok(SyncResult {
+        succeeded,
+        failed,
+        skipped_no_feed,
+    })
 }
 
 /// Sync all enabled feeds for a single member.
@@ -383,18 +416,21 @@ pub async fn sync_single_member_feed(
         "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
-         WHERE mf.enabled = 1 AND mf.member_id = ?"
+         WHERE mf.enabled = 1 AND mf.member_id = ?",
     )
     .bind(member_id)
     .fetch_all(&state.db)
     .await?;
 
-    let feeds: Vec<FeedRow> = rows.into_iter().map(|r| FeedRow {
-        member_id: r.get("member_id"),
-        url: r.get("url"),
-        filter_mode: r.get("filter_mode"),
-        member_name: r.get("member_name"),
-    }).collect();
+    let feeds: Vec<FeedRow> = rows
+        .into_iter()
+        .map(|r| FeedRow {
+            member_id: r.get("member_id"),
+            url: r.get("url"),
+            filter_mode: r.get("filter_mode"),
+            member_name: r.get("member_name"),
+        })
+        .collect();
 
     let total = feeds.len();
     let mut succeeded = 0usize;
@@ -403,10 +439,13 @@ pub async fn sync_single_member_feed(
     for (idx, feed) in feeds.iter().enumerate() {
         let result = sync_member_feed_inner(&state.db, feed).await;
         let (success, error_msg) = match &result {
-            Ok(_) => { succeeded += 1; (true, None) }
+            Ok(_) => {
+                succeeded += 1;
+                (true, None)
+            }
             Err(e) => {
                 let _ = sqlx::query(
-                    "UPDATE member_feeds SET last_error = ? WHERE member_id = ? AND url = ?"
+                    "UPDATE member_feeds SET last_error = ? WHERE member_id = ? AND url = ?",
                 )
                 .bind(e)
                 .bind(feed.member_id)
@@ -422,18 +461,25 @@ pub async fn sync_single_member_feed(
             }
         };
 
-        let _ = app.emit("sync_progress", SyncProgress {
-            done: idx + 1,
-            total,
-            member_name: feed.member_name.clone(),
-            success,
-            error: error_msg,
-        });
+        let _ = app.emit(
+            "sync_progress",
+            SyncProgress {
+                done: idx + 1,
+                total,
+                member_name: feed.member_name.clone(),
+                success,
+                error: error_msg,
+            },
+        );
     }
 
     let skipped_no_feed = if total == 0 { 1 } else { 0 };
 
-    Ok(SyncResult { succeeded, failed, skipped_no_feed })
+    Ok(SyncResult {
+        succeeded,
+        failed,
+        skipped_no_feed,
+    })
 }
 
 /// Set the sync cancellation flag — the sync loop checks this between feeds.
@@ -445,6 +491,7 @@ pub async fn cancel_sync(state: State<'_, AppState>) -> Result<()> {
 
 /// Create one or more manual blockers (multi-member, optional recurrence expansion).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_blocker(
     state: State<'_, AppState>,
     member_ids: Vec<i64>,
@@ -510,7 +557,7 @@ pub async fn create_blocker(
             // Advance date
             match &pattern {
                 RecurrencePattern::Weekly => {
-                    current_start = current_start + chrono::Duration::weeks(1);
+                    current_start += chrono::Duration::weeks(1);
                 }
                 RecurrencePattern::Monthly => {
                     // Add one month (handle month-end clamping via chrono)
@@ -642,7 +689,7 @@ pub async fn update_blocker(
 ) -> Result<()> {
     let rows_affected = sqlx::query(
         "UPDATE blockers SET title = ?, note = ?, start_at = ?, end_at = ?, all_day = ? \
-         WHERE id = ? AND source = 'manual'"
+         WHERE id = ? AND source = 'manual'",
     )
     .bind(&title)
     .bind(&note)
@@ -656,7 +703,7 @@ pub async fn update_blocker(
 
     if rows_affected == 0 {
         return Err(AppError::Other(
-            "Blocker nicht gefunden oder ist ein Feed-Blocker (nicht bearbeitbar)".to_string()
+            "Blocker nicht gefunden oder ist ein Feed-Blocker (nicht bearbeitbar)".to_string(),
         ));
     }
 
@@ -673,7 +720,7 @@ pub async fn delete_blocker(
     if delete_series {
         // Look up the recurrence_group_id for this blocker
         let group_id: Option<String> = sqlx::query_scalar(
-            "SELECT recurrence_group_id FROM blockers WHERE id = ? AND source = 'manual'"
+            "SELECT recurrence_group_id FROM blockers WHERE id = ? AND source = 'manual'",
         )
         .bind(id)
         .fetch_optional(&state.db)
@@ -682,28 +729,24 @@ pub async fn delete_blocker(
 
         if let Some(gid) = group_id {
             // Delete all blockers in the same recurrence series
-            sqlx::query(
-                "DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual'"
-            )
-            .bind(&gid)
-            .execute(&state.db)
-            .await?;
+            sqlx::query("DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual'")
+                .bind(&gid)
+                .execute(&state.db)
+                .await?;
             return Ok(());
         }
     }
 
     // Delete just this blocker
-    let rows_affected = sqlx::query(
-        "DELETE FROM blockers WHERE id = ? AND source = 'manual'"
-    )
-    .bind(id)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
+    let rows_affected = sqlx::query("DELETE FROM blockers WHERE id = ? AND source = 'manual'")
+        .bind(id)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
 
     if rows_affected == 0 {
         return Err(AppError::Other(
-            "Blocker nicht gefunden oder ist ein Feed-Blocker (nicht löschbar)".to_string()
+            "Blocker nicht gefunden oder ist ein Feed-Blocker (nicht löschbar)".to_string(),
         ));
     }
 
@@ -715,16 +758,13 @@ pub async fn delete_blocker(
 // ---------------------------------------------------------------------------
 
 fn days_in_month(year: i32, month: u32) -> u32 {
-    use chrono::NaiveDate;
     use chrono::Datelike;
+    use chrono::NaiveDate;
     let first_next_month = if month == 12 {
         NaiveDate::from_ymd_opt(year + 1, 1, 1)
     } else {
         NaiveDate::from_ymd_opt(year, month + 1, 1)
     };
-    let last_day = first_next_month
-        .unwrap()
-        .pred_opt()
-        .unwrap();
+    let last_day = first_next_month.unwrap().pred_opt().unwrap();
     last_day.day()
 }

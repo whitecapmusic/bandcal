@@ -6,7 +6,6 @@
 /// - ORGANIZER + ATTENDEE role mapping
 /// - Line folding at 75 octets (RFC 5545 §3.1)
 /// - Text escaping (RFC 5545 §3.3.11)
-
 use chrono::{DateTime, Utc};
 use chrono_tz::Europe::Berlin;
 
@@ -60,8 +59,7 @@ pub fn to_berlin_local(db_datetime: &str) -> String {
     // DB values are "YYYY-MM-DDTHH:MM:SS.sssZ" or "YYYY-MM-DDTHH:MM:SSZ".
     // Strip the trailing 'Z' (and any milliseconds) to get a plain datetime.
     // The T separator is kept for parsing.
-    let base = db_datetime
-        .trim_end_matches(|c: char| c == 'Z' || c == 'z');
+    let base = db_datetime.trim_end_matches(['Z', 'z']);
 
     // Try with fractional seconds (.sss) first, then without.
     let naive = NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S%.f")
@@ -71,9 +69,7 @@ pub fn to_berlin_local(db_datetime: &str) -> String {
             // wall-clock time (maintains correctness for any future UTC values).
             let utc: DateTime<Utc> = db_datetime
                 .parse()
-                .unwrap_or_else(|_| {
-                    DateTime::from_timestamp(0, 0).expect("epoch fallback")
-                });
+                .unwrap_or_else(|_| DateTime::from_timestamp(0, 0).expect("epoch fallback"));
             utc.with_timezone(&Berlin).naive_local()
         });
 
@@ -135,8 +131,7 @@ pub fn escape_text(text: &str) -> String {
         .replace(';', "\\;")
         .replace(',', "\\,")
         .replace("\r\n", "\\n")
-        .replace('\r', "\\n")
-        .replace('\n', "\\n")
+        .replace(['\r', '\n'], "\\n")
 }
 
 /// Assert that the ICS string has no bare LF — every \n must be preceded by \r.
@@ -180,6 +175,7 @@ pub fn assert_crlf(ics: &str) {
 /// - `organizer_name`: display name of organizer
 /// - `organizer_email`: email of organizer (= SMTP From address per RFC 5546)
 /// - `attendees`: list of attendees (Manager role excluded from output)
+#[allow(clippy::too_many_arguments)]
 pub fn build_ics(
     method: &str,
     uid: &str,
@@ -349,12 +345,15 @@ mod tests {
     #[test]
     fn test_method_request() {
         let ics = build_request_ics();
+        assert!(ics.contains("METHOD:REQUEST\r\n"), "METHOD must be REQUEST");
         assert!(
-            ics.contains("METHOD:REQUEST\r\n"),
-            "METHOD must be REQUEST"
+            ics.starts_with("BEGIN:VCALENDAR\r\n"),
+            "Must start with BEGIN:VCALENDAR"
         );
-        assert!(ics.starts_with("BEGIN:VCALENDAR\r\n"), "Must start with BEGIN:VCALENDAR");
-        assert!(ics.ends_with("END:VCALENDAR\r\n"), "Must end with END:VCALENDAR");
+        assert!(
+            ics.ends_with("END:VCALENDAR\r\n"),
+            "Must end with END:VCALENDAR"
+        );
         assert!(ics.contains("VERSION:2.0\r\n"), "Must contain VERSION:2.0");
         assert!(
             ics.contains("PRODID:-//BandCal//BandCal 1.0//DE\r\n"),
@@ -379,7 +378,10 @@ mod tests {
             &[],
         );
         assert!(ics.contains("METHOD:CANCEL\r\n"), "METHOD must be CANCEL");
-        assert!(ics.contains("STATUS:CANCELLED\r\n"), "STATUS must be CANCELLED");
+        assert!(
+            ics.contains("STATUS:CANCELLED\r\n"),
+            "STATUS must be CANCELLED"
+        );
     }
 
     #[test]
@@ -399,9 +401,7 @@ mod tests {
     fn test_manager_excluded_from_attendees() {
         let ics = build_request_ics();
         // Manager must not appear as ATTENDEE (only as ORGANIZER)
-        let attendee_lines: Vec<&str> = ics.lines()
-            .filter(|l| l.starts_with("ATTENDEE"))
-            .collect();
+        let attendee_lines: Vec<&str> = ics.lines().filter(|l| l.starts_with("ATTENDEE")).collect();
         for line in &attendee_lines {
             assert!(
                 !line.contains("manager@band.de"),
@@ -426,14 +426,20 @@ mod tests {
         // to_berlin_local must NOT apply UTC→Berlin conversion; it must
         // preserve the wall-clock time as-is.
         let result = to_berlin_local("2026-03-15T18:00:00Z");
-        assert_eq!(result, "20260315T180000", "Wall-clock time must be preserved (no UTC offset)");
+        assert_eq!(
+            result, "20260315T180000",
+            "Wall-clock time must be preserved (no UTC offset)"
+        );
     }
 
     #[test]
     fn test_to_berlin_local_with_millis() {
         // UI produces millisecond precision: "2026-02-28T01:00:00.000Z"
         let result = to_berlin_local("2026-02-28T01:00:00.000Z");
-        assert_eq!(result, "20260228T010000", "Millisecond suffix must be stripped, time preserved");
+        assert_eq!(
+            result, "20260228T010000",
+            "Millisecond suffix must be stripped, time preserved"
+        );
     }
 
     #[test]
@@ -442,7 +448,10 @@ mod tests {
         let short = "SUMMARY:Hello";
         let result = fold_line(short);
         assert_eq!(result, "SUMMARY:Hello\r\n", "Short line must not be folded");
-        assert!(!result.contains("\r\n "), "Short line must not have continuation");
+        assert!(
+            !result.contains("\r\n "),
+            "Short line must not have continuation"
+        );
     }
 
     #[test]
@@ -456,7 +465,10 @@ mod tests {
 
         // All lines (split by CRLF) must be <= 75 octets
         let lines: Vec<&str> = result.split("\r\n").filter(|l| !l.is_empty()).collect();
-        assert!(lines.len() > 1, "Long line must be folded into multiple segments");
+        assert!(
+            lines.len() > 1,
+            "Long line must be folded into multiple segments"
+        );
         for (i, line) in lines.iter().enumerate() {
             assert!(
                 line.len() <= 75,
@@ -528,13 +540,19 @@ mod tests {
             "max@band.de",
             &[],
         );
-        assert!(ics.contains("STATUS:TENTATIVE\r\n"), "STATUS must be TENTATIVE");
+        assert!(
+            ics.contains("STATUS:TENTATIVE\r\n"),
+            "STATUS must be TENTATIVE"
+        );
     }
 
     #[test]
     fn test_status_confirmed() {
         let ics = build_request_ics();
-        assert!(ics.contains("STATUS:CONFIRMED\r\n"), "STATUS must be CONFIRMED");
+        assert!(
+            ics.contains("STATUS:CONFIRMED\r\n"),
+            "STATUS must be CONFIRMED"
+        );
     }
 
     #[test]

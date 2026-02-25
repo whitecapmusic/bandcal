@@ -5,7 +5,13 @@ import { listen } from '@tauri-apps/api/event';
 import { format, parseISO } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { toast } from 'sonner';
-import { api, type BandEvent, type ConflictMember, type EventSendStatus, type SendProgress } from '@/lib/api';
+import {
+  api,
+  type BandEvent,
+  type ConflictMember,
+  type EventSendStatus,
+  type SendProgress,
+} from '@/lib/api';
 import { showApiError } from '@/lib/errors';
 
 interface SendDialogProps {
@@ -21,7 +27,11 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
   const [loading, setLoading] = useState(false);
 
   const [isSending, setIsSending] = useState(false);
-  const [progress, setProgress] = useState<{ current: number; total: number; memberName: string } | null>(null);
+  const [progress, setProgress] = useState<{
+    current: number;
+    total: number;
+    memberName: string;
+  } | null>(null);
 
   const unlistenRef = useRef<(() => void) | null>(null);
 
@@ -35,10 +45,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     setIsSending(false);
     setLoading(true);
 
-    Promise.all([
-      api.checkSendConflicts(event.id),
-      api.getEventSendStatus(event.id),
-    ])
+    Promise.all([api.checkSendConflicts(event.id), api.getEventSendStatus(event.id)])
       .then(([conflictsResult, statusResult]) => {
         setConflicts(conflictsResult);
         setSendStatus(statusResult);
@@ -92,13 +99,17 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
           },
         });
       } else {
-        toast.error(`Versand fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, { duration: Infinity });
+        toast.error(`Versand fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
+          duration: Infinity,
+        });
       }
 
       onSent();
       onOpenChange(false);
     } catch (err) {
-      toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, { duration: Infinity });
+      toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
+        duration: Infinity,
+      });
     } finally {
       setIsSending(false);
       if (unlistenRef.current) {
@@ -127,12 +138,15 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
   const recipientCount = sendStatus?.recipients.length ?? 0;
 
   const progressPercent =
-    progress && progress.total > 0
-      ? Math.round((progress.current / progress.total) * 100)
-      : 0;
+    progress && progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 
   return (
-    <AlertDialog.Root open={open} onOpenChange={(val) => { if (!val) handleClose(); }}>
+    <AlertDialog.Root
+      open={open}
+      onOpenChange={(val) => {
+        if (!val) handleClose();
+      }}
+    >
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
         <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
@@ -148,9 +162,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
               <div>
                 <p className="text-sm font-semibold">{event.title}</p>
                 <p className="text-xs text-muted-foreground mt-0.5">{formattedDate}</p>
-                <p className="text-xs text-muted-foreground">
-                  {recipientCount} Empfänger
-                </p>
+                <p className="text-xs text-muted-foreground">{recipientCount} Empfänger</p>
               </div>
 
               {/* Conflict warning */}

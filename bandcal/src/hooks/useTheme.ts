@@ -9,21 +9,26 @@ export function useTheme() {
 
   useEffect(() => {
     // On mount: read from DB (DB is truth), then sync localStorage fast-path
-    api.getSettings().then((settings) => {
-      const dbTheme = settings.theme === 'light' ? 'light' : 'dark';
-      setTheme(dbTheme);
-      applyTheme(dbTheme);
-      // Sync localStorage so future FOWT-prevention script uses correct value
-      try {
-        localStorage.setItem('bandcal-theme', dbTheme);
-      } catch (_e) { /* ignore */ }
-    }).catch(() => {
-      // Fallback: read from localStorage if DB unavailable
-      const stored = localStorage.getItem('bandcal-theme') as Theme | null;
-      const fallback: Theme = stored === 'light' ? 'light' : 'dark';
-      setTheme(fallback);
-      applyTheme(fallback);
-    });
+    api
+      .getSettings()
+      .then((settings) => {
+        const dbTheme = settings.theme === 'light' ? 'light' : 'dark';
+        setTheme(dbTheme);
+        applyTheme(dbTheme);
+        // Sync localStorage so future FOWT-prevention script uses correct value
+        try {
+          localStorage.setItem('bandcal-theme', dbTheme);
+        } catch {
+          /* ignore */
+        }
+      })
+      .catch(() => {
+        // Fallback: read from localStorage if DB unavailable
+        const stored = localStorage.getItem('bandcal-theme') as Theme | null;
+        const fallback: Theme = stored === 'light' ? 'light' : 'dark';
+        setTheme(fallback);
+        applyTheme(fallback);
+      });
   }, []);
 
   function applyTheme(t: Theme) {
@@ -36,8 +41,12 @@ export function useTheme() {
     applyTheme(newTheme);
     try {
       localStorage.setItem('bandcal-theme', newTheme);
-    } catch (_e) { /* ignore */ }
-    api.updateSetting('theme', newTheme).catch((err) => showApiError(err, 'Theme konnte nicht gespeichert werden'));
+    } catch {
+      /* ignore */
+    }
+    api
+      .updateSetting('theme', newTheme)
+      .catch((err) => showApiError(err, 'Theme konnte nicht gespeichert werden'));
   }
 
   return { theme, toggle };

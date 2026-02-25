@@ -17,7 +17,13 @@ interface EventListRowProps {
   conflicts?: EventConflict[];
 }
 
-export function EventListRow({ event, onEdit, onStatusChange, refreshCounter, conflicts = [] }: EventListRowProps) {
+export function EventListRow({
+  event,
+  onEdit,
+  onStatusChange,
+  refreshCounter,
+  conflicts = [],
+}: EventListRowProps) {
   const isCancelled = event.status === 'CANCELLED';
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
 
@@ -50,12 +56,7 @@ export function EventListRow({ event, onEdit, onStatusChange, refreshCounter, co
 
       {/* Title + location */}
       <div className="flex-1 min-w-0">
-        <p
-          className={cn(
-            'text-sm font-semibold truncate',
-            isCancelled && 'line-through',
-          )}
-        >
+        <p className={cn('text-sm font-semibold truncate', isCancelled && 'line-through')}>
           {event.title}
         </p>
         {event.location && (
@@ -77,10 +78,8 @@ export function EventListRow({ event, onEdit, onStatusChange, refreshCounter, co
       </div>
 
       {/* Status badge */}
-      <div
-        className="flex-shrink-0"
-        onClick={(e) => e.stopPropagation()}
-      >
+      {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events */}
+      <div className="flex-shrink-0" onClick={(e) => e.stopPropagation()}>
         <StatusBadge
           status={event.status}
           onStatusChange={(newStatus) => onStatusChange(event.id, newStatus)}
@@ -90,20 +89,25 @@ export function EventListRow({ event, onEdit, onStatusChange, refreshCounter, co
 
       {/* Conflict badge */}
       {conflicts.length > 0 && (
-        <div
-          className="flex-shrink-0"
-          onClick={(e) => e.stopPropagation()}
-        >
-          <ConflictBadge conflicts={conflicts.map((c) => ({ memberName: c.memberName, blockerTitle: c.blockerTitle }))} />
+        // eslint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events
+        <div className="flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+          <ConflictBadge
+            conflicts={conflicts.map((c) => ({
+              memberName: c.memberName,
+              blockerTitle: c.blockerTitle,
+            }))}
+          />
         </div>
       )}
 
       {/* Send status badge */}
-      <div
-        className="flex-shrink-0"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <SendStatusBadge eventId={event.id} updatedAt={event.updated_at} refreshCounter={refreshCounter} />
+      {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events */}
+      <div className="flex-shrink-0" onClick={(e) => e.stopPropagation()}>
+        <SendStatusBadge
+          eventId={event.id}
+          updatedAt={event.updated_at}
+          refreshCounter={refreshCounter}
+        />
       </div>
     </div>
   );

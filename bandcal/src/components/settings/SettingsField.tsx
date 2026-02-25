@@ -65,10 +65,7 @@ export function SettingsField({
 
   return (
     <div className="space-y-1.5">
-      <Label
-        htmlFor={`field-${settingsKey}`}
-        className="text-sm font-medium text-foreground"
-      >
+      <Label htmlFor={`field-${settingsKey}`} className="text-sm font-medium text-foreground">
         {label}
       </Label>
       <div className="relative flex items-center">
@@ -108,9 +105,7 @@ export function SettingsField({
       {description && (
         <p className="text-xs text-muted-foreground leading-relaxed">{description}</p>
       )}
-      {error && (
-        <p className="text-xs text-red-400">{error}</p>
-      )}
+      {error && <p className="text-xs text-red-400">{error}</p>}
     </div>
   );
 }

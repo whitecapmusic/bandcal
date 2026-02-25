@@ -48,11 +48,12 @@ export function MembersTable({
               >
                 <div className="flex items-center gap-1">
                   {col.label}
-                  {sortCol === col.key && (
-                    sortDir === 'asc'
-                      ? <ArrowUp size={13} className="text-primary" />
-                      : <ArrowDown size={13} className="text-primary" />
-                  )}
+                  {sortCol === col.key &&
+                    (sortDir === 'asc' ? (
+                      <ArrowUp size={13} className="text-primary" />
+                    ) : (
+                      <ArrowDown size={13} className="text-primary" />
+                    ))}
                 </div>
               </th>
             ))}

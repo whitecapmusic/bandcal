@@ -60,9 +60,7 @@ export default function Events({ defaultView }: EventsProps) {
   const [activeStatuses, setActiveStatuses] = useState<Set<EventStatus>>(
     new Set(['TENTATIVE', 'CONFIRMED', 'CANCELLED']),
   );
-  const [activeTypes, setActiveTypes] = useState<Set<EventType>>(
-    new Set(ALL_TYPES),
-  );
+  const [activeTypes, setActiveTypes] = useState<Set<EventType>>(new Set(ALL_TYPES));
   const [showPast, setShowPast] = useState(false);
 
   function toggleStatus(status: EventStatus) {
@@ -125,8 +123,14 @@ export default function Events({ defaultView }: EventsProps) {
             }
           }),
         ),
-        api.listBlockers(undefined, false).catch((err) => { showApiError(err, 'Sperrtermine konnten nicht geladen werden'); return [] as Blocker[]; }),
-        api.listMembers().catch((err) => { showApiError(err, 'Mitglieder konnten nicht geladen werden'); return [] as Member[]; }),
+        api.listBlockers(undefined, false).catch((err) => {
+          showApiError(err, 'Sperrtermine konnten nicht geladen werden');
+          return [] as Blocker[];
+        }),
+        api.listMembers().catch((err) => {
+          showApiError(err, 'Mitglieder konnten nicht geladen werden');
+          return [] as Member[];
+        }),
       ]);
       setMemberMap(map);
       setBlockers(blkrs);
@@ -331,7 +335,14 @@ export default function Events({ defaultView }: EventsProps) {
                       ? 'text-white border-transparent'
                       : 'border-border text-muted-foreground hover:border-muted-foreground',
                   )}
-                  style={isActive ? { backgroundColor: STATUS_COLORS[status], borderColor: STATUS_COLORS[status] } : undefined}
+                  style={
+                    isActive
+                      ? {
+                          backgroundColor: STATUS_COLORS[status],
+                          borderColor: STATUS_COLORS[status],
+                        }
+                      : undefined
+                  }
                 >
                   {STATUS_LABELS[status]}
                 </button>
@@ -356,7 +367,14 @@ export default function Events({ defaultView }: EventsProps) {
                       ? 'text-white border-transparent'
                       : 'border-border text-muted-foreground hover:border-muted-foreground',
                   )}
-                  style={isActive ? { backgroundColor: EVENT_TYPE_COLORS[type], borderColor: EVENT_TYPE_COLORS[type] } : undefined}
+                  style={
+                    isActive
+                      ? {
+                          backgroundColor: EVENT_TYPE_COLORS[type],
+                          borderColor: EVENT_TYPE_COLORS[type],
+                        }
+                      : undefined
+                  }
                 >
                   {EVENT_TYPE_LABELS[type]}
                 </button>
@@ -456,7 +474,9 @@ export default function Events({ defaultView }: EventsProps) {
       {cancelDialogEvent && (
         <CancelDialog
           open={cancelDialogEvent !== null}
-          onOpenChange={(open) => { if (!open) setCancelDialogEvent(null); }}
+          onOpenChange={(open) => {
+            if (!open) setCancelDialogEvent(null);
+          }}
           event={cancelDialogEvent}
           onCancelled={() => {
             setCancelDialogEvent(null);

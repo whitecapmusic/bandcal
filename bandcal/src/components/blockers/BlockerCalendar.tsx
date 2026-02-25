@@ -184,7 +184,15 @@ export function BlockerCalendar({
               return (
                 <div
                   key={day.toISOString()}
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onDayClick(day)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onDayClick(day);
+                    }
+                  }}
                   className={cn(
                     'border-b border-r border-border p-0.5 cursor-pointer',
                     'hover:bg-accent/10 transition-colors',
@@ -199,7 +207,8 @@ export function BlockerCalendar({
                         'text-xs font-medium w-5 h-5 flex items-center justify-center rounded-full leading-none',
                         !isCurrentMonth && 'text-muted-foreground/30',
                         isCurrentMonth && !isTodayDay && 'text-foreground',
-                        isTodayDay && 'bg-primary text-primary-foreground ring-1 ring-primary ring-offset-1',
+                        isTodayDay &&
+                          'bg-primary text-primary-foreground ring-1 ring-primary ring-offset-1',
                       )}
                     >
                       {format(day, 'd')}
@@ -237,6 +246,8 @@ export function BlockerCalendar({
                       return (
                         <div
                           key={blocker.id}
+                          role="button"
+                          tabIndex={0}
                           className={cn(
                             'h-2 cursor-pointer',
                             'transition-opacity hover:opacity-100',
@@ -255,6 +266,13 @@ export function BlockerCalendar({
                           onClick={(e) => {
                             e.stopPropagation();
                             onBlockerClick(blocker, e.currentTarget as HTMLElement);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onBlockerClick(blocker, e.currentTarget as HTMLElement);
+                            }
                           }}
                         />
                       );

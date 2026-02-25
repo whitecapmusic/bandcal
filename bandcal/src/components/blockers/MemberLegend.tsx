@@ -8,7 +8,12 @@ interface MemberLegendProps {
   onToggle: (memberId: number) => void;
 }
 
-export function MemberLegend({ members, memberColorMap, visibleMembers, onToggle }: MemberLegendProps) {
+export function MemberLegend({
+  members,
+  memberColorMap,
+  visibleMembers,
+  onToggle,
+}: MemberLegendProps) {
   const activeMembers = members.filter((m) => m.active === 1);
 
   function handleToggleAll() {

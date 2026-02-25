@@ -1,5 +1,5 @@
-use tauri::State;
 use crate::{db::AppState, error::Result};
+use tauri::State;
 
 /// Mirrors the `members` table schema.
 /// tags is stored as a JSON string e.g. '["tag1","tag2"]'.
@@ -21,7 +21,7 @@ pub struct Member {
 pub async fn list_members(state: State<'_, AppState>) -> Result<Vec<Member>> {
     let members = sqlx::query_as::<_, Member>(
         "SELECT id, name, email, role, instrument, tags, active, created_at, updated_at \
-         FROM members ORDER BY name ASC"
+         FROM members ORDER BY name ASC",
     )
     .fetch_all(&state.db)
     .await?;
@@ -40,7 +40,7 @@ pub async fn create_member(
     tags: Option<String>,
 ) -> Result<i64> {
     let result = sqlx::query(
-        "INSERT INTO members (name, email, role, instrument, tags) VALUES (?, ?, ?, ?, ?)"
+        "INSERT INTO members (name, email, role, instrument, tags) VALUES (?, ?, ?, ?, ?)",
     )
     .bind(&name)
     .bind(&email)
@@ -66,7 +66,7 @@ pub async fn update_member(
 ) -> Result<()> {
     sqlx::query(
         "UPDATE members SET name = ?, email = ?, role = ?, instrument = ?, tags = ?, \
-         updated_at = datetime('now') WHERE id = ?"
+         updated_at = datetime('now') WHERE id = ?",
     )
     .bind(&name)
     .bind(&email)
@@ -83,20 +83,14 @@ pub async fn update_member(
 /// Toggle the active state of a member by id.
 /// active: bool — true = 1 (active), false = 0 (inactive)
 #[tauri::command]
-pub async fn toggle_member_active(
-    state: State<'_, AppState>,
-    id: i64,
-    active: bool,
-) -> Result<()> {
+pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: bool) -> Result<()> {
     let active_int: i64 = if active { 1 } else { 0 };
 
-    sqlx::query(
-        "UPDATE members SET active = ?, updated_at = datetime('now') WHERE id = ?"
-    )
-    .bind(active_int)
-    .bind(id)
-    .execute(&state.db)
-    .await?;
+    sqlx::query("UPDATE members SET active = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(active_int)
+        .bind(id)
+        .execute(&state.db)
+        .await?;
 
     Ok(())
 }

@@ -45,7 +45,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     if (settings.organizer_email && recipientEmail === '') {
       setRecipientEmail(settings.organizer_email);
     }
-  }, [settings.organizer_email]);
+  }, [settings.organizer_email, recipientEmail]);
 
   // Is the test button enabled?
   const canTest =
@@ -73,9 +73,15 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     setSmtpEncryption(preset.encryption);
 
     // Persist to DB
-    await api.updateSetting('smtp_host', preset.host).catch((err) => showApiError(err, 'SMTP-Host konnte nicht gespeichert werden'));
-    await api.updateSetting('smtp_port', String(preset.port)).catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
-    await api.updateSetting('smtp_encryption', preset.encryption).catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
+    await api
+      .updateSetting('smtp_host', preset.host)
+      .catch((err) => showApiError(err, 'SMTP-Host konnte nicht gespeichert werden'));
+    await api
+      .updateSetting('smtp_port', String(preset.port))
+      .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
+    await api
+      .updateSetting('smtp_encryption', preset.encryption)
+      .catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
     refresh();
   }
 
@@ -84,8 +90,12 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     // Auto-suggest port based on encryption
     const suggestedPort = enc === 'SSL' ? '465' : enc === 'STARTTLS' ? '587' : smtpPort;
     setSmtpPort(suggestedPort);
-    await api.updateSetting('smtp_encryption', enc).catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
-    await api.updateSetting('smtp_port', suggestedPort).catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
+    await api
+      .updateSetting('smtp_encryption', enc)
+      .catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
+    await api
+      .updateSetting('smtp_port', suggestedPort)
+      .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
     refresh();
   }
 
@@ -105,8 +115,12 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
 
       // Persist last test metadata
       const now = new Date().toISOString();
-      await api.updateSetting('smtp_last_test_at', now).catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
-      await api.updateSetting('smtp_last_test_ok', '1').catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
+      await api
+        .updateSetting('smtp_last_test_at', now)
+        .catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
+      await api
+        .updateSetting('smtp_last_test_ok', '1')
+        .catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
       refresh();
     } catch (err) {
       clearTimeout(sendingTimer);
@@ -212,12 +226,10 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
           <div className="flex items-start gap-2 rounded-md border border-sky-400/30 bg-sky-50 px-3 py-2.5 text-sky-800 dark:bg-sky-900/20 dark:border-sky-600 dark:text-sky-200">
             <Info size={15} className="flex-shrink-0 mt-0.5" />
             <div className="text-xs leading-relaxed">
-              <p className="font-medium mb-1">
-                Verwende ein App-spezifisches Passwort
-              </p>
+              <p className="font-medium mb-1">Verwende ein App-spezifisches Passwort</p>
               <p>
-                Die meisten E-Mail-Anbieter erfordern ein spezielles App-Passwort
-                statt deines normalen Login-Passworts.
+                Die meisten E-Mail-Anbieter erfordern ein spezielles App-Passwort statt deines
+                normalen Login-Passworts.
               </p>
               <div className="mt-1.5 space-y-0.5">
                 <a
@@ -267,7 +279,9 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
           {/* Send button */}
           <Button
             onClick={handleSendTest}
-            disabled={!canTest || testStatus.phase === 'connecting' || testStatus.phase === 'sending'}
+            disabled={
+              !canTest || testStatus.phase === 'connecting' || testStatus.phase === 'sending'
+            }
             className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {testStatus.phase === 'connecting' || testStatus.phase === 'sending' ? (
@@ -304,7 +318,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
           {/* Hint when button is disabled */}
           {!canTest && (
             <p className="text-xs text-muted-foreground">
-              Alle SMTP-Felder (Host, Port, Benutzer, Passwort) und ein Empfanger mussen ausgefullt sein.
+              Alle SMTP-Felder (Host, Port, Benutzer, Passwort) und ein Empfanger mussen ausgefullt
+              sein.
             </p>
           )}
         </div>

@@ -12,7 +12,7 @@ import {
   format,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { type BandEvent, EVENT_TYPE_COLORS, type EventType } from '@/lib/api';
+import { type BandEvent, EVENT_TYPE_COLORS } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
 interface CalendarYearProps {
@@ -37,7 +37,7 @@ function getFirstEventColorForDay(events: BandEvent[], day: Date): string | null
     }
   });
 
-  return found ? EVENT_TYPE_COLORS[found.event_type as EventType] : null;
+  return found ? EVENT_TYPE_COLORS[found.event_type] : null;
 }
 
 interface MiniMonthProps {
@@ -60,13 +60,13 @@ function MiniMonth({ month, events, onClick }: MiniMonthProps) {
       onClick={onClick}
       role="button"
       tabIndex={0}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onClick(); }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') onClick();
+      }}
       aria-label={`${monthName} ${format(month, 'yyyy')}`}
     >
       {/* Month name */}
-      <div className="text-xs font-semibold text-foreground mb-2 capitalize">
-        {monthName}
-      </div>
+      <div className="text-xs font-semibold text-foreground mb-2 capitalize">{monthName}</div>
 
       {/* Weekday header */}
       <div className="grid grid-cols-7 mb-1">
@@ -85,10 +85,7 @@ function MiniMonth({ month, events, onClick }: MiniMonthProps) {
           const eventColor = isCurrentMonth ? getFirstEventColorForDay(events, day) : null;
 
           return (
-            <div
-              key={day.toISOString()}
-              className="flex flex-col items-center"
-            >
+            <div key={day.toISOString()} className="flex flex-col items-center">
               <span
                 className={cn(
                   'w-5 h-5 flex items-center justify-center text-[10px] rounded-full',
@@ -107,9 +104,7 @@ function MiniMonth({ month, events, onClick }: MiniMonthProps) {
                 />
               )}
               {/* Placeholder for non-event days to keep grid stable */}
-              {!eventColor && isCurrentMonth && (
-                <span className="w-1 h-1 mt-0.5" />
-              )}
+              {!eventColor && isCurrentMonth && <span className="w-1 h-1 mt-0.5" />}
             </div>
           );
         })}

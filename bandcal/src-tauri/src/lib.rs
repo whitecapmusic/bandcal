@@ -1,14 +1,14 @@
+pub mod caldav;
+mod commands;
+pub mod dateutil;
 mod db;
 mod error;
-mod commands;
 pub mod ics;
-pub mod caldav;
-pub mod dateutil;
 
-use db::{AppState, setup_db};
-use tauri::Manager;
-use std::sync::Arc;
+use db::{setup_db, AppState};
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -26,9 +26,8 @@ pub fn run() {
             // Register the window-state plugin (desktop only)
             // This persists window size and position across restarts
             #[cfg(desktop)]
-            app.handle().plugin(
-                tauri_plugin_window_state::Builder::default().build()
-            )?;
+            app.handle()
+                .plugin(tauri_plugin_window_state::Builder::default().build())?;
 
             // Register the opener plugin (for opening URLs/files)
             app.handle().plugin(tauri_plugin_opener::init())?;

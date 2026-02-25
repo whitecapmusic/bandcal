@@ -17,9 +17,14 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    api.getBandLogo().then((data) => {
-      if (data) setLogoPreview('data:image/png;base64,' + data);
-    }).catch(() => { /* non-critical */ });
+    api
+      .getBandLogo()
+      .then((data) => {
+        if (data) setLogoPreview('data:image/png;base64,' + data);
+      })
+      .catch(() => {
+        /* non-critical */
+      });
   }, []);
 
   function handleLogoUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -54,7 +59,7 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
     }
   }
 
-  async function handleThemeToggle() {
+  function handleThemeToggle() {
     toggle(); // toggles DOM class + persists to DB via useTheme
     // useTheme already calls api.updateSetting('theme', ...) internally
     refresh();
@@ -69,14 +74,24 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
         </h3>
         <div className="flex items-center gap-4">
           {logoPreview ? (
-            <img src={logoPreview} alt="Band-Logo" className="h-16 w-16 rounded-md object-cover border border-border" />
+            <img
+              src={logoPreview}
+              alt="Band-Logo"
+              className="h-16 w-16 rounded-md object-cover border border-border"
+            />
           ) : (
             <div className="h-16 w-16 rounded-md border border-dashed border-border flex items-center justify-center text-muted-foreground">
               <Upload size={20} />
             </div>
           )}
           <div className="space-y-2">
-            <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={handleLogoUpload} />
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              className="hidden"
+              onChange={handleLogoUpload}
+            />
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -95,7 +110,9 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
                 Entfernen
               </button>
             )}
-            <p className="text-xs text-muted-foreground">PNG, JPEG oder WebP. Wird in der Seitenleiste angezeigt.</p>
+            <p className="text-xs text-muted-foreground">
+              PNG, JPEG oder WebP. Wird in der Seitenleiste angezeigt.
+            </p>
           </div>
         </div>
       </section>

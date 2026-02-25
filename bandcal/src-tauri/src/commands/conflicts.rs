@@ -1,5 +1,5 @@
-use tauri::State;
 use crate::{db::AppState, error::Result};
+use tauri::State;
 
 // ---------------------------------------------------------------------------
 // Structs
@@ -82,7 +82,13 @@ pub async fn check_conflicts(
     let placeholders: String = member_ids
         .iter()
         .enumerate()
-        .map(|(i, _)| if i == 0 { "?".to_string() } else { ",?".to_string() })
+        .map(|(i, _)| {
+            if i == 0 {
+                "?".to_string()
+            } else {
+                ",?".to_string()
+            }
+        })
         .collect();
 
     // Use REPLACE to normalize stored blocker dates at query time so both formats compare correctly.
@@ -109,8 +115,8 @@ pub async fn check_conflicts(
     Ok(rows
         .into_iter()
         .map(|r| ConflictInfo {
-            member_id:    r.get("member_id"),
-            member_name:  r.get("member_name"),
+            member_id: r.get("member_id"),
+            member_name: r.get("member_name"),
             blocker_title: r.get("blocker_title"),
         })
         .collect())
@@ -129,14 +135,14 @@ pub async fn get_dashboard_stats(state: State<'_, AppState>) -> Result<Dashboard
            COALESCE(SUM(CASE WHEN status = 'TENTATIVE'  THEN 1 ELSE 0 END), 0) AS options, \
            COALESCE(SUM(CASE WHEN status = 'CONFIRMED'  THEN 1 ELSE 0 END), 0) AS confirmed, \
            COALESCE(SUM(CASE WHEN status = 'CANCELLED'  THEN 1 ELSE 0 END), 0) AS cancelled \
-         FROM events"
+         FROM events",
     )
     .fetch_one(&state.db)
     .await?;
 
     Ok(DashboardStats {
-        total:     row.get::<i64, _>("total"),
-        options:   row.get::<i64, _>("options"),
+        total: row.get::<i64, _>("total"),
+        options: row.get::<i64, _>("options"),
         confirmed: row.get::<i64, _>("confirmed"),
         cancelled: row.get::<i64, _>("cancelled"),
     })
@@ -161,7 +167,13 @@ pub async fn get_conflicts_for_events(
     let placeholders: String = event_ids
         .iter()
         .enumerate()
-        .map(|(i, _)| if i == 0 { "?".to_string() } else { ",?".to_string() })
+        .map(|(i, _)| {
+            if i == 0 {
+                "?".to_string()
+            } else {
+                ",?".to_string()
+            }
+        })
         .collect();
 
     // Use REPLACE to normalize both blocker and event date formats so that SQLite
@@ -194,9 +206,9 @@ pub async fn get_conflicts_for_events(
     Ok(rows
         .into_iter()
         .map(|r| EventConflict {
-            event_id:     r.get("event_id"),
-            member_id:    r.get("member_id"),
-            member_name:  r.get("member_name"),
+            event_id: r.get("event_id"),
+            member_id: r.get("member_id"),
+            member_name: r.get("member_name"),
             blocker_title: r.get("blocker_title"),
         })
         .collect())

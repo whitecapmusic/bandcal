@@ -25,12 +25,14 @@ export function TypeSegmentedControl({ value, onChange }: TypeSegmentedControlPr
               'flex-1 py-1.5 px-3 text-sm font-medium transition-colors border border-border -ml-px first:ml-0',
               isFirst && 'rounded-l-md',
               isLast && 'rounded-r-md',
-              isSelected ? 'text-white border-transparent' : 'bg-muted text-muted-foreground hover:text-foreground',
+              isSelected
+                ? 'text-white border-transparent'
+                : 'bg-muted text-muted-foreground hover:text-foreground',
             )}
             style={
               isSelected
                 ? { backgroundColor: EVENT_TYPE_COLORS[type], borderColor: EVENT_TYPE_COLORS[type] }
-                : { '--hover-color': EVENT_TYPE_COLORS[type] } as React.CSSProperties
+                : ({ '--hover-color': EVENT_TYPE_COLORS[type] } as React.CSSProperties)
             }
           >
             {EVENT_TYPE_LABELS[type]}

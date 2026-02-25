@@ -184,10 +184,7 @@ export function AvailabilityMatrix({
         </div>
 
         {/* Header row: day numbers */}
-        <div
-          className="grid border-b border-border"
-          style={{ gridTemplateColumns }}
-        >
+        <div className="grid border-b border-border" style={{ gridTemplateColumns }}>
           {/* Empty cell for member name column */}
           <div className="h-8" />
 
@@ -245,9 +242,7 @@ export function AvailabilityMatrix({
                   )}
                   title={member.name}
                 >
-                  <span className="text-xs font-medium truncate max-w-[108px]">
-                    {member.name}
-                  </span>
+                  <span className="text-xs font-medium truncate max-w-[108px]">{member.name}</span>
                 </div>
 
                 {/* Day cells (used as click targets for empty days) */}
@@ -259,6 +254,8 @@ export function AvailabilityMatrix({
                   return (
                     <div
                       key={dayNum}
+                      role="button"
+                      tabIndex={0}
                       className={cn(
                         'relative border-l border-border/30 cursor-pointer',
                         'hover:bg-accent/20 transition-colors',
@@ -266,7 +263,21 @@ export function AvailabilityMatrix({
                         todayDay && 'bg-primary/5',
                       )}
                       style={{ minHeight: `${rowHeight}px` }}
-                      onClick={() => onDayClick(new Date(currentMonth.getFullYear(), currentMonth.getMonth(), dayNum), member.id)}
+                      onClick={() =>
+                        onDayClick(
+                          new Date(currentMonth.getFullYear(), currentMonth.getMonth(), dayNum),
+                          member.id,
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onDayClick(
+                            new Date(currentMonth.getFullYear(), currentMonth.getMonth(), dayNum),
+                            member.id,
+                          );
+                        }
+                      }}
                     />
                   );
                 })}
@@ -293,12 +304,20 @@ export function AvailabilityMatrix({
                         return (
                           <div
                             key={`${seg.blocker.id}-${rowIdx}`}
+                            role="button"
+                            tabIndex={0}
                             className={cn(
                               'absolute h-4 cursor-pointer pointer-events-auto',
                               'transition-opacity hover:opacity-80',
-                              seg.blockerStartsThisMonth && seg.blockerEndsThisMonth && 'rounded-full',
-                              seg.blockerStartsThisMonth && !seg.blockerEndsThisMonth && 'rounded-l-full',
-                              !seg.blockerStartsThisMonth && seg.blockerEndsThisMonth && 'rounded-r-full',
+                              seg.blockerStartsThisMonth &&
+                                seg.blockerEndsThisMonth &&
+                                'rounded-full',
+                              seg.blockerStartsThisMonth &&
+                                !seg.blockerEndsThisMonth &&
+                                'rounded-l-full',
+                              !seg.blockerStartsThisMonth &&
+                                seg.blockerEndsThisMonth &&
+                                'rounded-r-full',
                             )}
                             style={{
                               left: `calc(${leftPct}% + 2px)`,
@@ -313,8 +332,17 @@ export function AvailabilityMatrix({
                               // Temporarily increase opacity for visual feedback
                               const el = e.currentTarget as HTMLElement;
                               el.style.opacity = '0.7';
-                              setTimeout(() => { el.style.opacity = '0.4'; }, 300);
+                              setTimeout(() => {
+                                el.style.opacity = '0.4';
+                              }, 300);
                               onBlockerClick(seg.blocker, el);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onBlockerClick(seg.blocker, e.currentTarget as HTMLElement);
+                              }
                             }}
                           />
                         );

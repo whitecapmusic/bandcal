@@ -3,8 +3,8 @@
 //! Uses `quick_xml::Reader` event-based parsing (not serde) for robustness
 //! with CalDAV's multiple XML namespaces (DAV:, caldav:, calendarserver:, apple:).
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::Reader;
 
 use super::types::CalendarInfo;
 

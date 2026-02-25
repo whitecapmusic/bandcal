@@ -80,7 +80,18 @@ function getBlockersForDay(blockers: Blocker[], day: Date): Blocker[] {
   });
 }
 
-export function CalendarMonth({ currentDate, focusedDate, onFocusedDateChange, onMonthChange, events, onDayClick, onEventClick, conflictMap, blockers, members }: CalendarMonthProps) {
+export function CalendarMonth({
+  currentDate,
+  focusedDate,
+  onFocusedDateChange,
+  onMonthChange,
+  events,
+  onDayClick,
+  onEventClick,
+  conflictMap,
+  blockers,
+  members,
+}: CalendarMonthProps) {
   const gridRef = useRef<HTMLDivElement>(null);
   const focusedCellRef = useRef<HTMLDivElement>(null);
 
@@ -96,19 +107,34 @@ export function CalendarMonth({ currentDate, focusedDate, onFocusedDateChange, o
 
     let newDate: Date | null = null;
     switch (e.key) {
-      case 'ArrowRight': newDate = addDays(focusedDate, 1); break;
-      case 'ArrowLeft':  newDate = addDays(focusedDate, -1); break;
-      case 'ArrowDown':  newDate = addDays(focusedDate, 7); break;
-      case 'ArrowUp':    newDate = addDays(focusedDate, -7); break;
-      case 'PageDown':   newDate = addMonths(focusedDate, 1); break;
-      case 'PageUp':     newDate = subMonths(focusedDate, 1); break;
-      case 'Home':       newDate = startOfDay(new Date()); break;
+      case 'ArrowRight':
+        newDate = addDays(focusedDate, 1);
+        break;
+      case 'ArrowLeft':
+        newDate = addDays(focusedDate, -1);
+        break;
+      case 'ArrowDown':
+        newDate = addDays(focusedDate, 7);
+        break;
+      case 'ArrowUp':
+        newDate = addDays(focusedDate, -7);
+        break;
+      case 'PageDown':
+        newDate = addMonths(focusedDate, 1);
+        break;
+      case 'PageUp':
+        newDate = subMonths(focusedDate, 1);
+        break;
+      case 'Home':
+        newDate = startOfDay(new Date());
+        break;
       case 'Enter':
       case ' ':
         e.preventDefault();
         onDayClick(focusedDate);
         return;
-      default: return;
+      default:
+        return;
     }
     e.preventDefault();
     if (newDate) {
@@ -153,6 +179,7 @@ export function CalendarMonth({ currentDate, focusedDate, onFocusedDateChange, o
       <div
         ref={gridRef}
         role="grid"
+        tabIndex={0}
         aria-label="Kalender"
         onKeyDown={handleKeyDown}
         className="flex-1 grid"
@@ -169,9 +196,10 @@ export function CalendarMonth({ currentDate, focusedDate, onFocusedDateChange, o
               const hiddenCount = dayEvents.length - visibleEvents.length;
 
               // Unique blocker member names for this day
-              const blockerMembers = dayBlockers.length > 0
-                ? [...new Set(dayBlockers.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
-                : [];
+              const blockerMembers =
+                dayBlockers.length > 0
+                  ? [...new Set(dayBlockers.map((b) => memberNameMap.get(b.member_id) ?? '?'))]
+                  : [];
 
               const isFocused = focusedDate ? isSameDay(day, focusedDate) : false;
 
@@ -182,6 +210,12 @@ export function CalendarMonth({ currentDate, focusedDate, onFocusedDateChange, o
                   tabIndex={isFocused ? 0 : -1}
                   ref={isFocused ? focusedCellRef : undefined}
                   onClick={() => onDayClick(day)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onDayClick(day);
+                    }
+                  }}
                   aria-label={format(day, 'd. MMMM yyyy', { locale: de })}
                   className={cn(
                     'border-b border-r border-border p-1 cursor-pointer',

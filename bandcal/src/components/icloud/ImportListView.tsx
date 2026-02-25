@@ -63,9 +63,7 @@ export function ImportListView({
             {hasSelection ? 'Auswahl aufheben' : 'Alle auswählen'}
           </button>
           {hasSelection && (
-            <span className="text-xs text-muted-foreground">
-              ({selectedIds.size} ausgewählt)
-            </span>
+            <span className="text-xs text-muted-foreground">({selectedIds.size} ausgewählt)</span>
           )}
         </div>
       )}
@@ -81,6 +79,8 @@ export function ImportListView({
           return (
             <div
               key={event.id}
+              role="button"
+              tabIndex={0}
               className={cn(
                 'flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors cursor-pointer',
                 isForwarded
@@ -94,6 +94,16 @@ export function ImportListView({
                   toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
                 } else {
                   onForwardSingle(event);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  if (isForwarded) {
+                    toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
+                  } else {
+                    onForwardSingle(event);
+                  }
                 }
               }}
             >
@@ -128,10 +138,7 @@ export function ImportListView({
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2">
                   <span
-                    className={cn(
-                      'text-sm font-semibold truncate',
-                      isForwarded && 'line-through',
-                    )}
+                    className={cn('text-sm font-semibold truncate', isForwarded && 'line-through')}
                   >
                     {event.title}
                   </span>

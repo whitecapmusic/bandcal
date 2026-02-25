@@ -11,7 +11,13 @@ interface EventListProps {
   conflictMap?: Map<number, EventConflict[]>;
 }
 
-export function EventList({ events, onEdit, onStatusChange, refreshCounter, conflictMap }: EventListProps) {
+export function EventList({
+  events,
+  onEdit,
+  onStatusChange,
+  refreshCounter,
+  conflictMap,
+}: EventListProps) {
   return (
     <div className="space-y-4">
       {/* Event list */}

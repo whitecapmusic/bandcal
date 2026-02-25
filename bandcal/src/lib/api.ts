@@ -36,7 +36,7 @@ export interface Member {
   role: 'Manager' | 'Musiker' | 'Crew';
   instrument: string | null;
   tags: string | null; // JSON string '["tag1","tag2"]'
-  active: number;      // 0 | 1
+  active: number; // 0 | 1
   created_at: string;
   updated_at: string;
 }
@@ -46,7 +46,7 @@ export interface MemberFeed {
   member_id: number;
   url: string;
   label: string;
-  enabled: number;     // 0 | 1
+  enabled: number; // 0 | 1
   last_synced_at: string | null;
   event_count: number | null;
   last_error: string | null;
@@ -89,7 +89,12 @@ export interface FeedValidationResult {
 
 export function parseTags(tags: string | null): string[] {
   if (!tags) return [];
-  try { return JSON.parse(tags); } catch { return []; }
+  try {
+    const parsed: unknown = JSON.parse(tags);
+    return Array.isArray(parsed) ? (parsed as string[]) : [];
+  } catch {
+    return [];
+  }
 }
 
 export type EventType = 'Gig' | 'Probe' | 'Meeting' | 'Sonstiges';
@@ -148,7 +153,7 @@ export interface ConflictMember {
 export interface RecipientStatus {
   member_id: number;
   member_name: string;
-  status: string;         // 'sent' | 'failed' | 'ausstehend'
+  status: string; // 'sent' | 'failed' | 'ausstehend'
   sent_at: string | null;
   error: string | null;
 }
@@ -157,7 +162,7 @@ export interface EventSendStatus {
   last_sent_at: string | null;
   has_pending_update: boolean;
   recipients: RecipientStatus[];
-  method: string | null;  // 'REQUEST' | 'CANCEL' | null
+  method: string | null; // 'REQUEST' | 'CANCEL' | null
 }
 
 export interface SendProgress {
@@ -217,10 +222,8 @@ export interface ICloudChangeInfo {
 
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
-  updateSetting: (key: string, value: string) =>
-    invoke('update_setting', { key, value }),
-  sendTestEmail: (recipient: string) =>
-    invoke<string>('send_test_email', { recipient }),
+  updateSetting: (key: string, value: string) => invoke('update_setting', { key, value }),
+  sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
   factoryReset: () => invoke('factory_reset'),
   uploadBandLogo: (data: string) => invoke('upload_band_logo', { data }),
@@ -228,16 +231,14 @@ export const api = {
   removeBandLogo: () => invoke('remove_band_logo'),
 
   // Member commands
-  listMembers: (): Promise<Member[]> =>
-    invoke('list_members'),
+  listMembers: (): Promise<Member[]> => invoke('list_members'),
   createMember: (
     name: string,
     email: string,
     role: string,
     instrument?: string,
     tags?: string,
-  ): Promise<number> =>
-    invoke('create_member', { name, email, role, instrument, tags }),
+  ): Promise<number> => invoke('create_member', { name, email, role, instrument, tags }),
   updateMember: (
     id: number,
     name: string,
@@ -245,33 +246,28 @@ export const api = {
     role: string,
     instrument?: string,
     tags?: string,
-  ): Promise<void> =>
-    invoke('update_member', { id, name, email, role, instrument, tags }),
+  ): Promise<void> => invoke('update_member', { id, name, email, role, instrument, tags }),
   toggleMemberActive: (id: number, active: boolean): Promise<void> =>
     invoke('toggle_member_active', { id, active }),
 
   // Feed commands
   // NOTE: Tauri v2 maps camelCase JS keys → snake_case Rust params automatically.
-  validateFeed: (url: string): Promise<FeedValidationResult> =>
-    invoke('validate_feed', { url }),
+  validateFeed: (url: string): Promise<FeedValidationResult> => invoke('validate_feed', { url }),
   addMemberFeed: (memberId: number, url: string, label: string): Promise<number> =>
     invoke('add_member_feed', { memberId, url, label }),
   listMemberFeeds: (memberId: number): Promise<MemberFeed[]> =>
     invoke('list_member_feeds', { memberId }),
   toggleMemberFeed: (feedId: number, enabled: boolean): Promise<void> =>
     invoke('toggle_member_feed', { feedId, enabled }),
-  deleteMemberFeed: (feedId: number): Promise<void> =>
-    invoke('delete_member_feed', { feedId }),
+  deleteMemberFeed: (feedId: number): Promise<void> => invoke('delete_member_feed', { feedId }),
   updateMemberFeedFilter: (feedId: number, filterMode: 'all_day' | 'all'): Promise<void> =>
     invoke('update_member_feed_filter', { feedId, filterMode }),
 
   // Sync commands
-  syncAllFeeds: (): Promise<SyncResult> =>
-    invoke('sync_all_feeds'),
+  syncAllFeeds: (): Promise<SyncResult> => invoke('sync_all_feeds'),
   syncSingleMemberFeed: (memberId: number): Promise<SyncResult> =>
     invoke('sync_single_member_feed', { memberId }),
-  cancelSync: (): Promise<void> =>
-    invoke('cancel_sync'),
+  cancelSync: (): Promise<void> => invoke('cancel_sync'),
 
   // Blocker commands
   listBlockers: (memberId?: number, includePast?: boolean): Promise<Blocker[]> =>
@@ -286,9 +282,24 @@ export const api = {
     recurrencePattern?: 'Weekly' | 'Monthly',
     recurrenceEnd?: { Date: string } | { Count: number },
   ): Promise<number> =>
-    invoke('create_blocker', { memberIds, title, note, startAt, endAt, allDay, recurrencePattern, recurrenceEnd }),
-  updateBlocker: (id: number, title: string, note: string | null, startAt: string, endAt: string, allDay: boolean): Promise<void> =>
-    invoke('update_blocker', { id, title, note, startAt, endAt, allDay }),
+    invoke('create_blocker', {
+      memberIds,
+      title,
+      note,
+      startAt,
+      endAt,
+      allDay,
+      recurrencePattern,
+      recurrenceEnd,
+    }),
+  updateBlocker: (
+    id: number,
+    title: string,
+    note: string | null,
+    startAt: string,
+    endAt: string,
+    allDay: boolean,
+  ): Promise<void> => invoke('update_blocker', { id, title, note, startAt, endAt, allDay }),
   deleteBlocker: (id: number, deleteSeries: boolean): Promise<void> =>
     invoke('delete_blocker', { id, deleteSeries }),
 
@@ -305,47 +316,73 @@ export const api = {
   // Conflict / Dashboard commands
   checkConflicts: (startAt: string, endAt: string, memberIds: number[]): Promise<ConflictInfo[]> =>
     invoke('check_conflicts', { startAt, endAt, memberIds }),
-  getDashboardStats: (): Promise<DashboardStats> =>
-    invoke('get_dashboard_stats'),
+  getDashboardStats: (): Promise<DashboardStats> => invoke('get_dashboard_stats'),
   getConflictsForEvents: (eventIds: number[]): Promise<EventConflict[]> =>
     invoke('get_conflicts_for_events', { eventIds }),
 
   // Event commands
   listEvents: (): Promise<BandEvent[]> => invoke('list_events'),
   createEvent: (
-    title: string, startAt: string, endAt: string,
-    location: string | null, description: string | null,
-    eventType: string, status: string, recipientIds: number[],
+    title: string,
+    startAt: string,
+    endAt: string,
+    location: string | null,
+    description: string | null,
+    eventType: string,
+    status: string,
+    recipientIds: number[],
   ): Promise<number> =>
-    invoke('create_event', { title, startAt, endAt, location, description, eventType, status, recipientIds }),
+    invoke('create_event', {
+      title,
+      startAt,
+      endAt,
+      location,
+      description,
+      eventType,
+      status,
+      recipientIds,
+    }),
   updateEvent: (
-    id: number, title: string, startAt: string, endAt: string,
-    location: string | null, description: string | null,
-    eventType: string, status: string, recipientIds: number[],
+    id: number,
+    title: string,
+    startAt: string,
+    endAt: string,
+    location: string | null,
+    description: string | null,
+    eventType: string,
+    status: string,
+    recipientIds: number[],
   ): Promise<void> =>
-    invoke('update_event', { id, title, startAt, endAt, location, description, eventType, status, recipientIds }),
+    invoke('update_event', {
+      id,
+      title,
+      startAt,
+      endAt,
+      location,
+      description,
+      eventType,
+      status,
+      recipientIds,
+    }),
   updateEventStatus: (id: number, status: string): Promise<void> =>
     invoke('update_event_status', { id, status }),
-  getEventMembers: (eventId: number): Promise<number[]> =>
-    invoke('get_event_members', { eventId }),
-  deleteEvent: (id: number): Promise<void> =>
-    invoke('delete_event', { id }),
+  getEventMembers: (eventId: number): Promise<number[]> => invoke('get_event_members', { eventId }),
+  deleteEvent: (id: number): Promise<void> => invoke('delete_event', { id }),
 
   // CalDAV / iCloud commands
-  testCaldavConnection: (caldavUrl: string, username: string, password: string): Promise<CalendarInfo[]> =>
-    invoke('test_caldav_connection', { caldavUrl, username, password }),
+  testCaldavConnection: (
+    caldavUrl: string,
+    username: string,
+    password: string,
+  ): Promise<CalendarInfo[]> => invoke('test_caldav_connection', { caldavUrl, username, password }),
   selectCaldavCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
     invoke('select_caldav_calendar', { calendarPath, calendarName }),
-  disconnectCaldav: (): Promise<void> =>
-    invoke('disconnect_caldav'),
-  syncCaldav: (): Promise<SyncCaldavResult> =>
-    invoke('sync_caldav'),
-  listIcloudEvents: (): Promise<ICloudEvent[]> =>
-    invoke('list_icloud_events'),
+  disconnectCaldav: (): Promise<void> => invoke('disconnect_caldav'),
+  syncCaldav: (): Promise<SyncCaldavResult> => invoke('sync_caldav'),
+  listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),
   forwardIcloudEvent: (icloudEventId: number, bandcalEventId: number): Promise<void> =>
     invoke('forward_icloud_event', { icloudEventId, bandcalEventId }),
-  checkIcloudChanges: (): Promise<ICloudChangeInfo[]> =>
-    invoke('check_icloud_changes'),
+  checkIcloudChanges: (): Promise<ICloudChangeInfo[]> => invoke('check_icloud_changes'),
 };
 
 // ---------------------------------------------------------------------------

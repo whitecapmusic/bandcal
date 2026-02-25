@@ -1,5 +1,5 @@
-use tauri::State;
 use crate::{db::AppState, error::Result};
+use tauri::State;
 use uuid::Uuid;
 
 /// Mirrors the `events` table schema.
@@ -25,7 +25,7 @@ pub async fn list_events(state: State<'_, AppState>) -> Result<Vec<Event>> {
     let events = sqlx::query_as::<_, Event>(
         "SELECT id, uid, title, start_at, end_at, location, description, \
          event_type, status, sequence, created_at, updated_at \
-         FROM events ORDER BY start_at ASC"
+         FROM events ORDER BY start_at ASC",
     )
     .fetch_all(&state.db)
     .await?;
@@ -35,6 +35,7 @@ pub async fn list_events(state: State<'_, AppState>) -> Result<Vec<Event>> {
 
 /// Create a new event. Generates a UUID v4 as uid. Returns the new row's id.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_event(
     state: State<'_, AppState>,
     title: String,
@@ -69,13 +70,11 @@ pub async fn create_event(
 
     // Insert event members
     for member_id in &recipient_ids {
-        sqlx::query(
-            "INSERT INTO event_members (event_id, member_id) VALUES (?, ?)"
-        )
-        .bind(event_id)
-        .bind(member_id)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
+            .bind(event_id)
+            .bind(member_id)
+            .execute(&mut *tx)
+            .await?;
     }
 
     tx.commit().await?;
@@ -85,6 +84,7 @@ pub async fn create_event(
 
 /// Update an existing event. Increments SEQUENCE. Never modifies uid.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn update_event(
     state: State<'_, AppState>,
     id: i64,
@@ -102,7 +102,7 @@ pub async fn update_event(
     sqlx::query(
         "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, description = ?, \
          event_type = ?, status = ?, sequence = sequence + 1, updated_at = datetime('now') \
-         WHERE id = ?"
+         WHERE id = ?",
     )
     .bind(&title)
     .bind(&start_at)
@@ -122,13 +122,11 @@ pub async fn update_event(
         .await?;
 
     for member_id in &recipient_ids {
-        sqlx::query(
-            "INSERT INTO event_members (event_id, member_id) VALUES (?, ?)"
-        )
-        .bind(id)
-        .bind(member_id)
-        .execute(&mut *tx)
-        .await?;
+        sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
+            .bind(id)
+            .bind(member_id)
+            .execute(&mut *tx)
+            .await?;
     }
 
     tx.commit().await?;
@@ -146,7 +144,7 @@ pub async fn update_event_status(
 ) -> Result<()> {
     sqlx::query(
         "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
-         WHERE id = ?"
+         WHERE id = ?",
     )
     .bind(&status)
     .bind(id)
@@ -158,26 +156,19 @@ pub async fn update_event_status(
 
 /// Get all member IDs linked to an event.
 #[tauri::command]
-pub async fn get_event_members(
-    state: State<'_, AppState>,
-    event_id: i64,
-) -> Result<Vec<i64>> {
-    let rows = sqlx::query_as::<_, (i64,)>(
-        "SELECT member_id FROM event_members WHERE event_id = ?"
-    )
-    .bind(event_id)
-    .fetch_all(&state.db)
-    .await?;
+pub async fn get_event_members(state: State<'_, AppState>, event_id: i64) -> Result<Vec<i64>> {
+    let rows =
+        sqlx::query_as::<_, (i64,)>("SELECT member_id FROM event_members WHERE event_id = ?")
+            .bind(event_id)
+            .fetch_all(&state.db)
+            .await?;
 
     Ok(rows.into_iter().map(|(id,)| id).collect())
 }
 
 /// Hard-delete an event by id. ON DELETE CASCADE removes event_members rows.
 #[tauri::command]
-pub async fn delete_event(
-    state: State<'_, AppState>,
-    id: i64,
-) -> Result<()> {
+pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     sqlx::query("DELETE FROM events WHERE id = ?")
         .bind(id)
         .execute(&state.db)

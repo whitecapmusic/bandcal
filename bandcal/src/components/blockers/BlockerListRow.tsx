@@ -26,7 +26,13 @@ function formatDateRange(startIso: string, endIso: string): string {
   }
 }
 
-export function BlockerListRow({ blocker, memberName, memberColor, onEdit, onDelete }: BlockerListRowProps) {
+export function BlockerListRow({
+  blocker,
+  memberName,
+  memberColor,
+  onEdit,
+  onDelete,
+}: BlockerListRowProps) {
   const [expanded, setExpanded] = useState(false);
   const isManual = blocker.source === 'manual';
   const dateRange = formatDateRange(blocker.start_at, blocker.end_at);
@@ -56,14 +62,10 @@ export function BlockerListRow({ blocker, memberName, memberColor, onEdit, onDel
         </span>
 
         {/* Title */}
-        <span className="text-sm flex-1 truncate">
-          {blocker.title}
-        </span>
+        <span className="text-sm flex-1 truncate">{blocker.title}</span>
 
         {/* Date range */}
-        <span className="text-xs text-muted-foreground flex-shrink-0">
-          {dateRange}
-        </span>
+        <span className="text-xs text-muted-foreground flex-shrink-0">{dateRange}</span>
 
         {/* All-day badge */}
         {blocker.all_day === 1 && (
@@ -73,7 +75,10 @@ export function BlockerListRow({ blocker, memberName, memberColor, onEdit, onDel
         )}
 
         {/* Source icon */}
-        <span className="flex-shrink-0 text-muted-foreground/60" title={isManual ? 'Manuell' : 'Feed-Import'}>
+        <span
+          className="flex-shrink-0 text-muted-foreground/60"
+          title={isManual ? 'Manuell' : 'Feed-Import'}
+        >
           {isManual ? <PenLine size={12} /> : <Rss size={12} />}
         </span>
 
@@ -87,14 +92,10 @@ export function BlockerListRow({ blocker, memberName, memberColor, onEdit, onDel
       {expanded && (
         <div className="px-3 pb-3 pt-1 space-y-2">
           {/* Title (if truncated) */}
-          {blocker.title.length > 30 && (
-            <p className="text-sm font-medium">{blocker.title}</p>
-          )}
+          {blocker.title.length > 30 && <p className="text-sm font-medium">{blocker.title}</p>}
 
           {/* Note */}
-          {blocker.note && (
-            <p className="text-xs text-muted-foreground">{blocker.note}</p>
-          )}
+          {blocker.note && <p className="text-xs text-muted-foreground">{blocker.note}</p>}
 
           {/* Feed source info */}
           {!isManual && blocker.feed_uid && (

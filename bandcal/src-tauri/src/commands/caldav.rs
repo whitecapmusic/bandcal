@@ -1,7 +1,10 @@
-use tauri::State;
-use crate::{db::AppState, error::{AppError, Result}};
 use crate::caldav;
+use crate::{
+    db::AppState,
+    error::{AppError, Result},
+};
 use sqlx::Row;
+use tauri::State;
 
 // ---------------------------------------------------------------------------
 // Response types (camelCase for TypeScript frontend)
@@ -55,14 +58,18 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     // Read CalDAV settings
     let row = sqlx::query(
         "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
-         caldav_username, caldav_password FROM settings WHERE id = 1"
+         caldav_username, caldav_password FROM settings WHERE id = 1",
     )
     .fetch_one(db)
     .await?;
 
     let connected: i64 = row.get("caldav_connected");
     if connected == 0 {
-        return Ok(SyncCaldavResponse { synced: 0, deleted: 0, errors: vec![] });
+        return Ok(SyncCaldavResponse {
+            synced: 0,
+            deleted: 0,
+            errors: vec![],
+        });
     }
 
     let server_url: String = row.get("caldav_server_url");
@@ -71,7 +78,11 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     let password: String = row.get("caldav_password");
 
     if server_url.is_empty() || calendar_path.is_empty() {
-        return Ok(SyncCaldavResponse { synced: 0, deleted: 0, errors: vec!["Keine Kalender-URL konfiguriert".to_string()] });
+        return Ok(SyncCaldavResponse {
+            synced: 0,
+            deleted: 0,
+            errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
+        });
     }
 
     // Calculate time range: 7 days ago to 1 year from now
@@ -86,8 +97,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     let calendar_url = format!("{}{}", server_url.trim_end_matches('/'), calendar_path);
 
     // Build CalDAV client
-    let client = caldav::client::build_caldav_client()
-        .map_err(|e| AppError::Other(e))?;
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
     // Fetch events
     let events = match caldav::client::fetch_events(
@@ -97,7 +107,9 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         &password,
         &start_utc,
         &end_utc,
-    ).await {
+    )
+    .await
+    {
         Ok(evts) => evts,
         Err(e) => {
             // On 401 error: mark connection as faulty
@@ -146,12 +158,10 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
 
     // Delete cached events whose start_at < 30 days ago (cleanup)
     let cutoff = (now - chrono::Duration::days(30)).to_rfc3339();
-    let delete_result = sqlx::query(
-        "DELETE FROM icloud_events WHERE start_at < ?"
-    )
-    .bind(&cutoff)
-    .execute(db)
-    .await;
+    let delete_result = sqlx::query("DELETE FROM icloud_events WHERE start_at < ?")
+        .bind(&cutoff)
+        .execute(db)
+        .await;
 
     let deleted = match delete_result {
         Ok(r) => r.rows_affected() as usize,
@@ -161,7 +171,11 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         }
     };
 
-    Ok(SyncCaldavResponse { synced, deleted, errors })
+    Ok(SyncCaldavResponse {
+        synced,
+        deleted,
+        errors,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +192,7 @@ pub async fn test_caldav_connection(
 ) -> Result<Vec<CalendarInfoResponse>> {
     // Save URL/username/password to settings immediately
     sqlx::query(
-        "UPDATE settings SET caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1"
+        "UPDATE settings SET caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
     )
     .bind(&caldav_url)
     .bind(&username)
@@ -187,17 +201,16 @@ pub async fn test_caldav_connection(
     .await?;
 
     // Create CalDAV client
-    let client = caldav::client::build_caldav_client()
-        .map_err(|e| AppError::Other(e))?;
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
     // Run discovery
     let discovery = caldav::client::discover(&client, &caldav_url, &username, &password)
         .await
-        .map_err(|e| AppError::Other(e))?;
+        .map_err(AppError::Other)?;
 
     // Save discovery results
     sqlx::query(
-        "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ? WHERE id = 1"
+        "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ? WHERE id = 1",
     )
     .bind(&discovery.calendar_home_url)
     .bind(&discovery.principal_path)
@@ -205,19 +218,15 @@ pub async fn test_caldav_connection(
     .await?;
 
     // List calendars
-    let calendars = caldav::client::list_calendars(
-        &client,
-        &discovery.calendar_home_url,
-        &username,
-        &password,
-    )
-    .await
-    .map_err(|e| AppError::Other(e))?;
+    let calendars =
+        caldav::client::list_calendars(&client, &discovery.calendar_home_url, &username, &password)
+            .await
+            .map_err(AppError::Other)?;
 
     // Update test metadata
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1"
+        "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1",
     )
     .bind(&now)
     .execute(&state.db)
@@ -246,21 +255,23 @@ pub async fn select_caldav_calendar(
     calendar_path: String,
     calendar_name: String,
 ) -> Result<()> {
-
     // Check if a different calendar was previously connected
-    let prev = sqlx::query(
-        "SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1"
-    )
-    .fetch_one(&state.db)
-    .await?;
+    let prev =
+        sqlx::query("SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1")
+            .fetch_one(&state.db)
+            .await?;
 
     let prev_path: String = prev.get("caldav_calendar_path");
     let prev_connected: i64 = prev.get("caldav_connected");
 
     // If switching calendars, clear old cache
     if prev_connected == 1 && !prev_path.is_empty() && prev_path != calendar_path {
-        sqlx::query("DELETE FROM icloud_events").execute(&state.db).await?;
-        sqlx::query("DELETE FROM icloud_event_forwards").execute(&state.db).await?;
+        sqlx::query("DELETE FROM icloud_events")
+            .execute(&state.db)
+            .await?;
+        sqlx::query("DELETE FROM icloud_event_forwards")
+            .execute(&state.db)
+            .await?;
     }
 
     // Update settings with selected calendar
@@ -282,8 +293,12 @@ pub async fn select_caldav_calendar(
 #[tauri::command]
 pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
     // Clear cached events and forwards
-    sqlx::query("DELETE FROM icloud_events").execute(&state.db).await?;
-    sqlx::query("DELETE FROM icloud_event_forwards").execute(&state.db).await?;
+    sqlx::query("DELETE FROM icloud_events")
+        .execute(&state.db)
+        .await?;
+    sqlx::query("DELETE FROM icloud_event_forwards")
+        .execute(&state.db)
+        .await?;
 
     // Reset all CalDAV settings to defaults
     sqlx::query(
@@ -298,7 +313,7 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
          caldav_last_test_at = NULL, \
          caldav_last_test_ok = 0, \
          caldav_connected = 0 \
-         WHERE id = 1"
+         WHERE id = 1",
     )
     .execute(&state.db)
     .await?;
@@ -318,7 +333,7 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
 pub struct ICloudChangeInfo {
     pub icloud_event_id: i64,
     pub bandcal_event_id: i64,
-    pub change_type: String,      // "modified" | "deleted"
+    pub change_type: String, // "modified" | "deleted"
     pub changed_fields: Vec<String>,
 }
 
@@ -334,7 +349,7 @@ pub async fn list_icloud_events(state: State<'_, AppState>) -> Result<Vec<ICloud
          FROM icloud_events ie \
          LEFT JOIN icloud_event_forwards ief ON ief.icloud_event_id = ie.id \
          WHERE ie.start_at >= ? \
-         ORDER BY ie.start_at"
+         ORDER BY ie.start_at",
     )
     .bind(&cutoff)
     .fetch_all(&state.db)
@@ -379,7 +394,9 @@ pub async fn forward_icloud_event(
     .fetch_optional(&state.db)
     .await?;
 
-    let row = row.ok_or_else(|| AppError::Other(format!("iCloud-Event {} nicht gefunden", icloud_event_id)))?;
+    let row = row.ok_or_else(|| {
+        AppError::Other(format!("iCloud-Event {} nicht gefunden", icloud_event_id))
+    })?;
 
     let etag: Option<String> = row.get("etag");
     let title: String = row.get("title");
@@ -425,7 +442,7 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
          ie.start_at AS current_start_at, ie.end_at AS current_end_at, \
          ie.location AS current_location, ie.description AS current_description \
          FROM icloud_event_forwards ief \
-         LEFT JOIN icloud_events ie ON ie.id = ief.icloud_event_id"
+         LEFT JOIN icloud_events ie ON ie.id = ief.icloud_event_id",
     )
     .fetch_all(&state.db)
     .await?;

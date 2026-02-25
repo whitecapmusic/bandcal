@@ -1,6 +1,9 @@
+use crate::{
+    db::AppState,
+    error::{AppError, Result},
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use tauri::State;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use crate::{db::AppState, error::{AppError, Result}};
 
 /// Data counts shown in the factory reset confirmation dialog.
 #[derive(Debug, serde::Serialize)]
@@ -28,7 +31,7 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
           (SELECT COUNT(*) FROM member_feeds) AS feed_count, \
           (SELECT COUNT(*) FROM icloud_events) AS icloud_event_count, \
           (SELECT COUNT(*) FROM icloud_event_forwards) AS icloud_forward_count, \
-          (SELECT COUNT(*) FROM event_send_log) AS send_log_count"
+          (SELECT COUNT(*) FROM event_send_log) AS send_log_count",
     )
     .fetch_one(&state.db)
     .await?;
@@ -54,10 +57,7 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
 /// kills the current process and launches a new instance. Code after it is
 /// unreachable, so no `Ok(())` is needed.
 #[tauri::command]
-pub async fn factory_reset(
-    app_handle: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<()> {
+pub async fn factory_reset(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
     use tauri::Manager;
 
     let data_dir = app_handle
@@ -122,7 +122,7 @@ pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
          caldav_calendar_name, caldav_server_url, caldav_principal_path, \
          caldav_last_test_at, caldav_last_test_ok, caldav_connected, \
          band_logo \
-         FROM settings WHERE id = 1"
+         FROM settings WHERE id = 1",
     )
     .fetch_one(db)
     .await?;
@@ -145,10 +145,16 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings> {
 /// parts, at least one `.` in the domain, and a TLD of at least 2 characters.
 fn is_valid_email(email: &str) -> bool {
     let parts: Vec<&str> = email.splitn(2, '@').collect();
-    if parts.len() != 2 { return false; }
+    if parts.len() != 2 {
+        return false;
+    }
     let (local, domain) = (parts[0], parts[1]);
-    if local.is_empty() || domain.is_empty() { return false; }
-    if !domain.contains('.') { return false; }
+    if local.is_empty() || domain.is_empty() {
+        return false;
+    }
+    if !domain.contains('.') {
+        return false;
+    }
     let domain_parts: Vec<&str> = domain.rsplitn(2, '.').collect();
     domain_parts.len() == 2 && domain_parts[0].len() >= 2
 }
@@ -162,17 +168,14 @@ fn is_valid_email(email: &str) -> bool {
 /// Validated fields (theme, organizer_email, smtp_host, smtp_encryption)
 /// are checked before persisting and return German error messages on failure.
 #[tauri::command]
-pub async fn update_setting(
-    state: State<'_, AppState>,
-    key: String,
-    value: String,
-) -> Result<()> {
+pub async fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<()> {
     match key.as_str() {
         // Validated text fields — checked before persisting
         "theme" => {
             if value != "light" && value != "dark" {
                 return Err(AppError::Other(format!(
-                    "Ungueltiger Theme-Wert: '{}'. Erlaubt: light, dark", value
+                    "Ungueltiger Theme-Wert: '{}'. Erlaubt: light, dark",
+                    value
                 )));
             }
             sqlx::query("UPDATE settings SET theme = ? WHERE id = 1")
@@ -184,7 +187,7 @@ pub async fn update_setting(
         "organizer_email" => {
             if !value.is_empty() && !is_valid_email(&value) {
                 return Err(AppError::Other(
-                    "Ungueltige E-Mail-Adresse -- bitte pruefen Sie das Format".to_string()
+                    "Ungueltige E-Mail-Adresse -- bitte pruefen Sie das Format".to_string(),
                 ));
             }
             sqlx::query("UPDATE settings SET organizer_email = ? WHERE id = 1")
@@ -196,7 +199,7 @@ pub async fn update_setting(
         "smtp_host" => {
             if !value.is_empty() && value.contains(char::is_whitespace) {
                 return Err(AppError::Other(
-                    "Ungueltiger SMTP-Host -- darf keine Leerzeichen enthalten".to_string()
+                    "Ungueltiger SMTP-Host -- darf keine Leerzeichen enthalten".to_string(),
                 ));
             }
             sqlx::query("UPDATE settings SET smtp_host = ? WHERE id = 1")
@@ -208,7 +211,8 @@ pub async fn update_setting(
         "smtp_encryption" => {
             if value != "SSL" && value != "STARTTLS" && value != "NONE" {
                 return Err(AppError::Other(format!(
-                    "Ungueltiger Verschluesselungs-Typ: '{}'. Erlaubt: SSL, STARTTLS, NONE", value
+                    "Ungueltiger Verschluesselungs-Typ: '{}'. Erlaubt: SSL, STARTTLS, NONE",
+                    value
                 )));
             }
             sqlx::query("UPDATE settings SET smtp_encryption = ? WHERE id = 1")
@@ -231,23 +235,23 @@ pub async fn update_setting(
         | "caldav_calendar_name"
         | "caldav_server_url"
         | "caldav_principal_path" => {
-            sqlx::query(&format!(
-                "UPDATE settings SET {} = ? WHERE id = 1",
-                key
-            ))
-            .bind(&value)
-            .execute(&state.db)
-            .await?;
+            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
+                .bind(&value)
+                .execute(&state.db)
+                .await?;
         }
 
         // Integer fields — parse and validate before storing
         "smtp_port" => {
             let port: i64 = value.parse().map_err(|_| {
-                AppError::Other(format!("Ungueltiger SMTP-Port: '{}' ist keine gueltige Zahl", value))
+                AppError::Other(format!(
+                    "Ungueltiger SMTP-Port: '{}' ist keine gueltige Zahl",
+                    value
+                ))
             })?;
-            if port < 1 || port > 65535 {
+            if !(1..=65535).contains(&port) {
                 return Err(AppError::Other(
-                    "Ungueltiger SMTP-Port: Muss zwischen 1 und 65535 liegen".to_string()
+                    "Ungueltiger SMTP-Port: Muss zwischen 1 und 65535 liegen".to_string(),
                 ));
             }
             sqlx::query("UPDATE settings SET smtp_port = ? WHERE id = 1")
@@ -288,33 +292,21 @@ pub async fn update_setting(
 
         "smtp_last_test_at" | "caldav_last_test_at" => {
             // Value is an ISO 8601 datetime string or empty string (to clear)
-            let stored_value: Option<&str> = if value.is_empty() {
-                None
-            } else {
-                Some(&value)
-            };
-            sqlx::query(&format!(
-                "UPDATE settings SET {} = ? WHERE id = 1",
-                key
-            ))
+            let stored_value: Option<&str> = if value.is_empty() { None } else { Some(&value) };
+            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
                 .bind(stored_value)
                 .execute(&state.db)
                 .await?;
         }
 
         "caldav_last_test_ok" | "caldav_connected" => {
-            let val: i64 = value.parse().map_err(|_| {
-                AppError::Other(format!("Invalid {} value: '{}'", key, value))
-            })?;
+            let val: i64 = value
+                .parse()
+                .map_err(|_| AppError::Other(format!("Invalid {} value: '{}'", key, value)))?;
             if val != 0 && val != 1 {
-                return Err(AppError::Other(
-                    format!("{} must be 0 or 1", key),
-                ));
+                return Err(AppError::Other(format!("{} must be 0 or 1", key)));
             }
-            sqlx::query(&format!(
-                "UPDATE settings SET {} = ? WHERE id = 1",
-                key
-            ))
+            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
                 .bind(val)
                 .execute(&state.db)
                 .await?;
@@ -345,14 +337,10 @@ pub async fn update_setting(
 /// On error, the AppError (Smtp/Address/Other variant) is serialized to a
 /// human-readable string via IPC for display in the frontend.
 #[tauri::command]
-pub async fn send_test_email(
-    state: State<'_, AppState>,
-    recipient: String,
-) -> Result<String> {
+pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> Result<String> {
     use lettre::{
+        message::header::ContentType, transport::smtp::authentication::Credentials,
         AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-        message::header::ContentType,
-        transport::smtp::authentication::Credentials,
     };
 
     let settings = get_settings_inner(&state.db).await?;
@@ -362,13 +350,19 @@ pub async fn send_test_email(
         return Err(AppError::Other("SMTP-Host ist erforderlich".to_string()));
     }
     if settings.smtp_user.trim().is_empty() {
-        return Err(AppError::Other("SMTP-Benutzername ist erforderlich".to_string()));
+        return Err(AppError::Other(
+            "SMTP-Benutzername ist erforderlich".to_string(),
+        ));
     }
     if settings.smtp_password.trim().is_empty() {
-        return Err(AppError::Other("SMTP-Passwort ist erforderlich".to_string()));
+        return Err(AppError::Other(
+            "SMTP-Passwort ist erforderlich".to_string(),
+        ));
     }
     if recipient.trim().is_empty() {
-        return Err(AppError::Other("Empfanger-E-Mail ist erforderlich".to_string()));
+        return Err(AppError::Other(
+            "Empfanger-E-Mail ist erforderlich".to_string(),
+        ));
     }
     if settings.organizer_email.trim().is_empty() {
         return Err(AppError::Other(
@@ -380,8 +374,12 @@ pub async fn send_test_email(
     let from_addr = if settings.organizer_name.trim().is_empty() {
         settings.organizer_email.parse()?
     } else {
-        format!("{} <{}>", settings.organizer_name.trim(), settings.organizer_email.trim())
-            .parse()?
+        format!(
+            "{} <{}>",
+            settings.organizer_name.trim(),
+            settings.organizer_email.trim()
+        )
+        .parse()?
     };
 
     let email = Message::builder()
@@ -389,12 +387,12 @@ pub async fn send_test_email(
         .to(recipient.trim().parse()?)
         .subject("BandCal Test-E-Mail")
         .header(ContentType::TEXT_PLAIN)
-        .body("Dies ist eine Test-E-Mail von BandCal. Ihre SMTP-Konfiguration funktioniert korrekt.".to_string())?;
+        .body(
+            "Dies ist eine Test-E-Mail von BandCal. Ihre SMTP-Konfiguration funktioniert korrekt."
+                .to_string(),
+        )?;
 
-    let creds = Credentials::new(
-        settings.smtp_user.clone(),
-        settings.smtp_password.clone(),
-    );
+    let creds = Credentials::new(settings.smtp_user.clone(), settings.smtp_password.clone());
 
     let host = settings.smtp_host.trim();
     let port = settings.smtp_port as u16;
@@ -402,18 +400,14 @@ pub async fn send_test_email(
 
     // Build mailer based on encryption type (see RESEARCH.md Pattern 6)
     let mailer = match encryption {
-        "SSL" => {
-            AsyncSmtpTransport::<Tokio1Executor>::relay(host)?
-                .port(port)
-                .credentials(creds)
-                .build()
-        }
-        "STARTTLS" => {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)?
-                .port(port)
-                .credentials(creds)
-                .build()
-        }
+        "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
+        "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
         _ => {
             // NONE — unencrypted, for local dev/testing only
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
@@ -443,23 +437,21 @@ pub async fn upload_band_logo(
 ) -> Result<()> {
     use tauri::Manager;
 
-    let bytes = STANDARD.decode(&data).map_err(|e| {
-        AppError::Other(format!("Logo konnte nicht dekodiert werden: {}", e))
-    })?;
+    let bytes = STANDARD
+        .decode(&data)
+        .map_err(|e| AppError::Other(format!("Logo konnte nicht dekodiert werden: {}", e)))?;
 
     let data_dir = app_handle
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
 
-    std::fs::create_dir_all(&data_dir).map_err(|e| {
-        AppError::Other(format!("Logo konnte nicht gespeichert werden: {}", e))
-    })?;
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|e| AppError::Other(format!("Logo konnte nicht gespeichert werden: {}", e)))?;
 
     let logo_path = data_dir.join("band_logo.png");
-    std::fs::write(&logo_path, &bytes).map_err(|e| {
-        AppError::Other(format!("Logo konnte nicht gespeichert werden: {}", e))
-    })?;
+    std::fs::write(&logo_path, &bytes)
+        .map_err(|e| AppError::Other(format!("Logo konnte nicht gespeichert werden: {}", e)))?;
 
     sqlx::query("UPDATE settings SET band_logo = ? WHERE id = 1")
         .bind("band_logo.png")
@@ -499,9 +491,8 @@ pub async fn get_band_logo(
         return Ok(None);
     }
 
-    let bytes = std::fs::read(&logo_path).map_err(|e| {
-        AppError::Other(format!("Logo konnte nicht gelesen werden: {}", e))
-    })?;
+    let bytes = std::fs::read(&logo_path)
+        .map_err(|e| AppError::Other(format!("Logo konnte nicht gelesen werden: {}", e)))?;
 
     Ok(Some(STANDARD.encode(&bytes)))
 }

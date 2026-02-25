@@ -72,8 +72,7 @@ export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
 
   const filteredSuggestions = PRESET_TAGS.filter(
     (t) =>
-      !value.includes(t) &&
-      (inputVal === '' || t.toLowerCase().includes(inputVal.toLowerCase())),
+      !value.includes(t) && (inputVal === '' || t.toLowerCase().includes(inputVal.toLowerCase())),
   );
 
   const showCustomOption =
@@ -85,6 +84,7 @@ export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
 
   return (
     <div ref={containerRef} className="relative">
+      {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions, jsx-a11y/click-events-have-key-events */}
       <div
         className={cn(
           'flex flex-wrap gap-1.5 min-h-9 w-full rounded-md border border-input bg-transparent px-3 py-1.5',

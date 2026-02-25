@@ -366,8 +366,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               id="disconnect-caldav-description"
               className="text-sm text-muted-foreground mt-2"
             >
-              Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden geloescht.
-              Bereits weitergeleitete Termine bleiben erhalten.
+              Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden geloescht. Bereits
+              weitergeleitete Termine bleiben erhalten.
             </AlertDialog.Description>
 
             <div className="mt-5 flex justify-end gap-2">

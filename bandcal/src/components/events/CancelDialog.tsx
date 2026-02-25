@@ -14,7 +14,11 @@ interface CancelDialogProps {
 export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelDialogProps) {
   const [cancelReason, setCancelReason] = useState('');
   const [isCancelling, setIsCancelling] = useState(false);
-  const [progress, setProgress] = useState<{ current: number; total: number; memberName: string } | null>(null);
+  const [progress, setProgress] = useState<{
+    current: number;
+    total: number;
+    memberName: string;
+  } | null>(null);
 
   const unlistenRef = useRef<(() => void) | null>(null);
 
@@ -53,7 +57,9 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
       onCancelled();
       onOpenChange(false);
     } catch (err) {
-      toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, { duration: Infinity });
+      toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
+        duration: Infinity,
+      });
     } finally {
       setIsCancelling(false);
       if (unlistenRef.current) {
@@ -69,12 +75,15 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
   }
 
   const progressPercent =
-    progress && progress.total > 0
-      ? Math.round((progress.current / progress.total) * 100)
-      : 0;
+    progress && progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 
   return (
-    <AlertDialog.Root open={open} onOpenChange={(val) => { if (!val) handleClose(); }}>
+    <AlertDialog.Root
+      open={open}
+      onOpenChange={(val) => {
+        if (!val) handleClose();
+      }}
+    >
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
         <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">

@@ -6,12 +6,15 @@ export function useSidebar() {
 
   useEffect(() => {
     // On mount: read from DB (DB is truth)
-    api.getSettings().then((settings) => {
-      setCollapsed(settings.sidebar_collapsed === 1);
-    }).catch(() => {
-      // Default to expanded if DB unavailable
-      setCollapsed(false);
-    });
+    api
+      .getSettings()
+      .then((settings) => {
+        setCollapsed(settings.sidebar_collapsed === 1);
+      })
+      .catch(() => {
+        // Default to expanded if DB unavailable
+        setCollapsed(false);
+      });
   }, []);
 
   function toggle() {

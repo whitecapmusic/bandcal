@@ -1,10 +1,5 @@
 import { TriangleAlert } from 'lucide-react';
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '@/components/ui/tooltip';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
 interface ConflictEntry {
   memberName: string;
@@ -56,16 +51,11 @@ export function ConflictBadge({ conflicts, compact = false }: ConflictBadgeProps
             className="inline-flex items-center gap-1 cursor-default select-none"
             style={{ color: '#EAB308' }}
           >
-            <TriangleAlert
-              className={compact ? 'size-3.5' : 'size-4'}
-              aria-label="Konflikt"
-            />
+            <TriangleAlert className={compact ? 'size-3.5' : 'size-4'} aria-label="Konflikt" />
             {compact ? (
               <span className="text-xs font-medium">{count}</span>
             ) : (
-              <span className="text-xs font-medium">
-                {labelText}
-              </span>
+              <span className="text-xs font-medium">{labelText}</span>
             )}
           </span>
         </TooltipTrigger>

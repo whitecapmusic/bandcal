@@ -18,12 +18,11 @@ export function FactoryResetSection() {
       setCounts(null);
       setCountsError(null);
 
-      api.getResetCounts()
+      api
+        .getResetCounts()
         .then((c) => setCounts(c))
         .catch((err) =>
-          setCountsError(
-            typeof err === 'string' ? err : 'Zähler konnten nicht geladen werden.'
-          )
+          setCountsError(typeof err === 'string' ? err : 'Zähler konnten nicht geladen werden.'),
         );
     }
   }, [open]);
@@ -42,10 +41,9 @@ export function FactoryResetSection() {
       // This call will never resolve on success — the process restarts
       await api.factoryReset();
     } catch (err) {
-      toast.error(
-        `Reset fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`,
-        { duration: Infinity }
-      );
+      toast.error(`Reset fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
+        duration: Infinity,
+      });
       setIsResetting(false);
     }
   }
@@ -165,8 +163,7 @@ export function FactoryResetSection() {
                     className="text-sm font-medium text-foreground"
                   >
                     Zur Bestätigung{' '}
-                    <span className="font-mono font-semibold text-red-400">RESET</span>{' '}
-                    eintippen:
+                    <span className="font-mono font-semibold text-red-400">RESET</span> eintippen:
                   </label>
                   <input
                     id="reset-confirm-input"

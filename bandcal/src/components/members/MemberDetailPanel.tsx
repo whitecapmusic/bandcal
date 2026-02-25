@@ -31,11 +31,7 @@ export function MemberDetailPanel({ member, feeds, onClose, onEdit }: MemberDeta
   return (
     <>
       {/* Backdrop */}
-      <div
-        className="fixed inset-0 z-30"
-        onClick={onClose}
-        aria-hidden="true"
-      />
+      <div className="fixed inset-0 z-30" onClick={onClose} aria-hidden="true" />
 
       {/* Panel */}
       <div
@@ -85,10 +81,7 @@ export function MemberDetailPanel({ member, feeds, onClose, onEdit }: MemberDeta
             <div className="space-y-2 text-sm">
               <div>
                 <span className="text-muted-foreground text-xs block mb-0.5">E-Mail</span>
-                <a
-                  href={`mailto:${member.email}`}
-                  className="text-primary hover:underline"
-                >
+                <a href={`mailto:${member.email}`} className="text-primary hover:underline">
                   {member.email}
                 </a>
               </div>
@@ -150,18 +143,14 @@ export function MemberDetailPanel({ member, feeds, onClose, onEdit }: MemberDeta
                       </span>
                     </div>
                     <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                      {feed.event_count !== null && (
-                        <span>{feed.event_count} Events</span>
-                      )}
+                      {feed.event_count !== null && <span>{feed.event_count} Events</span>}
                       {feed.last_synced_at && (
                         <span>
                           Sync: {new Date(feed.last_synced_at).toLocaleDateString('de-DE')}
                         </span>
                       )}
                     </div>
-                    {feed.last_error && (
-                      <p className="text-xs text-red-400">{feed.last_error}</p>
-                    )}
+                    {feed.last_error && <p className="text-xs text-red-400">{feed.last_error}</p>}
                   </div>
                 ))}
                 <p className="text-xs text-muted-foreground">
