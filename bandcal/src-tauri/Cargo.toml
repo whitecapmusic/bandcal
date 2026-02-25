@@ -35,3 +35,6 @@ chrono = "0.4"
 chrono-tz = "0.10"
 quick-xml = { version = "0.37", features = ["serialize"] }
 base64 = "0.22"
+
+[lints.clippy]
+all = "deny"
