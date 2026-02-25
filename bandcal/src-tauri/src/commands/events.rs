@@ -48,6 +48,8 @@ pub async fn create_event(
 ) -> Result<i64> {
     let uid = Uuid::new_v4().to_string();
 
+    let mut tx = state.db.begin().await?;
+
     let result = sqlx::query(
         "INSERT INTO events (uid, title, start_at, end_at, location, description, event_type, status) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
@@ -60,7 +62,7 @@ pub async fn create_event(
     .bind(&description)
     .bind(&event_type)
     .bind(&status)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     let event_id = result.last_insert_rowid();
@@ -72,9 +74,11 @@ pub async fn create_event(
         )
         .bind(event_id)
         .bind(member_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
+
+    tx.commit().await?;
 
     Ok(event_id)
 }
@@ -93,6 +97,8 @@ pub async fn update_event(
     status: String,
     recipient_ids: Vec<i64>,
 ) -> Result<()> {
+    let mut tx = state.db.begin().await?;
+
     sqlx::query(
         "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, description = ?, \
          event_type = ?, status = ?, sequence = sequence + 1, updated_at = datetime('now') \
@@ -106,13 +112,13 @@ pub async fn update_event(
     .bind(&event_type)
     .bind(&status)
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     // Replace event members
     sqlx::query("DELETE FROM event_members WHERE event_id = ?")
         .bind(id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
 
     for member_id in &recipient_ids {
@@ -121,9 +127,11 @@ pub async fn update_event(
         )
         .bind(id)
         .bind(member_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
+
+    tx.commit().await?;
 
     Ok(())
 }
