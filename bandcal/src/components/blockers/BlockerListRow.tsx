@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { format, parseISO, isSameDay } from 'date-fns';
+import { format, isSameDay } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { Rss, PenLine, Lock, ChevronDown, ChevronUp } from 'lucide-react';
 import { type Blocker } from '@/lib/api';
@@ -15,8 +16,8 @@ interface BlockerListRowProps {
 
 function formatDateRange(startIso: string, endIso: string): string {
   try {
-    const start = parseISO(startIso);
-    const end = parseISO(endIso);
+    const start = parseLocalISO(startIso);
+    const end = parseLocalISO(endIso);
     if (isSameDay(start, end)) {
       return format(start, 'dd.MM.yyyy', { locale: de });
     }

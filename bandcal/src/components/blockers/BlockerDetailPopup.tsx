@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react';
 import { Popover, AlertDialog } from 'radix-ui';
 import { X, Rss, PenLine, Lock } from 'lucide-react';
-import { format, parseISO, isSameDay } from 'date-fns';
+import { format, isSameDay } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { type Blocker } from '@/lib/api';
 
@@ -17,8 +18,8 @@ interface BlockerDetailPopupProps {
 
 function formatDateRange(startIso: string, endIso: string): string {
   try {
-    const start = parseISO(startIso);
-    const end = parseISO(endIso);
+    const start = parseLocalISO(startIso);
+    const end = parseLocalISO(endIso);
     if (isSameDay(start, end)) {
       return format(start, 'dd.MM.yyyy', { locale: de });
     }

@@ -8,7 +8,6 @@ import {
   isSameMonth,
   isToday,
   isSameDay,
-  parseISO,
   startOfDay,
   endOfDay,
   addMonths,
@@ -19,6 +18,7 @@ import { de } from 'date-fns/locale';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { type Blocker, type BandEvent, EVENT_TYPE_COLORS } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { parseLocalISO } from '@/lib/dates';
 
 interface BlockerCalendarProps {
   blockers: Blocker[];
@@ -56,8 +56,8 @@ function buildBlockersForRange(
     const dayBlockers = blockers.filter((b) => {
       if (!visibleMembers.has(b.member_id)) return false;
       try {
-        const start = parseISO(b.start_at);
-        const end = parseISO(b.end_at);
+        const start = parseLocalISO(b.start_at);
+        const end = parseLocalISO(b.end_at);
         return start <= dayEnd && end >= dayStart;
       } catch {
         return false;
@@ -76,8 +76,8 @@ function getBandEventsForDay(bandEvents: BandEvent[], day: Date): BandEvent[] {
   const dayEnd = endOfDay(day);
   return bandEvents.filter((e) => {
     try {
-      const start = parseISO(e.start_at);
-      const end = parseISO(e.end_at);
+      const start = parseLocalISO(e.start_at);
+      const end = parseLocalISO(e.end_at);
       return start <= dayEnd && end >= dayStart;
     } catch {
       return false;
@@ -234,8 +234,8 @@ export function BlockerCalendar({
                       let blockerStart: Date;
                       let blockerEnd: Date;
                       try {
-                        blockerStart = parseISO(blocker.start_at);
-                        blockerEnd = parseISO(blocker.end_at);
+                        blockerStart = parseLocalISO(blocker.start_at);
+                        blockerEnd = parseLocalISO(blocker.end_at);
                       } catch {
                         return null;
                       }

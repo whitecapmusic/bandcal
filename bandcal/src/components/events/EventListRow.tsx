@@ -1,4 +1,5 @@
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { MapPin } from 'lucide-react';
 import { type BandEvent, type EventStatus, type EventConflict, EVENT_TYPE_COLORS } from '@/lib/api';
@@ -27,8 +28,8 @@ export function EventListRow({
   const isCancelled = event.status === 'CANCELLED';
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
 
-  const startFormatted = format(parseISO(event.start_at), 'dd.MM.yyyy HH:mm', { locale: de });
-  const endFormatted = format(parseISO(event.end_at), 'HH:mm', { locale: de });
+  const startFormatted = format(parseLocalISO(event.start_at), 'dd.MM.yyyy HH:mm', { locale: de });
+  const endFormatted = format(parseLocalISO(event.end_at), 'HH:mm', { locale: de });
 
   return (
     <div

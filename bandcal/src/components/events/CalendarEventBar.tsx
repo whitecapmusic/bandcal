@@ -1,6 +1,7 @@
 import { TriangleAlert } from 'lucide-react';
 import { type BandEvent, EVENT_TYPE_COLORS, STATUS_COLORS } from '@/lib/api';
 import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { cn } from '@/lib/utils';
 
 interface CalendarEventBarProps {
@@ -22,8 +23,8 @@ export function CalendarEventBar({
   hasConflict = false,
 }: CalendarEventBarProps) {
   const color = EVENT_TYPE_COLORS[event.event_type];
-  const startTime = format(new Date(event.start_at), 'HH:mm');
-  const endTime = format(new Date(event.end_at), 'HH:mm');
+  const startTime = format(parseLocalISO(event.start_at), 'HH:mm');
+  const endTime = format(parseLocalISO(event.end_at), 'HH:mm');
 
   function handleClick(e: React.MouseEvent<HTMLDivElement>) {
     e.stopPropagation();

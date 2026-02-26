@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { Check, MapPin, TriangleAlert, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -18,8 +19,8 @@ interface ImportListViewProps {
 
 function formatEventTime(startAt: string, endAt: string): string {
   try {
-    const start = parseISO(startAt);
-    const end = parseISO(endAt);
+    const start = parseLocalISO(startAt);
+    const end = parseLocalISO(endAt);
     const dayStr = format(start, 'EEEEEE. d. MMM yyyy', { locale: de });
     const startTime = format(start, 'HH:mm');
     const endTime = format(end, 'HH:mm');

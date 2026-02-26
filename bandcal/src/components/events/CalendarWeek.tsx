@@ -3,7 +3,6 @@ import {
   startOfWeek,
   addDays,
   isToday,
-  parseISO,
   format,
   differenceInMinutes,
   getHours,
@@ -13,6 +12,7 @@ import { de } from 'date-fns/locale';
 import { type BandEvent, type Blocker, type Member, type EventConflict } from '@/lib/api';
 import { CalendarEventBar } from './CalendarEventBar';
 import { cn } from '@/lib/utils';
+import { parseLocalISO } from '@/lib/dates';
 
 interface CalendarWeekProps {
   currentDate: Date;
@@ -48,8 +48,8 @@ function getWeekDays(currentDate: Date): Date[] {
 function getDayEvents(events: BandEvent[], day: Date): BandEvent[] {
   return events.filter((e) => {
     try {
-      const start = parseISO(e.start_at);
-      const end = parseISO(e.end_at);
+      const start = parseLocalISO(e.start_at);
+      const end = parseLocalISO(e.end_at);
       // Event spans this day if it starts before end-of-day AND ends after start-of-day
       const dayStart = new Date(day);
       dayStart.setHours(0, 0, 0, 0);
@@ -72,7 +72,7 @@ function layoutEvents(events: BandEvent[], day: Date): PositionedEvent[] {
 
   // Sort by start time
   const sorted = [...events].sort(
-    (a, b) => parseISO(a.start_at).getTime() - parseISO(b.start_at).getTime(),
+    (a, b) => parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime(),
   );
 
   const result: PositionedEvent[] = [];
@@ -81,15 +81,15 @@ function layoutEvents(events: BandEvent[], day: Date): PositionedEvent[] {
   const groups: BandEvent[][] = [];
 
   for (const event of sorted) {
-    const start = parseISO(event.start_at);
-    const end = parseISO(event.end_at);
+    const start = parseLocalISO(event.start_at);
+    const end = parseLocalISO(event.end_at);
 
     // Find a group this event overlaps with
     let placed = false;
     for (const group of groups) {
       const overlaps = group.some((g) => {
-        const gStart = parseISO(g.start_at);
-        const gEnd = parseISO(g.end_at);
+        const gStart = parseLocalISO(g.start_at);
+        const gEnd = parseLocalISO(g.end_at);
         return start < gEnd && end > gStart;
       });
       if (overlaps) {
@@ -107,8 +107,8 @@ function layoutEvents(events: BandEvent[], day: Date): PositionedEvent[] {
   for (const group of groups) {
     const totalColumns = group.length;
     group.forEach((event, colIndex) => {
-      const rawStart = parseISO(event.start_at);
-      const rawEnd = parseISO(event.end_at);
+      const rawStart = parseLocalISO(event.start_at);
+      const rawEnd = parseLocalISO(event.end_at);
 
       // Clamp to current day boundaries for multi-day events
       const clampedStart = rawStart < dayStart ? dayStart : rawStart;
@@ -144,8 +144,8 @@ function getCurrentTimeTop(): number {
 function getDayBlockers(blockers: Blocker[], day: Date): Blocker[] {
   return blockers.filter((b) => {
     try {
-      const start = parseISO(b.start_at);
-      const end = parseISO(b.end_at);
+      const start = parseLocalISO(b.start_at);
+      const end = parseLocalISO(b.end_at);
       const dayStart = new Date(day);
       dayStart.setHours(0, 0, 0, 0);
       const dayEnd = new Date(day);

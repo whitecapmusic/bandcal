@@ -6,7 +6,6 @@ import {
   eachDayOfInterval,
   isSameMonth,
   isToday,
-  parseISO,
   startOfDay,
   endOfDay,
   format,
@@ -14,6 +13,7 @@ import {
 import { de } from 'date-fns/locale';
 import { type BandEvent, EVENT_TYPE_COLORS } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { parseLocalISO } from '@/lib/dates';
 
 interface CalendarYearProps {
   year: number;
@@ -29,8 +29,8 @@ function getFirstEventColorForDay(events: BandEvent[], day: Date): string | null
 
   const found = events.find((e) => {
     try {
-      const start = parseISO(e.start_at);
-      const end = parseISO(e.end_at);
+      const start = parseLocalISO(e.start_at);
+      const end = parseLocalISO(e.end_at);
       return start <= dayEnd && end >= dayStart;
     } catch {
       return false;

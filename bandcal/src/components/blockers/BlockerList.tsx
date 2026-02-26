@@ -1,5 +1,6 @@
 import { forwardRef, useImperativeHandle, useRef, useState } from 'react';
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { AlertDialog } from 'radix-ui';
 import { type Blocker, type Member, api } from '@/lib/api';
@@ -29,7 +30,7 @@ function groupBlockersByDate(blockers: Blocker[]): GroupedBlockers {
 
   for (const blocker of blockers) {
     try {
-      const dateKey = format(parseISO(blocker.start_at), 'yyyy-MM-dd');
+      const dateKey = format(parseLocalISO(blocker.start_at), 'yyyy-MM-dd');
       if (!groups.has(dateKey)) {
         groups.set(dateKey, []);
       }
@@ -43,7 +44,7 @@ function groupBlockersByDate(blockers: Blocker[]): GroupedBlockers {
   const sorted = Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
 
   return sorted.map(([dateKey, dayBlockers]) => {
-    const date = parseISO(dateKey);
+    const date = parseLocalISO(dateKey);
     const dateLabel = format(date, 'EEEE, dd.MM.yyyy', { locale: de });
     return { dateKey, dateLabel, blockers: dayBlockers };
   });

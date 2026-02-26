@@ -3,6 +3,7 @@ import { X, Pencil } from 'lucide-react';
 import { RoleBadge } from './RoleBadge';
 import { type Member, type MemberFeed, parseTags } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { parseLocalISO } from '@/lib/dates';
 
 interface MemberDetailPanelProps {
   member: Member | null;
@@ -146,7 +147,7 @@ export function MemberDetailPanel({ member, feeds, onClose, onEdit }: MemberDeta
                       {feed.event_count !== null && <span>{feed.event_count} Events</span>}
                       {feed.last_synced_at && (
                         <span>
-                          Sync: {new Date(feed.last_synced_at).toLocaleDateString('de-DE')}
+                          Sync: {parseLocalISO(feed.last_synced_at).toLocaleDateString('de-DE')}
                         </span>
                       )}
                     </div>

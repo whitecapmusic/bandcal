@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Popover } from 'radix-ui';
 import { MapPin, X, Send } from 'lucide-react';
 import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import {
   type BandEvent,
@@ -71,8 +72,8 @@ export function EventDetailPopup({
   if (!event) return null;
 
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
-  const startDate = new Date(event.start_at);
-  const endDate = new Date(event.end_at);
+  const startDate = parseLocalISO(event.start_at);
+  const endDate = parseLocalISO(event.end_at);
   const dateStr = format(startDate, 'dd.MM.yyyy', { locale: de });
   const startTime = format(startDate, 'HH:mm');
   const endTime = format(endDate, 'HH:mm');

@@ -3,6 +3,7 @@ import { Sun, Moon, RefreshCw, X } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { useTheme } from '../../hooks/useTheme';
+import { parseLocalISO } from '../../lib/dates';
 import { useSyncState } from '../../hooks/useSyncState';
 import { Button } from '../ui/button';
 
@@ -32,7 +33,7 @@ export default function Header() {
         {lastSyncAt && (
           <span className="text-xs text-muted-foreground">
             Letzter Sync:{' '}
-            {formatDistanceToNow(new Date(lastSyncAt), { addSuffix: true, locale: de })}
+            {formatDistanceToNow(parseLocalISO(lastSyncAt), { addSuffix: true, locale: de })}
           </span>
         )}
 

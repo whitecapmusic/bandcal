@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { Check, Info, Loader2 } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Settings, api } from '@/lib/api';
+import { parseLocalISO } from '@/lib/dates';
 import { SettingsField } from './SettingsField';
 import { smtpPresets } from './SmtpPresets';
 import {
@@ -58,7 +59,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
 
   // Format last test date
   const lastTestDisplay = settings.smtp_last_test_at
-    ? new Date(settings.smtp_last_test_at).toLocaleString('de-DE', {
+    ? parseLocalISO(settings.smtp_last_test_at).toLocaleString('de-DE', {
         dateStyle: 'short',
         timeStyle: 'short',
       })

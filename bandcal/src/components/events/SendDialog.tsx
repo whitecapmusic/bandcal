@@ -2,7 +2,8 @@ import { useState, useEffect, useRef } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { Send, TriangleAlert } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { toast } from 'sonner';
 import {
@@ -131,7 +132,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
   const isUpdate = sendStatus?.has_pending_update ?? false;
   const failedRecipients = sendStatus?.recipients.filter((r) => r.status === 'failed') ?? [];
 
-  const startDate = parseISO(event.start_at);
+  const startDate = parseLocalISO(event.start_at);
   const formattedDate = format(startDate, "EEEE, d. MMMM yyyy, HH:mm 'Uhr'", { locale: de });
 
   // Count non-manager recipients from sendStatus if available, otherwise show all

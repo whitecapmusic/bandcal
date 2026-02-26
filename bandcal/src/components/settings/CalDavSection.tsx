@@ -4,6 +4,7 @@ import { Cloud, Check, Loader2, ExternalLink, Unplug } from 'lucide-react';
 import { toast } from 'sonner';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type Settings, type CalendarInfo } from '@/lib/api';
+import { parseLocalISO } from '@/lib/dates';
 import { SettingsField } from './SettingsField';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -33,7 +34,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
   // Format last test date (same pattern as SMTP)
   const lastTestDisplay = settings.caldav_last_test_at
-    ? new Date(settings.caldav_last_test_at).toLocaleString('de-DE', {
+    ? parseLocalISO(settings.caldav_last_test_at).toLocaleString('de-DE', {
         dateStyle: 'short',
         timeStyle: 'short',
       })

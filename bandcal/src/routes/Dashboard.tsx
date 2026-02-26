@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import {
   Calendar,
@@ -29,9 +30,7 @@ import { showApiError } from '@/lib/errors';
 // ---------------------------------------------------------------------------
 
 function formatEventDate(isoString: string): string {
-  // Strip trailing 'Z' to parse as local time (avoids phantom +1h UTC offset)
-  const normalized = isoString.endsWith('Z') ? isoString.slice(0, -1) : isoString;
-  const d = parseISO(normalized);
+  const d = parseLocalISO(isoString);
   return format(d, 'EEE, d. MMM yyyy, HH:mm', { locale: de });
 }
 
@@ -127,13 +126,10 @@ export default function Dashboard() {
         const upcoming = allEvents
           .filter((e) => {
             if (e.status === 'CANCELLED') return false;
-            const startNormalized = e.start_at.endsWith('Z') ? e.start_at.slice(0, -1) : e.start_at;
-            return parseISO(startNormalized) > now;
+            return parseLocalISO(e.start_at) > now;
           })
           .sort((a, b) => {
-            const aNorm = a.start_at.endsWith('Z') ? a.start_at.slice(0, -1) : a.start_at;
-            const bNorm = b.start_at.endsWith('Z') ? b.start_at.slice(0, -1) : b.start_at;
-            return parseISO(aNorm).getTime() - parseISO(bNorm).getTime();
+            return parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime();
           })
           .slice(0, 5);
 

@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { api, type MemberFeed, type FeedValidationResult } from '@/lib/api';
+import { parseLocalISO } from '@/lib/dates';
 import { useSyncState } from '@/hooks/useSyncState';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -220,7 +221,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
                 {feed.last_synced_at && (
                   <span className="text-xs text-muted-foreground">
                     Zuletzt:{' '}
-                    {formatDistanceToNow(new Date(feed.last_synced_at), {
+                    {formatDistanceToNow(parseLocalISO(feed.last_synced_at), {
                       addSuffix: true,
                       locale: de,
                     })}

@@ -8,7 +8,6 @@ import {
   isSameMonth,
   isSameDay,
   isToday,
-  parseISO,
   startOfDay,
   endOfDay,
   format,
@@ -20,6 +19,7 @@ import { de } from 'date-fns/locale';
 import { type BandEvent, type Blocker, type Member, type EventConflict } from '@/lib/api';
 import { CalendarEventBar } from './CalendarEventBar';
 import { cn } from '@/lib/utils';
+import { parseLocalISO } from '@/lib/dates';
 
 interface CalendarMonthProps {
   currentDate: Date;
@@ -56,8 +56,8 @@ function getEventsForDay(events: BandEvent[], day: Date): BandEvent[] {
   const dayEnd = endOfDay(day);
   return events.filter((e) => {
     try {
-      const start = parseISO(e.start_at);
-      const end = parseISO(e.end_at);
+      const start = parseLocalISO(e.start_at);
+      const end = parseLocalISO(e.end_at);
       // Event touches this day if it starts before day ends AND ends after day starts
       return start <= dayEnd && end >= dayStart;
     } catch {
@@ -71,8 +71,8 @@ function getBlockersForDay(blockers: Blocker[], day: Date): Blocker[] {
   const dayEnd = endOfDay(day);
   return blockers.filter((b) => {
     try {
-      const start = parseISO(b.start_at);
-      const end = parseISO(b.end_at);
+      const start = parseLocalISO(b.start_at);
+      const end = parseLocalISO(b.end_at);
       return start <= dayEnd && end >= dayStart;
     } catch {
       return false;

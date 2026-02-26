@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Dialog } from 'radix-ui';
 import { X, TriangleAlert } from 'lucide-react';
-import { format, parseISO } from 'date-fns';
+import { format } from 'date-fns';
+import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { toast } from 'sonner';
 import {
@@ -29,8 +30,8 @@ const EVENT_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
 
 function formatCompactTime(startAt: string, endAt: string): string {
   try {
-    const start = parseISO(startAt);
-    const end = parseISO(endAt);
+    const start = parseLocalISO(startAt);
+    const end = parseLocalISO(endAt);
     const dayStr = format(start, 'EEE d. MMM', { locale: de });
     const startTime = format(start, 'HH:mm');
     const endTime = format(end, 'HH:mm');

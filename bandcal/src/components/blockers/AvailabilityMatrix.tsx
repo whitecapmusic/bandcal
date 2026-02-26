@@ -6,7 +6,6 @@ import {
   getDate,
   isWeekend,
   isToday,
-  parseISO,
   isBefore,
   isAfter,
   format,
@@ -14,6 +13,7 @@ import {
 import { de } from 'date-fns/locale';
 import { type Blocker, type Member, parseTags } from '@/lib/api';
 import { cn } from '@/lib/utils';
+import { parseLocalISO } from '@/lib/dates';
 
 interface AvailabilityMatrixProps {
   members: Member[];
@@ -51,8 +51,8 @@ function getMemberSegments(
     let blockerStart: Date;
     let blockerEnd: Date;
     try {
-      blockerStart = parseISO(blocker.start_at);
-      blockerEnd = parseISO(blocker.end_at);
+      blockerStart = parseLocalISO(blocker.start_at);
+      blockerEnd = parseLocalISO(blocker.end_at);
     } catch {
       continue;
     }
