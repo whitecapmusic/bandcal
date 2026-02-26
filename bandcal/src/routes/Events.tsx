@@ -340,8 +340,10 @@ export default function Events({ defaultView }: EventsProps) {
                         className={cn(
                           'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
                           isActive
-                            ? 'text-white border-transparent'
+                            ? 'border-transparent'
                             : 'border-border text-muted-foreground hover:border-muted-foreground',
+                          isActive &&
+                            (status === 'CANCELLED' && isDark ? 'text-black' : 'text-white'),
                         )}
                         style={
                           isActive

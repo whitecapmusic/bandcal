@@ -61,7 +61,7 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
                 <DropdownMenu.Trigger asChild disabled={disabled || isFinal}>
                   <button
                     type="button"
-                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-70"
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-70 ${status === 'CANCELLED' && isDark ? 'text-black' : 'text-white'}`}
                     style={{ backgroundColor: badgeColor }}
                   >
                     {STATUS_LABELS[status]}

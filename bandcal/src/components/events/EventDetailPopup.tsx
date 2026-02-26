@@ -154,7 +154,7 @@ export function EventDetailPopup({
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <span
-                      className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium text-white cursor-default"
+                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium cursor-default ${isCancelled && isDark ? 'text-black' : 'text-white'}`}
                       style={{ backgroundColor: statusColor }}
                     >
                       {STATUS_LABELS[event.status]}
