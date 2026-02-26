@@ -82,6 +82,7 @@ export function EventListRow({
       <div className="flex-shrink-0" onClick={(e) => e.stopPropagation()}>
         <StatusBadge
           status={event.status}
+          eventType={event.event_type}
           onStatusChange={(newStatus) => onStatusChange(event.id, newStatus)}
           disabled={false}
         />

@@ -8,8 +8,11 @@ import {
   type EventConflict,
   EVENT_TYPE_COLORS,
   STATUS_LABELS,
-  STATUS_COLORS,
+  STATUS_DESCRIPTIONS,
+  getStatusColor,
 } from '@/lib/api';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { useTheme } from '@/hooks/useTheme';
 import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
 import { SendStatusBadge } from './SendStatusBadge';
@@ -41,6 +44,8 @@ export function EventDetailPopup({
 
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const { theme } = useTheme();
+  const isDark = theme === 'dark';
 
   // Position the virtual anchor near the clicked element
   useEffect(() => {
@@ -73,6 +78,8 @@ export function EventDetailPopup({
   const endTime = format(endDate, 'HH:mm');
 
   const isCancelled = event.status === 'CANCELLED';
+  const statusDescription = STATUS_DESCRIPTIONS[event.status];
+  const statusColor = getStatusColor(event.status, isDark);
 
   function handleEdit() {
     onClose();
@@ -141,14 +148,23 @@ export function EventDetailPopup({
               </div>
             )}
 
-            {/* Status badge (read-only) */}
+            {/* Status badge (read-only) with tooltip */}
             <div className="mb-2">
-              <span
-                className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium text-white"
-                style={{ backgroundColor: STATUS_COLORS[event.status] }}
-              >
-                {STATUS_LABELS[event.status]}
-              </span>
+              <TooltipProvider delayDuration={400}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span
+                      className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium text-white cursor-default"
+                      style={{ backgroundColor: statusColor }}
+                    >
+                      {STATUS_LABELS[event.status]}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" className="text-xs">
+                    {statusDescription}
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
             </div>
 
             {/* Send status badge */}

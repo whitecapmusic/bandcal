@@ -1,5 +1,5 @@
 import { TriangleAlert } from 'lucide-react';
-import { type BandEvent, EVENT_TYPE_COLORS } from '@/lib/api';
+import { type BandEvent, EVENT_TYPE_COLORS, STATUS_COLORS } from '@/lib/api';
 import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
 
@@ -48,13 +48,26 @@ export function CalendarEventBar({
         block
           ? 'h-full px-2 py-1 flex flex-col border-l-[3px]'
           : 'px-1.5 py-0.5 flex items-center gap-1',
-        event.status === 'CANCELLED' && 'opacity-50',
       )}
-      style={
-        block
-          ? { backgroundColor: color + '26', borderLeftColor: color } // light tinted bg + solid left border
-          : { backgroundColor: color + 'D9' } // ~85% opacity solid bar
-      }
+      style={{
+        ...(block
+          ? { backgroundColor: color + '26', borderLeftColor: color }
+          : { backgroundColor: color + 'D9' }),
+        // Status-dependent visual effects
+        ...(event.status === 'TENTATIVE' || event.status === 'NEGOTIATING'
+          ? {
+              border: `2px dashed ${STATUS_COLORS[event.status]}`,
+              ...(block
+                ? {
+                    borderLeftWidth: '3px',
+                    borderLeftStyle: 'solid' as const,
+                    borderLeftColor: color,
+                  }
+                : {}),
+            }
+          : {}),
+        ...(event.status === 'CANCELLED' ? { opacity: 0.5 } : {}),
+      }}
       title={event.title}
     >
       {block ? (
