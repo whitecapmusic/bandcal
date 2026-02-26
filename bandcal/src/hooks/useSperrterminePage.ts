@@ -1,0 +1,356 @@
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { addMonths, subMonths } from 'date-fns';
+import { api, type Blocker, type BandEvent, type Member, getMemberColor } from '@/lib/api';
+import { useSyncState } from '@/hooks/useSyncState';
+import type { BlockerListHandle } from '@/components/blockers/BlockerList';
+import { showApiError } from '@/lib/errors';
+
+export type ViewMode = 'calendar' | 'matrix';
+
+export interface UseSperrterminePageReturn {
+  // Data
+  blockers: Blocker[];
+  bandEvents: BandEvent[];
+  members: Member[];
+  loading: boolean;
+
+  // View mode
+  viewMode: ViewMode;
+  setViewMode: (mode: ViewMode) => void;
+
+  // Month navigation
+  currentMonth: Date;
+
+  // Member colors / visibility
+  memberColorMap: Record<number, string>;
+  visibleMembers: Set<number>;
+
+  // List filters
+  includePast: boolean;
+  setIncludePast: (value: boolean) => void;
+  memberFilter: number | null;
+  setMemberFilter: (memberId: number | null) => void;
+
+  // Matrix-specific filters
+  matrixRoleFilter: string;
+  setMatrixRoleFilter: (value: string) => void;
+  matrixTagFilter: string;
+  setMatrixTagFilter: (value: string) => void;
+  showInactiveMembers: boolean;
+  setShowInactiveMembers: (value: boolean) => void;
+
+  // Popup state
+  popupBlocker: Blocker | null;
+  popupAnchor: HTMLElement | null;
+
+  // Modal state
+  modalOpen: boolean;
+  editBlocker: Blocker | null;
+  modalInitialDate: Date | null;
+  modalPrefilledMemberId: number | undefined;
+
+  // Refs
+  listRef: React.RefObject<BlockerListHandle | null>;
+
+  // Sync
+  triggerSync: () => Promise<void>;
+
+  // Derived values
+  activeMembers: Member[];
+  calendarBlockers: Blocker[];
+  uniqueRoles: string[];
+  uniqueTags: string[];
+  isEmpty: boolean;
+  memberName: (memberId: number) => string;
+
+  // Handlers
+  loadData: () => Promise<void>;
+  handleNewBlocker: () => void;
+  handleCalendarDayClick: (date: Date) => void;
+  handleMatrixDayClick: (date: Date, memberId: number) => void;
+  handleModalOpenChange: (open: boolean) => void;
+  handleModalSaved: () => Promise<void>;
+  handleBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
+  handlePopupClose: () => void;
+  handlePopupEdit: (blocker: Blocker) => void;
+  handlePopupDelete: (blocker: Blocker, deleteSeries: boolean) => Promise<void>;
+  handlePrevMonth: () => void;
+  handleNextMonth: () => void;
+  handleToday: () => void;
+  handleToggleMember: (memberId: number) => void;
+}
+
+export function useSperrterminePage(): UseSperrterminePageReturn {
+  const [blockers, setBlockers] = useState<Blocker[]>([]);
+  const [bandEvents, setBandEvents] = useState<BandEvent[]>([]);
+  const [members, setMembers] = useState<Member[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  // View mode toggle
+  const [viewMode, setViewMode] = useState<ViewMode>('calendar');
+
+  // Shared month navigation (used by both calendar and matrix views)
+  const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
+
+  // Member color map: member.id -> color
+  const [memberColorMap, setMemberColorMap] = useState<Record<number, string>>({});
+
+  // Member legend visibility filter
+  const [visibleMembers, setVisibleMembers] = useState<Set<number>>(new Set());
+
+  // List filters
+  const [includePast, setIncludePast] = useState(false);
+  const [memberFilter, setMemberFilter] = useState<number | null>(null);
+
+  // Matrix-specific filters
+  const [matrixRoleFilter, setMatrixRoleFilter] = useState<string>('');
+  const [matrixTagFilter, setMatrixTagFilter] = useState<string>('');
+  const [showInactiveMembers, setShowInactiveMembers] = useState(false);
+
+  // Detail popup state
+  const [popupBlocker, setPopupBlocker] = useState<Blocker | null>(null);
+  const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
+
+  // Modal state
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editBlocker, setEditBlocker] = useState<Blocker | null>(null);
+  const [modalInitialDate, setModalInitialDate] = useState<Date | null>(null);
+  const [modalPrefilledMemberId, setModalPrefilledMemberId] = useState<number | undefined>(
+    undefined,
+  );
+
+  const listRef = useRef<BlockerListHandle>(null);
+  const { triggerSync } = useSyncState();
+
+  const loadData = useCallback(async () => {
+    try {
+      const [blockerList, eventList, memberList] = await Promise.all([
+        api.listBlockers(memberFilter ?? undefined, includePast),
+        api.listEvents(),
+        api.listMembers(),
+      ]);
+
+      // Build color map
+      const colorMap: Record<number, string> = {};
+      const activeMbrs = memberList.filter((m) => m.active === 1);
+      activeMbrs.forEach((m, i) => {
+        colorMap[m.id] = getMemberColor(i);
+      });
+
+      setBlockers(blockerList);
+      setBandEvents(eventList);
+      setMembers(memberList);
+      setMemberColorMap(colorMap);
+
+      // Initialize visibleMembers with all active members (only on first load)
+      setVisibleMembers((prev) => {
+        if (prev.size === 0) {
+          return new Set(activeMbrs.map((m) => m.id));
+        }
+        // Keep existing visibility state (don't override user's legend toggles)
+        return prev;
+      });
+    } catch (err) {
+      showApiError(err, 'Sperrtermine konnten nicht geladen werden');
+    } finally {
+      setLoading(false);
+    }
+  }, [memberFilter, includePast]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  function handleToggleMember(memberId: number) {
+    setVisibleMembers((prev) => {
+      const next = new Set(prev);
+      if (next.has(memberId)) {
+        next.delete(memberId);
+      } else {
+        next.add(memberId);
+      }
+      return next;
+    });
+  }
+
+  function handleBlockerClick(blocker: Blocker, el: HTMLElement) {
+    setPopupBlocker(blocker);
+    setPopupAnchor(el);
+  }
+
+  function handlePopupClose() {
+    setPopupBlocker(null);
+    setPopupAnchor(null);
+  }
+
+  function handlePopupEdit(blocker: Blocker) {
+    setPopupBlocker(null);
+    setPopupAnchor(null);
+    setEditBlocker(blocker);
+    setModalInitialDate(null);
+    setModalPrefilledMemberId(undefined);
+    setModalOpen(true);
+  }
+
+  async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean) {
+    try {
+      await api.deleteBlocker(blocker.id, deleteSeries);
+      setPopupBlocker(null);
+      setPopupAnchor(null);
+      await loadData();
+    } catch (err) {
+      showApiError(err, 'Blocker konnte nicht geloescht werden');
+    }
+  }
+
+  /** Calendar view: day click just pre-fills date (no member pre-selection) */
+  function handleCalendarDayClick(date: Date) {
+    // Scroll list to this date
+    listRef.current?.scrollToDate(date);
+    // Open modal with pre-filled date
+    setEditBlocker(null);
+    setModalInitialDate(date);
+    setModalPrefilledMemberId(undefined);
+    setModalOpen(true);
+  }
+
+  /** Matrix view: day click pre-fills both date AND member */
+  function handleMatrixDayClick(date: Date, memberId: number) {
+    setEditBlocker(null);
+    setModalInitialDate(date);
+    setModalPrefilledMemberId(memberId);
+    setModalOpen(true);
+  }
+
+  function handleNewBlocker() {
+    setEditBlocker(null);
+    setModalInitialDate(null);
+    setModalPrefilledMemberId(undefined);
+    setModalOpen(true);
+  }
+
+  function handleModalOpenChange(open: boolean) {
+    setModalOpen(open);
+    if (!open) {
+      setEditBlocker(null);
+      setModalInitialDate(null);
+      setModalPrefilledMemberId(undefined);
+    }
+  }
+
+  async function handleModalSaved() {
+    await loadData();
+  }
+
+  // Month navigation handlers (shared between calendar and matrix)
+  function handlePrevMonth() {
+    setCurrentMonth((prev) => subMonths(prev, 1));
+  }
+
+  function handleNextMonth() {
+    setCurrentMonth((prev) => addMonths(prev, 1));
+  }
+
+  function handleToday() {
+    setCurrentMonth(new Date());
+  }
+
+  // Derived values
+  const calendarBlockers = useMemo(
+    () => blockers.filter((b) => visibleMembers.has(b.member_id)),
+    [blockers, visibleMembers],
+  );
+
+  const activeMembers = useMemo(() => members.filter((m) => m.active === 1), [members]);
+
+  const uniqueRoles = useMemo(
+    () => Array.from(new Set(members.map((m) => m.role))).sort(),
+    [members],
+  );
+
+  const uniqueTags = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          members.flatMap((m) => {
+            try {
+              return JSON.parse(m.tags ?? '[]') as string[];
+            } catch {
+              return [];
+            }
+          }),
+        ),
+      ).sort(),
+    [members],
+  );
+
+  const isEmpty = !loading && blockers.length === 0;
+
+  const memberName = useCallback(
+    (memberId: number): string => {
+      return members.find((m) => m.id === memberId)?.name ?? 'Unbekannt';
+    },
+    [members],
+  );
+
+  return {
+    blockers,
+    bandEvents,
+    members,
+    loading,
+
+    viewMode,
+    setViewMode,
+
+    currentMonth,
+
+    memberColorMap,
+    visibleMembers,
+
+    includePast,
+    setIncludePast,
+    memberFilter,
+    setMemberFilter,
+
+    matrixRoleFilter,
+    setMatrixRoleFilter,
+    matrixTagFilter,
+    setMatrixTagFilter,
+    showInactiveMembers,
+    setShowInactiveMembers,
+
+    popupBlocker,
+    popupAnchor,
+
+    modalOpen,
+    editBlocker,
+    modalInitialDate,
+    modalPrefilledMemberId,
+
+    listRef,
+
+    triggerSync,
+
+    activeMembers,
+    calendarBlockers,
+    uniqueRoles,
+    uniqueTags,
+    isEmpty,
+    memberName,
+
+    loadData,
+    handleNewBlocker,
+    handleCalendarDayClick,
+    handleMatrixDayClick,
+    handleModalOpenChange,
+    handleModalSaved,
+    handleBlockerClick,
+    handlePopupClose,
+    handlePopupEdit,
+    handlePopupDelete,
+    handlePrevMonth,
+    handleNextMonth,
+    handleToday,
+    handleToggleMember,
+  };
+}

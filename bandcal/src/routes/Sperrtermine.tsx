@@ -1,222 +1,19 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
 import { Plus, RefreshCw, CalendarDays, LayoutGrid } from 'lucide-react';
-import { addMonths, subMonths, format } from 'date-fns';
+import { format } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { api, type Blocker, type BandEvent, type Member, getMemberColor } from '@/lib/api';
-import { useSyncState } from '@/hooks/useSyncState';
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from '@/components/ui/resizable';
 import { BlockerCalendar } from '@/components/blockers/BlockerCalendar';
 import { MemberLegend } from '@/components/blockers/MemberLegend';
-import { BlockerList, type BlockerListHandle } from '@/components/blockers/BlockerList';
+import { BlockerList } from '@/components/blockers/BlockerList';
 import { BlockerModal } from '@/components/blockers/BlockerModal';
 import { BlockerDetailPopup } from '@/components/blockers/BlockerDetailPopup';
 import { AvailabilityMatrix } from '@/components/blockers/AvailabilityMatrix';
 import { cn } from '@/lib/utils';
-import { showApiError } from '@/lib/errors';
-
-type ViewMode = 'calendar' | 'matrix';
+import { useSperrterminePage } from '@/hooks/useSperrterminePage';
 
 export default function Sperrtermine() {
-  const [blockers, setBlockers] = useState<Blocker[]>([]);
-  const [bandEvents, setBandEvents] = useState<BandEvent[]>([]);
-  const [members, setMembers] = useState<Member[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  // View mode toggle
-  const [viewMode, setViewMode] = useState<ViewMode>('calendar');
-
-  // Shared month navigation (used by both calendar and matrix views)
-  const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
-
-  // Member color map: member.id -> color
-  const [memberColorMap, setMemberColorMap] = useState<Record<number, string>>({});
-
-  // Member legend visibility filter
-  const [visibleMembers, setVisibleMembers] = useState<Set<number>>(new Set());
-
-  // List filters
-  const [includePast, setIncludePast] = useState(false);
-  const [memberFilter, setMemberFilter] = useState<number | null>(null);
-
-  // Matrix-specific filters
-  const [matrixRoleFilter, setMatrixRoleFilter] = useState<string>('');
-  const [matrixTagFilter, setMatrixTagFilter] = useState<string>('');
-  const [showInactiveMembers, setShowInactiveMembers] = useState(false);
-
-  // Detail popup state
-  const [popupBlocker, setPopupBlocker] = useState<Blocker | null>(null);
-  const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
-
-  // Modal state
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editBlocker, setEditBlocker] = useState<Blocker | null>(null);
-  const [modalInitialDate, setModalInitialDate] = useState<Date | null>(null);
-  const [modalPrefilledMemberId, setModalPrefilledMemberId] = useState<number | undefined>(
-    undefined,
-  );
-
-  const listRef = useRef<BlockerListHandle>(null);
-  const { triggerSync } = useSyncState();
-
-  const loadData = useCallback(async () => {
-    try {
-      const [blockerList, eventList, memberList] = await Promise.all([
-        api.listBlockers(memberFilter ?? undefined, includePast),
-        api.listEvents(),
-        api.listMembers(),
-      ]);
-
-      // Build color map
-      const colorMap: Record<number, string> = {};
-      const activeMembers = memberList.filter((m) => m.active === 1);
-      activeMembers.forEach((m, i) => {
-        colorMap[m.id] = getMemberColor(i);
-      });
-
-      setBlockers(blockerList);
-      setBandEvents(eventList);
-      setMembers(memberList);
-      setMemberColorMap(colorMap);
-
-      // Initialize visibleMembers with all active members (only on first load)
-      setVisibleMembers((prev) => {
-        if (prev.size === 0) {
-          return new Set(activeMembers.map((m) => m.id));
-        }
-        // Keep existing visibility state (don't override user's legend toggles)
-        return prev;
-      });
-    } catch (err) {
-      showApiError(err, 'Sperrtermine konnten nicht geladen werden');
-    } finally {
-      setLoading(false);
-    }
-  }, [memberFilter, includePast]);
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  function handleToggleMember(memberId: number) {
-    setVisibleMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(memberId)) {
-        next.delete(memberId);
-      } else {
-        next.add(memberId);
-      }
-      return next;
-    });
-  }
-
-  function handleBlockerClick(blocker: Blocker, el: HTMLElement) {
-    setPopupBlocker(blocker);
-    setPopupAnchor(el);
-  }
-
-  function handlePopupClose() {
-    setPopupBlocker(null);
-    setPopupAnchor(null);
-  }
-
-  function handlePopupEdit(blocker: Blocker) {
-    setPopupBlocker(null);
-    setPopupAnchor(null);
-    setEditBlocker(blocker);
-    setModalInitialDate(null);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
-  }
-
-  async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean) {
-    try {
-      await api.deleteBlocker(blocker.id, deleteSeries);
-      setPopupBlocker(null);
-      setPopupAnchor(null);
-      await loadData();
-    } catch (err) {
-      showApiError(err, 'Blocker konnte nicht geloescht werden');
-    }
-  }
-
-  /** Calendar view: day click just pre-fills date (no member pre-selection) */
-  function handleCalendarDayClick(date: Date) {
-    // Scroll list to this date
-    listRef.current?.scrollToDate(date);
-    // Open modal with pre-filled date
-    setEditBlocker(null);
-    setModalInitialDate(date);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
-  }
-
-  /** Matrix view: day click pre-fills both date AND member */
-  function handleMatrixDayClick(date: Date, memberId: number) {
-    setEditBlocker(null);
-    setModalInitialDate(date);
-    setModalPrefilledMemberId(memberId);
-    setModalOpen(true);
-  }
-
-  function handleNewBlocker() {
-    setEditBlocker(null);
-    setModalInitialDate(null);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
-  }
-
-  function handleModalOpenChange(open: boolean) {
-    setModalOpen(open);
-    if (!open) {
-      setEditBlocker(null);
-      setModalInitialDate(null);
-      setModalPrefilledMemberId(undefined);
-    }
-  }
-
-  async function handleModalSaved() {
-    await loadData();
-  }
-
-  // Month navigation handlers (shared between calendar and matrix)
-  function handlePrevMonth() {
-    setCurrentMonth((prev) => subMonths(prev, 1));
-  }
-
-  function handleNextMonth() {
-    setCurrentMonth((prev) => addMonths(prev, 1));
-  }
-
-  function handleToday() {
-    setCurrentMonth(new Date());
-  }
-
-  // Blockers filtered for calendar display (apply visibleMembers client-side)
-  const calendarBlockers = blockers.filter((b) => visibleMembers.has(b.member_id));
-
-  const memberName = (memberId: number): string => {
-    return members.find((m) => m.id === memberId)?.name ?? 'Unbekannt';
-  };
-
-  const activeMembers = members.filter((m) => m.active === 1);
-
-  // Collect unique roles and tags for filter dropdowns
-  const uniqueRoles = Array.from(new Set(members.map((m) => m.role))).sort();
-  const uniqueTags = Array.from(
-    new Set(
-      members.flatMap((m) => {
-        try {
-          return JSON.parse(m.tags ?? '[]') as string[];
-        } catch {
-          return [];
-        }
-      }),
-    ),
-  ).sort();
-
-  // Empty state: no blockers AND not loading
-  const isEmpty = !loading && blockers.length === 0;
+  const page = useSperrterminePage();
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -229,10 +26,10 @@ export default function Sperrtermine() {
           <div className="flex items-center rounded-md border border-border bg-muted p-0.5 gap-0.5">
             <button
               type="button"
-              onClick={() => setViewMode('calendar')}
+              onClick={() => page.setViewMode('calendar')}
               className={cn(
                 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm font-medium transition-colors',
-                viewMode === 'calendar'
+                page.viewMode === 'calendar'
                   ? 'bg-background text-foreground shadow-sm'
                   : 'text-muted-foreground hover:text-foreground',
               )}
@@ -242,10 +39,10 @@ export default function Sperrtermine() {
             </button>
             <button
               type="button"
-              onClick={() => setViewMode('matrix')}
+              onClick={() => page.setViewMode('matrix')}
               className={cn(
                 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-sm font-medium transition-colors',
-                viewMode === 'matrix'
+                page.viewMode === 'matrix'
                   ? 'bg-background text-foreground shadow-sm'
                   : 'text-muted-foreground hover:text-foreground',
               )}
@@ -258,7 +55,7 @@ export default function Sperrtermine() {
 
         <button
           type="button"
-          onClick={handleNewBlocker}
+          onClick={page.handleNewBlocker}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
         >
           <Plus size={16} />
@@ -267,21 +64,21 @@ export default function Sperrtermine() {
       </div>
 
       {/* Empty state */}
-      {isEmpty ? (
+      {page.isEmpty ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground">
           <p className="text-base">
             Noch keine Sperrtermine. Feeds synchen, um Blocker zu importieren.
           </p>
           <button
             type="button"
-            onClick={() => void triggerSync()}
+            onClick={() => void page.triggerSync()}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
           >
             <RefreshCw size={16} />
             Feeds synchen
           </button>
         </div>
-      ) : viewMode === 'calendar' ? (
+      ) : page.viewMode === 'calendar' ? (
         /* Calendar view: existing split-pane layout */
         <ResizablePanelGroup orientation="horizontal" className="flex-1 min-h-0">
           {/* Left panel: Calendar + Legend */}
@@ -289,22 +86,22 @@ export default function Sperrtermine() {
             <div className="flex flex-col h-full overflow-hidden">
               <div className="flex-1 min-h-0 p-3 overflow-hidden">
                 <BlockerCalendar
-                  blockers={calendarBlockers}
-                  bandEvents={bandEvents}
-                  memberColorMap={memberColorMap}
-                  visibleMembers={visibleMembers}
-                  onBlockerClick={handleBlockerClick}
-                  onDayClick={handleCalendarDayClick}
+                  blockers={page.calendarBlockers}
+                  bandEvents={page.bandEvents}
+                  memberColorMap={page.memberColorMap}
+                  visibleMembers={page.visibleMembers}
+                  onBlockerClick={page.handleBlockerClick}
+                  onDayClick={page.handleCalendarDayClick}
                   className="h-full"
                 />
               </div>
               {/* Member legend below calendar */}
               <div className="border-t border-border px-3 pb-2 shrink-0">
                 <MemberLegend
-                  members={activeMembers}
-                  memberColorMap={memberColorMap}
-                  visibleMembers={visibleMembers}
-                  onToggle={handleToggleMember}
+                  members={page.activeMembers}
+                  memberColorMap={page.memberColorMap}
+                  visibleMembers={page.visibleMembers}
+                  onToggle={page.handleToggleMember}
                 />
               </div>
             </div>
@@ -315,16 +112,16 @@ export default function Sperrtermine() {
           {/* Right panel: Blocker list */}
           <ResizablePanel defaultSize={40} minSize={25}>
             <BlockerList
-              ref={listRef}
-              blockers={blockers}
-              members={members}
-              memberColorMap={memberColorMap}
-              memberFilter={memberFilter}
-              onMemberFilterChange={setMemberFilter}
-              includePast={includePast}
-              onIncludePastChange={setIncludePast}
-              onBlockerClick={handleBlockerClick}
-              onDeleted={() => void loadData()}
+              ref={page.listRef}
+              blockers={page.blockers}
+              members={page.members}
+              memberColorMap={page.memberColorMap}
+              memberFilter={page.memberFilter}
+              onMemberFilterChange={page.setMemberFilter}
+              includePast={page.includePast}
+              onIncludePastChange={page.setIncludePast}
+              onBlockerClick={page.handleBlockerClick}
+              onDeleted={() => void page.loadData()}
             />
           </ResizablePanel>
         </ResizablePanelGroup>
@@ -337,18 +134,18 @@ export default function Sperrtermine() {
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={handlePrevMonth}
+                onClick={page.handlePrevMonth}
                 className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
                 aria-label="Vorheriger Monat"
               >
                 <ChevronLeft size={16} />
               </button>
               <span className="text-sm font-semibold capitalize min-w-[110px] text-center">
-                {format(currentMonth, 'MMMM yyyy', { locale: de })}
+                {format(page.currentMonth, 'MMMM yyyy', { locale: de })}
               </span>
               <button
                 type="button"
-                onClick={handleNextMonth}
+                onClick={page.handleNextMonth}
                 className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
                 aria-label="Nächster Monat"
               >
@@ -356,7 +153,7 @@ export default function Sperrtermine() {
               </button>
               <button
                 type="button"
-                onClick={handleToday}
+                onClick={page.handleToday}
                 className="px-2 py-0.5 text-xs rounded border border-border hover:bg-accent transition-colors text-muted-foreground hover:text-foreground ml-1"
               >
                 Heute
@@ -376,12 +173,12 @@ export default function Sperrtermine() {
               </label>
               <select
                 id="matrix-role-filter"
-                value={matrixRoleFilter}
-                onChange={(e) => setMatrixRoleFilter(e.target.value)}
+                value={page.matrixRoleFilter}
+                onChange={(e) => page.setMatrixRoleFilter(e.target.value)}
                 className="h-7 text-xs rounded border border-input bg-background px-2 focus:outline-none focus:ring-1 focus:ring-ring"
               >
                 <option value="">Alle</option>
-                {uniqueRoles.map((r) => (
+                {page.uniqueRoles.map((r) => (
                   <option key={r} value={r}>
                     {r}
                   </option>
@@ -390,7 +187,7 @@ export default function Sperrtermine() {
             </div>
 
             {/* Tag filter */}
-            {uniqueTags.length > 0 && (
+            {page.uniqueTags.length > 0 && (
               <div className="flex items-center gap-1.5">
                 <label
                   htmlFor="matrix-tag-filter"
@@ -400,12 +197,12 @@ export default function Sperrtermine() {
                 </label>
                 <select
                   id="matrix-tag-filter"
-                  value={matrixTagFilter}
-                  onChange={(e) => setMatrixTagFilter(e.target.value)}
+                  value={page.matrixTagFilter}
+                  onChange={(e) => page.setMatrixTagFilter(e.target.value)}
                   className="h-7 text-xs rounded border border-input bg-background px-2 focus:outline-none focus:ring-1 focus:ring-ring"
                 >
                   <option value="">Alle</option>
-                  {uniqueTags.map((t) => (
+                  {page.uniqueTags.map((t) => (
                     <option key={t} value={t}>
                       {t}
                     </option>
@@ -421,8 +218,8 @@ export default function Sperrtermine() {
             <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={showInactiveMembers}
-                onChange={(e) => setShowInactiveMembers(e.target.checked)}
+                checked={page.showInactiveMembers}
+                onChange={(e) => page.setShowInactiveMembers(e.target.checked)}
                 className="rounded"
                 style={{ accentColor: 'hsl(var(--primary))' }}
               />
@@ -433,14 +230,14 @@ export default function Sperrtermine() {
           {/* Matrix content (scrollable) */}
           <div className="flex-1 overflow-auto p-3">
             <AvailabilityMatrix
-              members={members}
-              blockers={blockers}
-              currentMonth={currentMonth}
-              onBlockerClick={handleBlockerClick}
-              onDayClick={handleMatrixDayClick}
-              roleFilter={matrixRoleFilter || undefined}
-              tagFilter={matrixTagFilter || undefined}
-              showInactive={showInactiveMembers}
+              members={page.members}
+              blockers={page.blockers}
+              currentMonth={page.currentMonth}
+              onBlockerClick={page.handleBlockerClick}
+              onDayClick={page.handleMatrixDayClick}
+              roleFilter={page.matrixRoleFilter || undefined}
+              tagFilter={page.matrixTagFilter || undefined}
+              showInactive={page.showInactiveMembers}
             />
           </div>
         </div>
@@ -448,26 +245,28 @@ export default function Sperrtermine() {
 
       {/* Detail popup (shared between views) */}
       <BlockerDetailPopup
-        blocker={popupBlocker}
-        memberName={popupBlocker ? memberName(popupBlocker.member_id) : ''}
+        blocker={page.popupBlocker}
+        memberName={page.popupBlocker ? page.memberName(page.popupBlocker.member_id) : ''}
         memberColor={
-          popupBlocker ? (memberColorMap[popupBlocker.member_id] ?? '#6B7280') : '#6B7280'
+          page.popupBlocker
+            ? (page.memberColorMap[page.popupBlocker.member_id] ?? '#6B7280')
+            : '#6B7280'
         }
-        anchorEl={popupAnchor}
-        onClose={handlePopupClose}
-        onEdit={handlePopupEdit}
-        onDelete={handlePopupDelete}
+        anchorEl={page.popupAnchor}
+        onClose={page.handlePopupClose}
+        onEdit={page.handlePopupEdit}
+        onDelete={page.handlePopupDelete}
       />
 
       {/* Create/Edit modal */}
       <BlockerModal
-        open={modalOpen}
-        onOpenChange={handleModalOpenChange}
-        editBlocker={editBlocker}
-        initialDate={modalInitialDate}
-        members={activeMembers}
-        onSaved={handleModalSaved}
-        prefilledMemberId={modalPrefilledMemberId}
+        open={page.modalOpen}
+        onOpenChange={page.handleModalOpenChange}
+        editBlocker={page.editBlocker}
+        initialDate={page.modalInitialDate}
+        members={page.activeMembers}
+        onSaved={page.handleModalSaved}
+        prefilledMemberId={page.modalPrefilledMemberId}
       />
     </div>
   );
