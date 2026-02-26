@@ -20,6 +20,7 @@ pub struct ConflictInfo {
 pub struct DashboardStats {
     pub total: i64,
     pub options: i64,
+    pub negotiating: i64,
     pub confirmed: i64,
     pub cancelled: i64,
 }
@@ -132,9 +133,10 @@ pub async fn get_dashboard_stats(state: State<'_, AppState>) -> Result<Dashboard
     let row = sqlx::query(
         "SELECT \
            COUNT(*) AS total, \
-           COALESCE(SUM(CASE WHEN status = 'TENTATIVE'  THEN 1 ELSE 0 END), 0) AS options, \
-           COALESCE(SUM(CASE WHEN status = 'CONFIRMED'  THEN 1 ELSE 0 END), 0) AS confirmed, \
-           COALESCE(SUM(CASE WHEN status = 'CANCELLED'  THEN 1 ELSE 0 END), 0) AS cancelled \
+           COALESCE(SUM(CASE WHEN status = 'TENTATIVE'    THEN 1 ELSE 0 END), 0) AS options, \
+           COALESCE(SUM(CASE WHEN status = 'NEGOTIATING'  THEN 1 ELSE 0 END), 0) AS negotiating, \
+           COALESCE(SUM(CASE WHEN status = 'CONFIRMED'    THEN 1 ELSE 0 END), 0) AS confirmed, \
+           COALESCE(SUM(CASE WHEN status = 'CANCELLED'    THEN 1 ELSE 0 END), 0) AS cancelled \
          FROM events",
     )
     .fetch_one(&state.db)
@@ -143,6 +145,7 @@ pub async fn get_dashboard_stats(state: State<'_, AppState>) -> Result<Dashboard
     Ok(DashboardStats {
         total: row.get::<i64, _>("total"),
         options: row.get::<i64, _>("options"),
+        negotiating: row.get::<i64, _>("negotiating"),
         confirmed: row.get::<i64, _>("confirmed"),
         cancelled: row.get::<i64, _>("cancelled"),
     })
