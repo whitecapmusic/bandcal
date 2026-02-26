@@ -1,0 +1,284 @@
+import { useState, useEffect } from 'react';
+import { format, addDays } from 'date-fns';
+import { api, type Blocker, type Member } from '@/lib/api';
+import { useModalForm } from '@/hooks/useModalForm';
+import { parseLocalISO, parseTimeFromISO } from '@/lib/dates';
+
+type RecurrencePattern = 'Weekly' | 'Monthly';
+type RecurrenceEndType = 'date' | 'count';
+
+export interface UseBlockerFormParams {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  editBlocker: Blocker | null;
+  initialDate: Date | null;
+  members: Member[];
+  onSaved: () => void;
+  prefilledMemberId?: number;
+}
+
+export interface UseBlockerFormReturn {
+  // Derived
+  isEdit: boolean;
+
+  // Form state
+  title: string;
+  setTitle: (v: string) => void;
+  note: string;
+  setNote: (v: string) => void;
+  allDay: boolean;
+  setAllDay: (v: boolean) => void;
+  startDate: Date | null;
+  setStartDate: (d: Date | null) => void;
+  startTime: string;
+  setStartTime: (t: string) => void;
+  endDate: Date | null;
+  setEndDate: (d: Date | null) => void;
+  endTime: string;
+  setEndTime: (t: string) => void;
+  selectedMemberIds: number[];
+  setSelectedMemberIds: (ids: number[]) => void;
+
+  // Recurrence (create mode only)
+  recurrencePattern: RecurrencePattern | '';
+  setRecurrencePattern: (p: RecurrencePattern | '') => void;
+  recurrenceEndType: RecurrenceEndType;
+  setRecurrenceEndType: (t: RecurrenceEndType) => void;
+  recurrenceEndDate: Date | null;
+  setRecurrenceEndDate: (d: Date | null) => void;
+  recurrenceCount: number;
+  setRecurrenceCount: (n: number) => void;
+
+  // Validation
+  titleError: string | null;
+  setTitleError: (e: string | null) => void;
+  memberError: string | null;
+  setMemberError: (e: string | null) => void;
+
+  // Save flow (from useModalForm)
+  saving: boolean;
+  saveError: string | null;
+  setSaveError: (e: string | null) => void;
+
+  // Member handlers
+  toggleMember: (memberId: number) => void;
+  handleSelectAll: () => void;
+  handleDeselectAll: () => void;
+
+  // Actions
+  handleSave: () => Promise<void>;
+
+  // Props pass-through for JSX
+  members: Member[];
+  editBlocker: Blocker | null;
+}
+
+function getDefaultStartDate(): Date {
+  return addDays(new Date(), 1);
+}
+
+function buildDateTimeISO(date: Date | null, time: string, isAllDay: boolean): string {
+  if (!date) return '';
+  if (isAllDay) {
+    return `${format(date, 'yyyy-MM-dd')}T00:00:00.000Z`;
+  }
+  return `${format(date, 'yyyy-MM-dd')}T${time}:00.000Z`;
+}
+
+export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormReturn {
+  const { open, onOpenChange, editBlocker, initialDate, members, onSaved, prefilledMemberId } =
+    params;
+
+  const isEdit = !!editBlocker;
+
+  // Form fields
+  const [title, setTitle] = useState('');
+  const [note, setNote] = useState('');
+  const [allDay, setAllDay] = useState(true);
+  const [startDate, setStartDate] = useState<Date | null>(null);
+  const [startTime, setStartTime] = useState('09:00');
+  const [endDate, setEndDate] = useState<Date | null>(null);
+  const [endTime, setEndTime] = useState('18:00');
+  const [selectedMemberIds, setSelectedMemberIds] = useState<number[]>([]);
+
+  // Recurrence (create mode only)
+  const [recurrencePattern, setRecurrencePattern] = useState<RecurrencePattern | ''>('');
+  const [recurrenceEndType, setRecurrenceEndType] = useState<RecurrenceEndType>('count');
+  const [recurrenceEndDate, setRecurrenceEndDate] = useState<Date | null>(null);
+  const [recurrenceCount, setRecurrenceCount] = useState(4);
+
+  // Validation
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const [memberError, setMemberError] = useState<string | null>(null);
+
+  // Save flow via useModalForm
+  const { saving, saveError, setSaveError, handleSubmit } = useModalForm({
+    onSubmit: async () => {
+      // Validate
+      if (!title.trim()) {
+        setTitleError('Pflichtfeld');
+        throw new Error('Pflichtfeld');
+      }
+      if (!isEdit && selectedMemberIds.length === 0) {
+        setMemberError('Mindestens ein Mitglied auswählen');
+        throw new Error('Mindestens ein Mitglied auswählen');
+      }
+      if (!startDate || !endDate) {
+        throw new Error('Start- und Enddatum sind erforderlich');
+      }
+
+      const startAt = buildDateTimeISO(startDate, startTime, allDay);
+      const endAt = buildDateTimeISO(endDate, endTime, allDay);
+
+      if (isEdit && editBlocker) {
+        await api.updateBlocker(
+          editBlocker.id,
+          title.trim(),
+          note.trim() || null,
+          startAt,
+          endAt,
+          allDay,
+        );
+      } else {
+        // Build recurrence arguments
+        let recPattern: 'Weekly' | 'Monthly' | undefined;
+        let recEnd: { Date: string } | { Count: number } | undefined;
+
+        if (recurrencePattern) {
+          recPattern = recurrencePattern;
+          if (recurrenceEndType === 'date' && recurrenceEndDate) {
+            recEnd = { Date: format(recurrenceEndDate, 'yyyy-MM-dd') };
+          } else {
+            recEnd = { Count: recurrenceCount };
+          }
+        }
+
+        await api.createBlocker(
+          selectedMemberIds,
+          title.trim(),
+          note.trim() || null,
+          startAt,
+          endAt,
+          allDay,
+          recPattern,
+          recEnd,
+        );
+      }
+    },
+    onSuccess: () => {
+      onSaved();
+      onOpenChange(false);
+    },
+    errorContext: 'Sperrtermin konnte nicht gespeichert werden',
+  });
+
+  // Reset form on open/close
+  useEffect(() => {
+    if (open) {
+      if (editBlocker) {
+        // Edit mode
+        setTitle(editBlocker.title);
+        setNote(editBlocker.note ?? '');
+        setAllDay(editBlocker.all_day === 1);
+        try {
+          setStartDate(parseLocalISO(editBlocker.start_at));
+          setStartTime(parseTimeFromISO(editBlocker.start_at));
+          setEndDate(parseLocalISO(editBlocker.end_at));
+          setEndTime(parseTimeFromISO(editBlocker.end_at));
+        } catch {
+          const tomorrow = getDefaultStartDate();
+          setStartDate(tomorrow);
+          setEndDate(tomorrow);
+        }
+        setSelectedMemberIds([editBlocker.member_id]);
+        setRecurrencePattern('');
+      } else {
+        // Create mode
+        const baseDate = initialDate ?? getDefaultStartDate();
+        setTitle('');
+        setNote('');
+        setAllDay(true);
+        setStartDate(baseDate);
+        setStartTime('09:00');
+        setEndDate(baseDate);
+        setEndTime('18:00');
+        // Pre-select member if coming from matrix day-click
+        setSelectedMemberIds(prefilledMemberId != null ? [prefilledMemberId] : []);
+        setRecurrencePattern('');
+        setRecurrenceEndType('count');
+        setRecurrenceEndDate(null);
+        setRecurrenceCount(4);
+      }
+      setTitleError(null);
+      setMemberError(null);
+      setSaveError(null);
+    }
+  }, [open, editBlocker, initialDate, prefilledMemberId, setSaveError]);
+
+  function toggleMember(memberId: number) {
+    setSelectedMemberIds((prev) => {
+      if (prev.includes(memberId)) {
+        return prev.filter((id) => id !== memberId);
+      }
+      return [...prev, memberId];
+    });
+    setMemberError(null);
+  }
+
+  function handleSelectAll() {
+    setSelectedMemberIds(members.map((m) => m.id));
+    setMemberError(null);
+  }
+
+  function handleDeselectAll() {
+    setSelectedMemberIds([]);
+  }
+
+  return {
+    isEdit,
+
+    title,
+    setTitle,
+    note,
+    setNote,
+    allDay,
+    setAllDay,
+    startDate,
+    setStartDate,
+    startTime,
+    setStartTime,
+    endDate,
+    setEndDate,
+    endTime,
+    setEndTime,
+    selectedMemberIds,
+    setSelectedMemberIds,
+
+    recurrencePattern,
+    setRecurrencePattern,
+    recurrenceEndType,
+    setRecurrenceEndType,
+    recurrenceEndDate,
+    setRecurrenceEndDate,
+    recurrenceCount,
+    setRecurrenceCount,
+
+    titleError,
+    setTitleError,
+    memberError,
+    setMemberError,
+
+    saving,
+    saveError,
+    setSaveError,
+
+    toggleMember,
+    handleSelectAll,
+    handleDeselectAll,
+
+    handleSave: handleSubmit,
+
+    members,
+    editBlocker,
+  };
+}
