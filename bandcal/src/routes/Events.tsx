@@ -12,7 +12,8 @@ import {
   type EventType,
   type EventConflict,
   STATUS_LABELS,
-  STATUS_COLORS,
+  STATUS_DESCRIPTIONS,
+  getStatusColor,
   EVENT_TYPE_COLORS,
   EVENT_TYPE_LABELS,
 } from '@/lib/api';
@@ -23,10 +24,12 @@ import { EventDetailPopup } from '@/components/events/EventDetailPopup';
 import { CancelDialog } from '@/components/events/CancelDialog';
 import { ImportTab } from '@/components/icloud/ImportTab';
 import { BatchForwardDialog } from '@/components/icloud/BatchForwardDialog';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { useTheme } from '@/hooks/useTheme';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
 
-const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'CONFIRMED', 'CANCELLED'];
+const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'NEGOTIATING', 'CONFIRMED', 'CANCELLED'];
 const ALL_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
 
 type ViewMode = 'list' | 'calendar' | 'icloud';
@@ -58,10 +61,12 @@ export default function Events({ defaultView }: EventsProps) {
 
   // Shared filter state (applied to both list and calendar views)
   const [activeStatuses, setActiveStatuses] = useState<Set<EventStatus>>(
-    new Set(['TENTATIVE', 'CONFIRMED', 'CANCELLED']),
+    new Set(['TENTATIVE', 'NEGOTIATING', 'CONFIRMED', 'CANCELLED']),
   );
   const [activeTypes, setActiveTypes] = useState<Set<EventType>>(new Set(ALL_TYPES));
   const [showPast, setShowPast] = useState(false);
+  const { theme } = useTheme();
+  const isDark = theme === 'dark';
 
   function toggleStatus(status: EventStatus) {
     setActiveStatuses((prev) => {
@@ -322,32 +327,41 @@ export default function Events({ defaultView }: EventsProps) {
         <div className="flex flex-wrap items-center gap-3">
           {/* Status filters */}
           <div className="flex items-center gap-1.5">
-            {ALL_STATUSES.map((status) => {
-              const isActive = activeStatuses.has(status);
-              return (
-                <button
-                  key={status}
-                  type="button"
-                  onClick={() => toggleStatus(status)}
-                  className={cn(
-                    'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
-                    isActive
-                      ? 'text-white border-transparent'
-                      : 'border-border text-muted-foreground hover:border-muted-foreground',
-                  )}
-                  style={
-                    isActive
-                      ? {
-                          backgroundColor: STATUS_COLORS[status],
-                          borderColor: STATUS_COLORS[status],
+            <TooltipProvider delayDuration={400}>
+              {ALL_STATUSES.map((status) => {
+                const isActive = activeStatuses.has(status);
+                const chipColor = getStatusColor(status, isDark);
+                return (
+                  <Tooltip key={status}>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => toggleStatus(status)}
+                        className={cn(
+                          'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
+                          isActive
+                            ? 'text-white border-transparent'
+                            : 'border-border text-muted-foreground hover:border-muted-foreground',
+                        )}
+                        style={
+                          isActive
+                            ? {
+                                backgroundColor: chipColor,
+                                borderColor: chipColor,
+                              }
+                            : undefined
                         }
-                      : undefined
-                  }
-                >
-                  {STATUS_LABELS[status]}
-                </button>
-              );
-            })}
+                      >
+                        {STATUS_LABELS[status]}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom" className="text-xs">
+                      {STATUS_DESCRIPTIONS[status]}
+                    </TooltipContent>
+                  </Tooltip>
+                );
+              })}
+            </TooltipProvider>
           </div>
 
           <div className="w-px h-5 bg-border" />

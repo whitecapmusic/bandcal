@@ -2,17 +2,26 @@ import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { format, parseISO } from 'date-fns';
 import { de } from 'date-fns/locale';
-import { Calendar, CircleCheck, CircleDashed, CircleX, Plus, TriangleAlert } from 'lucide-react';
+import {
+  Calendar,
+  CircleCheck,
+  CircleDashed,
+  CircleX,
+  Handshake,
+  Plus,
+  TriangleAlert,
+} from 'lucide-react';
 import {
   api,
   type BandEvent,
   type DashboardStats,
   type EventConflict,
   EVENT_TYPE_COLORS,
-  STATUS_COLORS,
   STATUS_LABELS,
+  getStatusColor,
 } from '@/lib/api';
 import { ConflictBadge } from '@/components/events/ConflictBadge';
+import { useTheme } from '@/hooks/useTheme';
 import { showApiError } from '@/lib/errors';
 
 // ---------------------------------------------------------------------------
@@ -32,8 +41,8 @@ function formatEventDate(isoString: string): string {
 
 function StatsSkeleton() {
   return (
-    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-      {Array.from({ length: 4 }).map((_, i) => (
+    <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+      {Array.from({ length: 5 }).map((_, i) => (
         <div key={i} className="h-24 rounded-lg bg-muted animate-pulse" />
       ))}
     </div>
@@ -85,6 +94,8 @@ export default function Dashboard() {
   const [upcomingEvents, setUpcomingEvents] = useState<BandEvent[]>([]);
   const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
   const [allConflictEvents, setAllConflictEvents] = useState<BandEvent[]>([]);
+  const { theme } = useTheme();
+  const isDark = theme === 'dark';
 
   const isMounted = useRef(true);
 
@@ -246,25 +257,31 @@ export default function Dashboard() {
 
       {/* Stats cards */}
       {stats && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <StatsCard label="Gesamt" value={stats.total} icon={<Calendar size={18} />} />
           <StatsCard
             label="Optionen"
             value={stats.options}
             icon={<CircleDashed size={18} />}
-            color="#EAB308"
+            color="#16A34A"
+          />
+          <StatsCard
+            label="Verhandlung"
+            value={stats.negotiating}
+            icon={<Handshake size={18} />}
+            color="#CA8A04"
           />
           <StatsCard
             label="Bestätigt"
             value={stats.confirmed}
             icon={<CircleCheck size={18} />}
-            color="#22C55E"
+            color="#DC2626"
           />
           <StatsCard
             label="Abgesagt"
             value={stats.cancelled}
             icon={<CircleX size={18} />}
-            color="#EF4444"
+            color={getStatusColor('CANCELLED', isDark)}
           />
         </div>
       )}
@@ -290,7 +307,7 @@ export default function Dashboard() {
           <div className="space-y-2">
             {upcomingEvents.map((event) => {
               const typeColor = EVENT_TYPE_COLORS[event.event_type] ?? '#6B7280';
-              const statusColor = STATUS_COLORS[event.status];
+              const statusColor = getStatusColor(event.status, isDark);
               const statusLabel = STATUS_LABELS[event.status];
               const conflicts = conflictMap.get(event.id) ?? [];
 
