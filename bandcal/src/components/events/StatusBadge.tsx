@@ -1,21 +1,33 @@
 import { useState } from 'react';
 import { DropdownMenu, AlertDialog } from 'radix-ui';
 import { ChevronDown } from 'lucide-react';
-import { STATUS_COLORS, STATUS_LABELS, type EventStatus } from '@/lib/api';
-
-const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'CONFIRMED', 'CANCELLED'];
+import {
+  type EventStatus,
+  type EventType,
+  STATUS_LABELS,
+  STATUS_DESCRIPTIONS,
+  getStatusColor,
+  getAvailableStatuses,
+} from '@/lib/api';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { useTheme } from '@/hooks/useTheme';
 
 interface StatusBadgeProps {
   status: EventStatus;
+  eventType: EventType;
   onStatusChange: (newStatus: EventStatus) => void;
   disabled?: boolean;
 }
 
-export function StatusBadge({ status, onStatusChange, disabled }: StatusBadgeProps) {
+export function StatusBadge({ status, eventType, onStatusChange, disabled }: StatusBadgeProps) {
   const [pendingStatus, setPendingStatus] = useState<EventStatus | null>(null);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const { theme } = useTheme();
+  const isDark = theme === 'dark';
 
-  const otherStatuses = ALL_STATUSES.filter((s) => s !== status);
+  const otherStatuses = getAvailableStatuses(eventType, status);
+  const isFinal = status === 'CANCELLED';
+  const badgeColor = getStatusColor(status, isDark);
 
   function handleSelect(newStatus: EventStatus) {
     if (newStatus === 'CANCELLED') {
@@ -41,42 +53,53 @@ export function StatusBadge({ status, onStatusChange, disabled }: StatusBadgePro
 
   return (
     <>
-      <DropdownMenu.Root>
-        <DropdownMenu.Trigger asChild disabled={disabled}>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-70"
-            style={{ backgroundColor: STATUS_COLORS[status] }}
-          >
-            {STATUS_LABELS[status]}
-            {!disabled && <ChevronDown size={10} />}
-          </button>
-        </DropdownMenu.Trigger>
+      <TooltipProvider delayDuration={400}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span>
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild disabled={disabled || isFinal}>
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-70"
+                    style={{ backgroundColor: badgeColor }}
+                  >
+                    {STATUS_LABELS[status]}
+                    {!disabled && !isFinal && <ChevronDown size={10} />}
+                  </button>
+                </DropdownMenu.Trigger>
 
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content
-            className="z-[200] min-w-[120px] rounded-md border border-border bg-popover text-popover-foreground shadow-md py-1"
-            align="start"
-            sideOffset={4}
-          >
-            {otherStatuses.map((s) => (
-              <DropdownMenu.Item
-                key={s}
-                onSelect={() => handleSelect(s)}
-                className="px-3 py-1.5 text-sm cursor-pointer outline-none hover:bg-accent hover:text-accent-foreground flex items-center gap-2"
-              >
-                <span
-                  className="w-2 h-2 rounded-full flex-shrink-0"
-                  style={{ backgroundColor: STATUS_COLORS[s] }}
-                />
-                {STATUS_LABELS[s]}
-              </DropdownMenu.Item>
-            ))}
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-      </DropdownMenu.Root>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    className="z-[200] min-w-[140px] rounded-md border border-border bg-popover text-popover-foreground shadow-md py-1"
+                    align="start"
+                    sideOffset={4}
+                  >
+                    {otherStatuses.map((s) => (
+                      <DropdownMenu.Item
+                        key={s}
+                        onSelect={() => handleSelect(s)}
+                        className="px-3 py-1.5 text-sm cursor-pointer outline-none hover:bg-accent hover:text-accent-foreground flex items-center gap-2"
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full flex-shrink-0"
+                          style={{ backgroundColor: getStatusColor(s, isDark) }}
+                        />
+                        {STATUS_LABELS[s]}
+                      </DropdownMenu.Item>
+                    ))}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="text-xs">
+            {STATUS_DESCRIPTIONS[status]}
+          </TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
 
-      {/* Abgesagt confirmation dialog */}
+      {/* Abgesagt confirmation dialog -- final, cannot be undone */}
       <AlertDialog.Root open={cancelConfirmOpen} onOpenChange={setCancelConfirmOpen}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[300] bg-black/50" />
@@ -85,8 +108,7 @@ export function StatusBadge({ status, onStatusChange, disabled }: StatusBadgePro
               Termin wirklich absagen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Der Termin wird als abgesagt markiert. Diese Aktion kann rückgängig gemacht werden,
-              indem du den Status erneut änderst.
+              Diese Aktion kann nicht rückgängig gemacht werden.
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>
