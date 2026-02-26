@@ -1,11 +1,10 @@
-import { Dialog, AlertDialog } from 'radix-ui';
+import { Dialog } from 'radix-ui';
 import { X, Send, Cloud } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
 import { RecipientPicker } from './RecipientPicker';
-import { SendDialog } from './SendDialog';
-import { CancelDialog } from './CancelDialog';
+import { EventModalDialogs } from './EventModalDialogs';
 import { cn } from '@/lib/utils';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
 
@@ -265,66 +264,26 @@ export function EventModal(props: EventModalProps) {
         </Dialog.Portal>
       </Dialog.Root>
 
-      {/* Delete confirmation dialog */}
-      <AlertDialog.Root open={form.deleteConfirmOpen} onOpenChange={form.setDeleteConfirmOpen}>
-        <AlertDialog.Portal>
-          <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
-            <AlertDialog.Title className="text-base font-semibold mb-2">
-              Termin löschen?
-            </AlertDialog.Title>
-            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Cancel asChild>
-                <button
-                  type="button"
-                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
-                >
-                  Abbrechen
-                </button>
-              </AlertDialog.Cancel>
-              <AlertDialog.Action asChild>
-                <button
-                  type="button"
-                  onClick={form.handleDelete}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-                >
-                  Löschen
-                </button>
-              </AlertDialog.Action>
-            </div>
-          </AlertDialog.Content>
-        </AlertDialog.Portal>
-      </AlertDialog.Root>
-
-      {/* Send invitation dialog */}
-      {form.isEdit && form.event && (
-        <SendDialog
-          open={form.sendDialogOpen}
-          onOpenChange={form.setSendDialogOpen}
-          event={form.event}
-          onSent={() => {
-            form.setSendDialogOpen(false);
-            form.onSaved();
-          }}
-        />
-      )}
-
-      {/* Cancel dialog */}
-      {form.isEdit && form.event && (
-        <CancelDialog
-          open={form.cancelDialogOpen}
-          onOpenChange={form.setCancelDialogOpen}
-          event={form.event}
-          onCancelled={() => {
-            form.setCancelDialogOpen(false);
-            form.onSaved();
-            form.onOpenChange(false);
-          }}
-        />
-      )}
+      <EventModalDialogs
+        isEdit={form.isEdit}
+        event={form.event}
+        deleteConfirmOpen={form.deleteConfirmOpen}
+        onDeleteConfirmOpenChange={form.setDeleteConfirmOpen}
+        onDelete={form.handleDelete}
+        sendDialogOpen={form.sendDialogOpen}
+        onSendDialogOpenChange={form.setSendDialogOpen}
+        onSent={() => {
+          form.setSendDialogOpen(false);
+          form.onSaved();
+        }}
+        cancelDialogOpen={form.cancelDialogOpen}
+        onCancelDialogOpenChange={form.setCancelDialogOpen}
+        onCancelled={() => {
+          form.setCancelDialogOpen(false);
+          form.onSaved();
+          form.onOpenChange(false);
+        }}
+      />
     </>
   );
 }
