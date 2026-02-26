@@ -98,7 +98,7 @@ export function parseTags(tags: string | null): string[] {
 }
 
 export type EventType = 'Gig' | 'Probe' | 'Meeting' | 'Sonstiges';
-export type EventStatus = 'TENTATIVE' | 'CONFIRMED' | 'CANCELLED';
+export type EventStatus = 'TENTATIVE' | 'NEGOTIATING' | 'CONFIRMED' | 'CANCELLED';
 
 export const EVENT_TYPE_COLORS: Record<EventType, string> = {
   Gig: '#8B5CF6',
@@ -108,16 +108,60 @@ export const EVENT_TYPE_COLORS: Record<EventType, string> = {
 };
 
 export const STATUS_COLORS: Record<EventStatus, string> = {
-  TENTATIVE: '#EAB308',
-  CONFIRMED: '#22C55E',
-  CANCELLED: '#EF4444',
+  TENTATIVE: '#16A34A', // green-600 -- "Option" = frei/moeglich
+  NEGOTIATING: '#CA8A04', // yellow-600 -- "Verhandlung" = in Arbeit
+  CONFIRMED: '#DC2626', // red-600 -- "Bestaetigt" = belegt/gesperrt
+  CANCELLED: '#171717', // neutral-900 -- "Abgesagt" = tot/erledigt
+};
+
+/** Dark mode override for CANCELLED -- black is invisible on dark backgrounds */
+export const STATUS_COLORS_DARK: Partial<Record<EventStatus, string>> = {
+  CANCELLED: '#E5E5E5', // neutral-200
 };
 
 export const STATUS_LABELS: Record<EventStatus, string> = {
   TENTATIVE: 'Option',
+  NEGOTIATING: 'Verhandlung',
   CONFIRMED: 'Bestätigt',
   CANCELLED: 'Abgesagt',
 };
+
+export const STATUS_DESCRIPTIONS: Record<EventStatus, string> = {
+  TENTATIVE: 'Termin ist eine Option \u2013 noch nicht festgelegt',
+  NEGOTIATING: 'Vertragsverhandlungen laufen',
+  CONFIRMED: 'Termin ist best\u00e4tigt und belegt',
+  CANCELLED: 'Termin wurde abgesagt',
+};
+
+/** Return the correct status color, respecting dark mode for CANCELLED. */
+export function getStatusColor(status: EventStatus, isDark: boolean): string {
+  const darkOverride = STATUS_COLORS_DARK[status];
+  if (isDark && darkOverride) {
+    return darkOverride;
+  }
+  return STATUS_COLORS[status];
+}
+
+/** Return the statuses available for transition based on event type and current status.
+ *  - CANCELLED is final: returns empty array (no transitions out).
+ *  - NEGOTIATING only available for Gig and Sonstiges.
+ *  - Current status is excluded (can't transition to self).
+ */
+export function getAvailableStatuses(
+  eventType: EventType,
+  currentStatus: EventStatus,
+): EventStatus[] {
+  if (currentStatus === 'CANCELLED') return [];
+
+  const all: EventStatus[] = ['TENTATIVE', 'NEGOTIATING', 'CONFIRMED', 'CANCELLED'];
+  let statuses = all.filter((s) => s !== currentStatus);
+
+  if (eventType !== 'Gig' && eventType !== 'Sonstiges') {
+    statuses = statuses.filter((s) => s !== 'NEGOTIATING');
+  }
+
+  return statuses;
+}
 
 export const EVENT_TYPE_LABELS: Record<EventType, string> = {
   Gig: 'Gig',
@@ -398,6 +442,7 @@ export interface ConflictInfo {
 export interface DashboardStats {
   total: number;
   options: number;
+  negotiating: number;
   confirmed: number;
   cancelled: number;
 }
