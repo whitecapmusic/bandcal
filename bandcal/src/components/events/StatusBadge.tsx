@@ -22,6 +22,7 @@ interface StatusBadgeProps {
 export function StatusBadge({ status, eventType, onStatusChange, disabled }: StatusBadgeProps) {
   const [pendingStatus, setPendingStatus] = useState<EventStatus | null>(null);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
   const { theme } = useTheme();
   const isDark = theme === 'dark';
 
@@ -54,10 +55,10 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
   return (
     <>
       <TooltipProvider delayDuration={400}>
-        <Tooltip>
+        <Tooltip open={dropdownOpen ? false : undefined}>
           <TooltipTrigger asChild>
             <span>
-              <DropdownMenu.Root>
+              <DropdownMenu.Root open={dropdownOpen} onOpenChange={setDropdownOpen}>
                 <DropdownMenu.Trigger asChild disabled={disabled || isFinal}>
                   <button
                     type="button"
