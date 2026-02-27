@@ -35,13 +35,19 @@ export function parseTimeFromISO(isoString: string): string {
 }
 
 /**
- * Combine a calendar Date and a `HH:mm` time string into an ISO string.
- * Builds a local Date object and returns `.toISOString()`.
+ * Combine a calendar Date and a `HH:mm` time string into an ISO string
+ * using the project's local-time-with-Z convention.
+ *
+ * Uses string concatenation (not `.toISOString()`) so the local time is
+ * preserved verbatim with a Z suffix — matching the convention that
+ * `parseLocalISO` expects. This avoids real UTC conversion which would
+ * shift the time by the local UTC offset.
  *
  * Replaces the per-modal `combineDateAndTime` / `buildDateTimeISO` helpers.
  */
 export function buildLocalISO(date: Date, time: string): string {
-  const [hours, minutes] = time.split(':').map(Number);
-  const local = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hours, minutes, 0, 0);
-  return local.toISOString();
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}T${time}:00.000Z`;
 }
