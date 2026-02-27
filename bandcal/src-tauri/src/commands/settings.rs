@@ -522,3 +522,55 @@ pub async fn remove_band_logo(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- is_valid_email ---
+
+    #[test]
+    fn test_valid_email_standard() {
+        assert!(is_valid_email("user@example.com"));
+    }
+
+    #[test]
+    fn test_valid_email_short() {
+        assert!(is_valid_email("a@b.de"));
+    }
+
+    #[test]
+    fn test_valid_email_subdomain() {
+        assert!(is_valid_email("first.last@mail.domain.co.uk"));
+    }
+
+    #[test]
+    fn test_invalid_email_empty() {
+        assert!(!is_valid_email(""));
+    }
+
+    #[test]
+    fn test_invalid_email_no_at() {
+        assert!(!is_valid_email("userexample.com"));
+    }
+
+    #[test]
+    fn test_invalid_email_empty_local() {
+        assert!(!is_valid_email("@domain.com"));
+    }
+
+    #[test]
+    fn test_invalid_email_empty_domain() {
+        assert!(!is_valid_email("user@"));
+    }
+
+    #[test]
+    fn test_invalid_email_no_dot_in_domain() {
+        assert!(!is_valid_email("user@localhost"));
+    }
+
+    #[test]
+    fn test_invalid_email_short_tld() {
+        assert!(!is_valid_email("user@example.x"));
+    }
+}

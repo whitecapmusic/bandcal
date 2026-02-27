@@ -60,3 +60,66 @@ pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{NaiveDate, TimeZone, Utc};
+    use icalendar::{CalendarDateTime, DatePerhapsTime};
+
+    #[test]
+    fn test_format_utc_canonical() {
+        let dt = Utc.with_ymd_and_hms(2026, 3, 15, 18, 0, 0).unwrap();
+        assert_eq!(format_utc_canonical(dt), "2026-03-15T18:00:00.000Z");
+    }
+
+    #[test]
+    fn test_format_utc_canonical_midnight() {
+        let dt = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(format_utc_canonical(dt), "2026-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn test_date_perhaps_time_utc_datetime() {
+        let naive = NaiveDate::from_ymd_opt(2026, 3, 15)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap();
+        let utc_dt = Utc.from_utc_datetime(&naive);
+        let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Utc(utc_dt));
+        let result = date_perhaps_time_to_utc(dpt, false);
+        assert_eq!(result, "2026-03-15T18:00:00.000Z");
+    }
+
+    #[test]
+    fn test_date_perhaps_time_floating() {
+        // Floating 18:00 treated as Berlin local -> UTC (CET = UTC+1 in March before DST)
+        let naive = NaiveDate::from_ymd_opt(2026, 3, 1)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap();
+        let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Floating(naive));
+        let result = date_perhaps_time_to_utc(dpt, false);
+        // March 1 is before DST (CET = UTC+1), so 18:00 Berlin = 17:00 UTC
+        assert_eq!(result, "2026-03-01T17:00:00.000Z");
+    }
+
+    #[test]
+    fn test_date_perhaps_time_allday_start() {
+        let date = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let dpt = DatePerhapsTime::Date(date);
+        let result = date_perhaps_time_to_utc(dpt, false);
+        // July 15 is CEST (UTC+2), so 00:00 Berlin = 22:00 UTC on July 14
+        assert_eq!(result, "2026-07-14T22:00:00.000Z");
+    }
+
+    #[test]
+    fn test_date_perhaps_time_allday_end() {
+        // DTEND for all-day is exclusive per RFC 5545: subtract 1 day, store 23:59:59 Berlin
+        let date = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
+        let dpt = DatePerhapsTime::Date(date);
+        let result = date_perhaps_time_to_utc(dpt, true);
+        // July 15 23:59:59 Berlin (CEST = UTC+2) = July 15 21:59:59 UTC
+        assert_eq!(result, "2026-07-15T21:59:59.000Z");
+    }
+}

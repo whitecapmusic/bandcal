@@ -768,3 +768,40 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     let last_day = first_next_month.unwrap().pred_opt().unwrap();
     last_day.day()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_webcal() {
+        assert_eq!(
+            normalize_feed_url("webcal://example.com/cal.ics"),
+            "https://example.com/cal.ics"
+        );
+    }
+
+    #[test]
+    fn test_normalize_webcals() {
+        assert_eq!(
+            normalize_feed_url("webcals://example.com/cal.ics"),
+            "https://example.com/cal.ics"
+        );
+    }
+
+    #[test]
+    fn test_normalize_https_unchanged() {
+        assert_eq!(
+            normalize_feed_url("https://example.com/cal.ics"),
+            "https://example.com/cal.ics"
+        );
+    }
+
+    #[test]
+    fn test_normalize_http_unchanged() {
+        assert_eq!(
+            normalize_feed_url("http://example.com/cal.ics"),
+            "http://example.com/cal.ics"
+        );
+    }
+}

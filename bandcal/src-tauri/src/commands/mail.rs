@@ -1098,3 +1098,189 @@ pub async fn send_event_cancel(
         errors,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- format_german_datetime ---
+
+    #[test]
+    fn test_format_german_datetime_with_millis() {
+        let result = format_german_datetime("2026-03-15T18:00:00.000Z");
+        assert_eq!(result, "Sonntag, 15. M\u{00e4}rz 2026, 18:00 Uhr");
+    }
+
+    #[test]
+    fn test_format_german_datetime_without_millis() {
+        let result = format_german_datetime("2026-02-28T01:00:00Z");
+        assert_eq!(result, "Samstag, 28. Februar 2026, 01:00 Uhr");
+    }
+
+    #[test]
+    fn test_format_german_datetime_midnight() {
+        let result = format_german_datetime("2026-01-01T00:00:00.000Z");
+        assert_eq!(result, "Donnerstag, 1. Januar 2026, 00:00 Uhr");
+    }
+
+    #[test]
+    fn test_format_german_datetime_december() {
+        let result = format_german_datetime("2026-12-25T20:30:00.000Z");
+        assert_eq!(result, "Freitag, 25. Dezember 2026, 20:30 Uhr");
+    }
+
+    // --- build_subject ---
+
+    #[test]
+    fn test_build_subject_first_send_gig() {
+        assert_eq!(
+            build_subject("REQUEST", "Gig", "Auftritt im Jazzkeller", false),
+            "[Gig] Auftritt im Jazzkeller"
+        );
+    }
+
+    #[test]
+    fn test_build_subject_first_send_probe() {
+        assert_eq!(
+            build_subject("REQUEST", "Probe", "Bandprobe", false),
+            "[Probe] Bandprobe"
+        );
+    }
+
+    #[test]
+    fn test_build_subject_update() {
+        assert_eq!(
+            build_subject("REQUEST", "Probe", "Bandprobe", true),
+            "[AKTUALISIERT] [Probe] Bandprobe"
+        );
+    }
+
+    #[test]
+    fn test_build_subject_cancel() {
+        assert_eq!(
+            build_subject("CANCEL", "Gig", "Auftritt im Jazzkeller", false),
+            "[ABGESAGT] [Gig] Auftritt im Jazzkeller"
+        );
+    }
+
+    #[test]
+    fn test_build_subject_cancel_ignores_is_update() {
+        // CANCEL takes precedence over is_update
+        assert_eq!(
+            build_subject("CANCEL", "Meeting", "Besprechung", true),
+            "[ABGESAGT] [Meeting] Besprechung"
+        );
+    }
+
+    #[test]
+    fn test_build_subject_unknown_type() {
+        assert_eq!(
+            build_subject("REQUEST", "UnknownType", "Test", false),
+            "[Sonstiges] Test"
+        );
+    }
+
+    // --- html_escape ---
+
+    #[test]
+    fn test_html_escape_angle_brackets() {
+        assert_eq!(
+            html_escape("<script>alert('xss')</script>"),
+            "&lt;script&gt;alert('xss')&lt;/script&gt;"
+        );
+    }
+
+    #[test]
+    fn test_html_escape_ampersand() {
+        assert_eq!(html_escape("a&b"), "a&amp;b");
+    }
+
+    #[test]
+    fn test_html_escape_quotes() {
+        assert_eq!(html_escape("\"quoted\""), "&quot;quoted&quot;");
+    }
+
+    #[test]
+    fn test_html_escape_no_special_chars() {
+        assert_eq!(html_escape("plain text"), "plain text");
+    }
+
+    // --- nl2br ---
+
+    #[test]
+    fn test_nl2br_single_newline() {
+        assert_eq!(nl2br("line1\nline2"), "line1<br>line2");
+    }
+
+    #[test]
+    fn test_nl2br_multiple_newlines() {
+        assert_eq!(nl2br("a\nb\nc"), "a<br>b<br>c");
+    }
+
+    #[test]
+    fn test_nl2br_no_newlines() {
+        assert_eq!(nl2br("no breaks"), "no breaks");
+    }
+
+    // --- build_plain_text ---
+
+    #[test]
+    fn test_build_plain_text_request() {
+        let result = build_plain_text(
+            "Bandprobe",
+            "Probe",
+            "TENTATIVE",
+            "2026-03-15T19:00:00.000Z",
+            "2026-03-15T21:00:00.000Z",
+            Some("Proberaum"),
+            Some("Bitte Noten mitbringen"),
+            "Max Mustermann",
+            "max@band.de",
+            "REQUEST",
+            None,
+        );
+        assert!(result.contains("Einladung: Bandprobe"));
+        assert!(result.contains("Sonntag, 15. M\u{00e4}rz 2026, 19:00 Uhr"));
+        assert!(result.contains("Wo: Proberaum"));
+        assert!(result.contains("Beschreibung: Bitte Noten mitbringen"));
+        assert!(!result.contains("ABGESAGT"));
+    }
+
+    #[test]
+    fn test_build_plain_text_cancel() {
+        let result = build_plain_text(
+            "Bandprobe",
+            "Probe",
+            "CANCELLED",
+            "2026-03-15T19:00:00.000Z",
+            "2026-03-15T21:00:00.000Z",
+            None,
+            None,
+            "Max",
+            "max@band.de",
+            "CANCEL",
+            Some("Krankheit"),
+        );
+        assert!(result.contains("ABGESAGT"));
+        assert!(result.contains("Absagegrund: Krankheit"));
+    }
+
+    #[test]
+    fn test_build_plain_text_no_location_no_description() {
+        let result = build_plain_text(
+            "Test",
+            "Probe",
+            "TENTATIVE",
+            "2026-03-15T19:00:00.000Z",
+            "2026-03-15T21:00:00.000Z",
+            None,
+            None,
+            "Max",
+            "max@band.de",
+            "REQUEST",
+            None,
+        );
+        assert!(!result.contains("Wo:"));
+        assert!(!result.contains("Beschreibung:"));
+    }
+}

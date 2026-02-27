@@ -216,3 +216,34 @@ pub async fn get_conflicts_for_events(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_datetime_z_suffix() {
+        let result = normalize_datetime("2026-03-15T18:00:00.000Z");
+        assert_eq!(result, "2026-03-15T18:00:00.000Z");
+    }
+
+    #[test]
+    fn test_normalize_datetime_offset_suffix() {
+        let result = normalize_datetime("2026-02-27T23:00:00+00:00");
+        assert_eq!(result, "2026-02-27T23:00:00.000Z");
+    }
+
+    #[test]
+    fn test_normalize_datetime_positive_offset() {
+        // +01:00 should convert to UTC
+        let result = normalize_datetime("2026-03-15T19:00:00+01:00");
+        assert_eq!(result, "2026-03-15T18:00:00.000Z");
+    }
+
+    #[test]
+    fn test_normalize_datetime_fallback() {
+        // Invalid format returns as-is
+        let result = normalize_datetime("not-a-date");
+        assert_eq!(result, "not-a-date");
+    }
+}
