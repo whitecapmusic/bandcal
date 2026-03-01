@@ -211,7 +211,7 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
             }
             Ok(Event::Text(e)) if in_response => {
                 if let Ok(text) = e.unescape() {
-                    let text = text.to_string();
+                    let text = text.trim().to_string();
                     match current_tag.as_str() {
                         "href" => current_href = text,
                         "displayname" => current_name = text,
@@ -222,13 +222,14 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
                 }
             }
             Ok(Event::End(e)) => {
+                current_tag.clear();
                 let local = local_name_end(&e);
                 if local == "response" && in_response {
                     // Only include actual calendars that support VEVENT
                     if is_calendar && supports_vevent && !current_href.is_empty() {
                         calendars.push(CalendarInfo {
                             href: current_href.clone(),
-                            display_name: if current_name.is_empty() {
+                            display_name: if current_name.trim().is_empty() {
                                 "Unbenannter Kalender".to_string()
                             } else {
                                 current_name.clone()
@@ -281,7 +282,7 @@ pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
             }
             Ok(Event::Text(e)) if in_response => {
                 if let Ok(text) = e.unescape() {
-                    let text = text.to_string();
+                    let text = text.trim().to_string();
                     match current_tag.as_str() {
                         "href" => current_href = text,
                         "getetag" => current_etag = text,
@@ -291,6 +292,7 @@ pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
                 }
             }
             Ok(Event::End(e)) => {
+                current_tag.clear();
                 let local = local_name_end(&e);
                 if local == "response" && in_response {
                     if !current_href.is_empty() && !current_data.is_empty() {
