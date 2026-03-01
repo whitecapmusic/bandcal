@@ -4,6 +4,7 @@ pub mod dateutil;
 mod db;
 mod error;
 pub mod ics;
+mod logging;
 
 use db::{setup_db, AppState};
 use std::sync::atomic::AtomicBool;
@@ -12,6 +13,12 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Initialize logging as the very first thing -- before Tauri builder.
+    // If logging init fails, print to stderr but do NOT prevent app startup.
+    if let Err(e) = logging::init_logging() {
+        eprintln!("Logging konnte nicht initialisiert werden: {}", e);
+    }
+
     tauri::Builder::default()
         .setup(|app| {
             // Initialize the SQLite database asynchronously within Tauri's async runtime
@@ -22,6 +29,8 @@ pub fn run() {
                 db,
                 sync_cancel: Arc::new(AtomicBool::new(false)),
             });
+
+            log::info!("Tauri-Setup abgeschlossen, Datenbank initialisiert");
 
             // Register the window-state plugin (desktop only)
             // This persists window size and position across restarts
@@ -78,6 +87,7 @@ pub fn run() {
             commands::settings::factory_reset,
             commands::caldav::test_caldav_connection,
             commands::caldav::select_caldav_calendar,
+            commands::caldav::select_caldav_blocker_calendar,
             commands::caldav::disconnect_caldav,
             commands::caldav::sync_caldav,
             commands::caldav::list_icloud_events,

@@ -40,14 +40,22 @@ pub async fn setup_db(app: &App) -> SqlitePool {
     .create_if_missing(true)
     .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
 
-    let db = SqlitePool::connect_with(options)
-        .await
-        .expect("Failed to open SQLite database");
+    let db = SqlitePool::connect_with(options).await.unwrap_or_else(|e| {
+        log::error!("Datenbank-Verbindung fehlgeschlagen: {}", e);
+        panic!("Failed to open SQLite database: {}", e);
+    });
+
+    log::info!("Datenbank initialisiert: {}", path.display());
 
     sqlx::migrate!("./migrations")
         .run(&db)
         .await
-        .expect("Failed to run database migrations");
+        .unwrap_or_else(|e| {
+            log::error!("Datenbank-Migrationen fehlgeschlagen: {}", e);
+            panic!("Failed to run database migrations: {}", e);
+        });
+
+    log::info!("Migrationen ausgefuehrt");
 
     db
 }
