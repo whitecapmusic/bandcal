@@ -304,6 +304,7 @@ export const api = {
   ): Promise<void> => invoke('update_member', { id, name, email, role, instrument, tags }),
   toggleMemberActive: (id: number, active: boolean): Promise<void> =>
     invoke('toggle_member_active', { id, active }),
+  deleteMember: (id: number): Promise<void> => invoke('delete_member', { id }),
 
   // Feed commands
   // NOTE: Tauri v2 maps camelCase JS keys → snake_case Rust params automatically.

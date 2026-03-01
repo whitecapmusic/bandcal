@@ -94,3 +94,35 @@ pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: b
 
     Ok(())
 }
+
+/// Delete a member and all associated data (feeds, blockers, event_members, send log).
+/// Uses manual deletion in a transaction because PRAGMA foreign_keys is not enabled.
+#[tauri::command]
+pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
+    let mut tx = state.db.begin().await?;
+
+    // Delete in dependency order: most dependent first
+    sqlx::query("DELETE FROM event_send_log WHERE member_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM event_members WHERE member_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM blockers WHERE member_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM member_feeds WHERE member_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM members WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}

@@ -54,6 +54,7 @@ pub fn run() {
             commands::members::create_member,
             commands::members::update_member,
             commands::members::toggle_member_active,
+            commands::members::delete_member,
             commands::feeds::validate_feed,
             commands::feeds::add_member_feed,
             commands::feeds::list_member_feeds,
