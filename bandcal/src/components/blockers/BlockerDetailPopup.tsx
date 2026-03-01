@@ -165,6 +165,16 @@ export function BlockerDetailPopup({
                   </p>
                 )}
 
+                {/* Manager notes */}
+                {displayBlocker.manager_notes && (
+                  <div className="text-xs text-muted-foreground mb-3 border-l-2 border-amber-500/50 pl-2">
+                    <span className="font-medium text-amber-600 dark:text-amber-400">
+                      Manager-Notiz:
+                    </span>{' '}
+                    {displayBlocker.manager_notes}
+                  </div>
+                )}
+
                 {/* Feed read-only hint */}
                 {!isManual && (
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-3">

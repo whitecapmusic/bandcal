@@ -85,6 +85,24 @@ export function BlockerModal(props: BlockerModalProps) {
               />
             </div>
 
+            {/* Manager notes (internal) */}
+            <div className="space-y-1.5">
+              <label htmlFor="blocker-manager-notes" className="text-sm font-medium">
+                Manager-Notizen{' '}
+                <span className="text-muted-foreground text-xs font-normal">
+                  (intern, wird an iCloud gepusht)
+                </span>
+              </label>
+              <textarea
+                id="blocker-manager-notes"
+                value={form.managerNotes}
+                onChange={(e) => form.setManagerNotes(e.target.value)}
+                rows={2}
+                placeholder="Interne Notizen..."
+                className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] resize-none"
+              />
+            </div>
+
             {/* Members (create mode only) */}
             {!form.isEdit && (
               <div className="space-y-1.5">

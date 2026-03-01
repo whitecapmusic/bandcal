@@ -168,6 +168,21 @@ export function EventDetailPopup({
               </TooltipProvider>
             </div>
 
+            {/* Description */}
+            {event.description && (
+              <p className="text-xs text-muted-foreground mb-2">{event.description}</p>
+            )}
+
+            {/* Manager notes */}
+            {event.manager_notes && (
+              <div className="text-xs text-muted-foreground mb-2 border-l-2 border-amber-500/50 pl-2">
+                <span className="font-medium text-amber-600 dark:text-amber-400">
+                  Manager-Notiz:
+                </span>{' '}
+                {event.manager_notes}
+              </div>
+            )}
+
             {/* Send status badge */}
             <div className="mb-2">
               <SendStatusBadge

@@ -179,6 +179,24 @@ export function EventModal(props: EventModalProps) {
                     />
                   </div>
 
+                  {/* Manager notes (internal, not shared with members) */}
+                  <div className="space-y-1.5">
+                    <label htmlFor="event-manager-notes" className="text-sm font-medium">
+                      Manager-Notizen{' '}
+                      <span className="text-muted-foreground text-xs font-normal">
+                        (intern, nicht in E-Mails)
+                      </span>
+                    </label>
+                    <textarea
+                      id="event-manager-notes"
+                      value={form.managerNotes}
+                      onChange={(e) => form.setManagerNotes(e.target.value)}
+                      rows={3}
+                      placeholder="Interne Notizen (nur fuer dich, wird an iCloud gepusht)..."
+                      className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] resize-none"
+                    />
+                  </div>
+
                   {/* Recipients */}
                   <div className="space-y-1.5">
                     <span className="text-sm font-medium">Teilnehmer</span>
