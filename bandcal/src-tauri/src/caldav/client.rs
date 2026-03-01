@@ -223,6 +223,7 @@ pub async fn fetch_events(
     .await?;
 
     let raw_events = xml::parse_calendar_events(&resp);
+    let raw_count = raw_events.len();
     let mut events = Vec::new();
 
     for (href, etag, ics_data) in raw_events {
@@ -234,13 +235,19 @@ pub async fn fetch_events(
                 events.push(ev);
             }
             None => {
-                // Skip entries that don't contain a parseable VEVENT
-                log::debug!("iCloud-Eintrag uebersprungen (kein VEVENT): {}", href);
+                log::warn!(
+                    "iCloud-Eintrag uebersprungen (kein VEVENT parsebar): href={}, data_len={}",
+                    href, ics_data.len()
+                );
                 continue;
             }
         }
     }
 
+    log::info!(
+        "iCloud Events: {} von {} XML-Eintraegen erfolgreich geparst",
+        events.len(), raw_count
+    );
     log::info!("iCloud Events abgerufen: {} Eintraege", events.len());
 
     Ok(events)
@@ -255,7 +262,25 @@ pub async fn fetch_events(
 /// Uses the `icalendar` crate's parser (same approach as blockers.rs feed sync).
 /// Extracts SUMMARY, DTSTART, DTEND, LOCATION, DESCRIPTION, UID.
 fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
-    let calendar: Calendar = ics_data.parse().ok()?;
+    log::debug!(
+        "parse_ics_event: input ({} bytes): {}",
+        ics_data.len(),
+        &ics_data[..ics_data.len().min(200)]
+    );
+
+    let calendar: Calendar = match ics_data.parse() {
+        Ok(cal) => cal,
+        Err(e) => {
+            log::warn!(
+                "ICS-Parse fehlgeschlagen: {} -- Daten: {}",
+                e,
+                &ics_data[..ics_data.len().min(300)]
+            );
+            return None;
+        }
+    };
+
+    log::debug!("ICS geparst: {} Komponenten", calendar.components.len());
 
     for component in &calendar.components {
         if let CalendarComponent::Event(event) = component {
@@ -317,6 +342,22 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
             });
         }
     }
+
+    let component_types: Vec<&str> = calendar
+        .components
+        .iter()
+        .map(|c| match c {
+            CalendarComponent::Event(_) => "VEVENT",
+            CalendarComponent::Todo(_) => "VTODO",
+            CalendarComponent::Venue(_) => "VENUE",
+            _ => "OTHER",
+        })
+        .collect();
+    log::warn!(
+        "Kein VEVENT gefunden in ICS mit {} Komponenten: {:?}",
+        calendar.components.len(),
+        component_types
+    );
 
     None
 }
