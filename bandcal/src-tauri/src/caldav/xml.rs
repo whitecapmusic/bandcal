@@ -159,7 +159,9 @@ pub fn parse_calendar_home(xml: &str) -> Result<String, String> {
 
 /// Parse the calendar list from a PROPFIND Depth:1 multistatus response.
 ///
-/// Filters for calendars that support VEVENT components.
+/// Returns ALL calendar collections with `supports_vevent` as metadata.
+/// Frontend decides per use-case which calendars to show (event picker
+/// filters by `supports_vevent`, blocker picker shows all).
 /// Uses "Unbenannter Kalender" as fallback for missing displayname.
 pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
     let mut reader = Reader::from_str(xml);
@@ -225,8 +227,8 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
                 current_tag.clear();
                 let local = local_name_end(&e);
                 if local == "response" && in_response {
-                    // Only include actual calendars that support VEVENT
-                    if is_calendar && supports_vevent && !current_href.is_empty() {
+                    // Include all calendar collections (supports_vevent is metadata for frontend)
+                    if is_calendar && !current_href.is_empty() {
                         calendars.push(CalendarInfo {
                             href: current_href.clone(),
                             display_name: if current_name.trim().is_empty() {
