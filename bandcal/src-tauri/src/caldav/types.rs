@@ -60,3 +60,12 @@ pub struct SyncCaldavResult {
     /// Errors encountered during sync
     pub errors: Vec<String>,
 }
+
+/// Result of a CalDAV push operation.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushCaldavResult {
+    pub pushed: usize,
+    pub deleted: usize,
+    pub errors: Vec<String>,
+}

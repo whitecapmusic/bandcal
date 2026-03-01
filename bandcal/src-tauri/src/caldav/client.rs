@@ -327,6 +327,113 @@ fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// CalDAV PUT (create/update resource)
+// ---------------------------------------------------------------------------
+
+/// PUT a VCALENDAR resource to a CalDAV server.
+/// `resource_url` is the full URL for the .ics resource.
+/// `ics_body` is the complete VCALENDAR string.
+/// `etag` is optional -- if provided, sets If-Match header for conditional update.
+/// Returns the new ETag from the response (if server provides it).
+pub async fn caldav_put(
+    client: &reqwest::Client,
+    resource_url: &str,
+    username: &str,
+    password: &str,
+    ics_body: &str,
+    etag: Option<&str>,
+) -> Result<Option<String>, String> {
+    let auth = auth_header(username, password);
+
+    let mut request = client
+        .put(resource_url)
+        .header("Authorization", format!("Basic {}", auth))
+        .header("Content-Type", "text/calendar; charset=utf-8");
+
+    // Conditional headers: If-Match for updates, If-None-Match:* for new resources
+    if let Some(etag_val) = etag {
+        request = request.header("If-Match", etag_val);
+    } else {
+        request = request.header("If-None-Match", "*");
+    }
+
+    let response = request
+        .body(ics_body.to_string())
+        .send()
+        .await
+        .map_err(|e| format!("CalDAV PUT fehlgeschlagen: {}", e))?;
+
+    let status = response.status();
+
+    if status.as_u16() == 201 || status.as_u16() == 204 {
+        // Success: extract ETag from response headers
+        let new_etag = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim_matches('"').to_string());
+        Ok(new_etag)
+    } else if status.as_u16() == 412 {
+        Err("Kalender-Eintrag wurde extern geaendert -- bitte erneut synchronisieren".to_string())
+    } else if status.as_u16() == 401 {
+        Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
+    } else {
+        let text = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "Keine Details".to_string());
+        Err(format!("CalDAV PUT-Fehler {}: {}", status, text))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CalDAV DELETE (remove resource)
+// ---------------------------------------------------------------------------
+
+/// DELETE a VCALENDAR resource from a CalDAV server.
+/// `resource_url` is the full URL of the .ics resource to delete.
+/// `etag` is optional -- if provided, sets If-Match for conditional delete.
+pub async fn caldav_delete(
+    client: &reqwest::Client,
+    resource_url: &str,
+    username: &str,
+    password: &str,
+    etag: Option<&str>,
+) -> Result<(), String> {
+    let auth = auth_header(username, password);
+
+    let mut request = client
+        .delete(resource_url)
+        .header("Authorization", format!("Basic {}", auth));
+
+    if let Some(etag_val) = etag {
+        request = request.header("If-Match", etag_val);
+    }
+
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("CalDAV DELETE fehlgeschlagen: {}", e))?;
+
+    let status = response.status();
+
+    if status.as_u16() == 204 || status.as_u16() == 404 {
+        // 204 = deleted, 404 = already gone -- both are success
+        Ok(())
+    } else if status.as_u16() == 412 {
+        Err("Kalender-Eintrag wurde extern geaendert -- bitte erneut synchronisieren".to_string())
+    } else if status.as_u16() == 401 {
+        Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
+    } else {
+        let text = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "Keine Details".to_string());
+        Err(format!("CalDAV DELETE-Fehler {}: {}", status, text))
+    }
+}
+
 /// Build a reqwest Client configured for CalDAV requests.
 ///
 /// Uses `redirect::Policy::none()` per RESEARCH.md recommendation:
