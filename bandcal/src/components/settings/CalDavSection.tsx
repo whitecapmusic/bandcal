@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { AlertDialog } from 'radix-ui';
-import { Cloud, Check, Loader2, ExternalLink, Unplug } from 'lucide-react';
+import { Cloud, Check, Loader2, ExternalLink, Unplug, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type Settings, type CalendarInfo } from '@/lib/api';
@@ -27,6 +27,15 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   const [calendars, setCalendars] = useState<CalendarInfo[] | null>(null);
   const [selectedCalendar, setSelectedCalendar] = useState<string | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
+
+  // Blocker calendar selection state
+  const [showBlockerPicker, setShowBlockerPicker] = useState(false);
+  const [selectedBlockerCalendar, setSelectedBlockerCalendar] = useState<string | null>(null);
+  const [isConnectingBlocker, setIsConnectingBlocker] = useState(false);
+
+  // Push/sync state
+  const [isPushingEvents, setIsPushingEvents] = useState(false);
+  const [isPushingBlockers, setIsPushingBlockers] = useState(false);
 
   // Disconnect dialog
   const [disconnectOpen, setDisconnectOpen] = useState(false);
@@ -72,7 +81,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setIsConnecting(true);
     try {
       await api.selectCaldavCalendar(cal.href, cal.displayName);
-      toast.success(`Kalender "${cal.displayName}" verbunden`, { duration: 5000 });
+      toast.success(`Bandkalender "${cal.displayName}" verbunden`, { duration: 5000 });
       onRefresh();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Kalender konnte nicht verbunden werden';
@@ -91,6 +100,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       toast.success('iCloud-Kalender getrennt', { duration: 5000 });
       setCalendars(null);
       setSelectedCalendar(null);
+      setShowBlockerPicker(false);
+      setSelectedBlockerCalendar(null);
       setDisconnectOpen(false);
       onRefresh();
     } catch (err) {
@@ -124,7 +135,103 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     }
   }
 
+  // ---- Blocker calendar: load + select ----
+
+  async function handleLoadBlockerCalendars() {
+    setIsTesting(true);
+    setShowBlockerPicker(true);
+    setSelectedBlockerCalendar(null);
+
+    try {
+      const result = await api.testCaldavConnection(
+        settings.caldav_url,
+        settings.caldav_username,
+        settings.caldav_password,
+      );
+      setCalendars(result); // all calendars -- VEVENT filter removed for blocker picker
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';
+      toast.error(msg, { duration: Infinity });
+      setShowBlockerPicker(false);
+    } finally {
+      setIsTesting(false);
+    }
+  }
+
+  async function handleConnectBlockerCalendar() {
+    if (!selectedBlockerCalendar || !calendars) return;
+    const cal = calendars.find((c) => c.href === selectedBlockerCalendar);
+    if (!cal) return;
+
+    setIsConnectingBlocker(true);
+    try {
+      await api.selectCaldavBlockerCalendar(cal.href, cal.displayName);
+      toast.success(`Sperrtermin-Kalender "${cal.displayName}" verbunden`, { duration: 5000 });
+      setShowBlockerPicker(false);
+      setCalendars(null);
+      onRefresh();
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Kalender konnte nicht verbunden werden';
+      toast.error(msg, { duration: Infinity });
+    } finally {
+      setIsConnectingBlocker(false);
+    }
+  }
+
+  // ---- Push / Sync handlers ----
+
+  async function handlePushEvents() {
+    setIsPushingEvents(true);
+    try {
+      const result = await api.pushEventsToCaldav();
+      if (result.errors.length > 0) {
+        toast.warning(
+          `${result.pushed} Events gepusht, ${result.errors.length} Fehler:\n${result.errors.join('\n')}`,
+          { duration: Infinity },
+        );
+      } else {
+        toast.success(
+          `${result.pushed} Events in Bandkalender synchronisiert` +
+            (result.deleted > 0 ? `, ${result.deleted} entfernt` : ''),
+          { duration: 5000 },
+        );
+      }
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Sync fehlgeschlagen';
+      toast.error(msg, { duration: Infinity });
+    } finally {
+      setIsPushingEvents(false);
+    }
+  }
+
+  async function handlePushBlockers() {
+    setIsPushingBlockers(true);
+    try {
+      const result = await api.pushBlockersToCaldav();
+      if (result.errors.length > 0) {
+        toast.warning(
+          `${result.pushed} Sperrtermine gepusht, ${result.errors.length} Fehler:\n${result.errors.join('\n')}`,
+          { duration: Infinity },
+        );
+      } else {
+        toast.success(
+          `${result.pushed} Sperrtermine in Kalender synchronisiert` +
+            (result.deleted > 0 ? `, ${result.deleted} entfernt` : ''),
+          { duration: 5000 },
+        );
+      }
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Sync fehlgeschlagen';
+      toast.error(msg, { duration: Infinity });
+    } finally {
+      setIsPushingBlockers(false);
+    }
+  }
+
   const canTest = caldavUrl.trim() !== '' && username.trim() !== '' && password.trim() !== '';
+
+  const hasEventCalendar = settings.caldav_calendar_name !== '';
+  const hasBlockerCalendar = settings.caldav_blocker_calendar_name !== '';
 
   return (
     <section className="space-y-6">
@@ -140,85 +247,225 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         /* ================================================================ */
         /* CONNECTED STATE                                                  */
         /* ================================================================ */
-        <div className="max-w-sm space-y-4">
-          {/* Connected indicator */}
-          <div className="flex items-center gap-2 rounded-md border border-green-600/30 bg-green-950/10 px-3 py-2.5">
-            <Check size={16} className="text-green-400 shrink-0" />
-            <span className="text-sm font-medium text-foreground">
-              Verbunden: {settings.caldav_calendar_name || 'Kalender'}
-            </span>
+        <div className="max-w-lg space-y-6">
+          {/* ---- Bandkalender (Events) ---- */}
+          <div className="space-y-3">
+            <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+              Bandkalender (Events)
+            </Label>
+            <div className="flex items-center gap-2 rounded-md border border-green-600/30 bg-green-950/10 px-3 py-2.5">
+              <Check size={16} className="text-green-400 shrink-0" />
+              <span className="text-sm font-medium text-foreground">
+                {settings.caldav_calendar_name || 'Nicht ausgewaehlt'}
+              </span>
+            </div>
+
+            {/* Calendar switcher for events */}
+            {calendars && calendars.length > 0 && !showBlockerPicker ? (
+              <div className="space-y-2">
+                <div className="space-y-1.5">
+                  {calendars.map((cal) => (
+                    <label
+                      key={cal.href}
+                      className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer hover:bg-secondary transition-colors"
+                    >
+                      <input
+                        type="radio"
+                        name="caldav-calendar-switch"
+                        value={cal.href}
+                        checked={selectedCalendar === cal.href}
+                        onChange={() => setSelectedCalendar(cal.href)}
+                        className="shrink-0"
+                        style={{ accentColor: 'hsl(var(--primary))' }}
+                      />
+                      {cal.color && (
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0"
+                          style={{ backgroundColor: cal.color.slice(0, 7) }}
+                        />
+                      )}
+                      <span className="text-sm text-foreground">{cal.displayName}</span>
+                    </label>
+                  ))}
+                </div>
+                <Button
+                  onClick={handleConnect}
+                  disabled={!selectedCalendar || isConnecting}
+                  className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40"
+                >
+                  {isConnecting ? (
+                    <span className="flex items-center gap-2">
+                      <Loader2 size={15} className="animate-spin" />
+                      Wechsle...
+                    </span>
+                  ) : (
+                    'Bandkalender wechseln'
+                  )}
+                </Button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <Button variant="outline" size="sm" onClick={handleRetest} disabled={isTesting}>
+                  {isTesting && !showBlockerPicker ? (
+                    <span className="flex items-center gap-2">
+                      <Loader2 size={14} className="animate-spin" />
+                      Lade...
+                    </span>
+                  ) : (
+                    'Kalender wechseln'
+                  )}
+                </Button>
+
+                {hasEventCalendar && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handlePushEvents}
+                    disabled={isPushingEvents}
+                  >
+                    {isPushingEvents ? (
+                      <span className="flex items-center gap-2">
+                        <Loader2 size={14} className="animate-spin" />
+                        Synchronisiere...
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-2">
+                        <Upload size={14} />
+                        Events synchronisieren
+                      </span>
+                    )}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* Last test timestamp */}
+          {/* ---- Sperrtermin-Kalender (Blockers) ---- */}
+          <div className="space-y-3">
+            <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+              Sperrtermin-Kalender
+            </Label>
+
+            {hasBlockerCalendar ? (
+              <div className="flex items-center gap-2 rounded-md border border-amber-600/30 bg-amber-950/10 px-3 py-2.5">
+                <Check size={16} className="text-amber-400 shrink-0" />
+                <span className="text-sm font-medium text-foreground">
+                  {settings.caldav_blocker_calendar_name}
+                </span>
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Noch kein Sperrtermin-Kalender ausgewaehlt. Waehle einen iCloud-Kalender fuer
+                Sperrtermine.
+              </p>
+            )}
+
+            {/* Blocker calendar picker */}
+            {showBlockerPicker && calendars && calendars.length > 0 ? (
+              <div className="space-y-2">
+                <div className="space-y-1.5">
+                  {calendars.map((cal) => (
+                    <label
+                      key={cal.href}
+                      className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer hover:bg-secondary transition-colors"
+                    >
+                      <input
+                        type="radio"
+                        name="caldav-blocker-calendar"
+                        value={cal.href}
+                        checked={selectedBlockerCalendar === cal.href}
+                        onChange={() => setSelectedBlockerCalendar(cal.href)}
+                        className="shrink-0"
+                        style={{ accentColor: 'hsl(var(--primary))' }}
+                      />
+                      {cal.color && (
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0"
+                          style={{ backgroundColor: cal.color.slice(0, 7) }}
+                        />
+                      )}
+                      <span className="text-sm text-foreground">{cal.displayName}</span>
+                    </label>
+                  ))}
+                </div>
+                <div className="flex gap-2">
+                  <Button
+                    onClick={handleConnectBlockerCalendar}
+                    disabled={!selectedBlockerCalendar || isConnectingBlocker}
+                    className="flex-1 bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40"
+                  >
+                    {isConnectingBlocker ? (
+                      <span className="flex items-center gap-2">
+                        <Loader2 size={15} className="animate-spin" />
+                        Verbinde...
+                      </span>
+                    ) : (
+                      'Sperrtermin-Kalender verbinden'
+                    )}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      setShowBlockerPicker(false);
+                      setCalendars(null);
+                    }}
+                  >
+                    Abbrechen
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleLoadBlockerCalendars}
+                  disabled={isTesting}
+                >
+                  {isTesting && showBlockerPicker ? (
+                    <span className="flex items-center gap-2">
+                      <Loader2 size={14} className="animate-spin" />
+                      Lade...
+                    </span>
+                  ) : hasBlockerCalendar ? (
+                    'Kalender wechseln'
+                  ) : (
+                    'Kalender auswaehlen'
+                  )}
+                </Button>
+
+                {hasBlockerCalendar && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={handlePushBlockers}
+                    disabled={isPushingBlockers}
+                  >
+                    {isPushingBlockers ? (
+                      <span className="flex items-center gap-2">
+                        <Loader2 size={14} className="animate-spin" />
+                        Synchronisiere...
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-2">
+                        <Upload size={14} />
+                        Sperrtermine synchronisieren
+                      </span>
+                    )}
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* ---- Meta info ---- */}
           {lastTestDisplay && (
             <p className="text-xs text-muted-foreground">
               Letzter erfolgreicher Test: {lastTestDisplay}
             </p>
           )}
 
-          {/* Calendar switcher */}
-          {calendars && calendars.length > 0 ? (
-            <div className="space-y-3">
-              <Label className="text-sm font-medium text-foreground">Kalender wechseln</Label>
-              <div className="space-y-1.5">
-                {calendars.map((cal) => (
-                  <label
-                    key={cal.href}
-                    className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer hover:bg-secondary transition-colors"
-                  >
-                    <input
-                      type="radio"
-                      name="caldav-calendar-switch"
-                      value={cal.href}
-                      checked={selectedCalendar === cal.href}
-                      onChange={() => setSelectedCalendar(cal.href)}
-                      className="shrink-0"
-                      style={{ accentColor: 'hsl(var(--primary))' }}
-                    />
-                    {cal.color && (
-                      <span
-                        className="w-3 h-3 rounded-full shrink-0"
-                        style={{ backgroundColor: cal.color.slice(0, 7) }}
-                      />
-                    )}
-                    <span className="text-sm text-foreground">{cal.displayName}</span>
-                  </label>
-                ))}
-              </div>
-              <Button
-                onClick={handleConnect}
-                disabled={!selectedCalendar || isConnecting}
-                className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40"
-              >
-                {isConnecting ? (
-                  <span className="flex items-center gap-2">
-                    <Loader2 size={15} className="animate-spin" />
-                    Wechsle...
-                  </span>
-                ) : (
-                  'Kalender wechseln'
-                )}
-              </Button>
-            </div>
-          ) : (
-            <Button
-              variant="outline"
-              onClick={handleRetest}
-              disabled={isTesting}
-              className="w-full"
-            >
-              {isTesting ? (
-                <span className="flex items-center gap-2">
-                  <Loader2 size={15} className="animate-spin" />
-                  Lade Kalender...
-                </span>
-              ) : (
-                'Kalender wechseln'
-              )}
-            </Button>
-          )}
-
-          {/* Disconnect button */}
+          {/* ---- Disconnect button ---- */}
           <Button
             variant="outline"
             onClick={() => setDisconnectOpen(true)}
@@ -298,7 +545,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
           {calendars && calendars.length > 0 && (
             <div className="space-y-3 pt-2">
               <Label className="text-sm font-medium text-foreground">
-                Kalender auswaehlen ({calendars.length} gefunden)
+                Bandkalender auswaehlen ({calendars.length} gefunden)
               </Label>
               <div className="space-y-1.5">
                 {calendars.map((cal) => (
@@ -336,7 +583,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                     Verbinde...
                   </span>
                 ) : (
-                  'Kalender verbinden'
+                  'Bandkalender verbinden'
                 )}
               </Button>
             </div>
@@ -368,7 +615,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               className="text-sm text-muted-foreground mt-2"
             >
               Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden geloescht. Bereits
-              weitergeleitete Termine bleiben erhalten.
+              weitergeleitete Termine bleiben erhalten. Beide Kalender (Bandkalender und
+              Sperrtermin-Kalender) werden getrennt.
             </AlertDialog.Description>
 
             <div className="mt-5 flex justify-end gap-2">
