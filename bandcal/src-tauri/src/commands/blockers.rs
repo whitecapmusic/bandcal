@@ -303,6 +303,8 @@ pub async fn sync_all_feeds(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<SyncResult> {
+    log::info!("Feed-Sync gestartet");
+
     // Reset cancellation flag
     state.sync_cancel.store(false, Ordering::SeqCst);
 
@@ -347,16 +349,30 @@ pub async fn sync_all_feeds(
     for (idx, feed) in feeds.iter().enumerate() {
         // Check cancellation before each feed
         if state.sync_cancel.load(Ordering::SeqCst) {
+            log::info!("Feed-Sync abgebrochen durch Benutzer");
             break;
         }
 
+        log::info!(
+            "Sync Feed {} ({}/{}): {}",
+            feed.member_name, idx + 1, total, feed.url
+        );
+
         let result = sync_member_feed_inner(&state.db, feed).await;
         let (success, error_msg) = match &result {
-            Ok(_) => {
+            Ok(count) => {
                 succeeded += 1;
+                log::info!(
+                    "Feed-Sync erfolgreich fuer {}: {} Blocker",
+                    feed.member_name, count
+                );
                 (true, None)
             }
             Err(e) => {
+                log::error!(
+                    "Feed-Sync Fehler fuer {}: {}",
+                    feed.member_name, e
+                );
                 // Update last_error in member_feeds
                 let _ = sqlx::query(
                     "UPDATE member_feeds SET last_error = ? WHERE member_id = ? AND url = ?",
@@ -396,6 +412,11 @@ pub async fn sync_all_feeds(
     .await
     .ok();
 
+    log::info!(
+        "Feed-Sync abgeschlossen: {} Feeds erfolgreich, {} fehlgeschlagen",
+        succeeded, failed.len()
+    );
+
     Ok(SyncResult {
         succeeded,
         failed,
@@ -410,6 +431,8 @@ pub async fn sync_single_member_feed(
     app: tauri::AppHandle,
     member_id: i64,
 ) -> Result<SyncResult> {
+    log::info!("Einzelner Feed-Sync: Member {}", member_id);
+
     use sqlx::Row;
 
     let rows = sqlx::query(
@@ -504,6 +527,11 @@ pub async fn create_blocker(
     recurrence_end: Option<RecurrenceEnd>,
 ) -> Result<i64> {
     use chrono::NaiveDate;
+
+    log::info!(
+        "Blocker erstellt: '{}' fuer {} Mitglieder",
+        title, member_ids.len()
+    );
 
     // Validate date input length before string slicing (INTG-06)
     if start_at.len() < 10 {
@@ -687,6 +715,8 @@ pub async fn update_blocker(
     end_at: String,
     all_day: bool,
 ) -> Result<()> {
+    log::info!("Blocker aktualisiert: {} ('{}')", id, title);
+
     let rows_affected = sqlx::query(
         "UPDATE blockers SET title = ?, note = ?, start_at = ?, end_at = ?, all_day = ? \
          WHERE id = ? AND source = 'manual'",
@@ -717,6 +747,11 @@ pub async fn delete_blocker(
     id: i64,
     delete_series: bool,
 ) -> Result<()> {
+    log::info!(
+        "Blocker geloescht: {} (Serie: {})",
+        id, delete_series
+    );
+
     if delete_series {
         // Look up the recurrence_group_id for this blocker
         let group_id: Option<String> = sqlx::query_scalar(

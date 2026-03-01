@@ -40,6 +40,8 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
         url.clone()
     };
 
+    log::info!("Feed-Validierung: {}", normalized);
+
     // Build reqwest client with timeout
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -78,6 +80,8 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
         .filter(|c| matches!(c, CalendarComponent::Event(_)))
         .count();
 
+    log::info!("Feed validiert: {} Events", event_count);
+
     Ok(FeedValidationResult {
         url: normalized,
         event_count,
@@ -93,6 +97,8 @@ pub async fn add_member_feed(
     url: String,
     label: String,
 ) -> Result<i64> {
+    log::info!("Feed hinzugefuegt fuer Member {}: {}", member_id, url);
+
     let result = sqlx::query("INSERT INTO member_feeds (member_id, url, label) VALUES (?, ?, ?)")
         .bind(member_id)
         .bind(&url)
@@ -141,6 +147,8 @@ pub async fn toggle_member_feed(
 /// Delete a feed by id and clean up its imported blockers.
 #[tauri::command]
 pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Result<()> {
+    log::info!("Feed geloescht: {}", feed_id);
+
     // Find the member_id before deleting so we can clean up orphaned blockers
     let member_id: Option<i64> =
         sqlx::query_scalar("SELECT member_id FROM member_feeds WHERE id = ?")

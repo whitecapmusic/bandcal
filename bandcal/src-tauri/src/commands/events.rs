@@ -47,6 +47,8 @@ pub async fn create_event(
     status: String,
     recipient_ids: Vec<i64>,
 ) -> Result<i64> {
+    log::info!("Event erstellt: {} ({})", title, event_type);
+
     let uid = Uuid::new_v4().to_string();
 
     let mut tx = state.db.begin().await?;
@@ -97,6 +99,8 @@ pub async fn update_event(
     status: String,
     recipient_ids: Vec<i64>,
 ) -> Result<()> {
+    log::info!("Event aktualisiert: {}", id);
+
     let mut tx = state.db.begin().await?;
 
     sqlx::query(
@@ -142,6 +146,8 @@ pub async fn update_event_status(
     id: i64,
     status: String,
 ) -> Result<()> {
+    log::info!("Event-Status geaendert: {} -> {}", id, status);
+
     sqlx::query(
         "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
          WHERE id = ?",
@@ -169,6 +175,8 @@ pub async fn get_event_members(state: State<'_, AppState>, event_id: i64) -> Res
 /// Hard-delete an event by id. ON DELETE CASCADE removes event_members rows.
 #[tauri::command]
 pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
+    log::info!("Event geloescht: {}", id);
+
     sqlx::query("DELETE FROM events WHERE id = ?")
         .bind(id)
         .execute(&state.db)

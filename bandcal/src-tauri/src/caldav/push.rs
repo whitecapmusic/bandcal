@@ -185,37 +185,19 @@ pub async fn push_single_blocker(
 ) -> Result<(), String> {
     let caldav_uid = format!("bandcal-blocker-{}@bandcal.app", blocker_id);
 
-    // Check for existing push entry
-    let existing = sqlx::query(
-        "SELECT caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = 'blocker' AND item_id = ?",
+    // Always compute resource URL fresh from base_calendar_url (never reuse stale href from push_log)
+    let resource_url = format!("{}bandcal-blocker-{}.ics", base_calendar_url, blocker_id);
+    log::info!("Push Blocker {} -> {}", blocker_id, resource_url);
+
+    // Only fetch etag from push_log for conditional update
+    let etag: Option<String> = sqlx::query(
+        "SELECT caldav_etag FROM caldav_push_log WHERE item_type = 'blocker' AND item_id = ?",
     )
     .bind(blocker_id)
     .fetch_optional(db)
     .await
-    .map_err(|e| format!("DB-Fehler: {}", e))?;
-
-    let (resource_url, etag): (String, Option<String>) = match existing {
-        Some(row) => {
-            let href: Option<String> = row.get("caldav_href");
-            let etag: Option<String> = row.get("caldav_etag");
-            (
-                href.unwrap_or_else(|| {
-                    format!(
-                        "{}bandcal-blocker-{}.ics",
-                        base_calendar_url, blocker_id
-                    )
-                }),
-                etag,
-            )
-        }
-        None => (
-            format!(
-                "{}bandcal-blocker-{}.ics",
-                base_calendar_url, blocker_id
-            ),
-            None,
-        ),
-    };
+    .map_err(|e| format!("DB-Fehler: {}", e))?
+    .and_then(|row| row.get("caldav_etag"));
 
     // Generate ICS
     let ics_body = build_blocker_ics(&caldav_uid, title, start_at, end_at, all_day, member_name, note);
@@ -230,6 +212,8 @@ pub async fn push_single_blocker(
         etag.as_deref(),
     )
     .await?;
+
+    log::info!("Blocker {} gepusht, ETag={:?}", blocker_id, new_etag);
 
     // Upsert push_log
     sqlx::query(
@@ -266,31 +250,19 @@ pub async fn push_single_event(
 ) -> Result<(), String> {
     let caldav_uid = format!("{}@bandcal.app", event.uid);
 
-    // Check for existing push entry
-    let existing = sqlx::query(
-        "SELECT caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
+    // Always compute resource URL fresh from base_calendar_url (never reuse stale href from push_log)
+    let resource_url = format!("{}{}.ics", base_calendar_url, event.uid);
+    log::info!("Push Event {} ({}) -> {}", event.id, event.title, resource_url);
+
+    // Only fetch etag from push_log for conditional update
+    let etag: Option<String> = sqlx::query(
+        "SELECT caldav_etag FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
     )
     .bind(event.id)
     .fetch_optional(db)
     .await
-    .map_err(|e| format!("DB-Fehler: {}", e))?;
-
-    let (resource_url, etag): (String, Option<String>) = match existing {
-        Some(row) => {
-            let href: Option<String> = row.get("caldav_href");
-            let etag: Option<String> = row.get("caldav_etag");
-            (
-                href.unwrap_or_else(|| {
-                    format!("{}{}.ics", base_calendar_url, event.uid)
-                }),
-                etag,
-            )
-        }
-        None => (
-            format!("{}{}.ics", base_calendar_url, event.uid),
-            None,
-        ),
-    };
+    .map_err(|e| format!("DB-Fehler: {}", e))?
+    .and_then(|row| row.get("caldav_etag"));
 
     // Generate ICS
     let ics_body = build_event_ics(event, member_names);
@@ -305,6 +277,8 @@ pub async fn push_single_event(
         etag.as_deref(),
     )
     .await?;
+
+    log::info!("Event {} gepusht, ETag={:?}", event.id, new_etag);
 
     // Upsert push_log
     sqlx::query(
@@ -339,6 +313,8 @@ pub async fn delete_pushed_item(
     item_type: &str,
     item_id: i64,
 ) -> Result<(), String> {
+    log::info!("CalDAV Loesche {} {}", item_type, item_id);
+
     // Look up push_log entry
     let existing = sqlx::query(
         "SELECT caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = ? AND item_id = ?",
@@ -366,8 +342,10 @@ pub async fn delete_pushed_item(
             .execute(db)
             .await
             .map_err(|e| format!("DB-Fehler beim Loeschen des Push-Logs: {}", e))?;
+    } else {
+        // If not found in push_log: no-op (was never pushed)
+        log::debug!("Kein Push-Log fuer {} {} -- uebersprungen", item_type, item_id);
     }
 
-    // If not found in push_log: no-op (was never pushed)
     Ok(())
 }

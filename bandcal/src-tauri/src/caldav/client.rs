@@ -60,6 +60,9 @@ pub async fn caldav_request(
     body: &str,
     depth: &str,
 ) -> Result<String, String> {
+    log::info!("CalDAV {} {} (Depth: {})", method, url, depth);
+    log::debug!("CalDAV Request-Body:\n{}", body);
+
     let auth = auth_header(username, password);
 
     let response = client
@@ -70,7 +73,10 @@ pub async fn caldav_request(
         .body(body.to_string())
         .send()
         .await
-        .map_err(|e| format!("CalDAV-Anfrage fehlgeschlagen: {}", e))?;
+        .map_err(|e| {
+            log::error!("CalDAV-Anfrage fehlgeschlagen: {}", e);
+            format!("CalDAV-Anfrage fehlgeschlagen: {}", e)
+        })?;
 
     let status = response.status();
     let text = response
@@ -78,11 +84,16 @@ pub async fn caldav_request(
         .await
         .map_err(|e| format!("Antwort konnte nicht gelesen werden: {}", e))?;
 
+    log::info!("CalDAV Antwort: {} ({} Bytes)", status, text.len());
+    log::debug!("CalDAV Antwort-Body:\n{}", &text[..text.len().min(2000)]);
+
     if status.as_u16() == 207 || status.is_success() {
         Ok(text)
     } else if status.as_u16() == 401 {
+        log::error!("CalDAV 401 -- App-Passwort ungueltig");
         Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
+        log::error!("CalDAV-Fehler {}: {}", status, &text[..text.len().min(500)]);
         Err(format!("CalDAV-Fehler {}: {}", status, text))
     }
 }
@@ -106,6 +117,8 @@ pub async fn discover(
     username: &str,
     password: &str,
 ) -> Result<DiscoveryResult, String> {
+    log::info!("CalDAV Discovery gestartet fuer {}", caldav_url);
+
     // Step 1: Get current-user-principal
     let resp = caldav_request(
         client,
@@ -137,6 +150,11 @@ pub async fn discover(
 
     let calendar_home_url = xml::parse_calendar_home(&resp)?;
 
+    log::info!(
+        "CalDAV Discovery erfolgreich: principal={}, home={}",
+        principal_path, calendar_home_url
+    );
+
     Ok(DiscoveryResult {
         principal_path,
         calendar_home_url,
@@ -165,7 +183,9 @@ pub async fn list_calendars(
     )
     .await?;
 
-    Ok(xml::parse_calendar_list(&resp))
+    let calendars = xml::parse_calendar_list(&resp);
+    log::info!("Kalender abgefragt: {} gefunden", calendars.len());
+    Ok(calendars)
 }
 
 // ---------------------------------------------------------------------------
@@ -215,10 +235,13 @@ pub async fn fetch_events(
             }
             None => {
                 // Skip entries that don't contain a parseable VEVENT
+                log::debug!("iCloud-Eintrag uebersprungen (kein VEVENT): {}", href);
                 continue;
             }
         }
     }
+
+    log::info!("iCloud Events abgerufen: {} Eintraege", events.len());
 
     Ok(events)
 }
@@ -306,7 +329,7 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
 ///
 /// If `path` is already a full URL (starts with `http`), return it as-is.
 /// Otherwise, extract the scheme + host from `base_url` and prepend it.
-fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
+pub fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
     if path.starts_with("http://") || path.starts_with("https://") {
         return Ok(path.to_string());
     }
@@ -344,6 +367,9 @@ pub async fn caldav_put(
     ics_body: &str,
     etag: Option<&str>,
 ) -> Result<Option<String>, String> {
+    log::info!("CalDAV PUT {}", resource_url);
+    log::debug!("CalDAV PUT Body:\n{}", ics_body);
+
     let auth = auth_header(username, password);
 
     let mut request = client
@@ -373,9 +399,33 @@ pub async fn caldav_put(
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim_matches('"').to_string());
+        log::info!("CalDAV PUT erfolgreich: ETag={:?}", new_etag);
         Ok(new_etag)
     } else if status.as_u16() == 412 {
-        Err("Kalender-Eintrag wurde extern geaendert -- bitte erneut synchronisieren".to_string())
+        // Precondition failed (stale ETag or If-None-Match conflict).
+        // Retry as unconditional PUT to force create/update.
+        log::warn!("CalDAV PUT 412 -- Retry ohne Bedingung");
+        let retry = client
+            .put(resource_url)
+            .header("Authorization", format!("Basic {}", auth))
+            .header("Content-Type", "text/calendar; charset=utf-8")
+            .body(ics_body.to_string())
+            .send()
+            .await
+            .map_err(|e| format!("CalDAV PUT retry fehlgeschlagen: {}", e))?;
+
+        let retry_status = retry.status();
+        if retry_status.as_u16() == 201 || retry_status.as_u16() == 204 {
+            let new_etag = retry
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim_matches('"').to_string());
+            log::info!("CalDAV PUT Retry erfolgreich: ETag={:?}", new_etag);
+            return Ok(new_etag);
+        }
+        log::error!("CalDAV PUT-Fehler nach Retry: {}", retry_status);
+        Err(format!("CalDAV PUT-Fehler nach Retry {}: Kalender-Eintrag konnte nicht geschrieben werden", retry_status))
     } else if status.as_u16() == 401 {
         Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
@@ -401,6 +451,8 @@ pub async fn caldav_delete(
     password: &str,
     etag: Option<&str>,
 ) -> Result<(), String> {
+    log::info!("CalDAV DELETE {}", resource_url);
+
     let auth = auth_header(username, password);
 
     let mut request = client
@@ -420,6 +472,7 @@ pub async fn caldav_delete(
 
     if status.as_u16() == 204 || status.as_u16() == 404 {
         // 204 = deleted, 404 = already gone -- both are success
+        log::info!("CalDAV DELETE erfolgreich (Status {})", status);
         Ok(())
     } else if status.as_u16() == 412 {
         Err("Kalender-Eintrag wurde extern geaendert -- bitte erneut synchronisieren".to_string())
@@ -440,9 +493,11 @@ pub async fn caldav_delete(
 /// iCloud returns partition server URLs in XML content (not via HTTP redirects),
 /// so we handle routing manually.
 pub fn build_caldav_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| format!("HTTP-Client-Fehler: {}", e))
+        .map_err(|e| format!("HTTP-Client-Fehler: {}", e))?;
+    log::debug!("CalDAV HTTP-Client erstellt");
+    Ok(client)
 }

@@ -58,6 +58,8 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
 /// unreachable, so no `Ok(())` is needed.
 #[tauri::command]
 pub async fn factory_reset(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
+    log::warn!("Factory-Reset durchgefuehrt!");
+
     use tauri::Manager;
 
     let data_dir = app_handle
@@ -169,6 +171,8 @@ fn is_valid_email(email: &str) -> bool {
 /// are checked before persisting and return German error messages on failure.
 #[tauri::command]
 pub async fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<()> {
+    log::info!("Einstellung geaendert: {}", key);
+
     match key.as_str() {
         // Validated text fields — checked before persisting
         "theme" => {
@@ -338,6 +342,8 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
 /// human-readable string via IPC for display in the frontend.
 #[tauri::command]
 pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> Result<String> {
+    log::info!("Test-E-Mail senden an {}", recipient);
+
     use lettre::{
         message::header::ContentType, transport::smtp::authentication::Credentials,
         AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,

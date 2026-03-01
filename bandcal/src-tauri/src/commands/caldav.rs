@@ -56,6 +56,8 @@ pub struct SyncCaldavResponse {
 // ---------------------------------------------------------------------------
 
 pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavResponse> {
+    log::info!("CalDAV Sync gestartet");
+
     // Read CalDAV settings
     let row = sqlx::query(
         "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
@@ -94,8 +96,9 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     let start_utc = start.format("%Y%m%dT%H%M%SZ").to_string();
     let end_utc = end.format("%Y%m%dT%H%M%SZ").to_string();
 
-    // Construct full calendar URL
-    let calendar_url = format!("{}{}", server_url.trim_end_matches('/'), calendar_path);
+    // Resolve calendar_path against server_url origin to avoid path duplication
+    let calendar_url = caldav::client::resolve_url(&server_url, &calendar_path)
+        .map_err(AppError::Other)?;
 
     // Build CalDAV client
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
@@ -172,6 +175,14 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         }
     };
 
+    log::info!(
+        "CalDAV Sync abgeschlossen: {} synchronisiert, {} geloescht, {} Fehler",
+        synced, deleted, errors.len()
+    );
+    for err in &errors {
+        log::error!("CalDAV Sync-Fehler: {}", err);
+    }
+
     Ok(SyncCaldavResponse {
         synced,
         deleted,
@@ -191,6 +202,8 @@ pub async fn test_caldav_connection(
     username: String,
     password: String,
 ) -> Result<Vec<CalendarInfoResponse>> {
+    log::info!("CalDAV Verbindungstest gestartet");
+
     // Save URL/username/password to settings immediately
     sqlx::query(
         "UPDATE settings SET caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
@@ -246,6 +259,11 @@ pub async fn test_caldav_connection(
         })
         .collect();
 
+    log::info!(
+        "CalDAV Verbindungstest erfolgreich: {} Kalender gefunden",
+        response.len()
+    );
+
     Ok(response)
 }
 
@@ -256,6 +274,8 @@ pub async fn select_caldav_calendar(
     calendar_path: String,
     calendar_name: String,
 ) -> Result<()> {
+    log::info!("Kalender ausgewaehlt: {} ({})", calendar_name, calendar_path);
+
     // Check if a different calendar was previously connected
     let prev =
         sqlx::query("SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1")
@@ -290,14 +310,43 @@ pub async fn select_caldav_calendar(
     Ok(())
 }
 
+/// Select a CalDAV calendar for blocker push (separate from the main event calendar).
+#[tauri::command]
+pub async fn select_caldav_blocker_calendar(
+    state: State<'_, AppState>,
+    calendar_path: String,
+    calendar_name: String,
+) -> Result<()> {
+    log::info!(
+        "Blocker-Kalender ausgewaehlt: {} ({})",
+        calendar_name, calendar_path
+    );
+
+    sqlx::query(
+        "UPDATE settings SET caldav_blocker_calendar_path = ?, caldav_blocker_calendar_name = ? WHERE id = 1",
+    )
+    .bind(&calendar_path)
+    .bind(&calendar_name)
+    .execute(&state.db)
+    .await?;
+
+    Ok(())
+}
+
 /// Disconnect CalDAV: clear all cached data and reset settings.
 #[tauri::command]
 pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
+    log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
+
     // Clear cached events and forwards
     sqlx::query("DELETE FROM icloud_events")
         .execute(&state.db)
         .await?;
     sqlx::query("DELETE FROM icloud_event_forwards")
+        .execute(&state.db)
+        .await?;
+    // Clear push log entries
+    sqlx::query("DELETE FROM caldav_push_log")
         .execute(&state.db)
         .await?;
 
@@ -309,6 +358,8 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
          caldav_password = '', \
          caldav_calendar_path = '', \
          caldav_calendar_name = '', \
+         caldav_blocker_calendar_path = '', \
+         caldav_blocker_calendar_name = '', \
          caldav_server_url = '', \
          caldav_principal_path = '', \
          caldav_last_test_at = NULL, \
@@ -396,6 +447,11 @@ pub async fn forward_icloud_event(
     icloud_event_id: i64,
     bandcal_event_id: i64,
 ) -> Result<()> {
+    log::info!(
+        "iCloud Event {} -> BandCal Event {}",
+        icloud_event_id, bandcal_event_id
+    );
+
     // Read current iCloud event data for the snapshot
     let row = sqlx::query(
         "SELECT etag, title, start_at, end_at, location, description FROM icloud_events WHERE id = ?"
@@ -524,6 +580,11 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
         }
     }
 
+    log::info!(
+        "iCloud Aenderungspruefung: {} Aenderungen erkannt",
+        changes.len()
+    );
+
     Ok(changes)
 }
 
@@ -531,14 +592,16 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 // CalDAV Push Commands
 // ---------------------------------------------------------------------------
 
-/// Helper: read CalDAV settings and return (calendar_url, username, password)
-/// or None if not connected.
+/// Helper: read CalDAV push settings for a specific calendar type.
+/// `calendar_type` is "event" (uses caldav_calendar_path) or "blocker" (uses caldav_blocker_calendar_path).
+/// Returns (calendar_url, username, password) or None if not connected/configured.
 async fn read_caldav_push_settings(
     db: &sqlx::SqlitePool,
+    calendar_type: &str,
 ) -> Result<Option<(String, String, String)>> {
     let row = sqlx::query(
         "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
-         caldav_username, caldav_password FROM settings WHERE id = 1",
+         caldav_blocker_calendar_path, caldav_username, caldav_password FROM settings WHERE id = 1",
     )
     .fetch_one(db)
     .await?;
@@ -549,7 +612,10 @@ async fn read_caldav_push_settings(
     }
 
     let server_url: String = row.get("caldav_server_url");
-    let calendar_path: String = row.get("caldav_calendar_path");
+    let calendar_path: String = match calendar_type {
+        "blocker" => row.get("caldav_blocker_calendar_path"),
+        _ => row.get("caldav_calendar_path"),
+    };
     let username: String = row.get("caldav_username");
     let password: String = row.get("caldav_password");
 
@@ -557,7 +623,10 @@ async fn read_caldav_push_settings(
         return Ok(None);
     }
 
-    let calendar_url = format!("{}{}", server_url.trim_end_matches('/'), calendar_path);
+    // Resolve calendar_path (absolute path like /12345/calendars/ABC/)
+    // against just the origin of server_url to avoid path duplication.
+    let calendar_url = caldav::client::resolve_url(&server_url, &calendar_path)
+        .map_err(AppError::Other)?;
     Ok(Some((calendar_url, username, password)))
 }
 
@@ -566,7 +635,7 @@ async fn read_caldav_push_settings(
 /// Also cleans up push_log entries for blockers that no longer exist.
 #[tauri::command]
 pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
-    let settings = read_caldav_push_settings(&state.db).await?;
+    let settings = read_caldav_push_settings(&state.db, "blocker").await?;
     let (calendar_url, username, password) = match settings {
         Some(s) => s,
         None => {
@@ -589,6 +658,8 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
     )
     .fetch_all(&state.db)
     .await?;
+
+    log::info!("Push Blocker gestartet: {} manuelle Blocker", rows.len());
 
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -645,6 +716,11 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
         }
     }
 
+    log::info!(
+        "Push Blocker abgeschlossen: {} gepusht, {} geloescht, {} Fehler",
+        pushed, deleted, errors.len()
+    );
+
     Ok(PushCaldavResponse {
         pushed,
         deleted,
@@ -656,7 +732,7 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 /// Also cleans up push_log entries for deleted/cancelled events.
 #[tauri::command]
 pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
-    let settings = read_caldav_push_settings(&state.db).await?;
+    let settings = read_caldav_push_settings(&state.db, "event").await?;
     let (calendar_url, username, password) = match settings {
         Some(s) => s,
         None => {
@@ -678,6 +754,8 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     )
     .fetch_all(&state.db)
     .await?;
+
+    log::info!("Push Events gestartet: {} Events", events.len());
 
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -735,6 +813,11 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
             Err(e) => errors.push(format!("Cleanup Event {}: {}", item_id, e)),
         }
     }
+
+    log::info!(
+        "Push Events abgeschlossen: {} gepusht, {} geloescht, {} Fehler",
+        pushed, deleted, errors.len()
+    );
 
     Ok(PushCaldavResponse {
         pushed,

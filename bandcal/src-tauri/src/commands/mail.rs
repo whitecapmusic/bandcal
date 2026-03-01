@@ -663,6 +663,7 @@ pub async fn send_event_invitation(
 
     let event_uid: String = event.get("uid");
     let event_title: String = event.get("title");
+    log::info!("E-Mail-Einladung vorbereiten: Event {} ('{}')", event_id, event_title);
     let event_start: String = event.get("start_at");
     let event_end: String = event.get("end_at");
     let event_location: Option<String> = event.get("location");
@@ -733,6 +734,11 @@ pub async fn send_event_invitation(
     };
 
     let total = members.len();
+    log::info!(
+        "E-Mail-Einladung senden: Event {} an {} Empfaenger",
+        event_id, total
+    );
+
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -818,8 +824,14 @@ pub async fn send_event_invitation(
         };
 
         let (log_status, log_error) = match &send_result {
-            Ok(_) => ("sent", None),
-            Err(e) => ("failed", Some(e.clone())),
+            Ok(_) => {
+                log::info!("E-Mail erfolgreich gesendet an {}", member_email);
+                ("sent", None)
+            }
+            Err(e) => {
+                log::error!("E-Mail-Fehler fuer {}: {}", member_email, e);
+                ("failed", Some(e.clone()))
+            }
         };
 
         // Send log INSERT: single statement, inherently atomic in SQLite.
@@ -860,6 +872,11 @@ pub async fn send_event_invitation(
         );
     }
 
+    log::info!(
+        "E-Mail-Einladung abgeschlossen: {} erfolgreich, {} fehlgeschlagen",
+        succeeded, failed
+    );
+
     Ok(SendResult {
         succeeded,
         failed,
@@ -884,6 +901,8 @@ pub async fn send_event_cancel(
     use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
     use sqlx::Row;
     use tauri::Emitter;
+
+    log::info!("Absage-E-Mail senden: Event {}", event_id);
 
     let settings = get_settings_inner(&state.db).await?;
 
@@ -1051,8 +1070,14 @@ pub async fn send_event_cancel(
         };
 
         let (log_status, log_error) = match &send_result {
-            Ok(_) => ("sent", None),
-            Err(e) => ("failed", Some(e.clone())),
+            Ok(_) => {
+                log::info!("Absage-E-Mail erfolgreich gesendet an {}", member_email);
+                ("sent", None)
+            }
+            Err(e) => {
+                log::error!("Absage-E-Mail-Fehler fuer {}: {}", member_email, e);
+                ("failed", Some(e.clone()))
+            }
         };
 
         // Send log INSERT: single statement, inherently atomic in SQLite.
