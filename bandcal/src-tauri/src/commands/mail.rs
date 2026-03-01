@@ -592,7 +592,7 @@ pub async fn get_event_send_status(
     // Check if the event was updated after the last successful send
     let has_pending_update = {
         let row = sqlx::query(
-            "SELECT e.updated_at, COALESCE(MAX(l.sent_at), '') AS last_sent \
+            "SELECT e.sequence, COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent \
              FROM events e \
              LEFT JOIN event_send_log l ON l.event_id = e.id AND l.status = 'sent' \
              WHERE e.id = ? \
@@ -605,9 +605,9 @@ pub async fn get_event_send_status(
         match row {
             None => false,
             Some(r) => {
-                let updated_at: String = r.get("updated_at");
-                let last_sent: String = r.get("last_sent");
-                !last_sent.is_empty() && updated_at > last_sent
+                let sequence: i64 = r.get("sequence");
+                let last_seq_sent: i64 = r.get("last_seq_sent");
+                last_seq_sent >= 0 && sequence > last_seq_sent
             }
         }
     };
