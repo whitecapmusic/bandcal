@@ -13,6 +13,7 @@ pub struct Event {
     pub location: Option<String>,
     pub description: Option<String>,
     pub manager_notes: Option<String>,
+    pub all_day: i64,
     pub event_type: String,
     pub status: String,
     pub sequence: i64,
@@ -25,7 +26,7 @@ pub struct Event {
 pub async fn list_events(state: State<'_, AppState>) -> Result<Vec<Event>> {
     let events = sqlx::query_as::<_, Event>(
         "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
-         event_type, status, sequence, created_at, updated_at \
+         all_day, event_type, status, sequence, created_at, updated_at \
          FROM events ORDER BY start_at ASC",
     )
     .fetch_all(&state.db)
@@ -45,6 +46,7 @@ pub async fn create_event(
     location: Option<String>,
     description: Option<String>,
     manager_notes: Option<String>,
+    all_day: bool,
     event_type: String,
     status: String,
     recipient_ids: Vec<i64>,
@@ -56,8 +58,8 @@ pub async fn create_event(
     let mut tx = state.db.begin().await?;
 
     let result = sqlx::query(
-        "INSERT INTO events (uid, title, start_at, end_at, location, description, manager_notes, event_type, status) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        "INSERT INTO events (uid, title, start_at, end_at, location, description, manager_notes, all_day, event_type, status) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .bind(&uid)
     .bind(&title)
@@ -66,6 +68,7 @@ pub async fn create_event(
     .bind(&location)
     .bind(&description)
     .bind(&manager_notes)
+    .bind(if all_day { 1i64 } else { 0i64 })
     .bind(&event_type)
     .bind(&status)
     .execute(&mut *tx)
@@ -99,6 +102,7 @@ pub async fn update_event(
     location: Option<String>,
     description: Option<String>,
     manager_notes: Option<String>,
+    all_day: bool,
     event_type: String,
     status: String,
     recipient_ids: Vec<i64>,
@@ -109,7 +113,7 @@ pub async fn update_event(
 
     sqlx::query(
         "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, description = ?, \
-         manager_notes = ?, event_type = ?, status = ?, sequence = sequence + 1, updated_at = datetime('now') \
+         manager_notes = ?, all_day = ?, event_type = ?, status = ?, sequence = sequence + 1, updated_at = datetime('now') \
          WHERE id = ?",
     )
     .bind(&title)
@@ -118,6 +122,7 @@ pub async fn update_event(
     .bind(&location)
     .bind(&description)
     .bind(&manager_notes)
+    .bind(if all_day { 1i64 } else { 0i64 })
     .bind(&event_type)
     .bind(&status)
     .bind(id)

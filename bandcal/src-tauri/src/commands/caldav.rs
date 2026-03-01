@@ -766,7 +766,7 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     // Query non-cancelled events with future end_at
     let events = sqlx::query_as::<_, Event>(
         "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
-         event_type, status, sequence, created_at, updated_at \
+         all_day, event_type, status, sequence, created_at, updated_at \
          FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now')",
     )
     .fetch_all(&state.db)

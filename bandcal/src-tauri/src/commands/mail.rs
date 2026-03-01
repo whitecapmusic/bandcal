@@ -655,7 +655,7 @@ pub async fn send_event_invitation(
     // Load event
     let event = sqlx::query(
         "SELECT id, uid, title, start_at, end_at, location, description, \
-         event_type, status, sequence FROM events WHERE id = ?",
+         all_day, event_type, status, sequence FROM events WHERE id = ?",
     )
     .bind(event_id)
     .fetch_one(&state.db)
@@ -668,6 +668,7 @@ pub async fn send_event_invitation(
     let event_end: String = event.get("end_at");
     let event_location: Option<String> = event.get("location");
     let event_desc: Option<String> = event.get("description");
+    let event_all_day: i64 = event.get("all_day");
     let event_type: String = event.get("event_type");
     let event_status: String = event.get("status");
     let event_seq: i64 = event.get("sequence");
@@ -769,6 +770,7 @@ pub async fn send_event_invitation(
             event_location.as_deref(),
             &event_start,
             &event_end,
+            event_all_day == 1,
             &settings.organizer_name,
             &settings.organizer_email,
             &attendees,
@@ -925,7 +927,7 @@ pub async fn send_event_cancel(
     // Load updated event (with new sequence)
     let event = sqlx::query(
         "SELECT id, uid, title, start_at, end_at, location, description, \
-         event_type, status, sequence FROM events WHERE id = ?",
+         all_day, event_type, status, sequence FROM events WHERE id = ?",
     )
     .bind(event_id)
     .fetch_one(&state.db)
@@ -937,6 +939,7 @@ pub async fn send_event_cancel(
     let event_end: String = event.get("end_at");
     let event_location: Option<String> = event.get("location");
     let event_desc: Option<String> = event.get("description");
+    let event_all_day: i64 = event.get("all_day");
     let event_type: String = event.get("event_type");
     let event_seq: i64 = event.get("sequence");
 
@@ -1015,6 +1018,7 @@ pub async fn send_event_cancel(
             event_location.as_deref(),
             &event_start,
             &event_end,
+            event_all_day == 1,
             &settings.organizer_name,
             &settings.organizer_email,
             &attendees,

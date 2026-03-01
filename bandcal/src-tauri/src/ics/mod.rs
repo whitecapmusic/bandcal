@@ -6,7 +6,7 @@
 /// - ORGANIZER + ATTENDEE role mapping
 /// - Line folding at 75 octets (RFC 5545 §3.1)
 /// - Text escaping (RFC 5545 §3.3.11)
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use chrono_tz::Europe::Berlin;
 
 /// Static VTIMEZONE Europe/Berlin block.
@@ -186,6 +186,7 @@ pub fn build_ics(
     location: Option<&str>,
     dtstart: &str,
     dtend: &str,
+    all_day: bool,
     organizer_name: &str,
     organizer_email: &str,
     attendees: &[AttendeeInfo],
@@ -201,22 +202,42 @@ pub fn build_ics(
     ics.push_str("CALSCALE:GREGORIAN\r\n");
     ics.push_str(&format!("METHOD:{}\r\n", method));
 
-    // VTIMEZONE block (must come before VEVENT per RFC 5545 §3.6)
-    ics.push_str(VTIMEZONE_BERLIN);
+    // VTIMEZONE block only needed for timed events (not VALUE=DATE)
+    if !all_day {
+        ics.push_str(VTIMEZONE_BERLIN);
+    }
 
     // VEVENT
     ics.push_str("BEGIN:VEVENT\r\n");
     ics.push_str(&format!("UID:{}@bandcal.app\r\n", uid));
     ics.push_str(&format!("SEQUENCE:{}\r\n", sequence));
     ics.push_str(&format!("DTSTAMP:{}\r\n", dtstamp));
-    ics.push_str(&format!(
-        "DTSTART;TZID=Europe/Berlin:{}\r\n",
-        to_berlin_local(dtstart)
-    ));
-    ics.push_str(&format!(
-        "DTEND;TZID=Europe/Berlin:{}\r\n",
-        to_berlin_local(dtend)
-    ));
+
+    if all_day {
+        // All-day: VALUE=DATE format (RFC 5545 §3.3.4)
+        let start_date_str = &dtstart[..10]; // "YYYY-MM-DD"
+        let dtstart_date = start_date_str.replace('-', "");
+
+        // DTEND is exclusive: parse end date and add 1 day
+        let end_date_str = &dtend[..10];
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        let dtend_date = end_date + TimeDelta::days(1);
+        let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
+
+        ics.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", dtstart_date));
+        ics.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", dtend_formatted));
+    } else {
+        // Timed: TZID=Europe/Berlin format
+        ics.push_str(&format!(
+            "DTSTART;TZID=Europe/Berlin:{}\r\n",
+            to_berlin_local(dtstart)
+        ));
+        ics.push_str(&format!(
+            "DTEND;TZID=Europe/Berlin:{}\r\n",
+            to_berlin_local(dtend)
+        ));
+    }
 
     // SUMMARY — fold if needed
     let summary_escaped = escape_text(summary);
@@ -304,6 +325,7 @@ mod tests {
             Some("Jazzkeller Berlin"),
             "2026-03-15T18:00:00Z",
             "2026-03-15T20:00:00Z",
+            false,
             "Max Mustermann",
             "max@band.de",
             &make_attendees(),
@@ -373,6 +395,7 @@ mod tests {
             None,
             "2026-03-15T18:00:00Z",
             "2026-03-15T20:00:00Z",
+            false,
             "Max Mustermann",
             "max@band.de",
             &[],
@@ -517,6 +540,7 @@ mod tests {
             None,
             "2026-03-15T18:00:00Z",
             "2026-03-15T20:00:00Z",
+            false,
             "Max",
             "max@band.de",
             &[],
@@ -536,6 +560,7 @@ mod tests {
             None,
             "2026-03-15T18:00:00Z",
             "2026-03-15T20:00:00Z",
+            false,
             "Max",
             "max@band.de",
             &[],

@@ -107,6 +107,7 @@ pub fn build_blocker_ics(
 /// and maps BandCal status to RFC 5545 status.
 pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
     let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let is_all_day = event.all_day == 1;
 
     let mut ics = String::new();
 
@@ -115,22 +116,41 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
     ics.push_str("VERSION:2.0\r\n");
     ics.push_str("PRODID:-//BandCal//BandCal 1.0//DE\r\n");
 
-    // VTIMEZONE block
-    ics.push_str(VTIMEZONE_BERLIN);
+    // VTIMEZONE block only needed for timed events
+    if !is_all_day {
+        ics.push_str(VTIMEZONE_BERLIN);
+    }
 
     // VEVENT
     ics.push_str("BEGIN:VEVENT\r\n");
     ics.push_str(&format!("UID:{}@bandcal.app\r\n", event.uid));
     ics.push_str(&format!("SEQUENCE:{}\r\n", event.sequence));
     ics.push_str(&format!("DTSTAMP:{}\r\n", dtstamp));
-    ics.push_str(&format!(
-        "DTSTART;TZID=Europe/Berlin:{}\r\n",
-        to_berlin_local(&event.start_at)
-    ));
-    ics.push_str(&format!(
-        "DTEND;TZID=Europe/Berlin:{}\r\n",
-        to_berlin_local(&event.end_at)
-    ));
+
+    if is_all_day {
+        // All-day: VALUE=DATE format (RFC 5545 §3.3.4)
+        let start_date_str = &event.start_at[..10];
+        let dtstart_date = start_date_str.replace('-', "");
+
+        let end_date_str = &event.end_at[..10];
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        let dtend_date = end_date + TimeDelta::days(1);
+        let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
+
+        ics.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", dtstart_date));
+        ics.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", dtend_formatted));
+    } else {
+        // Timed: TZID=Europe/Berlin format
+        ics.push_str(&format!(
+            "DTSTART;TZID=Europe/Berlin:{}\r\n",
+            to_berlin_local(&event.start_at)
+        ));
+        ics.push_str(&format!(
+            "DTEND;TZID=Europe/Berlin:{}\r\n",
+            to_berlin_local(&event.end_at)
+        ));
+    }
 
     // SUMMARY: include event type for clarity
     let summary = format!("{} [{}]", event.title, event.event_type);
