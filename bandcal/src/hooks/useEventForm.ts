@@ -194,9 +194,13 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // Reset form on open/close
   useEffect(() => {
-    if (open) {
+    if (!open) return;
+
+    let ignore = false;
+
+    async function initForm() {
       if (event) {
-        // Edit mode: populate from event
+        // Edit mode: populate from event (unchanged — preserves original selection)
         setEventType(event.event_type);
         setTitle(event.title);
         setStartDate(parseLocalISO(event.start_at));
@@ -210,40 +214,54 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setRecipientIds(recipients);
         setOriginalRecipientIds(recipients);
         setIcloudEventId(null);
-      } else if (prefill) {
-        // iCloud forward mode: pre-fill from iCloud event data
-        setEventType(null as unknown as EventType);
-        setTitle(prefill.title);
-        setStartDate(parseLocalISO(prefill.startAt));
-        setStartTime(parseTimeFromISO(prefill.startAt));
-        setEndDate(parseLocalISO(prefill.endAt));
-        setEndTime(parseTimeFromISO(prefill.endAt));
-        setLocation(prefill.location);
-        setDescription(prefill.description);
-        setManagerNotes('');
-        setRecipientIds([]);
-        setOriginalRecipientIds([]);
-        setIcloudEventId(prefill.icloudEventId);
       } else {
-        // Create mode: use initialDate (from calendar click) or tomorrow default
-        const baseDate = initialDate ?? getDefaultDate();
-        const defaultTime = initialDate ? format(initialDate, 'HH:mm') : '19:00';
-        const endBaseDate = new Date(baseDate);
-        endBaseDate.setHours(endBaseDate.getHours() + 2);
-        const defaultEndTime = initialDate ? format(endBaseDate, 'HH:mm') : '21:00';
-        setEventType('Probe');
-        setTitle('');
-        setStartDate(baseDate);
-        setStartTime(defaultTime);
-        setEndDate(baseDate);
-        setEndTime(defaultEndTime);
-        setLocation('');
-        setDescription('');
-        setManagerNotes('');
-        setRecipientIds([]);
-        setOriginalRecipientIds([]);
-        setIcloudEventId(null);
+        // Create or prefill mode: fetch all active members for default selection
+        let allActiveIds: number[] = [];
+        try {
+          const members = await api.listMembers();
+          allActiveIds = members.filter((m) => m.active !== 0).map((m) => m.id);
+        } catch {
+          // Non-critical — user can still manually select members
+        }
+
+        if (ignore) return;
+
+        if (prefill) {
+          // iCloud forward mode: pre-fill from iCloud event data
+          setEventType(null as unknown as EventType);
+          setTitle(prefill.title);
+          setStartDate(parseLocalISO(prefill.startAt));
+          setStartTime(parseTimeFromISO(prefill.startAt));
+          setEndDate(parseLocalISO(prefill.endAt));
+          setEndTime(parseTimeFromISO(prefill.endAt));
+          setLocation(prefill.location);
+          setDescription(prefill.description);
+          setManagerNotes('');
+          setRecipientIds(allActiveIds);
+          setOriginalRecipientIds([]);
+          setIcloudEventId(prefill.icloudEventId);
+        } else {
+          // Create mode: use initialDate (from calendar click) or tomorrow default
+          const baseDate = initialDate ?? getDefaultDate();
+          const defaultTime = initialDate ? format(initialDate, 'HH:mm') : '19:00';
+          const endBaseDate = new Date(baseDate);
+          endBaseDate.setHours(endBaseDate.getHours() + 2);
+          const defaultEndTime = initialDate ? format(endBaseDate, 'HH:mm') : '21:00';
+          setEventType('Probe');
+          setTitle('');
+          setStartDate(baseDate);
+          setStartTime(defaultTime);
+          setEndDate(baseDate);
+          setEndTime(defaultEndTime);
+          setLocation('');
+          setDescription('');
+          setManagerNotes('');
+          setRecipientIds(allActiveIds);
+          setOriginalRecipientIds([]);
+          setIcloudEventId(null);
+        }
       }
+
       setTitleError(null);
       setSaveError(null);
       setSendStatus(null);
@@ -252,12 +270,20 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       if (event) {
         api
           .getEventSendStatus(event.id)
-          .then((s) => setSendStatus(s))
+          .then((s) => {
+            if (!ignore) setSendStatus(s);
+          })
           .catch(() => {
             /* non-critical -- button falls back to default label */
           });
       }
     }
+
+    void initForm();
+
+    return () => {
+      ignore = true;
+    };
   }, [open, event, eventMemberIds, initialDate, prefill, setSaveError]);
 
   async function handleDelete(): Promise<void> {
