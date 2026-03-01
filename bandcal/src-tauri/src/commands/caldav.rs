@@ -1,4 +1,5 @@
 use crate::caldav;
+use crate::commands::events::Event;
 use crate::{
     db::AppState,
     error::{AppError, Result},
@@ -327,6 +328,15 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
     sync_caldav_inner(&state.db).await
 }
 
+/// Result of a CalDAV push operation (camelCase for frontend).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushCaldavResponse {
+    pub pushed: usize,
+    pub deleted: usize,
+    pub errors: Vec<String>,
+}
+
 /// Change detection info for forwarded iCloud events.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -515,4 +525,220 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
     }
 
     Ok(changes)
+}
+
+// ---------------------------------------------------------------------------
+// CalDAV Push Commands
+// ---------------------------------------------------------------------------
+
+/// Helper: read CalDAV settings and return (calendar_url, username, password)
+/// or None if not connected.
+async fn read_caldav_push_settings(
+    db: &sqlx::SqlitePool,
+) -> Result<Option<(String, String, String)>> {
+    let row = sqlx::query(
+        "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
+         caldav_username, caldav_password FROM settings WHERE id = 1",
+    )
+    .fetch_one(db)
+    .await?;
+
+    let connected: i64 = row.get("caldav_connected");
+    if connected == 0 {
+        return Ok(None);
+    }
+
+    let server_url: String = row.get("caldav_server_url");
+    let calendar_path: String = row.get("caldav_calendar_path");
+    let username: String = row.get("caldav_username");
+    let password: String = row.get("caldav_password");
+
+    if server_url.is_empty() || calendar_path.is_empty() {
+        return Ok(None);
+    }
+
+    let calendar_url = format!("{}{}", server_url.trim_end_matches('/'), calendar_path);
+    Ok(Some((calendar_url, username, password)))
+}
+
+/// Push all manual blockers (source='manual') to the connected CalDAV calendar.
+/// Skips feed-sourced blockers (they come FROM external calendars).
+/// Also cleans up push_log entries for blockers that no longer exist.
+#[tauri::command]
+pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
+    let settings = read_caldav_push_settings(&state.db).await?;
+    let (calendar_url, username, password) = match settings {
+        Some(s) => s,
+        None => {
+            return Ok(PushCaldavResponse {
+                pushed: 0,
+                deleted: 0,
+                errors: vec![],
+            });
+        }
+    };
+
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    // Query all manual blockers with future end_at and member names
+    let rows = sqlx::query(
+        "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.all_day, \
+         b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
+         FROM blockers b JOIN members m ON m.id = b.member_id \
+         WHERE b.source = 'manual' AND b.end_at >= datetime('now')",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut pushed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    for row in &rows {
+        let id: i64 = row.get("id");
+        let title: String = row.get("title");
+        let start_at: String = row.get("start_at");
+        let end_at: String = row.get("end_at");
+        let all_day: i64 = row.get("all_day");
+        let member_name: String = row.get("member_name");
+        let note: Option<String> = row.get("note");
+
+        match caldav::push::push_single_blocker(
+            &client,
+            &state.db,
+            &calendar_url,
+            &username,
+            &password,
+            id,
+            &title,
+            &start_at,
+            &end_at,
+            all_day == 1,
+            &member_name,
+            note.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => pushed += 1,
+            Err(e) => errors.push(format!("Blocker {}: {}", id, e)),
+        }
+    }
+
+    // Cleanup orphaned push entries -- blockers deleted from BandCal but still tracked
+    let orphans = sqlx::query(
+        "SELECT item_id FROM caldav_push_log \
+         WHERE item_type = 'blocker' \
+         AND item_id NOT IN (SELECT id FROM blockers WHERE source = 'manual')",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut deleted = 0usize;
+    for orphan in &orphans {
+        let item_id: i64 = orphan.get("item_id");
+        match caldav::push::delete_pushed_item(
+            &client, &state.db, &username, &password, "blocker", item_id,
+        )
+        .await
+        {
+            Ok(()) => deleted += 1,
+            Err(e) => errors.push(format!("Cleanup Blocker {}: {}", item_id, e)),
+        }
+    }
+
+    Ok(PushCaldavResponse {
+        pushed,
+        deleted,
+        errors,
+    })
+}
+
+/// Push all non-cancelled BandCal events to the connected CalDAV calendar.
+/// Also cleans up push_log entries for deleted/cancelled events.
+#[tauri::command]
+pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
+    let settings = read_caldav_push_settings(&state.db).await?;
+    let (calendar_url, username, password) = match settings {
+        Some(s) => s,
+        None => {
+            return Ok(PushCaldavResponse {
+                pushed: 0,
+                deleted: 0,
+                errors: vec![],
+            });
+        }
+    };
+
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    // Query non-cancelled events with future end_at
+    let events = sqlx::query_as::<_, Event>(
+        "SELECT id, uid, title, start_at, end_at, location, description, \
+         event_type, status, sequence, created_at, updated_at \
+         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now')",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut pushed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    for event in &events {
+        // Query member names for this event
+        let member_rows = sqlx::query(
+            "SELECT m.name FROM event_members em JOIN members m ON m.id = em.member_id \
+             WHERE em.event_id = ?",
+        )
+        .bind(event.id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+
+        let member_names: Vec<String> = member_rows
+            .iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+
+        match caldav::push::push_single_event(
+            &client,
+            &state.db,
+            &calendar_url,
+            &username,
+            &password,
+            event,
+            &member_names,
+        )
+        .await
+        {
+            Ok(()) => pushed += 1,
+            Err(e) => errors.push(format!("Event {}: {}", event.id, e)),
+        }
+    }
+
+    // Cleanup: orphaned push entries (event deleted or cancelled)
+    let orphans = sqlx::query(
+        "SELECT item_id FROM caldav_push_log \
+         WHERE item_type = 'event' \
+         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED')",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let mut deleted = 0usize;
+    for orphan in &orphans {
+        let item_id: i64 = orphan.get("item_id");
+        match caldav::push::delete_pushed_item(
+            &client, &state.db, &username, &password, "event", item_id,
+        )
+        .await
+        {
+            Ok(()) => deleted += 1,
+            Err(e) => errors.push(format!("Cleanup Event {}: {}", item_id, e)),
+        }
+    }
+
+    Ok(PushCaldavResponse {
+        pushed,
+        deleted,
+        errors,
+    })
 }

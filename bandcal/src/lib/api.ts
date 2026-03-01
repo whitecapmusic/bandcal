@@ -264,6 +264,12 @@ export interface ICloudChangeInfo {
   changedFields: string[];
 }
 
+export interface PushCaldavResult {
+  pushed: number;
+  deleted: number;
+  errors: string[];
+}
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSetting: (key: string, value: string) => invoke('update_setting', { key, value }),
@@ -427,6 +433,8 @@ export const api = {
   forwardIcloudEvent: (icloudEventId: number, bandcalEventId: number): Promise<void> =>
     invoke('forward_icloud_event', { icloudEventId, bandcalEventId }),
   checkIcloudChanges: (): Promise<ICloudChangeInfo[]> => invoke('check_icloud_changes'),
+  pushBlockersToCaldav: (): Promise<PushCaldavResult> => invoke('push_blockers_to_caldav'),
+  pushEventsToCaldav: (): Promise<PushCaldavResult> => invoke('push_events_to_caldav'),
 };
 
 // ---------------------------------------------------------------------------

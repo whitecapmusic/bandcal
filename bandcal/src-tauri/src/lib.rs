@@ -83,6 +83,8 @@ pub fn run() {
             commands::caldav::list_icloud_events,
             commands::caldav::forward_icloud_event,
             commands::caldav::check_icloud_changes,
+            commands::caldav::push_blockers_to_caldav,
+            commands::caldav::push_events_to_caldav,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
