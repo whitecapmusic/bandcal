@@ -321,8 +321,16 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   }
 
   // Live conflict check
-  const conflictStartAt = startDate ? buildLocalISO(startDate, startTime) : null;
-  const conflictEndAt = endDate ? buildLocalISO(endDate, endTime) : null;
+  const conflictStartAt = startDate
+    ? allDay
+      ? format(startDate, 'yyyy-MM-dd') + 'T00:00:00.000Z'
+      : buildLocalISO(startDate, startTime)
+    : null;
+  const conflictEndAt = endDate
+    ? allDay
+      ? format(endDate, 'yyyy-MM-dd') + 'T00:00:00.000Z'
+      : buildLocalISO(endDate, endTime)
+    : null;
   const conflicts: ConflictInfo[] = useConflicts(conflictStartAt, conflictEndAt, recipientIds);
 
   const accentColor = eventType ? EVENT_TYPE_COLORS[eventType] : 'hsl(var(--primary))';
