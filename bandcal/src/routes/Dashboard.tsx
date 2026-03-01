@@ -262,7 +262,7 @@ export default function Dashboard() {
             color="#16A34A"
           />
           <StatsCard
-            label="Verhandlung"
+            label="Vertrag"
             value={stats.negotiating}
             icon={<Handshake size={18} />}
             color="#CA8A04"

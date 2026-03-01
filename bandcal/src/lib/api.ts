@@ -109,7 +109,7 @@ export const EVENT_TYPE_COLORS: Record<EventType, string> = {
 
 export const STATUS_COLORS: Record<EventStatus, string> = {
   TENTATIVE: '#16A34A', // green-600 -- "Option" = frei/moeglich
-  NEGOTIATING: '#CA8A04', // yellow-600 -- "Verhandlung" = in Arbeit
+  NEGOTIATING: '#CA8A04', // yellow-600 -- "Vertrag" = in Arbeit
   CONFIRMED: '#DC2626', // red-600 -- "Bestaetigt" = belegt/gesperrt
   CANCELLED: '#171717', // neutral-900 -- "Abgesagt" = tot/erledigt
 };
@@ -121,14 +121,14 @@ export const STATUS_COLORS_DARK: Partial<Record<EventStatus, string>> = {
 
 export const STATUS_LABELS: Record<EventStatus, string> = {
   TENTATIVE: 'Option',
-  NEGOTIATING: 'Verhandlung',
+  NEGOTIATING: 'Vertrag',
   CONFIRMED: 'Bestätigt',
   CANCELLED: 'Abgesagt',
 };
 
 export const STATUS_DESCRIPTIONS: Record<EventStatus, string> = {
   TENTATIVE: 'Termin ist eine Option \u2013 noch nicht festgelegt',
-  NEGOTIATING: 'Vertragsverhandlungen laufen',
+  NEGOTIATING: 'Vertrag in Arbeit',
   CONFIRMED: 'Termin ist best\u00e4tigt und belegt',
   CANCELLED: 'Termin wurde abgesagt',
 };
@@ -144,7 +144,7 @@ export function getStatusColor(status: EventStatus, isDark: boolean): string {
 
 /** Return the statuses available for transition based on event type and current status.
  *  - CANCELLED is final: returns empty array (no transitions out).
- *  - NEGOTIATING only available for Gig and Sonstiges.
+ *  - NEGOTIATING (Vertrag) only available for Gig and Sonstiges.
  *  - Current status is excluded (can't transition to self).
  */
 export function getAvailableStatuses(

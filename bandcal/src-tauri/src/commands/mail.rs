@@ -674,7 +674,7 @@ pub async fn send_event_invitation(
     // Map DB status to ICS STATUS
     let ics_status = match event_status.to_lowercase().as_str() {
         "option" | "tentative" => "TENTATIVE",
-        "negotiating" => "TENTATIVE", // Verhandlung maps to TENTATIVE in ICS
+        "negotiating" => "TENTATIVE", // Vertrag maps to TENTATIVE in ICS
         "abgesagt" | "cancelled" => "CANCELLED",
         _ => "CONFIRMED",
     };
