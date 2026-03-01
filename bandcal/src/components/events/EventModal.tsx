@@ -1,5 +1,6 @@
+import { useState } from 'react';
 import { Dialog } from 'radix-ui';
-import { X, Send, Cloud } from 'lucide-react';
+import { X, Send, Cloud, ChevronDown } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
@@ -15,6 +16,7 @@ type EventModalProps = UseEventFormParams;
 export function EventModal(props: EventModalProps) {
   const { open, onOpenChange } = props;
   const form = useEventForm(props);
+  const [teilnehmerOpen, setTeilnehmerOpen] = useState(false);
 
   return (
     <>
@@ -197,16 +199,43 @@ export function EventModal(props: EventModalProps) {
                     />
                   </div>
 
-                  {/* Recipients */}
-                  <div className="space-y-1.5">
-                    <span className="text-sm font-medium">Teilnehmer</span>
-                    <RecipientPicker
-                      selectedIds={form.recipientIds}
-                      onChange={form.setRecipientIds}
-                      editMode={form.isEdit}
-                      originalIds={form.originalRecipientIds}
-                      conflicts={form.conflicts}
-                    />
+                  {/* Recipients — collapsible */}
+                  <div className="border border-border rounded-md overflow-hidden">
+                    {/* Clickable header */}
+                    <button
+                      type="button"
+                      onClick={() => setTeilnehmerOpen((o) => !o)}
+                      className="w-full flex items-center justify-between px-3 py-2 hover:bg-muted transition-colors text-left"
+                    >
+                      <span className="text-sm font-medium">Teilnehmer</span>
+                      <div className="flex items-center gap-2">
+                        {!teilnehmerOpen && (
+                          <span className="text-xs text-muted-foreground">
+                            {form.recipientIds.length} ausgewählt
+                          </span>
+                        )}
+                        <ChevronDown
+                          size={15}
+                          className={cn(
+                            'text-muted-foreground transition-transform duration-200',
+                            teilnehmerOpen ? 'rotate-180' : 'rotate-0',
+                          )}
+                        />
+                      </div>
+                    </button>
+
+                    {/* Expanded content */}
+                    {teilnehmerOpen && (
+                      <div className="px-3 pb-3 pt-2 border-t border-border">
+                        <RecipientPicker
+                          selectedIds={form.recipientIds}
+                          onChange={form.setRecipientIds}
+                          editMode={form.isEdit}
+                          originalIds={form.originalRecipientIds}
+                          conflicts={form.conflicts}
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
