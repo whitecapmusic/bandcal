@@ -284,32 +284,50 @@ pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
             }
             Ok(Event::Text(e)) if in_response => {
                 if let Ok(text) = e.unescape() {
-                    let text = text.trim().to_string();
+                    let text_str = text.to_string();
                     match current_tag.as_str() {
-                        "href" => current_href = text,
-                        "getetag" => current_etag = text,
-                        "calendar-data" => current_data = text,
+                        "href" => current_href.push_str(text_str.trim()),
+                        "getetag" => current_etag.push_str(text_str.trim()),
+                        "calendar-data" => current_data.push_str(&text_str),
                         _ => {}
                     }
+                }
+            }
+            Ok(Event::CData(e)) if in_response => {
+                let text = String::from_utf8_lossy(e.into_inner().as_ref()).to_string();
+                match current_tag.as_str() {
+                    "href" => current_href.push_str(text.trim()),
+                    "getetag" => current_etag.push_str(text.trim()),
+                    "calendar-data" => current_data.push_str(&text),
+                    _ => {}
                 }
             }
             Ok(Event::End(e)) => {
                 current_tag.clear();
                 let local = local_name_end(&e);
                 if local == "response" && in_response {
+                    log::debug!(
+                        "CalDAV XML Response: href={}, etag_len={}, data_len={}",
+                        current_href, current_etag.len(), current_data.len()
+                    );
                     if !current_href.is_empty() && !current_data.is_empty() {
                         events.push((
                             current_href.clone(),
                             current_etag.clone(),
                             current_data.clone(),
                         ));
+                    } else if !current_href.is_empty() {
+                        log::warn!(
+                            "CalDAV XML: href={} hat leere calendar-data (uebersprungen)",
+                            current_href
+                        );
                     }
                     in_response = false;
                 }
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                eprintln!("XML parse error in calendar events: {:?}", e);
+                log::error!("XML parse error in calendar events: {:?}", e);
                 break;
             }
             _ => {}
