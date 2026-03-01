@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Search, Plus } from 'lucide-react';
+import { toast } from 'sonner';
 import { api, type Member, type MemberFeed } from '@/lib/api';
 import { MembersTable } from '@/components/members/MembersTable';
 import { MemberModal } from '@/components/members/MemberModal';
@@ -104,6 +105,20 @@ export default function Members() {
     }
   }
 
+  async function handleDelete(member: Member) {
+    try {
+      await api.deleteMember(member.id);
+      toast.success(`${member.name} wurde gelöscht`);
+      // Clear selection if deleted member was selected
+      if (selectedMember?.id === member.id) {
+        setSelectedMember(null);
+      }
+      await loadMembers();
+    } catch (err) {
+      showApiError(err, 'Mitglied konnte nicht gelöscht werden');
+    }
+  }
+
   function handleRowClick(member: Member) {
     setSelectedMember((prev) => (prev?.id === member.id ? null : member));
   }
@@ -186,6 +201,7 @@ export default function Members() {
         onSort={handleSort}
         onEdit={handleEdit}
         onToggleActive={handleToggleActive}
+        onDelete={handleDelete}
         onRowClick={handleRowClick}
         onRoleFilter={handleRoleFilter}
       />

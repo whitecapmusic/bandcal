@@ -13,6 +13,7 @@ interface MembersTableProps {
   onSort: (col: SortCol) => void;
   onEdit: (member: Member) => void;
   onToggleActive: (member: Member) => void;
+  onDelete: (member: Member) => void;
   onRowClick: (member: Member) => void;
   onRoleFilter: (role: string) => void;
 }
@@ -32,6 +33,7 @@ export function MembersTable({
   onSort,
   onEdit,
   onToggleActive,
+  onDelete,
   onRowClick,
   onRoleFilter,
 }: MembersTableProps) {
@@ -81,6 +83,7 @@ export function MembersTable({
                 feeds={feedsByMember[member.id] ?? []}
                 onEdit={() => onEdit(member)}
                 onToggleActive={() => onToggleActive(member)}
+                onDelete={() => onDelete(member)}
                 onRowClick={() => onRowClick(member)}
                 onRoleClick={onRoleFilter}
               />
