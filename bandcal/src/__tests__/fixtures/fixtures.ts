@@ -70,6 +70,7 @@ export const mockEvent: BandEvent = {
   location: 'Proberaum',
   description: 'Setlist durchgehen',
   manager_notes: null,
+  all_day: 0,
   event_type: 'Probe',
   status: 'TENTATIVE',
   sequence: 0,

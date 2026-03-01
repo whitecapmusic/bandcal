@@ -182,6 +182,7 @@ export interface BandEvent {
   location: string | null;
   description: string | null;
   manager_notes: string | null;
+  all_day: number;
   event_type: EventType;
   status: EventStatus;
   sequence: number;
@@ -387,6 +388,7 @@ export const api = {
     location: string | null,
     description: string | null,
     managerNotes: string | null,
+    allDay: boolean,
     eventType: string,
     status: string,
     recipientIds: number[],
@@ -398,6 +400,7 @@ export const api = {
       location,
       description,
       managerNotes,
+      allDay,
       eventType,
       status,
       recipientIds,
@@ -410,6 +413,7 @@ export const api = {
     location: string | null,
     description: string | null,
     managerNotes: string | null,
+    allDay: boolean,
     eventType: string,
     status: string,
     recipientIds: number[],
@@ -422,6 +426,7 @@ export const api = {
       location,
       description,
       managerNotes,
+      allDay,
       eventType,
       status,
       recipientIds,

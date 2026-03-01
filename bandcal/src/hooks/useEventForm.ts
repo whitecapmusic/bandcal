@@ -62,6 +62,10 @@ export interface UseEventFormReturn {
   setRecipientIds: (ids: number[]) => void;
   originalRecipientIds: number[];
 
+  // All-day toggle
+  allDay: boolean;
+  setAllDay: (v: boolean) => void;
+
   // Validation
   titleError: string | null;
   setTitleError: (e: string | null) => void;
@@ -115,6 +119,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const [managerNotes, setManagerNotes] = useState('');
   const [recipientIds, setRecipientIds] = useState<number[]>([]);
   const [originalRecipientIds, setOriginalRecipientIds] = useState<number[]>([]);
+  const [allDay, setAllDay] = useState(true);
 
   const [titleError, setTitleError] = useState<string | null>(null);
 
@@ -146,10 +151,20 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         throw new Error('Start- und Enddatum sind erforderlich');
       }
 
-      const startAt = buildLocalISO(startDate, startTime);
-      const endAt = buildLocalISO(endDate, endTime);
+      let startAt: string;
+      let endAt: string;
 
-      if (endAt <= startAt) {
+      if (allDay) {
+        // All-day: use date-only with T00:00:00.000Z suffix
+        startAt = format(startDate, 'yyyy-MM-dd') + 'T00:00:00.000Z';
+        endAt = format(endDate, 'yyyy-MM-dd') + 'T00:00:00.000Z';
+      } else {
+        startAt = buildLocalISO(startDate, startTime);
+        endAt = buildLocalISO(endDate, endTime);
+      }
+
+      // Skip end > start validation for all-day (same-day events have equal timestamps)
+      if (!allDay && endAt <= startAt) {
         throw new Error('Enddatum muss nach dem Startdatum liegen');
       }
 
@@ -162,6 +177,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           location.trim() || null,
           description.trim() || null,
           managerNotes.trim() || null,
+          allDay,
           eventType,
           event.status,
           recipientIds,
@@ -174,6 +190,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           location.trim() || null,
           description.trim() || null,
           managerNotes.trim() || null,
+          allDay,
           eventType,
           'TENTATIVE' as EventStatus,
           recipientIds,
@@ -210,6 +227,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setLocation(event.location ?? '');
         setDescription(event.description ?? '');
         setManagerNotes(event.manager_notes ?? '');
+        setAllDay(event.all_day === 1);
         const recipients = eventMemberIds ?? [];
         setRecipientIds(recipients);
         setOriginalRecipientIds(recipients);
@@ -237,6 +255,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           setLocation(prefill.location);
           setDescription(prefill.description);
           setManagerNotes('');
+          setAllDay(false);
           setRecipientIds(allActiveIds);
           setOriginalRecipientIds([]);
           setIcloudEventId(prefill.icloudEventId);
@@ -256,6 +275,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           setLocation('');
           setDescription('');
           setManagerNotes('');
+          setAllDay(true);
           setRecipientIds(allActiveIds);
           setOriginalRecipientIds([]);
           setIcloudEventId(null);
@@ -332,6 +352,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     recipientIds,
     setRecipientIds,
     originalRecipientIds,
+
+    allDay,
+    setAllDay,
 
     titleError,
     setTitleError,

@@ -81,6 +81,28 @@ export function EventModal(props: EventModalProps) {
                     <TypeSegmentedControl value={form.eventType} onChange={form.setEventType} />
                   </div>
 
+                  {/* All-day toggle */}
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm font-medium">Ganztägig</span>
+                    <button
+                      type="button"
+                      onClick={() => form.setAllDay(!form.allDay)}
+                      className={cn(
+                        'relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors',
+                        form.allDay ? 'bg-primary' : 'bg-muted-foreground/30',
+                      )}
+                      aria-pressed={form.allDay}
+                      aria-label="Ganztägig"
+                    >
+                      <span
+                        className={cn(
+                          'pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition-transform',
+                          form.allDay ? 'translate-x-4' : 'translate-x-0',
+                        )}
+                      />
+                    </button>
+                  </div>
+
                   {/* Title */}
                   <div className="space-y-1.5">
                     <label htmlFor="event-title" className="text-sm font-medium">
@@ -116,13 +138,15 @@ export function EventModal(props: EventModalProps) {
                           ariaLabel="Startdatum"
                         />
                       </div>
-                      <input
-                        type="time"
-                        value={form.startTime}
-                        onChange={(e) => form.setStartTime(e.target.value)}
-                        aria-label="Startzeit"
-                        className="h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
-                      />
+                      {!form.allDay && (
+                        <input
+                          type="time"
+                          value={form.startTime}
+                          onChange={(e) => form.setStartTime(e.target.value)}
+                          aria-label="Startzeit"
+                          className="h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
+                        />
+                      )}
                     </div>
                   </div>
 
@@ -138,13 +162,15 @@ export function EventModal(props: EventModalProps) {
                           ariaLabel="Enddatum"
                         />
                       </div>
-                      <input
-                        type="time"
-                        value={form.endTime}
-                        onChange={(e) => form.setEndTime(e.target.value)}
-                        aria-label="Endzeit"
-                        className="h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
-                      />
+                      {!form.allDay && (
+                        <input
+                          type="time"
+                          value={form.endTime}
+                          onChange={(e) => form.setEndTime(e.target.value)}
+                          aria-label="Endzeit"
+                          className="h-9 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
+                        />
+                      )}
                     </div>
                   </div>
 

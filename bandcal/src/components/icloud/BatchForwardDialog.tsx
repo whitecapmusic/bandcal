@@ -136,6 +136,7 @@ export function BatchForwardDialog({
           ev.location ?? null,
           ev.description ?? null,
           null,
+          ev.allDay === 1,
           row.eventType,
           'TENTATIVE',
           recipientIds,
