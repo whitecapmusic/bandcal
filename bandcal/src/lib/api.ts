@@ -23,6 +23,8 @@ export interface Settings {
   caldav_calendar_name: string;
   caldav_server_url: string;
   caldav_principal_path: string;
+  caldav_blocker_calendar_path: string;
+  caldav_blocker_calendar_name: string;
   caldav_last_test_at: string | null;
   caldav_last_test_ok: number;
   caldav_connected: number;
@@ -60,6 +62,7 @@ export interface Blocker {
   end_at: string;
   title: string;
   note: string | null;
+  manager_notes: string | null;
   all_day: number; // 0 | 1
   feed_uid: string | null;
   source: 'manual' | 'feed';
@@ -178,6 +181,7 @@ export interface BandEvent {
   end_at: string;
   location: string | null;
   description: string | null;
+  manager_notes: string | null;
   event_type: EventType;
   status: EventStatus;
   sequence: number;
@@ -326,6 +330,7 @@ export const api = {
     memberIds: number[],
     title: string,
     note: string | null,
+    managerNotes: string | null,
     startAt: string,
     endAt: string,
     allDay: boolean,
@@ -336,6 +341,7 @@ export const api = {
       memberIds,
       title,
       note,
+      managerNotes,
       startAt,
       endAt,
       allDay,
@@ -346,10 +352,12 @@ export const api = {
     id: number,
     title: string,
     note: string | null,
+    managerNotes: string | null,
     startAt: string,
     endAt: string,
     allDay: boolean,
-  ): Promise<void> => invoke('update_blocker', { id, title, note, startAt, endAt, allDay }),
+  ): Promise<void> =>
+    invoke('update_blocker', { id, title, note, managerNotes, startAt, endAt, allDay }),
   deleteBlocker: (id: number, deleteSeries: boolean): Promise<void> =>
     invoke('delete_blocker', { id, deleteSeries }),
 
@@ -378,6 +386,7 @@ export const api = {
     endAt: string,
     location: string | null,
     description: string | null,
+    managerNotes: string | null,
     eventType: string,
     status: string,
     recipientIds: number[],
@@ -388,6 +397,7 @@ export const api = {
       endAt,
       location,
       description,
+      managerNotes,
       eventType,
       status,
       recipientIds,
@@ -399,6 +409,7 @@ export const api = {
     endAt: string,
     location: string | null,
     description: string | null,
+    managerNotes: string | null,
     eventType: string,
     status: string,
     recipientIds: number[],
@@ -410,6 +421,7 @@ export const api = {
       endAt,
       location,
       description,
+      managerNotes,
       eventType,
       status,
       recipientIds,
@@ -427,6 +439,8 @@ export const api = {
   ): Promise<CalendarInfo[]> => invoke('test_caldav_connection', { caldavUrl, username, password }),
   selectCaldavCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
     invoke('select_caldav_calendar', { calendarPath, calendarName }),
+  selectCaldavBlockerCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
+    invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
   disconnectCaldav: (): Promise<void> => invoke('disconnect_caldav'),
   syncCaldav: (): Promise<SyncCaldavResult> => invoke('sync_caldav'),
   listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),

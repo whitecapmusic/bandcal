@@ -135,6 +135,7 @@ export function BatchForwardDialog({
           ev.endAt,
           ev.location ?? null,
           ev.description ?? null,
+          null,
           row.eventType,
           'TENTATIVE',
           recipientIds,

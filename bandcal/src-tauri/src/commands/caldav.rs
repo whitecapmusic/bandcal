@@ -651,7 +651,7 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
     // Query all manual blockers with future end_at and member names
     let rows = sqlx::query(
-        "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.all_day, \
+        "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
          b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
          FROM blockers b JOIN members m ON m.id = b.member_id \
          WHERE b.source = 'manual' AND b.end_at >= datetime('now')",
@@ -687,6 +687,7 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
         let all_day: i64 = row.get("all_day");
         let member_name: String = row.get("member_name");
         let note: Option<String> = row.get("note");
+        let manager_notes: Option<String> = row.get("manager_notes");
 
         match caldav::push::push_single_blocker(
             &client,
@@ -701,6 +702,7 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
             all_day == 1,
             &member_name,
             note.as_deref(),
+            manager_notes.as_deref(),
         )
         .await
         {
@@ -763,7 +765,7 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
 
     // Query non-cancelled events with future end_at
     let events = sqlx::query_as::<_, Event>(
-        "SELECT id, uid, title, start_at, end_at, location, description, \
+        "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
          event_type, status, sequence, created_at, updated_at \
          FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now')",
     )

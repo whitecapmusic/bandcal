@@ -21,6 +21,7 @@ pub struct Blocker {
     pub end_at: String,
     pub title: String,
     pub note: Option<String>,
+    pub manager_notes: Option<String>,
     pub all_day: i64, // 0 = timed, 1 = all-day
     pub feed_uid: Option<String>,
     pub source: String, // 'manual' | 'feed'
@@ -520,6 +521,7 @@ pub async fn create_blocker(
     member_ids: Vec<i64>,
     title: String,
     note: Option<String>,
+    manager_notes: Option<String>,
     start_at: String,
     end_at: String,
     all_day: bool,
@@ -641,12 +643,13 @@ pub async fn create_blocker(
         for (s, e) in &instances {
             sqlx::query(
                 "INSERT INTO blockers \
-                 (member_id, source, title, note, start_at, end_at, all_day, recurrence_group_id, created_at) \
-                 VALUES (?, 'manual', ?, ?, ?, ?, ?, ?, datetime('now'))"
+                 (member_id, source, title, note, manager_notes, start_at, end_at, all_day, recurrence_group_id, created_at) \
+                 VALUES (?, 'manual', ?, ?, ?, ?, ?, ?, ?, datetime('now'))"
             )
             .bind(member_id)
             .bind(&title)
             .bind(&note)
+            .bind(&manager_notes)
             .bind(s)
             .bind(e)
             .bind(if all_day { 1i64 } else { 0i64 })
@@ -674,22 +677,22 @@ pub async fn list_blockers(
 
     let query_str = match (member_id.is_some(), include_past) {
         (true, true) => {
-            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+            "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
              feed_uid, source, recurrence_group_id, created_at FROM blockers \
              WHERE member_id = ? ORDER BY start_at ASC"
         }
         (true, false) => {
-            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+            "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
              feed_uid, source, recurrence_group_id, created_at FROM blockers \
              WHERE member_id = ? AND end_at >= datetime('now') ORDER BY start_at ASC"
         }
         (false, true) => {
-            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+            "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
              feed_uid, source, recurrence_group_id, created_at FROM blockers \
              ORDER BY start_at ASC"
         }
         (false, false) => {
-            "SELECT id, member_id, start_at, end_at, title, note, all_day, \
+            "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
              feed_uid, source, recurrence_group_id, created_at FROM blockers \
              WHERE end_at >= datetime('now') ORDER BY start_at ASC"
         }
@@ -711,6 +714,7 @@ pub async fn update_blocker(
     id: i64,
     title: String,
     note: Option<String>,
+    manager_notes: Option<String>,
     start_at: String,
     end_at: String,
     all_day: bool,
@@ -718,11 +722,12 @@ pub async fn update_blocker(
     log::info!("Blocker aktualisiert: {} ('{}')", id, title);
 
     let rows_affected = sqlx::query(
-        "UPDATE blockers SET title = ?, note = ?, start_at = ?, end_at = ?, all_day = ? \
+        "UPDATE blockers SET title = ?, note = ?, manager_notes = ?, start_at = ?, end_at = ?, all_day = ? \
          WHERE id = ? AND source = 'manual'",
     )
     .bind(&title)
     .bind(&note)
+    .bind(&manager_notes)
     .bind(&start_at)
     .bind(&end_at)
     .bind(if all_day { 1i64 } else { 0i64 })

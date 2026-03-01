@@ -26,6 +26,7 @@ pub fn build_blocker_ics(
     all_day: bool,
     member_name: &str,
     note: Option<&str>,
+    manager_notes: Option<&str>,
 ) -> String {
     let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
 
@@ -76,10 +77,15 @@ pub fn build_blocker_ics(
     ics.push_str(&fold_line(&format!("SUMMARY:{}", escape_text(&summary))));
 
     // DESCRIPTION
-    let desc = match note {
+    let mut desc = match note {
         Some(n) => format!("Sperrtermin von {}\\n{}", member_name, escape_text(n)),
         None => format!("Sperrtermin von {}", member_name),
     };
+    if let Some(mn) = manager_notes {
+        if !mn.is_empty() {
+            desc.push_str(&format!("\\n\\nManager-Notizen:\\n{}", escape_text(mn)));
+        }
+    }
     ics.push_str(&fold_line(&format!("DESCRIPTION:{}", desc)));
 
     ics.push_str("TRANSP:OPAQUE\r\n");
@@ -137,12 +143,17 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
         }
     }
 
-    // DESCRIPTION: include event description + participant list
+    // DESCRIPTION: include event description + participant list + manager notes
     let participants = format!("Teilnehmer: {}", member_names.join(", "));
-    let desc = match &event.description {
+    let mut desc = match &event.description {
         Some(d) if !d.is_empty() => format!("{}\\n\\n{}", escape_text(d), participants),
         _ => participants,
     };
+    if let Some(ref mn) = event.manager_notes {
+        if !mn.is_empty() {
+            desc.push_str(&format!("\\n\\nManager-Notizen:\\n{}", escape_text(mn)));
+        }
+    }
     ics.push_str(&fold_line(&format!("DESCRIPTION:{}", desc)));
 
     // STATUS: map BandCal status to RFC 5545
@@ -182,6 +193,7 @@ pub async fn push_single_blocker(
     all_day: bool,
     member_name: &str,
     note: Option<&str>,
+    manager_notes: Option<&str>,
 ) -> Result<(), String> {
     let caldav_uid = format!("bandcal-blocker-{}@bandcal.app", blocker_id);
 
@@ -206,7 +218,7 @@ pub async fn push_single_blocker(
     .and_then(|row| row.get("caldav_etag"));
 
     // Generate ICS
-    let ics_body = build_blocker_ics(&caldav_uid, title, start_at, end_at, all_day, member_name, note);
+    let ics_body = build_blocker_ics(&caldav_uid, title, start_at, end_at, all_day, member_name, note, manager_notes);
 
     // PUT to CalDAV
     let new_etag = client::caldav_put(

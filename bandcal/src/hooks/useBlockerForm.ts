@@ -26,6 +26,8 @@ export interface UseBlockerFormReturn {
   setTitle: (v: string) => void;
   note: string;
   setNote: (v: string) => void;
+  managerNotes: string;
+  setManagerNotes: (v: string) => void;
   allDay: boolean;
   setAllDay: (v: boolean) => void;
   startDate: Date | null;
@@ -94,6 +96,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
   // Form fields
   const [title, setTitle] = useState('');
   const [note, setNote] = useState('');
+  const [managerNotes, setManagerNotes] = useState('');
   const [allDay, setAllDay] = useState(true);
   const [startDate, setStartDate] = useState<Date | null>(null);
   const [startTime, setStartTime] = useState('09:00');
@@ -135,6 +138,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
           editBlocker.id,
           title.trim(),
           note.trim() || null,
+          managerNotes.trim() || null,
           startAt,
           endAt,
           allDay,
@@ -157,6 +161,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
           selectedMemberIds,
           title.trim(),
           note.trim() || null,
+          managerNotes.trim() || null,
           startAt,
           endAt,
           allDay,
@@ -179,6 +184,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
         // Edit mode
         setTitle(editBlocker.title);
         setNote(editBlocker.note ?? '');
+        setManagerNotes(editBlocker.manager_notes ?? '');
         setAllDay(editBlocker.all_day === 1);
         try {
           setStartDate(parseLocalISO(editBlocker.start_at));
@@ -197,6 +203,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
         const baseDate = initialDate ?? getDefaultStartDate();
         setTitle('');
         setNote('');
+        setManagerNotes('');
         setAllDay(true);
         setStartDate(baseDate);
         setStartTime('09:00');
@@ -241,6 +248,8 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
     setTitle,
     note,
     setNote,
+    managerNotes,
+    setManagerNotes,
     allDay,
     setAllDay,
     startDate,

@@ -56,6 +56,8 @@ export interface UseEventFormReturn {
   setLocation: (v: string) => void;
   description: string;
   setDescription: (v: string) => void;
+  managerNotes: string;
+  setManagerNotes: (v: string) => void;
   recipientIds: number[];
   setRecipientIds: (ids: number[]) => void;
   originalRecipientIds: number[];
@@ -110,6 +112,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const [endTime, setEndTime] = useState('21:00');
   const [location, setLocation] = useState('');
   const [description, setDescription] = useState('');
+  const [managerNotes, setManagerNotes] = useState('');
   const [recipientIds, setRecipientIds] = useState<number[]>([]);
   const [originalRecipientIds, setOriginalRecipientIds] = useState<number[]>([]);
 
@@ -158,6 +161,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           endAt,
           location.trim() || null,
           description.trim() || null,
+          managerNotes.trim() || null,
           eventType,
           event.status,
           recipientIds,
@@ -169,6 +173,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           endAt,
           location.trim() || null,
           description.trim() || null,
+          managerNotes.trim() || null,
           eventType,
           'TENTATIVE' as EventStatus,
           recipientIds,
@@ -200,6 +205,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setEndTime(parseTimeFromISO(event.end_at));
         setLocation(event.location ?? '');
         setDescription(event.description ?? '');
+        setManagerNotes(event.manager_notes ?? '');
         const recipients = eventMemberIds ?? [];
         setRecipientIds(recipients);
         setOriginalRecipientIds(recipients);
@@ -214,6 +220,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setEndTime(parseTimeFromISO(prefill.endAt));
         setLocation(prefill.location);
         setDescription(prefill.description);
+        setManagerNotes('');
         setRecipientIds([]);
         setOriginalRecipientIds([]);
         setIcloudEventId(prefill.icloudEventId);
@@ -232,6 +239,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setEndTime(defaultEndTime);
         setLocation('');
         setDescription('');
+        setManagerNotes('');
         setRecipientIds([]);
         setOriginalRecipientIds([]);
         setIcloudEventId(null);
@@ -293,6 +301,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     setLocation,
     description,
     setDescription,
+    managerNotes,
+    setManagerNotes,
     recipientIds,
     setRecipientIds,
     originalRecipientIds,
