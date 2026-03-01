@@ -186,7 +186,13 @@ pub async fn push_single_blocker(
     let caldav_uid = format!("bandcal-blocker-{}@bandcal.app", blocker_id);
 
     // Always compute resource URL fresh from base_calendar_url (never reuse stale href from push_log)
-    let resource_url = format!("{}bandcal-blocker-{}.ics", base_calendar_url, blocker_id);
+    // Ensure trailing slash so path segment joins correctly
+    let base = if base_calendar_url.ends_with('/') {
+        base_calendar_url.to_string()
+    } else {
+        format!("{}/", base_calendar_url)
+    };
+    let resource_url = format!("{}bandcal-blocker-{}.ics", base, blocker_id);
     log::info!("Push Blocker {} -> {}", blocker_id, resource_url);
 
     // Only fetch etag from push_log for conditional update
@@ -251,8 +257,14 @@ pub async fn push_single_event(
     let caldav_uid = format!("{}@bandcal.app", event.uid);
 
     // Always compute resource URL fresh from base_calendar_url (never reuse stale href from push_log)
-    let resource_url = format!("{}{}.ics", base_calendar_url, event.uid);
-    log::info!("Push Event {} ({}) -> {}", event.id, event.title, resource_url);
+    // Ensure trailing slash so path segment joins correctly
+    let base = if base_calendar_url.ends_with('/') {
+        base_calendar_url.to_string()
+    } else {
+        format!("{}/", base_calendar_url)
+    };
+    let resource_url = format!("{}{}.ics", base, event.uid);
+    log::info!("Push Event {} (uid={}) -> {}", event.id, event.uid, resource_url);
 
     // Only fetch etag from push_log for conditional update
     let etag: Option<String> = sqlx::query(

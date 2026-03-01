@@ -661,6 +661,21 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
     log::info!("Push Blocker gestartet: {} manuelle Blocker", rows.len());
 
+    // Clear stale push_log entries from previous URL scheme (e.g., double-path bug)
+    // Ensures fresh pushes use If-None-Match: * instead of stale If-Match etags
+    let current_base = if calendar_url.ends_with('/') {
+        calendar_url.clone()
+    } else {
+        format!("{}/", calendar_url)
+    };
+    sqlx::query(
+        "DELETE FROM caldav_push_log WHERE item_type = 'blocker' AND caldav_href NOT LIKE ?",
+    )
+    .bind(format!("{}%", current_base))
+    .execute(&state.db)
+    .await
+    .ok(); // Non-fatal: best-effort cleanup
+
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
@@ -756,6 +771,21 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     .await?;
 
     log::info!("Push Events gestartet: {} Events", events.len());
+
+    // Clear stale push_log entries from previous URL scheme (e.g., double-path bug)
+    // Ensures fresh pushes use If-None-Match: * instead of stale If-Match etags
+    let current_base = if calendar_url.ends_with('/') {
+        calendar_url.clone()
+    } else {
+        format!("{}/", calendar_url)
+    };
+    sqlx::query(
+        "DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?",
+    )
+    .bind(format!("{}%", current_base))
+    .execute(&state.db)
+    .await
+    .ok(); // Non-fatal: best-effort cleanup
 
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
