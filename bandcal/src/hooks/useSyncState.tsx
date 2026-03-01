@@ -1,7 +1,13 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { api, type SyncProgress, type SyncResult, type SyncCaldavResult } from '../lib/api';
+import {
+  api,
+  type SyncProgress,
+  type SyncResult,
+  type SyncCaldavResult,
+  type PushCaldavResult,
+} from '../lib/api';
 import { showApiError } from '@/lib/errors';
 
 interface SyncState {
@@ -72,11 +78,27 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
       // Sync iCloud CalDAV if connected
       let caldavResult: SyncCaldavResult | null = null;
+      let eventPushResult: PushCaldavResult | null = null;
+      let blockerPushResult: PushCaldavResult | null = null;
       try {
         const settings = await api.getSettings();
         if (settings.caldav_connected) {
           toast.loading('iCloud-Kalender wird synchronisiert...', { id: 'sync' });
           caldavResult = await api.syncCaldav();
+
+          // Push events to iCloud
+          try {
+            eventPushResult = await api.pushEventsToCaldav();
+          } catch (err) {
+            console.error('[BandCal] CalDAV event push error:', err);
+          }
+
+          // Push blockers to iCloud
+          try {
+            blockerPushResult = await api.pushBlockersToCaldav();
+          } catch (err) {
+            console.error('[BandCal] CalDAV blocker push error:', err);
+          }
         }
       } catch (err) {
         // Sync-Fehler beim App-Start: kein Toast (per locked decision)
@@ -93,6 +115,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       let combinedMessage = message;
       if (caldavResult && caldavResult.synced > 0) {
         combinedMessage += ` + ${caldavResult.synced} iCloud-Termine`;
+      }
+      const totalPushed = (eventPushResult?.pushed ?? 0) + (blockerPushResult?.pushed ?? 0);
+      if (totalPushed > 0) {
+        combinedMessage += ` + ${totalPushed} gepusht`;
       }
 
       if (hasErrors) {
