@@ -110,6 +110,8 @@ pub struct Settings {
     pub caldav_last_test_at: Option<String>,
     pub caldav_last_test_ok: i64,
     pub caldav_connected: i64,
+    pub caldav_blocker_calendar_path: String,
+    pub caldav_blocker_calendar_name: String,
     pub band_logo: String,
 }
 
@@ -123,6 +125,7 @@ pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
          caldav_url, caldav_username, caldav_password, caldav_calendar_path, \
          caldav_calendar_name, caldav_server_url, caldav_principal_path, \
          caldav_last_test_at, caldav_last_test_ok, caldav_connected, \
+         caldav_blocker_calendar_path, caldav_blocker_calendar_name, \
          band_logo \
          FROM settings WHERE id = 1",
     )
