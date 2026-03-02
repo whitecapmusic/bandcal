@@ -648,7 +648,7 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 /// Helper: read CalDAV push settings for a specific calendar type.
 /// `calendar_type` is "event" (uses caldav_calendar_path) or "blocker" (uses caldav_blocker_calendar_path).
 /// Returns (calendar_url, username, password) or None if not connected/configured.
-async fn read_caldav_push_settings(
+pub async fn read_caldav_push_settings(
     db: &sqlx::SqlitePool,
     calendar_type: &str,
 ) -> Result<Option<(String, String, String)>> {
