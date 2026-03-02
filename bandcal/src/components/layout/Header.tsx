@@ -1,9 +1,9 @@
+import { useState, useEffect } from 'react';
 import { useLocation } from 'react-router';
 import { Sun, Moon, RefreshCw, X } from 'lucide-react';
 import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { useTheme } from '../../hooks/useTheme';
-import { parseLocalISO } from '../../lib/dates';
 import { useSyncState } from '../../hooks/useSyncState';
 import { Button } from '../ui/button';
 
@@ -19,6 +19,13 @@ export default function Header() {
   const { theme, toggle } = useTheme();
   const location = useLocation();
   const { isSyncing, lastSyncAt, triggerSync, cancel } = useSyncState();
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (isSyncing || !lastSyncAt) return;
+    const id = setInterval(() => setTick((t) => t + 1), 60_000);
+    return () => clearInterval(id);
+  }, [isSyncing, lastSyncAt]);
 
   const pageTitle = routeTitles[location.pathname] ?? 'BandCal';
 
@@ -33,7 +40,7 @@ export default function Header() {
         {lastSyncAt && (
           <span className="text-xs text-muted-foreground">
             Letzter Sync:{' '}
-            {formatDistanceToNow(parseLocalISO(lastSyncAt), { addSuffix: true, locale: de })}
+            {formatDistanceToNow(new Date(lastSyncAt), { addSuffix: true, locale: de })}
           </span>
         )}
 
