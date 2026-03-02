@@ -70,7 +70,10 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
   // Register refresh callback so parent can trigger reload after forward
   useEffect(() => {
     if (onRefresh) {
-      onRefresh(() => void loadData());
+      onRefresh(() => {
+        void loadData();
+        setSelectedIds(new Set());
+      });
     }
   }, [onRefresh, loadData]);
 
