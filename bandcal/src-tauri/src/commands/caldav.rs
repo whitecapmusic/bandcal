@@ -160,6 +160,59 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         }
     }
 
+    // --- Zombie cleanup: remove icloud_events within sync window that were NOT in the REPORT ---
+    let mut zombie_deleted = 0usize;
+    let fetched_uids: Vec<&str> = events.iter().map(|e| e.uid.as_str()).collect();
+
+    if fetched_uids.is_empty() {
+        log::warn!("CalDAV Sync: Keine Events im REPORT - ueberspringe Zombie-Cleanup");
+    } else {
+        let start_rfc = start.to_rfc3339();
+        let end_rfc = end.to_rfc3339();
+
+        // Build dynamic IN clause: "?,?,?" with one placeholder per UID
+        let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+
+        // Step A: Delete orphaned icloud_event_forwards for zombie events
+        let forwards_sql = format!(
+            "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
+             SELECT id FROM icloud_events WHERE start_at >= ? AND start_at <= ? AND uid NOT IN ({}))",
+            uid_placeholders
+        );
+        let mut forwards_query = sqlx::query(&forwards_sql)
+            .bind(&start_rfc)
+            .bind(&end_rfc);
+        for uid in &fetched_uids {
+            forwards_query = forwards_query.bind(*uid);
+        }
+        if let Err(e) = forwards_query.execute(db).await {
+            errors.push(format!("Zombie-Forwards-Cleanup-Fehler: {}", e));
+        }
+
+        // Step B: Delete the zombie icloud_events themselves
+        let events_sql = format!(
+            "DELETE FROM icloud_events WHERE start_at >= ? AND start_at <= ? AND uid NOT IN ({})",
+            uid_placeholders
+        );
+        let mut events_query = sqlx::query(&events_sql)
+            .bind(&start_rfc)
+            .bind(&end_rfc);
+        for uid in &fetched_uids {
+            events_query = events_query.bind(*uid);
+        }
+        match events_query.execute(db).await {
+            Ok(r) => zombie_deleted = r.rows_affected() as usize,
+            Err(e) => errors.push(format!("Zombie-Cleanup-Fehler: {}", e)),
+        }
+
+        if zombie_deleted > 0 {
+            log::info!(
+                "CalDAV Sync: {} Zombie-Events entfernt (nicht mehr auf iCloud)",
+                zombie_deleted
+            );
+        }
+    }
+
     // Delete cached events whose start_at < 30 days ago (cleanup)
     let cutoff = (now - chrono::Duration::days(30)).to_rfc3339();
     let delete_result = sqlx::query("DELETE FROM icloud_events WHERE start_at < ?")
@@ -167,7 +220,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         .execute(db)
         .await;
 
-    let deleted = match delete_result {
+    let deleted = zombie_deleted + match delete_result {
         Ok(r) => r.rows_affected() as usize,
         Err(e) => {
             errors.push(format!("Cleanup-Fehler: {}", e));
