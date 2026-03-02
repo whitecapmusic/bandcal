@@ -668,6 +668,109 @@ pub async fn import_database(
     app_handle.restart();
 }
 
+/// Returns the current database file path as a string.
+#[tauri::command]
+pub async fn get_db_path(state: State<'_, AppState>) -> Result<String> {
+    Ok(state.db_path.to_string_lossy().to_string())
+}
+
+/// Change the database storage location.
+/// Opens a native folder picker, validates write access, copies the DB,
+/// writes config, and restarts the app.
+#[tauri::command]
+pub async fn change_db_path(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    use tauri::Manager;
+    use tauri_plugin_dialog::DialogExt;
+
+    // Open native folder picker (Rust-side, consistent with export/import pattern)
+    let folder = app_handle
+        .dialog()
+        .file()
+        .set_title("Datenbank-Speicherort auswählen")
+        .blocking_pick_folder();
+
+    let folder = match folder {
+        Some(path) => path
+            .as_path()
+            .ok_or_else(|| AppError::Other("Ungültiger Ordnerpfad".to_string()))?
+            .to_path_buf(),
+        None => return Err(AppError::Other("Abgebrochen".to_string())),
+    };
+
+    let new_db_path = folder.join("bandcal.sqlite");
+
+    // Validate: test-write a temp file to prove the directory is writable
+    let test_file = folder.join(".bandcal-write-test");
+    std::fs::write(&test_file, b"test")
+        .map_err(|e| AppError::Other(format!("Ordner nicht beschreibbar: {}", e)))?;
+    let _ = std::fs::remove_file(&test_file);
+
+    // Flush WAL before copying
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&state.db)
+        .await;
+
+    // Close pool (release locks)
+    state.db.close().await;
+
+    // Copy current DB to new location (skip WAL/SHM files)
+    let current_db = &state.db_path;
+    if current_db.exists() {
+        std::fs::copy(current_db, &new_db_path)
+            .map_err(|e| AppError::Other(format!("Kopieren fehlgeschlagen: {}", e)))?;
+    }
+
+    // Write config
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+
+    crate::config::write_config(
+        &data_dir,
+        &crate::config::DbConfig {
+            db_path: Some(new_db_path.to_string_lossy().to_string()),
+        },
+    )
+    .map_err(|e| AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e)))?;
+
+    log::info!(
+        "Datenbank-Speicherort geändert: {}",
+        new_db_path.display()
+    );
+
+    // Restart
+    app_handle.restart();
+}
+
+/// Reset database path to default (app_data_dir).
+/// Writes config with db_path: None and restarts.
+/// Does NOT copy the DB back -- the default location still has the original.
+#[tauri::command]
+pub async fn reset_db_path(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    use tauri::Manager;
+
+    state.db.close().await;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+
+    crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
+        .map_err(|e| AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e)))?;
+
+    log::info!("Datenbank-Speicherort zurückgesetzt auf Standard");
+
+    app_handle.restart();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,6 @@
 pub mod caldav;
 mod commands;
+pub mod config;
 pub mod dateutil;
 mod db;
 mod error;
@@ -22,11 +23,12 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             // Initialize the SQLite database asynchronously within Tauri's async runtime
-            let db = tauri::async_runtime::block_on(setup_db(app));
+            let (db, db_path) = tauri::async_runtime::block_on(setup_db(app));
 
             // Register the database pool in Tauri's managed state so all commands can access it
             app.manage(AppState {
                 db,
+                db_path,
                 sync_cancel: Arc::new(AtomicBool::new(false)),
             });
 
@@ -91,6 +93,9 @@ pub fn run() {
             commands::settings::factory_reset,
             commands::settings::export_database,
             commands::settings::import_database,
+            commands::settings::get_db_path,
+            commands::settings::change_db_path,
+            commands::settings::reset_db_path,
             commands::caldav::test_caldav_connection,
             commands::caldav::select_caldav_calendar,
             commands::caldav::select_caldav_blocker_calendar,
