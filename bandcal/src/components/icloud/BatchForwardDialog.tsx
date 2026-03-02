@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Dialog } from 'radix-ui';
-import { X, TriangleAlert } from 'lucide-react';
+import { X, TriangleAlert, ChevronDown } from 'lucide-react';
 import { format } from 'date-fns';
 import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
@@ -14,6 +14,7 @@ import {
 } from '@/lib/api';
 import { RecipientPicker } from '@/components/events/RecipientPicker';
 import { useConflicts } from '@/hooks/useConflicts';
+import { cn } from '@/lib/utils';
 
 interface BatchForwardDialogProps {
   open: boolean;
@@ -81,20 +82,36 @@ export function BatchForwardDialog({
     current: 0,
     total: 0,
   });
+  const [teilnehmerOpen, setTeilnehmerOpen] = useState(false);
+  const [memberCount, setMemberCount] = useState(0);
 
   // Reset state when dialog opens
   useEffect(() => {
     if (open) {
-      setRecipientIds([]);
       setSendImmediately(false);
       setForwarding(false);
       setProgress({ current: 0, total: 0 });
+      setTeilnehmerOpen(false);
       // Initialize row states with null event type (user must select)
       const map = new Map<number, EventRowState>();
       for (const ev of events) {
         map.set(ev.id, { eventType: null });
       }
       setRowStates(map);
+
+      // Fetch all active members and pre-select all
+      api
+        .listMembers()
+        .then((list) => {
+          const activeIds = list.filter((m) => m.active !== 0).map((m) => m.id);
+          setRecipientIds(activeIds);
+          setMemberCount(activeIds.length);
+        })
+        .catch(() => {
+          // Non-critical -- user can still manually select
+          setRecipientIds([]);
+          setMemberCount(0);
+        });
     }
   }, [open, events]);
 
@@ -188,6 +205,8 @@ export function BatchForwardDialog({
   const progressPercent =
     progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 
+  const allSelected = memberCount > 0 && recipientIds.length === memberCount;
+
   return (
     <Dialog.Root
       open={open}
@@ -225,10 +244,38 @@ export function BatchForwardDialog({
 
           {/* Scrollable body */}
           <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
-            {/* Shared settings: recipients */}
-            <div className="space-y-2">
-              <span className="text-sm font-medium">Teilnehmer</span>
-              <RecipientPicker selectedIds={recipientIds} onChange={setRecipientIds} />
+            {/* Shared settings: recipients — collapsible */}
+            <div className="border border-border rounded-md overflow-hidden">
+              {/* Clickable header */}
+              <button
+                type="button"
+                onClick={() => setTeilnehmerOpen((o) => !o)}
+                disabled={forwarding}
+                className="w-full flex items-center justify-between px-3 py-2 hover:bg-muted transition-colors text-left disabled:opacity-50"
+              >
+                <span className="text-sm font-medium">Teilnehmer</span>
+                <div className="flex items-center gap-2">
+                  {!teilnehmerOpen && (
+                    <span className="text-xs text-muted-foreground">
+                      {allSelected ? 'Alle' : `${recipientIds.length} ausgewählt`}
+                    </span>
+                  )}
+                  <ChevronDown
+                    size={15}
+                    className={cn(
+                      'text-muted-foreground transition-transform duration-200',
+                      teilnehmerOpen ? 'rotate-180' : 'rotate-0',
+                    )}
+                  />
+                </div>
+              </button>
+
+              {/* Expanded content */}
+              {teilnehmerOpen && (
+                <div className="px-3 pb-3 pt-2 border-t border-border">
+                  <RecipientPicker selectedIds={recipientIds} onChange={setRecipientIds} />
+                </div>
+              )}
             </div>
 
             {/* Status info (read-only) */}
