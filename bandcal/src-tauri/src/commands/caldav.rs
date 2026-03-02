@@ -468,6 +468,154 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
     sync_caldav_inner(&state.db).await
 }
 
+// ---------------------------------------------------------------------------
+// CalDAV Blocker Pull: import blocker calendar events as blockers for all members
+// ---------------------------------------------------------------------------
+
+pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavResponse> {
+    log::info!("CalDAV Blocker-Sync gestartet");
+
+    // Read blocker calendar settings (reuses existing helper)
+    let settings = read_caldav_push_settings(db, "blocker").await?;
+    let (calendar_url, username, password) = match settings {
+        Some(s) => s,
+        None => {
+            log::info!("CalDAV Blocker-Sync: Kein Blocker-Kalender konfiguriert, uebersprungen");
+            return Ok(SyncCaldavResponse {
+                synced: 0,
+                deleted: 0,
+                errors: vec![],
+            });
+        }
+    };
+
+    // Calculate time range: 7 days ago to 1 year from now (same as sync_caldav_inner)
+    let now = chrono::Utc::now();
+    let start = now - chrono::Duration::days(7);
+    let end = now + chrono::Duration::days(365);
+
+    let start_utc = start.format("%Y%m%dT%H%M%SZ").to_string();
+    let end_utc = end.format("%Y%m%dT%H%M%SZ").to_string();
+
+    // Build CalDAV client
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    // Fetch events from the blocker calendar
+    let events = match caldav::client::fetch_events(
+        &client,
+        &calendar_url,
+        &username,
+        &password,
+        &start_utc,
+        &end_utc,
+    )
+    .await
+    {
+        Ok(evts) => evts,
+        Err(e) => {
+            // On 401 error: mark connection as faulty (same pattern as sync_caldav_inner)
+            if e.contains("401") || e.contains("ungueltig") || e.contains("Passwort") {
+                let _ = sqlx::query("UPDATE settings SET caldav_last_test_ok = 0 WHERE id = 1")
+                    .execute(db)
+                    .await;
+            }
+            return Err(AppError::Other(e));
+        }
+    };
+
+    // Query all active member IDs
+    let member_rows = sqlx::query("SELECT id FROM members WHERE active = 1")
+        .fetch_all(db)
+        .await?;
+    let member_ids: Vec<i64> = member_rows.iter().map(|r| r.get("id")).collect();
+
+    if member_ids.is_empty() {
+        log::warn!("CalDAV Blocker-Sync: Keine aktiven Mitglieder gefunden");
+        return Ok(SyncCaldavResponse {
+            synced: 0,
+            deleted: 0,
+            errors: vec![],
+        });
+    }
+
+    let mut synced = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    // Upsert each fetched event as a blocker for EACH active member
+    for event in &events {
+        let all_day_val: i64 = if event.all_day { 1 } else { 0 };
+
+        for member_id in &member_ids {
+            let result = sqlx::query(
+                "INSERT INTO blockers (member_id, feed_uid, source, title, note, start_at, end_at, all_day, created_at) \
+                 VALUES (?, ?, 'caldav', ?, NULL, ?, ?, ?, datetime('now')) \
+                 ON CONFLICT(member_id, feed_uid) DO UPDATE SET \
+                   title=excluded.title, start_at=excluded.start_at, \
+                   end_at=excluded.end_at, all_day=excluded.all_day"
+            )
+            .bind(member_id)
+            .bind(&event.uid)
+            .bind(&event.title)
+            .bind(&event.start_at)
+            .bind(&event.end_at)
+            .bind(all_day_val)
+            .execute(db)
+            .await;
+
+            match result {
+                Ok(_) => synced += 1,
+                Err(e) => errors.push(format!(
+                    "DB-Fehler fuer Blocker {} / Mitglied {}: {}",
+                    event.uid, member_id, e
+                )),
+            }
+        }
+    }
+
+    // Reconciliation: delete blocker entries for events no longer on iCloud
+    let fetched_uids: Vec<&str> = events.iter().map(|e| e.uid.as_str()).collect();
+    let mut deleted = 0usize;
+
+    if fetched_uids.is_empty() {
+        log::warn!("CalDAV Blocker-Sync: Keine Events im REPORT - ueberspringe Cleanup");
+    } else {
+        // Build dynamic IN clause
+        let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let delete_sql = format!(
+            "DELETE FROM blockers WHERE source = 'caldav' AND feed_uid NOT IN ({})",
+            uid_placeholders
+        );
+        let mut delete_query = sqlx::query(&delete_sql);
+        for uid in &fetched_uids {
+            delete_query = delete_query.bind(*uid);
+        }
+        match delete_query.execute(db).await {
+            Ok(r) => deleted = r.rows_affected() as usize,
+            Err(e) => errors.push(format!("Blocker-Cleanup-Fehler: {}", e)),
+        }
+    }
+
+    log::info!(
+        "CalDAV Blocker-Sync abgeschlossen: {} synchronisiert, {} geloescht, {} Fehler",
+        synced, deleted, errors.len()
+    );
+    for err in &errors {
+        log::error!("CalDAV Blocker-Sync-Fehler: {}", err);
+    }
+
+    Ok(SyncCaldavResponse {
+        synced,
+        deleted,
+        errors,
+    })
+}
+
+/// Pull/import blockers from the connected CalDAV blocker calendar for all active members.
+#[tauri::command]
+pub async fn sync_caldav_blockers(state: State<'_, AppState>) -> Result<SyncCaldavResponse> {
+    sync_caldav_blockers_inner(&state.db).await
+}
+
 /// Result of a CalDAV push operation (camelCase for frontend).
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
