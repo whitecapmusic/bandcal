@@ -4,6 +4,7 @@ import { Settings, api } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
 import { SettingsField } from './SettingsField';
 import { useTheme } from '@/hooks/useTheme';
+import { BackupSection } from './BackupSection';
 import { FactoryResetSection } from './FactoryResetSection';
 
 interface GeneralTabProps {
@@ -196,6 +197,7 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
         </div>
       </section>
 
+      <BackupSection />
       <FactoryResetSection />
     </div>
   );
