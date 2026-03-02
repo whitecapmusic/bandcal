@@ -5,6 +5,7 @@ import { showApiError } from '@/lib/errors';
 import { SettingsField } from './SettingsField';
 import { useTheme } from '@/hooks/useTheme';
 import { BackupSection } from './BackupSection';
+import { DatabasePathSection } from './DatabasePathSection';
 import { FactoryResetSection } from './FactoryResetSection';
 
 interface GeneralTabProps {
@@ -198,6 +199,7 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
       </section>
 
       <BackupSection />
+      <DatabasePathSection />
       <FactoryResetSection />
     </div>
   );
