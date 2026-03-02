@@ -296,7 +296,7 @@ export function BatchForwardDialog({
                 className="w-4 h-4 rounded border-border"
                 style={{ accentColor: 'hsl(var(--primary))' }}
               />
-              <span className="text-sm">Einladungen sofort senden</span>
+              <span className="text-sm">E-Mails sofort senden</span>
             </label>
 
             {/* Event list */}
