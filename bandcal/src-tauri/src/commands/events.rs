@@ -1,4 +1,6 @@
+use crate::caldav;
 use crate::{db::AppState, error::Result};
+use sqlx::Row;
 use tauri::State;
 use uuid::Uuid;
 
@@ -183,10 +185,112 @@ pub async fn get_event_members(state: State<'_, AppState>, event_id: i64) -> Res
 }
 
 /// Hard-delete an event by id. ON DELETE CASCADE removes event_members rows.
+/// If the event was forwarded from an iCloud event, also deletes the source
+/// event from the CalDAV server and cleans up tracking entries.
 #[tauri::command]
 pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     log::info!("Event geloescht: {}", id);
 
+    // 1. Check if this event was forwarded from an iCloud event
+    let forward_row = sqlx::query(
+        "SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    if let Some(fwd) = forward_row {
+        let icloud_event_id: i64 = fwd.get("icloud_event_id");
+
+        // 2. Look up the source iCloud event's href and etag
+        let icloud_row = sqlx::query(
+            "SELECT href, etag FROM icloud_events WHERE id = ?",
+        )
+        .bind(icloud_event_id)
+        .fetch_optional(&state.db)
+        .await?;
+
+        if let Some(ic) = icloud_row {
+            let href: Option<String> = ic.get("href");
+            let etag: Option<String> = ic.get("etag");
+
+            if let Some(ref href_val) = href {
+                if !href_val.is_empty() {
+                    // 2c. Read CalDAV credentials
+                    match super::caldav::read_caldav_push_settings(&state.db, "event").await {
+                        Ok(Some((_, username, password))) => {
+                            // Build HTTP client and send DELETE
+                            match caldav::client::build_caldav_client() {
+                                Ok(client) => {
+                                    match caldav::client::caldav_delete(
+                                        &client,
+                                        href_val,
+                                        &username,
+                                        &password,
+                                        etag.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            log::info!(
+                                                "iCloud-Quell-Event geloescht via CalDAV: {}",
+                                                href_val
+                                            );
+                                        }
+                                        Err(e) => {
+                                            log::warn!(
+                                                "CalDAV DELETE fehlgeschlagen fuer {}: {} -- lokales Loeschen wird fortgesetzt",
+                                                href_val,
+                                                e
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "CalDAV HTTP-Client konnte nicht erstellt werden: {} -- lokales Loeschen wird fortgesetzt",
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            log::info!(
+                                "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer iCloud-Event {}",
+                                icloud_event_id
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "CalDAV-Einstellungen konnten nicht gelesen werden: {} -- lokales Loeschen wird fortgesetzt",
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2d. Clean up icloud_event_forwards entry
+        sqlx::query("DELETE FROM icloud_event_forwards WHERE bandcal_event_id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await?;
+
+        // 2e. Clean up icloud_events cache entry
+        sqlx::query("DELETE FROM icloud_events WHERE id = ?")
+            .bind(icloud_event_id)
+            .execute(&state.db)
+            .await?;
+    }
+
+    // 3. Clean up caldav_push_log entry (for events that were pushed to CalDAV)
+    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+
+    // 4. Delete the BandCal event (ON DELETE CASCADE handles event_members)
     sqlx::query("DELETE FROM events WHERE id = ?")
         .bind(id)
         .execute(&state.db)
