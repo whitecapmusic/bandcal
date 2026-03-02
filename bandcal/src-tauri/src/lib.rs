@@ -32,6 +32,9 @@ pub fn run() {
 
             log::info!("Tauri-Setup abgeschlossen, Datenbank initialisiert");
 
+            // Register the dialog plugin (for native file save/open dialogs)
+            app.handle().plugin(tauri_plugin_dialog::init())?;
+
             // Register the window-state plugin (desktop only)
             // This persists window size and position across restarts
             #[cfg(desktop)]
@@ -86,6 +89,8 @@ pub fn run() {
             commands::settings::remove_band_logo,
             commands::settings::get_reset_counts,
             commands::settings::factory_reset,
+            commands::settings::export_database,
+            commands::settings::import_database,
             commands::caldav::test_caldav_connection,
             commands::caldav::select_caldav_calendar,
             commands::caldav::select_caldav_blocker_calendar,

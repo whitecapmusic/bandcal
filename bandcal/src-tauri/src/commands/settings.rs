@@ -532,6 +532,142 @@ pub async fn remove_band_logo(
     Ok(())
 }
 
+/// Export the SQLite database to a user-chosen location via native save dialog.
+///
+/// Flushes the WAL journal first, then copies the main database file.
+/// Returns the destination path on success.
+#[tauri::command]
+pub async fn export_database(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String> {
+    use tauri::Manager;
+    use tauri_plugin_dialog::DialogExt;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+    let db_path = data_dir.join("bandcal.sqlite");
+
+    // Open native save dialog
+    let dest = app_handle
+        .dialog()
+        .file()
+        .set_title("Sicherung speichern")
+        .set_file_name("bandcal-backup.sqlite")
+        .add_filter("SQLite Datenbank", &["sqlite"])
+        .blocking_save_file();
+
+    let dest = match dest {
+        Some(path) => path
+            .as_path()
+            .ok_or_else(|| AppError::Other("Ungültiger Speicherpfad".to_string()))?
+            .to_path_buf(),
+        None => return Err(AppError::Other("Abgebrochen".to_string())),
+    };
+
+    // Flush WAL to main database file before copying
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&state.db)
+        .await?;
+
+    std::fs::copy(&db_path, &dest)
+        .map_err(|e| AppError::Other(format!("Sicherung fehlgeschlagen: {}", e)))?;
+
+    log::info!("Datenbank-Sicherung erstellt: {}", dest.display());
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+/// Import a SQLite database backup from a user-chosen file, replacing the current database.
+///
+/// Validates the import file is a valid BandCal database, backs up the current DB
+/// with a timestamp suffix, copies the import file over the current DB, removes
+/// WAL/SHM files for a clean start, and restarts the app.
+#[tauri::command]
+pub async fn import_database(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<()> {
+    use std::str::FromStr;
+    use tauri::Manager;
+    use tauri_plugin_dialog::DialogExt;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+    let db_path = data_dir.join("bandcal.sqlite");
+
+    // Open native file picker
+    let source = app_handle
+        .dialog()
+        .file()
+        .set_title("Sicherung auswählen")
+        .add_filter("SQLite Datenbank", &["sqlite", "db"])
+        .blocking_pick_file();
+
+    let source = match source {
+        Some(path) => path
+            .as_path()
+            .ok_or_else(|| AppError::Other("Ungültiger Dateipfad".to_string()))?
+            .to_path_buf(),
+        None => return Err(AppError::Other("Abgebrochen".to_string())),
+    };
+
+    if !source.exists() {
+        return Err(AppError::Other("Datei nicht gefunden".to_string()));
+    }
+
+    // Validate: open import file as a separate SQLite connection, check settings table
+    let check_opts = sqlx::sqlite::SqliteConnectOptions::from_str(&format!(
+        "sqlite:{}",
+        source.to_str().unwrap_or_default()
+    ))
+    .map_err(|_| AppError::Other("Ungültige Datenbank-Datei".to_string()))?
+    .read_only(true);
+
+    let check_pool = sqlx::SqlitePool::connect_with(check_opts)
+        .await
+        .map_err(|_| AppError::Other("Ungültige Datenbank-Datei".to_string()))?;
+
+    let check_result = sqlx::query("SELECT id FROM settings LIMIT 1")
+        .fetch_optional(&check_pool)
+        .await;
+    check_pool.close().await;
+
+    if check_result.is_err() {
+        return Err(AppError::Other(
+            "Ungültige Datenbank-Datei -- keine BandCal-Datenbank".to_string(),
+        ));
+    }
+
+    // Close current DB pool (releases WAL locks on Windows)
+    state.db.close().await;
+
+    // Backup current DB with timestamp
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup_path = data_dir.join(format!("bandcal.sqlite.bak-{}", timestamp));
+    if db_path.exists() {
+        let _ = std::fs::copy(&db_path, &backup_path);
+        log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
+    }
+
+    // Copy import file over current DB
+    std::fs::copy(&source, &db_path)
+        .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
+
+    // Remove WAL/SHM files for clean start
+    let _ = std::fs::remove_file(data_dir.join("bandcal.sqlite-wal"));
+    let _ = std::fs::remove_file(data_dir.join("bandcal.sqlite-shm"));
+
+    log::info!("Datenbank importiert von: {}", source.display());
+
+    // Restart app
+    app_handle.restart();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
