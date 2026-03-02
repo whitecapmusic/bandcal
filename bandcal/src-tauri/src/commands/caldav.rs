@@ -160,6 +160,42 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         }
     }
 
+    // --- Filter out BandCal-pushed duplicates ---
+    // Events pushed via push_events_to_caldav() appear on iCloud with UID "{uuid}@bandcal.app".
+    // When synced back they create duplicates in icloud_events. Remove them.
+    // Step A: Delete orphaned icloud_event_forwards for these duplicate rows
+    // (PRAGMA foreign_keys not enabled — manual cascade per project convention from quick-17)
+    let fwd_del = sqlx::query(
+        "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
+         SELECT ie.id FROM icloud_events ie \
+         INNER JOIN events e ON ie.uid = e.uid || '@bandcal.app')"
+    )
+    .execute(db)
+    .await;
+    if let Err(e) = fwd_del {
+        errors.push(format!("Duplikat-Forwards-Cleanup-Fehler: {}", e));
+    }
+
+    // Step B: Delete the duplicate icloud_events themselves
+    let dup_del = sqlx::query(
+        "DELETE FROM icloud_events WHERE uid IN (\
+         SELECT e.uid || '@bandcal.app' FROM events e)"
+    )
+    .execute(db)
+    .await;
+    match dup_del {
+        Ok(r) => {
+            let dup_count = r.rows_affected();
+            if dup_count > 0 {
+                log::info!(
+                    "CalDAV Sync: {} BandCal-Duplikate aus icloud_events entfernt",
+                    dup_count
+                );
+            }
+        }
+        Err(e) => errors.push(format!("Duplikat-Cleanup-Fehler: {}", e)),
+    }
+
     // --- Zombie cleanup: remove icloud_events within sync window that were NOT in the REPORT ---
     let mut zombie_deleted = 0usize;
     let fetched_uids: Vec<&str> = events.iter().map(|e| e.uid.as_str()).collect();
