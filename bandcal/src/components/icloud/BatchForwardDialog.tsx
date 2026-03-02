@@ -15,6 +15,13 @@ import {
 import { RecipientPicker } from '@/components/events/RecipientPicker';
 import { useConflicts } from '@/hooks/useConflicts';
 import { cn } from '@/lib/utils';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 
 interface BatchForwardDialogProps {
   open: boolean;
@@ -328,21 +335,22 @@ export function BatchForwardDialog({
                       </div>
 
                       {/* Event type dropdown per row */}
-                      <select
+                      <Select
                         value={selectedType ?? ''}
-                        onChange={(e) => setRowEventType(ev.id, e.target.value as EventType)}
+                        onValueChange={(val) => setRowEventType(ev.id, val as EventType)}
                         disabled={forwarding}
-                        className="h-8 px-2 rounded-md border border-input bg-transparent text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] [color-scheme:dark]"
                       >
-                        <option value="" disabled>
-                          Typ...
-                        </option>
-                        {EVENT_TYPES.map((type) => (
-                          <option key={type} value={type}>
-                            {EVENT_TYPE_LABELS[type]}
-                          </option>
-                        ))}
-                      </select>
+                        <SelectTrigger size="sm" className="w-[120px]">
+                          <SelectValue placeholder="Typ..." />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {EVENT_TYPES.map((type) => (
+                            <SelectItem key={type} value={type}>
+                              {EVENT_TYPE_LABELS[type]}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                     </div>
                   );
                 })}
