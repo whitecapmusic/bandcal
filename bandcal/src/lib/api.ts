@@ -455,6 +455,7 @@ export const api = {
   checkIcloudChanges: (): Promise<ICloudChangeInfo[]> => invoke('check_icloud_changes'),
   pushBlockersToCaldav: (): Promise<PushCaldavResult> => invoke('push_blockers_to_caldav'),
   pushEventsToCaldav: (): Promise<PushCaldavResult> => invoke('push_events_to_caldav'),
+  syncCaldavBlockers: (): Promise<SyncCaldavResult> => invoke('sync_caldav_blockers'),
 };
 
 // ---------------------------------------------------------------------------

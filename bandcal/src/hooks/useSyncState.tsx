@@ -80,6 +80,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       let caldavResult: SyncCaldavResult | null = null;
       let eventPushResult: PushCaldavResult | null = null;
       let blockerPushResult: PushCaldavResult | null = null;
+      let blockerPullResult: SyncCaldavResult | null = null;
       try {
         const settings = await api.getSettings();
         if (settings.caldav_connected) {
@@ -99,6 +100,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           } catch (err) {
             console.error('[BandCal] CalDAV blocker push error:', err);
           }
+
+          // Pull blockers from iCloud blocker calendar
+          if (settings.caldav_blocker_calendar_path) {
+            try {
+              blockerPullResult = await api.syncCaldavBlockers();
+            } catch (err) {
+              console.error('[BandCal] CalDAV blocker pull error:', err);
+            }
+          }
         }
       } catch (err) {
         // Sync-Fehler beim App-Start: kein Toast (per locked decision)
@@ -115,6 +125,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       let combinedMessage = message;
       if (caldavResult && caldavResult.synced > 0) {
         combinedMessage += ` + ${caldavResult.synced} iCloud-Termine`;
+      }
+      if (blockerPullResult && blockerPullResult.synced > 0) {
+        combinedMessage += ` + ${blockerPullResult.synced} Blocker importiert`;
       }
       const totalPushed = (eventPushResult?.pushed ?? 0) + (blockerPushResult?.pushed ?? 0);
       if (totalPushed > 0) {
