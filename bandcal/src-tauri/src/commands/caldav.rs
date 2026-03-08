@@ -1533,8 +1533,8 @@ pub async fn sync_and_notify(
 
     // Step 2: Find events that need email notifications
     let settings = crate::commands::settings::get_settings_inner(&state.db).await?;
-    let enabled_types: Vec<&str> = settings.enabled_event_types.split(',')
-        .map(|s| s.trim())
+    let enabled_types: Vec<String> = settings.enabled_event_types.split(',')
+        .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
 
@@ -1556,7 +1556,7 @@ pub async fn sync_and_notify(
     let new_events_sql = format!(
         "SELECT DISTINCT e.id FROM events e \
          INNER JOIN event_members em ON em.event_id = e.id \
-         WHERE e.event_type IN ({}) \
+         WHERE LOWER(e.event_type) IN ({}) \
          AND e.status != 'CANCELLED' \
          AND e.end_at >= datetime('now') \
          AND NOT EXISTS ( \
@@ -1567,7 +1567,7 @@ pub async fn sync_and_notify(
     );
     let mut new_query = sqlx::query_scalar::<_, i64>(&new_events_sql);
     for t in &enabled_types {
-        new_query = new_query.bind(*t);
+        new_query = new_query.bind(t.as_str());
     }
     let new_event_ids: Vec<i64> = new_query.fetch_all(&state.db).await.unwrap_or_default();
 
@@ -1576,7 +1576,7 @@ pub async fn sync_and_notify(
     let updated_events_sql = format!(
         "SELECT DISTINCT e.id FROM events e \
          INNER JOIN event_members em ON em.event_id = e.id \
-         WHERE e.event_type IN ({}) \
+         WHERE LOWER(e.event_type) IN ({}) \
          AND e.status != 'CANCELLED' \
          AND e.end_at >= datetime('now') \
          AND EXISTS ( \
@@ -1591,7 +1591,7 @@ pub async fn sync_and_notify(
     );
     let mut upd_query = sqlx::query_scalar::<_, i64>(&updated_events_sql);
     for t in &enabled_types {
-        upd_query = upd_query.bind(*t);
+        upd_query = upd_query.bind(t.as_str());
     }
     let updated_event_ids: Vec<i64> = upd_query.fetch_all(&state.db).await.unwrap_or_default();
 
