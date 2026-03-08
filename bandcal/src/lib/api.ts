@@ -29,6 +29,7 @@ export interface Settings {
   caldav_last_test_ok: number;
   caldav_connected: number;
   band_logo: string;
+  enabled_event_types: string;
 }
 
 export interface Member {
