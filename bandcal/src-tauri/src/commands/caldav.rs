@@ -324,9 +324,18 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         }
     };
 
+    // Auto-import new iCloud events as BandCal Gig events
+    let auto_imported = auto_import_icloud_events(db).await.unwrap_or_else(|e| {
+        log::warn!("Auto-Import-Fehler: {}", e);
+        0
+    });
+    if auto_imported > 0 {
+        log::info!("CalDAV Sync: {} Events automatisch importiert", auto_imported);
+    }
+
     log::info!(
-        "CalDAV Sync abgeschlossen: {} synchronisiert, {} geloescht, {} Fehler",
-        synced, deleted, errors.len()
+        "CalDAV Sync abgeschlossen: {} synchronisiert, {} geloescht, {} importiert, {} Fehler",
+        synced, deleted, auto_imported, errors.len()
     );
     for err in &errors {
         log::error!("CalDAV Sync-Fehler: {}", err);
@@ -337,6 +346,111 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         deleted,
         errors,
     })
+}
+
+/// Auto-import new iCloud band calendar events as BandCal "Gig" events.
+/// Only imports events that have no entry in icloud_event_forwards yet.
+/// Assigns all active members and creates forward tracking snapshots.
+async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
+    // Find iCloud events not yet forwarded to BandCal
+    let rows = sqlx::query(
+        "SELECT id, uid, etag, title, start_at, end_at, location, description, all_day \
+         FROM icloud_events \
+         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)"
+    )
+    .fetch_all(db)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    // Fetch all active member IDs once
+    let member_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM members WHERE active = 1")
+        .fetch_all(db)
+        .await?;
+
+    let mut count = 0usize;
+
+    for row in &rows {
+        let icloud_id: i64 = row.get("id");
+        let etag: Option<String> = row.get("etag");
+        let title: String = row.get("title");
+        let start_at: String = row.get("start_at");
+        let end_at: String = row.get("end_at");
+        let location: Option<String> = row.get("location");
+        let description: Option<String> = row.get("description");
+
+        // Generate a new UID for the BandCal event
+        let uid = uuid::Uuid::new_v4().to_string();
+
+        // Create BandCal event (Gig, all-day, TENTATIVE)
+        let insert_result = sqlx::query(
+            "INSERT INTO events (title, location, description, start_at, end_at, \
+             event_type, all_day, status, sequence, uid) \
+             VALUES (?, ?, ?, ?, ?, 'Gig', 1, 'TENTATIVE', 0, ?)"
+        )
+        .bind(&title)
+        .bind(&location)
+        .bind(&description)
+        .bind(&start_at)
+        .bind(&end_at)
+        .bind(&uid)
+        .execute(db)
+        .await;
+
+        let new_event_id = match insert_result {
+            Ok(r) => r.last_insert_rowid(),
+            Err(e) => {
+                log::warn!("Auto-Import: Event '{}' konnte nicht erstellt werden: {}", title, e);
+                continue;
+            }
+        };
+
+        // Assign all active members
+        for member_id in &member_ids {
+            if let Err(e) = sqlx::query(
+                "INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, ?)"
+            )
+            .bind(new_event_id)
+            .bind(member_id)
+            .execute(db)
+            .await
+            {
+                log::warn!("Auto-Import: Mitglied-Zuweisung fehlgeschlagen: {}", e);
+            }
+        }
+
+        // Create forward tracking snapshot
+        if let Err(e) = sqlx::query(
+            "INSERT INTO icloud_event_forwards \
+             (icloud_event_id, bandcal_event_id, source_etag, source_title, \
+              source_start_at, source_end_at, source_location, source_description) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(icloud_event_id, bandcal_event_id) DO UPDATE SET \
+               source_etag=excluded.source_etag, source_title=excluded.source_title, \
+               source_start_at=excluded.source_start_at, source_end_at=excluded.source_end_at, \
+               source_location=excluded.source_location, source_description=excluded.source_description"
+        )
+        .bind(icloud_id)
+        .bind(new_event_id)
+        .bind(&etag)
+        .bind(&title)
+        .bind(&start_at)
+        .bind(&end_at)
+        .bind(&location)
+        .bind(&description)
+        .execute(db)
+        .await
+        {
+            log::warn!("Auto-Import: Forward-Tracking fuer '{}' fehlgeschlagen: {}", title, e);
+        }
+
+        count += 1;
+    }
+
+    log::info!("Auto-Import: {} neue iCloud-Events als BandCal-Gigs importiert", count);
+    Ok(count)
 }
 
 // ---------------------------------------------------------------------------
