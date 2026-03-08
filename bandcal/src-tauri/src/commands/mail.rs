@@ -636,6 +636,16 @@ pub async fn send_event_invitation(
     app: tauri::AppHandle,
     event_id: i64,
 ) -> Result<SendResult> {
+    send_invitation_inner(&state.db, &app, event_id).await
+}
+
+/// Inner implementation of send_event_invitation, callable without Tauri State wrapper.
+/// Used by both the Tauri command and `sync_and_notify`.
+pub(crate) async fn send_invitation_inner(
+    db: &sqlx::SqlitePool,
+    app: &tauri::AppHandle,
+    event_id: i64,
+) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::{build_ics, AttendeeInfo};
     use lettre::transport::smtp::authentication::Credentials;
@@ -643,7 +653,7 @@ pub async fn send_event_invitation(
     use sqlx::Row;
     use tauri::Emitter;
 
-    let settings = get_settings_inner(&state.db).await?;
+    let settings = get_settings_inner(db).await?;
 
     // Validate SMTP config
     if settings.smtp_host.trim().is_empty() {
@@ -658,7 +668,7 @@ pub async fn send_event_invitation(
          all_day, event_type, status, sequence FROM events WHERE id = ?",
     )
     .bind(event_id)
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .await?;
 
     let event_uid: String = event.get("uid");
@@ -689,7 +699,7 @@ pub async fn send_event_invitation(
          WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1",
     )
     .bind(event_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
 
     // Also load ALL active event members for ATTENDEE list in ICS (including full list)
@@ -700,7 +710,7 @@ pub async fn send_event_invitation(
          WHERE em.event_id = ? AND m.active = 1",
     )
     .bind(event_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
 
     // Determine if this is an update (prior successful REQUEST send exists)
@@ -709,7 +719,7 @@ pub async fn send_event_invitation(
          WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
     )
     .bind(event_id)
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .await?;
     let prior_count: i64 = prior_send.get("cnt");
     let is_update = prior_count > 0;
@@ -849,7 +859,7 @@ pub async fn send_event_invitation(
         .bind(event_seq)
         .bind(log_status)
         .bind(log_error.as_deref())
-        .execute(&state.db)
+        .execute(db)
         .await?;
 
         // Update counters

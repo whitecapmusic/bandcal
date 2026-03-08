@@ -36,6 +36,7 @@ export const mockSettings: Settings = {
   caldav_connected: 0,
   band_logo: '',
   enabled_event_types: 'gig',
+  auto_send_mail_on_sync: 1,
 };
 
 export const mockMember: Member = {

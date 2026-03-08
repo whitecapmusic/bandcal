@@ -114,6 +114,7 @@ pub struct Settings {
     pub caldav_blocker_calendar_name: String,
     pub band_logo: String,
     pub enabled_event_types: String,
+    pub auto_send_mail_on_sync: i64,
 }
 
 /// Internal helper: fetch settings without needing a Tauri State wrapper.
@@ -127,7 +128,7 @@ pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
          caldav_calendar_name, caldav_server_url, caldav_principal_path, \
          caldav_last_test_at, caldav_last_test_ok, caldav_connected, \
          caldav_blocker_calendar_path, caldav_blocker_calendar_name, \
-         band_logo, enabled_event_types \
+         band_logo, enabled_event_types, auto_send_mail_on_sync \
          FROM settings WHERE id = 1",
     )
     .fetch_one(db)
@@ -308,7 +309,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
                 .await?;
         }
 
-        "caldav_last_test_ok" | "caldav_connected" => {
+        "caldav_last_test_ok" | "caldav_connected" | "auto_send_mail_on_sync" => {
             let val: i64 = value
                 .parse()
                 .map_err(|_| AppError::Other(format!("Invalid {} value: '{}'", key, value)))?;
@@ -329,7 +330,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
                  caldav_url, caldav_username, caldav_password, caldav_calendar_path, \
                  caldav_calendar_name, caldav_server_url, caldav_principal_path, \
                  caldav_last_test_at, caldav_last_test_ok, caldav_connected, \
-                 enabled_event_types",
+                 enabled_event_types, auto_send_mail_on_sync",
                 unknown
             )));
         }

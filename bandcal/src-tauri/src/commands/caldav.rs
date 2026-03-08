@@ -1,5 +1,6 @@
 use crate::caldav;
 use crate::commands::events::Event;
+use crate::commands::mail::send_invitation_inner;
 use crate::{
     db::AppState,
     error::{AppError, Result},
@@ -1134,6 +1135,342 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
         "Push Events abgeschlossen: {} gepusht, {} geloescht, {} Fehler",
         pushed, deleted, errors.len()
     );
+
+    Ok(PushCaldavResponse {
+        pushed,
+        deleted,
+        errors,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Combined Sync + Email Notification
+// ---------------------------------------------------------------------------
+
+/// Result of a combined sync-and-notify operation (camelCase for frontend).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAndNotifyResult {
+    pub synced: i64,
+    pub new_emails_sent: i64,
+    pub update_emails_sent: i64,
+    pub email_errors: Vec<String>,
+}
+
+/// Combined sync-and-notify: run full CalDAV sync, then auto-send ICS emails
+/// for new/changed events matching the enabled event types.
+#[tauri::command]
+pub async fn sync_and_notify(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<SyncAndNotifyResult> {
+    log::info!("Sync-and-Notify gestartet");
+
+    // Step 1: Run full sync flow (same as triggerSync in frontend)
+    let sync_result = sync_caldav_inner(&state.db).await?;
+    let synced = sync_result.synced as i64;
+
+    // Push events to iCloud (non-fatal)
+    let _ = push_events_to_caldav_inner(&state.db).await;
+
+    // Push blockers to iCloud (non-fatal)
+    let _ = push_blockers_to_caldav_inner(&state.db).await;
+
+    // Pull blockers from iCloud blocker calendar (non-fatal)
+    let _ = sync_caldav_blockers_inner(&state.db).await;
+
+    // Step 2: Find events that need email notifications
+    let settings = crate::commands::settings::get_settings_inner(&state.db).await?;
+    let enabled_types: Vec<&str> = settings.enabled_event_types.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if enabled_types.is_empty() {
+        log::info!("Sync-and-Notify: Keine aktivierten Event-Typen, ueberspringe E-Mail-Versand");
+        return Ok(SyncAndNotifyResult {
+            synced,
+            new_emails_sent: 0,
+            update_emails_sent: 0,
+            email_errors: vec![],
+        });
+    }
+
+    // Build dynamic IN clause for event types
+    let type_placeholders: String = enabled_types.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+
+    // Find NEW events: events with enabled type, assigned members, NOT CANCELLED,
+    // and NO successful REQUEST send in event_send_log for ANY member
+    let new_events_sql = format!(
+        "SELECT DISTINCT e.id FROM events e \
+         INNER JOIN event_members em ON em.event_id = e.id \
+         WHERE e.event_type IN ({}) \
+         AND e.status != 'CANCELLED' \
+         AND e.end_at >= datetime('now') \
+         AND NOT EXISTS ( \
+           SELECT 1 FROM event_send_log esl \
+           WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+         )",
+        type_placeholders
+    );
+    let mut new_query = sqlx::query_scalar::<_, i64>(&new_events_sql);
+    for t in &enabled_types {
+        new_query = new_query.bind(*t);
+    }
+    let new_event_ids: Vec<i64> = new_query.fetch_all(&state.db).await.unwrap_or_default();
+
+    // Find UPDATED events: events with enabled type, assigned members, NOT CANCELLED,
+    // where sequence > max sequence_sent in successful sends
+    let updated_events_sql = format!(
+        "SELECT DISTINCT e.id FROM events e \
+         INNER JOIN event_members em ON em.event_id = e.id \
+         WHERE e.event_type IN ({}) \
+         AND e.status != 'CANCELLED' \
+         AND e.end_at >= datetime('now') \
+         AND EXISTS ( \
+           SELECT 1 FROM event_send_log esl \
+           WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+         ) \
+         AND e.sequence > ( \
+           SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
+           WHERE esl2.event_id = e.id AND esl2.method = 'REQUEST' AND esl2.status = 'sent' \
+         )",
+        type_placeholders
+    );
+    let mut upd_query = sqlx::query_scalar::<_, i64>(&updated_events_sql);
+    for t in &enabled_types {
+        upd_query = upd_query.bind(*t);
+    }
+    let updated_event_ids: Vec<i64> = upd_query.fetch_all(&state.db).await.unwrap_or_default();
+
+    log::info!(
+        "Sync-and-Notify: {} neue Events, {} aktualisierte Events fuer E-Mail-Versand",
+        new_event_ids.len(), updated_event_ids.len()
+    );
+
+    let mut new_emails_sent: i64 = 0;
+    let mut update_emails_sent: i64 = 0;
+    let mut email_errors: Vec<String> = Vec::new();
+
+    // Send emails for NEW events
+    for event_id in &new_event_ids {
+        match send_invitation_inner(&state.db, &app, *event_id).await {
+            Ok(result) => {
+                new_emails_sent += result.succeeded as i64;
+                for e in result.errors {
+                    email_errors.push(e);
+                }
+            }
+            Err(e) => {
+                email_errors.push(format!("Event {}: {}", event_id, e));
+            }
+        }
+    }
+
+    // Send emails for UPDATED events
+    for event_id in &updated_event_ids {
+        match send_invitation_inner(&state.db, &app, *event_id).await {
+            Ok(result) => {
+                update_emails_sent += result.succeeded as i64;
+                for e in result.errors {
+                    email_errors.push(e);
+                }
+            }
+            Err(e) => {
+                email_errors.push(format!("Event {}: {}", event_id, e));
+            }
+        }
+    }
+
+    log::info!(
+        "Sync-and-Notify abgeschlossen: {} synchronisiert, {} neue E-Mails, {} Update-E-Mails, {} Fehler",
+        synced, new_emails_sent, update_emails_sent, email_errors.len()
+    );
+
+    Ok(SyncAndNotifyResult {
+        synced,
+        new_emails_sent,
+        update_emails_sent,
+        email_errors,
+    })
+}
+
+/// Internal push events helper (without Tauri State wrapper).
+async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldavResponse> {
+    let settings = read_caldav_push_settings(db, "event").await?;
+    let (calendar_url, username, password) = match settings {
+        Some(s) => s,
+        None => {
+            return Ok(PushCaldavResponse {
+                pushed: 0,
+                deleted: 0,
+                errors: vec![],
+            });
+        }
+    };
+
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    let events = sqlx::query_as::<_, Event>(
+        "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
+         all_day, event_type, status, sequence, created_at, updated_at \
+         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now')",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let current_base = if calendar_url.ends_with('/') {
+        calendar_url.clone()
+    } else {
+        format!("{}/", calendar_url)
+    };
+    sqlx::query(
+        "DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?",
+    )
+    .bind(format!("{}%", current_base))
+    .execute(db)
+    .await
+    .ok();
+
+    let mut pushed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    for event in &events {
+        let member_rows = sqlx::query(
+            "SELECT m.name FROM event_members em JOIN members m ON m.id = em.member_id \
+             WHERE em.event_id = ?",
+        )
+        .bind(event.id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+
+        let member_names: Vec<String> = member_rows
+            .iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+
+        match caldav::push::push_single_event(
+            &client, db, &calendar_url, &username, &password, event, &member_names,
+        )
+        .await
+        {
+            Ok(()) => pushed += 1,
+            Err(e) => errors.push(format!("Event {}: {}", event.id, e)),
+        }
+    }
+
+    let orphans = sqlx::query(
+        "SELECT item_id FROM caldav_push_log \
+         WHERE item_type = 'event' \
+         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED')",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let mut deleted = 0usize;
+    for orphan in &orphans {
+        let item_id: i64 = orphan.get("item_id");
+        match caldav::push::delete_pushed_item(
+            &client, db, &username, &password, "event", item_id,
+        )
+        .await
+        {
+            Ok(()) => deleted += 1,
+            Err(e) => errors.push(format!("Cleanup Event {}: {}", item_id, e)),
+        }
+    }
+
+    Ok(PushCaldavResponse {
+        pushed,
+        deleted,
+        errors,
+    })
+}
+
+/// Internal push blockers helper (without Tauri State wrapper).
+async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldavResponse> {
+    let settings = read_caldav_push_settings(db, "blocker").await?;
+    let (calendar_url, username, password) = match settings {
+        Some(s) => s,
+        None => {
+            return Ok(PushCaldavResponse {
+                pushed: 0,
+                deleted: 0,
+                errors: vec![],
+            });
+        }
+    };
+
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    let rows = sqlx::query(
+        "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
+         b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
+         FROM blockers b JOIN members m ON m.id = b.member_id \
+         WHERE b.source = 'manual' AND b.end_at >= datetime('now')",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let current_base = if calendar_url.ends_with('/') {
+        calendar_url.clone()
+    } else {
+        format!("{}/", calendar_url)
+    };
+    sqlx::query(
+        "DELETE FROM caldav_push_log WHERE item_type = 'blocker' AND caldav_href NOT LIKE ?",
+    )
+    .bind(format!("{}%", current_base))
+    .execute(db)
+    .await
+    .ok();
+
+    let mut pushed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    for row in &rows {
+        let id: i64 = row.get("id");
+        let title: String = row.get("title");
+        let start_at: String = row.get("start_at");
+        let end_at: String = row.get("end_at");
+        let all_day: i64 = row.get("all_day");
+        let member_name: String = row.get("member_name");
+        let note: Option<String> = row.get("note");
+        let manager_notes: Option<String> = row.get("manager_notes");
+
+        match caldav::push::push_single_blocker(
+            &client, db, &calendar_url, &username, &password,
+            id, &title, &start_at, &end_at, all_day == 1, &member_name,
+            note.as_deref(), manager_notes.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => pushed += 1,
+            Err(e) => errors.push(format!("Blocker {}: {}", id, e)),
+        }
+    }
+
+    let orphans = sqlx::query(
+        "SELECT item_id FROM caldav_push_log \
+         WHERE item_type = 'blocker' \
+         AND item_id NOT IN (SELECT id FROM blockers WHERE source = 'manual')",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let mut deleted = 0usize;
+    for orphan in &orphans {
+        let item_id: i64 = orphan.get("item_id");
+        match caldav::push::delete_pushed_item(
+            &client, db, &username, &password, "blocker", item_id,
+        )
+        .await
+        {
+            Ok(()) => deleted += 1,
+            Err(e) => errors.push(format!("Cleanup Blocker {}: {}", item_id, e)),
+        }
+    }
 
     Ok(PushCaldavResponse {
         pushed,

@@ -30,6 +30,7 @@ export interface Settings {
   caldav_connected: number;
   band_logo: string;
   enabled_event_types: string;
+  auto_send_mail_on_sync: number;
 }
 
 export interface Member {
@@ -276,6 +277,13 @@ export interface PushCaldavResult {
   errors: string[];
 }
 
+export interface SyncAndNotifyResult {
+  synced: number;
+  newEmailsSent: number;
+  updateEmailsSent: number;
+  emailErrors: string[];
+}
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   updateSetting: (key: string, value: string) => invoke('update_setting', { key, value }),
@@ -462,6 +470,7 @@ export const api = {
   pushBlockersToCaldav: (): Promise<PushCaldavResult> => invoke('push_blockers_to_caldav'),
   pushEventsToCaldav: (): Promise<PushCaldavResult> => invoke('push_events_to_caldav'),
   syncCaldavBlockers: (): Promise<SyncCaldavResult> => invoke('sync_caldav_blockers'),
+  syncAndNotify: (): Promise<SyncAndNotifyResult> => invoke('sync_and_notify'),
 };
 
 // ---------------------------------------------------------------------------
