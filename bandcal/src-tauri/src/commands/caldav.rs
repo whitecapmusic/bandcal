@@ -646,14 +646,6 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
 // CalDAV Blocker Pull: import blocker calendar events as blockers for all members
 // ---------------------------------------------------------------------------
 
-/// Generate initials from a full name, e.g. "Frank Krause" -> "FK"
-fn name_to_initials(name: &str) -> String {
-    name.split_whitespace()
-        .filter_map(|part| part.chars().next())
-        .map(|c| c.to_uppercase().to_string())
-        .collect::<String>()
-}
-
 pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavResponse> {
     log::info!("CalDAV Blocker-Sync gestartet");
 
@@ -724,7 +716,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     for row in &member_rows {
         let id: i64 = row.get("id");
         let name: String = row.get("name");
-        let initials = name_to_initials(&name);
+        let initials = crate::caldav::push::derive_initials(&name);
         initials_map.insert(initials, id);
     }
     let first_member_id = member_rows.first().map(|r| r.get::<i64, _>("id"));
