@@ -380,21 +380,23 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         let end_at: String = row.get("end_at");
         let location: Option<String> = row.get("location");
         let description: Option<String> = row.get("description");
+        let all_day: bool = row.get("all_day");
 
         // Generate a new UID for the BandCal event
         let uid = uuid::Uuid::new_v4().to_string();
 
-        // Create BandCal event (Gig, all-day, TENTATIVE)
+        // Create BandCal event (Gig, TENTATIVE, preserve all_day from iCloud)
         let insert_result = sqlx::query(
             "INSERT INTO events (title, location, description, start_at, end_at, \
              event_type, all_day, status, sequence, uid) \
-             VALUES (?, ?, ?, ?, ?, 'Gig', 1, 'TENTATIVE', 0, ?)"
+             VALUES (?, ?, ?, ?, ?, 'Gig', ?, 'TENTATIVE', 0, ?)"
         )
         .bind(&title)
         .bind(&location)
         .bind(&description)
         .bind(&start_at)
         .bind(&end_at)
+        .bind(all_day)
         .bind(&uid)
         .execute(db)
         .await;
