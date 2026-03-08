@@ -532,6 +532,14 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
 // CalDAV Blocker Pull: import blocker calendar events as blockers for all members
 // ---------------------------------------------------------------------------
 
+/// Generate initials from a full name, e.g. "Frank Krause" -> "FK"
+fn name_to_initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|part| part.chars().next())
+        .map(|c| c.to_uppercase().to_string())
+        .collect::<String>()
+}
+
 pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavResponse> {
     log::info!("CalDAV Blocker-Sync gestartet");
 
@@ -583,13 +591,12 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         }
     };
 
-    // Query all active member IDs
-    let member_rows = sqlx::query("SELECT id FROM members WHERE active = 1")
+    // Query all active members with names for initials matching
+    let member_rows = sqlx::query("SELECT id, name FROM members WHERE active = 1")
         .fetch_all(db)
         .await?;
-    let member_ids: Vec<i64> = member_rows.iter().map(|r| r.get("id")).collect();
 
-    if member_ids.is_empty() {
+    if member_rows.is_empty() {
         log::warn!("CalDAV Blocker-Sync: Keine aktiven Mitglieder gefunden");
         return Ok(SyncCaldavResponse {
             synced: 0,
@@ -598,14 +605,52 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         });
     }
 
+    // Build initials -> member_id map
+    let mut initials_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    for row in &member_rows {
+        let id: i64 = row.get("id");
+        let name: String = row.get("name");
+        let initials = name_to_initials(&name);
+        initials_map.insert(initials, id);
+    }
+    let first_member_id = member_rows.first().map(|r| r.get::<i64, _>("id"));
+
+    log::info!("CalDAV Blocker-Sync: {} Mitglieder-Kuerzel geladen: {:?}",
+        initials_map.len(),
+        initials_map.keys().collect::<Vec<_>>());
+
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    // Upsert each fetched event as a blocker for EACH active member
+    // Upsert each fetched event as a blocker for MATCHED members (by initials)
     for event in &events {
         let all_day_val: i64 = if event.all_day { 1 } else { 0 };
 
-        for member_id in &member_ids {
+        // Parse initials from SUMMARY: "FK + JL" -> ["FK", "JL"]
+        let parsed_initials: Vec<String> = event.title
+            .split('+')
+            .map(|s| s.trim().to_uppercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // Resolve to member_ids
+        let mut target_member_ids: Vec<i64> = parsed_initials.iter()
+            .filter_map(|init| initials_map.get(init).copied())
+            .collect();
+
+        // Fallback: if no initials matched, assign to first active member
+        if target_member_ids.is_empty() {
+            if let Some(fallback_id) = first_member_id {
+                log::warn!(
+                    "CalDAV Blocker-Sync: Keine Mitglied-Zuordnung fuer SUMMARY '{}', verwende erstes aktives Mitglied",
+                    event.title
+                );
+                target_member_ids.push(fallback_id);
+            }
+        }
+
+        // Insert one blocker per matched member (not all members)
+        for member_id in &target_member_ids {
             let result = sqlx::query(
                 "INSERT INTO blockers (member_id, feed_uid, source, title, note, start_at, end_at, all_day, created_at) \
                  VALUES (?, ?, 'caldav', ?, NULL, ?, ?, ?, datetime('now')) \
