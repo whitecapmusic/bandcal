@@ -258,11 +258,12 @@ pub fn build_ics(
         ics.push_str(&fold_line(&format!("DESCRIPTION:{}", desc_escaped)));
     }
 
-    // ORGANIZER
-    ics.push_str(&format!(
-        "ORGANIZER;CN={}:mailto:{}\r\n",
+    // ORGANIZER — CN quoted per RFC 5545, folded if > 75 octets
+    let organizer_line = format!(
+        "ORGANIZER;CN=\"{}\":mailto:{}",
         organizer_name, organizer_email
-    ));
+    );
+    ics.push_str(&fold_line(&organizer_line));
 
     // ATTENDEEs — exclude Manager role (RFC 5546 §3.2: organizer must not also be attendee)
     for att in attendees {
@@ -274,10 +275,11 @@ pub fn build_ics(
             "Crew" => "OPT-PARTICIPANT",
             _ => "NON-PARTICIPANT",
         };
-        ics.push_str(&format!(
-            "ATTENDEE;ROLE={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN={}:mailto:{}\r\n",
+        let attendee_line = format!(
+            "ATTENDEE;ROLE={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"{}\":mailto:{}",
             ics_role, att.name, att.email
-        ));
+        );
+        ics.push_str(&fold_line(&attendee_line));
     }
 
     ics.push_str("END:VEVENT\r\n");
