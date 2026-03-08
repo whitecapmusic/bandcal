@@ -778,11 +778,27 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         initials_map.len(),
         initials_map.keys().collect::<Vec<_>>());
 
+    // Load pushed blocker UIDs to avoid re-importing BandCal's own pushes
+    let pushed_uids: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT caldav_uid FROM caldav_push_log WHERE item_type = 'blocker'"
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+
+    log::info!("CalDAV Blocker-Sync: {} eigene Push-UIDs werden uebersprungen", pushed_uids.len());
+
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     // Upsert each fetched event as a blocker for MATCHED members (by initials)
     for event in &events {
+        if pushed_uids.contains(&event.uid) {
+            log::debug!("CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}", event.uid);
+            continue;
+        }
         let all_day_val: i64 = if event.all_day { 1 } else { 0 };
 
         // Parse initials from SUMMARY: "FK + JL" -> ["FK", "JL"]
@@ -850,7 +866,8 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         // Build dynamic IN clause
         let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let delete_sql = format!(
-            "DELETE FROM blockers WHERE source = 'caldav' AND feed_uid NOT IN ({})",
+            "DELETE FROM blockers WHERE source = 'caldav' AND feed_uid NOT IN ({}) \
+             AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type = 'blocker')",
             uid_placeholders
         );
         let mut delete_query = sqlx::query(&delete_sql);
