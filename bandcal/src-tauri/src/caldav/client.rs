@@ -298,15 +298,10 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
                 None => {
                     if all_day {
                         // All-day without DTEND: same day at 23:59:59
+                        // Z suffix = Berlin local time (project convention), no timezone conversion
                         if let icalendar::DatePerhapsTime::Date(d) = dtstart {
-                            use chrono::{NaiveTime, TimeZone, Utc};
-                            use chrono_tz::Europe::Berlin;
-                            let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
-                            Berlin
-                                .from_local_datetime(&dt)
-                                .unwrap()
-                                .with_timezone(&Utc)
-                                .to_rfc3339()
+                            use chrono::Datelike;
+                            format!("{}-{:02}-{:02}T23:59:59.000Z", d.year(), d.month(), d.day())
                         } else {
                             start_at.clone()
                         }

@@ -190,16 +190,10 @@ async fn sync_member_feed_inner(
                 None => {
                     if all_day {
                         // All-day: store same day at 23:59:59
+                        // Z suffix = Berlin local time (project convention), no timezone conversion
                         if let icalendar::DatePerhapsTime::Date(d) = dtstart.clone() {
-                            use chrono::{NaiveTime, TimeZone, Utc};
-                            use chrono_tz::Europe::Berlin;
-                            let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
-                            Berlin
-                                .from_local_datetime(&dt)
-                                .unwrap()
-                                .with_timezone(&Utc)
-                                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                                .to_string()
+                            use chrono::Datelike;
+                            format!("{}-{:02}-{:02}T23:59:59.000Z", d.year(), d.month(), d.day())
                         } else {
                             start_utc.clone()
                         }

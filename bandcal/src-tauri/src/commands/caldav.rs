@@ -233,22 +233,34 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
 
         // Cascade-delete forwarded BandCal events (manual cascade, no PRAGMA foreign_keys)
         for ev_id in &forwarded_event_ids {
-            let _ = sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
+            if let Err(e) = sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
                 .bind(ev_id)
                 .execute(db)
-                .await;
-            let _ = sqlx::query("DELETE FROM event_members WHERE event_id = ?")
+                .await
+            {
+                log::warn!("Zombie cascade: failed to delete caldav_push_log for event {}: {}", ev_id, e);
+            }
+            if let Err(e) = sqlx::query("DELETE FROM event_members WHERE event_id = ?")
                 .bind(ev_id)
                 .execute(db)
-                .await;
-            let _ = sqlx::query("DELETE FROM event_send_log WHERE event_id = ?")
+                .await
+            {
+                log::warn!("Zombie cascade: failed to delete event_members for event {}: {}", ev_id, e);
+            }
+            if let Err(e) = sqlx::query("DELETE FROM event_send_log WHERE event_id = ?")
                 .bind(ev_id)
                 .execute(db)
-                .await;
-            let _ = sqlx::query("DELETE FROM events WHERE id = ?")
+                .await
+            {
+                log::warn!("Zombie cascade: failed to delete event_send_log for event {}: {}", ev_id, e);
+            }
+            if let Err(e) = sqlx::query("DELETE FROM events WHERE id = ?")
                 .bind(ev_id)
                 .execute(db)
-                .await;
+                .await
+            {
+                log::warn!("Zombie cascade: failed to delete events for event {}: {}", ev_id, e);
+            }
         }
         if !forwarded_event_ids.is_empty() {
             log::info!(
