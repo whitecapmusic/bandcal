@@ -1666,7 +1666,8 @@ async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldav
     let events = sqlx::query_as::<_, Event>(
         "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
          all_day, event_type, status, sequence, created_at, updated_at \
-         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now')",
+         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now') \
+         AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
     )
     .fetch_all(db)
     .await?;
@@ -1715,7 +1716,8 @@ async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldav
     let orphans = sqlx::query(
         "SELECT item_id FROM caldav_push_log \
          WHERE item_type = 'event' \
-         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED')",
+         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED') \
+         AND item_id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
     )
     .fetch_all(db)
     .await?;
