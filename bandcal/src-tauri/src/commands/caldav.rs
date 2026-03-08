@@ -209,6 +209,53 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         // Build dynamic IN clause: "?,?,?" with one placeholder per UID
         let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
 
+        // Step 0: Find forwarded BandCal event IDs for zombie icloud_events and cascade-delete them
+        let find_forwarded_sql = format!(
+            "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief \
+             INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id \
+             WHERE ie.start_at >= ? AND ie.start_at <= ? AND ie.uid NOT IN ({})",
+            uid_placeholders
+        );
+        let mut find_fwd_query = sqlx::query_scalar::<_, i64>(&find_forwarded_sql)
+            .bind(&start_rfc)
+            .bind(&end_rfc);
+        for uid in &fetched_uids {
+            find_fwd_query = find_fwd_query.bind(*uid);
+        }
+        let forwarded_event_ids: Vec<i64> = match find_fwd_query.fetch_all(db).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                errors.push(format!("Zombie-Forward-Lookup-Fehler: {}", e));
+                vec![]
+            }
+        };
+
+        // Cascade-delete forwarded BandCal events (manual cascade, no PRAGMA foreign_keys)
+        for ev_id in &forwarded_event_ids {
+            let _ = sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
+                .bind(ev_id)
+                .execute(db)
+                .await;
+            let _ = sqlx::query("DELETE FROM event_members WHERE event_id = ?")
+                .bind(ev_id)
+                .execute(db)
+                .await;
+            let _ = sqlx::query("DELETE FROM event_send_log WHERE event_id = ?")
+                .bind(ev_id)
+                .execute(db)
+                .await;
+            let _ = sqlx::query("DELETE FROM events WHERE id = ?")
+                .bind(ev_id)
+                .execute(db)
+                .await;
+        }
+        if !forwarded_event_ids.is_empty() {
+            log::info!(
+                "CalDAV Sync: {} weitergeleitete BandCal-Events geloescht (Quelle auf iCloud entfernt)",
+                forwarded_event_ids.len()
+            );
+        }
+
         // Step A: Delete orphaned icloud_event_forwards for zombie events
         let forwards_sql = format!(
             "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
