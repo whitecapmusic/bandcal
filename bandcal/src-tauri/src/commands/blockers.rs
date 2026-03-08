@@ -245,12 +245,26 @@ async fn sync_member_feed_inner(
 
     // Delete removed feed events (blockers no longer in the feed)
     if seen_uids.is_empty() {
-        // All feed events for this member were removed or filtered
-        sqlx::query("DELETE FROM blockers WHERE member_id = ? AND source = 'feed'")
-            .bind(feed.member_id)
-            .execute(db)
-            .await
-            .map_err(|e| format!("DB-Fehler beim Löschen: {}", e))?;
+        // Guard: if feed returned 0 events but member has existing feed blockers,
+        // this is likely a server glitch (empty body on 200 OK). Skip deletion
+        // to prevent data loss.
+        let existing_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blockers WHERE member_id = ? AND source = 'feed'"
+        )
+        .bind(feed.member_id)
+        .fetch_one(db)
+        .await
+        .map_err(|e| format!("DB-Fehler: {}", e))?;
+
+        if existing_count > 0 {
+            log::warn!(
+                "Feed fuer {} lieferte 0 Events, aber {} Feed-Blocker existieren -- ueberspringe Loeschung (Schutz vor Datenverlust)",
+                feed.member_name, existing_count
+            );
+            // Skip deletion entirely -- keep existing blockers safe
+        } else {
+            // No existing feed blockers and no new ones -- nothing to do
+        }
     } else {
         // Build IN-list manually (sqlx does not support Vec binding for IN)
         let placeholders: String = seen_uids
