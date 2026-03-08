@@ -284,7 +284,72 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
             .await?;
     }
 
-    // 3. Clean up caldav_push_log entry (for events that were pushed to CalDAV)
+    // 3. If this event was pushed to iCloud, send HTTP DELETE to remove remote copy
+    let push_row = sqlx::query(
+        "SELECT caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    if let Some(ref push) = push_row {
+        let href: Option<String> = push.get("caldav_href");
+        let etag: Option<String> = push.get("caldav_etag");
+        if let Some(ref href_val) = href {
+            if !href_val.is_empty() {
+                match super::caldav::read_caldav_push_settings(&state.db, "event").await {
+                    Ok(Some((_, username, password))) => {
+                        match caldav::client::build_caldav_client() {
+                            Ok(client) => {
+                                match caldav::client::caldav_delete(
+                                    &client,
+                                    href_val,
+                                    &username,
+                                    &password,
+                                    etag.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        log::info!(
+                                            "Gepushtes Event von iCloud geloescht: {}",
+                                            href_val
+                                        );
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "CalDAV DELETE fuer gepushtes Event fehlgeschlagen: {} -- lokales Loeschen wird fortgesetzt",
+                                            e
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "CalDAV HTTP-Client Fehler: {} -- lokales Loeschen wird fortgesetzt",
+                                    e
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        log::info!(
+                            "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer gepushtes Event {}",
+                            id
+                        );
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "CalDAV-Einstellungen Fehler: {} -- lokales Loeschen wird fortgesetzt",
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. Clean up caldav_push_log entry
     sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
         .bind(id)
         .execute(&state.db)
