@@ -6,15 +6,21 @@ const EVENT_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
 interface TypeSegmentedControlProps {
   value: EventType | null;
   onChange: (type: EventType) => void;
+  enabledTypes?: string[];
 }
 
-export function TypeSegmentedControl({ value, onChange }: TypeSegmentedControlProps) {
+export function TypeSegmentedControl({ value, onChange, enabledTypes }: TypeSegmentedControlProps) {
+  // Filter types: show enabled types + always show the currently selected type (for editing events with disabled types)
+  const visibleTypes = enabledTypes
+    ? EVENT_TYPES.filter((t) => enabledTypes.includes(t.toLowerCase()) || t === value)
+    : EVENT_TYPES;
+
   return (
     <div className="flex">
-      {EVENT_TYPES.map((type, index) => {
+      {visibleTypes.map((type, index) => {
         const isSelected = value === type;
         const isFirst = index === 0;
-        const isLast = index === EVENT_TYPES.length - 1;
+        const isLast = index === visibleTypes.length - 1;
 
         return (
           <button

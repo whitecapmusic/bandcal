@@ -91,6 +91,9 @@ export interface UseEventFormReturn {
   handleSave: () => Promise<void>;
   handleDelete: () => Promise<void>;
 
+  // Enabled event types from settings
+  enabledTypes: string[];
+
   // Props pass-through for JSX
   event: BandEvent | null | undefined;
   prefill: EventPrefill | null | undefined;
@@ -108,7 +111,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const isEdit = !!event;
 
   // Form fields
-  const [eventType, setEventType] = useState<EventType | null>('Probe');
+  const [eventType, setEventType] = useState<EventType | null>('Gig');
   const [title, setTitle] = useState('');
   const [startDate, setStartDate] = useState<Date | null>(null);
   const [startTime, setStartTime] = useState('19:00');
@@ -135,6 +138,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // iCloud event ID for forward tracking
   const [icloudEventId, setIcloudEventId] = useState<number | null>(null);
+
+  // Enabled event types from settings
+  const [enabledTypes, setEnabledTypes] = useState<string[]>(['gig']);
 
   // Save flow via useModalForm
   const { saving, saveError, setSaveError, handleSubmit } = useModalForm({
@@ -215,6 +221,18 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
     let ignore = false;
 
+    // Fetch enabled event types from settings
+    api
+      .getSettings()
+      .then((s) => {
+        if (!ignore) {
+          setEnabledTypes(s.enabled_event_types.split(',').filter(Boolean));
+        }
+      })
+      .catch(() => {
+        /* non-critical — show all types as fallback */
+      });
+
     async function initForm() {
       if (event) {
         // Edit mode: populate from event (unchanged — preserves original selection)
@@ -266,7 +284,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           const endBaseDate = new Date(baseDate);
           endBaseDate.setHours(endBaseDate.getHours() + 2);
           const defaultEndTime = initialDate ? format(endBaseDate, 'HH:mm') : '21:00';
-          setEventType('Probe');
+          setEventType('Gig');
           setTitle('');
           setStartDate(baseDate);
           setStartTime(defaultTime);
@@ -380,6 +398,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     sendStatus,
 
     conflicts,
+
+    enabledTypes,
 
     handleSave: handleSubmit,
     handleDelete,

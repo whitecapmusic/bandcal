@@ -198,9 +198,71 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
         </div>
       </section>
 
+      {/* Section: Termin-Typen */}
+      <EventTypesSection settings={settings} refresh={refresh} />
+
       <BackupSection />
       <DatabasePathSection />
       <FactoryResetSection />
     </div>
+  );
+}
+
+const EVENT_TYPE_OPTIONS = [
+  { key: 'gig', label: 'Gig', disabled: true },
+  { key: 'probe', label: 'Probe', disabled: false },
+  { key: 'meeting', label: 'Meeting', disabled: false },
+  { key: 'sonstiges', label: 'Sonstiges', disabled: false },
+] as const;
+
+function EventTypesSection({ settings, refresh }: { settings: Settings; refresh: () => void }) {
+  const enabledSet = new Set(settings.enabled_event_types.split(',').filter(Boolean));
+  // Gig is always enabled
+  enabledSet.add('gig');
+
+  async function handleToggle(key: string, checked: boolean) {
+    const next = new Set(enabledSet);
+    if (checked) {
+      next.add(key);
+    } else {
+      next.delete(key);
+    }
+    // Always include gig
+    next.add('gig');
+    const value = Array.from(next).join(',');
+    try {
+      await api.updateSetting('enabled_event_types', value);
+      refresh();
+    } catch (err) {
+      showApiError(err, 'Termin-Typen');
+    }
+  }
+
+  return (
+    <section>
+      <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">
+        Termin-Typen
+      </h3>
+      <p className="text-xs text-muted-foreground mb-3">
+        Nur aktivierte Typen werden im Termin-Dialog angezeigt.
+      </p>
+      <div className="space-y-2">
+        {EVENT_TYPE_OPTIONS.map((opt) => (
+          <label key={opt.key} className="flex items-center gap-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={enabledSet.has(opt.key)}
+              disabled={opt.disabled}
+              onChange={(e) => handleToggle(opt.key, e.target.checked)}
+              className="h-4 w-4 rounded border-border text-primary focus:ring-primary disabled:opacity-50"
+            />
+            <span className="text-sm text-foreground">
+              {opt.label}
+              {opt.disabled && <span className="text-muted-foreground ml-1">(Standard)</span>}
+            </span>
+          </label>
+        ))}
+      </div>
+    </section>
   );
 }

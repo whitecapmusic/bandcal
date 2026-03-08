@@ -78,7 +78,11 @@ export function EventModal(props: EventModalProps) {
                   {/* Event type */}
                   <div className="space-y-1.5">
                     <span className="text-sm font-medium">Typ</span>
-                    <TypeSegmentedControl value={form.eventType} onChange={form.setEventType} />
+                    <TypeSegmentedControl
+                      value={form.eventType}
+                      onChange={form.setEventType}
+                      enabledTypes={form.enabledTypes}
+                    />
                   </div>
 
                   {/* All-day toggle */}
