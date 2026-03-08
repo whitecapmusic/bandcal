@@ -1,4 +1,5 @@
 use crate::caldav;
+use crate::dateutil::normalize_datetime_to_canonical;
 use crate::{db::AppState, error::Result};
 use sqlx::Row;
 use tauri::State;
@@ -55,6 +56,10 @@ pub async fn create_event(
 ) -> Result<i64> {
     log::info!("Event erstellt: {} ({})", title, event_type);
 
+    // Normalize datetimes to canonical .000Z format before DB write
+    let start_at = normalize_datetime_to_canonical(&start_at);
+    let end_at = normalize_datetime_to_canonical(&end_at);
+
     let uid = Uuid::new_v4().to_string();
 
     let mut tx = state.db.begin().await?;
@@ -110,6 +115,10 @@ pub async fn update_event(
     recipient_ids: Vec<i64>,
 ) -> Result<()> {
     log::info!("Event aktualisiert: {}", id);
+
+    // Normalize datetimes to canonical .000Z format before DB write
+    let start_at = normalize_datetime_to_canonical(&start_at);
+    let end_at = normalize_datetime_to_canonical(&end_at);
 
     let mut tx = state.db.begin().await?;
 

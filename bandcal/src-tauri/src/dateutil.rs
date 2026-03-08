@@ -8,6 +8,18 @@ fn format_utc_canonical(dt: chrono::DateTime<chrono::Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// Normalize any RFC 3339 datetime string to canonical `.000Z` format.
+///
+/// Handles both `+00:00` and `Z` suffixes, as well as non-zero offsets (e.g., `+01:00`).
+/// On parse failure, returns the input as-is (best effort fallback).
+pub fn normalize_datetime_to_canonical(s: &str) -> String {
+    use chrono::DateTime;
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return format_utc_canonical(dt.to_utc());
+    }
+    s.to_string()
+}
+
 /// Convert an icalendar `DatePerhapsTime` to a UTC ISO 8601 / RFC 3339 string.
 ///
 /// - `VALUE=DATE` (all-day): store as local midnight without timezone conversion
@@ -121,6 +133,30 @@ mod tests {
         let result = date_perhaps_time_to_utc(dpt, true);
         // No timezone conversion — date stays as July 15
         assert_eq!(result, "2026-07-15T23:59:59.000Z");
+    }
+
+    #[test]
+    fn test_normalize_datetime_z_unchanged() {
+        let result = normalize_datetime_to_canonical("2026-03-15T18:00:00.000Z");
+        assert_eq!(result, "2026-03-15T18:00:00.000Z");
+    }
+
+    #[test]
+    fn test_normalize_datetime_offset_to_z() {
+        let result = normalize_datetime_to_canonical("2026-02-27T23:00:00+00:00");
+        assert_eq!(result, "2026-02-27T23:00:00.000Z");
+    }
+
+    #[test]
+    fn test_normalize_datetime_positive_offset() {
+        let result = normalize_datetime_to_canonical("2026-03-15T19:00:00+01:00");
+        assert_eq!(result, "2026-03-15T18:00:00.000Z");
+    }
+
+    #[test]
+    fn test_normalize_datetime_invalid_fallback() {
+        let result = normalize_datetime_to_canonical("not-a-date");
+        assert_eq!(result, "not-a-date");
     }
 
     #[test]

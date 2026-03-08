@@ -757,6 +757,10 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
             }
         }
 
+        // Defense-in-depth: normalize datetimes before DB write
+        let norm_start = crate::dateutil::normalize_datetime_to_canonical(&event.start_at);
+        let norm_end = crate::dateutil::normalize_datetime_to_canonical(&event.end_at);
+
         // Insert one blocker per matched member (not all members)
         for member_id in &target_member_ids {
             let result = sqlx::query(
@@ -769,8 +773,8 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
             .bind(member_id)
             .bind(&event.uid)
             .bind(&event.title)
-            .bind(&event.start_at)
-            .bind(&event.end_at)
+            .bind(&norm_start)
+            .bind(&norm_end)
             .bind(all_day_val)
             .execute(db)
             .await;

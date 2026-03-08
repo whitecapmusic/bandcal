@@ -89,7 +89,7 @@ fn normalize_feed_url(url: &str) -> String {
 // Delegates to shared dateutil module (also used by CalDAV sync)
 // ---------------------------------------------------------------------------
 
-use crate::dateutil::date_perhaps_time_to_utc;
+use crate::dateutil::{date_perhaps_time_to_utc, normalize_datetime_to_canonical};
 
 // ---------------------------------------------------------------------------
 // Internal: sync one member's feed
@@ -214,6 +214,10 @@ async fn sync_member_feed_inner(
 
             // Get title (SUMMARY)
             let title = event.get_summary().unwrap_or("Kein Titel").to_string();
+
+            // Defense-in-depth: normalize datetimes before DB write
+            let start_utc = normalize_datetime_to_canonical(&start_utc);
+            let end_utc = normalize_datetime_to_canonical(&end_utc);
 
             // Upsert blocker with composite unique index on (member_id, feed_uid)
             sqlx::query(
@@ -541,6 +545,10 @@ pub async fn create_blocker(
         ));
     }
 
+    // Normalize datetimes to canonical .000Z format before any DB writes
+    let start_at = normalize_datetime_to_canonical(&start_at);
+    let end_at = normalize_datetime_to_canonical(&end_at);
+
     let mut total_inserted: i64 = 0;
 
     // Determine date instances to create
@@ -714,6 +722,10 @@ pub async fn update_blocker(
     all_day: bool,
 ) -> Result<()> {
     log::info!("Blocker aktualisiert: {} ('{}')", id, title);
+
+    // Normalize datetimes to canonical .000Z format
+    let start_at = normalize_datetime_to_canonical(&start_at);
+    let end_at = normalize_datetime_to_canonical(&end_at);
 
     let rows_affected = sqlx::query(
         "UPDATE blockers SET title = ?, note = ?, manager_notes = ?, start_at = ?, end_at = ?, all_day = ? \
