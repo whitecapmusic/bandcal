@@ -511,7 +511,27 @@ pub async fn caldav_delete(
         log::info!("CalDAV DELETE erfolgreich (Status {})", status);
         Ok(())
     } else if status.as_u16() == 412 {
-        Err("Kalender-Eintrag wurde extern geaendert -- bitte erneut synchronisieren".to_string())
+        // Precondition failed (stale ETag). Retry without If-Match (last-writer-wins,
+        // same pattern as caldav_put).
+        log::warn!("CalDAV DELETE 412 -- Retry ohne If-Match");
+        let retry = client
+            .delete(resource_url)
+            .header("Authorization", format!("Basic {}", auth))
+            .send()
+            .await
+            .map_err(|e| format!("CalDAV DELETE retry fehlgeschlagen: {}", e))?;
+
+        let retry_status = retry.status();
+        if retry_status.as_u16() == 204 || retry_status.as_u16() == 404 {
+            log::info!("CalDAV DELETE Retry erfolgreich (Status {})", retry_status);
+            Ok(())
+        } else {
+            log::error!("CalDAV DELETE-Fehler nach Retry: {}", retry_status);
+            Err(format!(
+                "CalDAV DELETE-Fehler nach Retry {}: Kalender-Eintrag konnte nicht geloescht werden",
+                retry_status
+            ))
+        }
     } else if status.as_u16() == 401 {
         Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
