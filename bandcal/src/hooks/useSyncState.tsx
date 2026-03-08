@@ -7,6 +7,7 @@ import {
   type SyncResult,
   type SyncCaldavResult,
   type PushCaldavResult,
+  type SyncAndNotifyResult,
 } from '../lib/api';
 import { showApiError } from '@/lib/errors';
 
@@ -15,6 +16,7 @@ interface SyncState {
   lastSyncAt: string | null; // ISO string
   caldavSyncError: string | null;
   triggerSync: () => Promise<void>;
+  triggerSyncAndNotify: () => Promise<void>;
   triggerMemberSync: (memberId: number) => Promise<void>;
   cancel: () => void;
 }
@@ -156,6 +158,44 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  async function triggerSyncAndNotify(): Promise<void> {
+    if (isSyncing) return;
+    setIsSyncing(true);
+    setCaldavSyncError(null);
+    toast.loading('Synchronisierung und E-Mail-Versand...', { id: 'sync' });
+    try {
+      // First sync member feeds (same as triggerSync)
+      await api.syncAllFeeds();
+
+      // Then run combined CalDAV sync + email notifications
+      const result: SyncAndNotifyResult = await api.syncAndNotify();
+      const totalEmails = result.newEmailsSent + result.updateEmailsSent;
+      let message = `${result.synced} Termine synchronisiert, ${totalEmails} E-Mails versendet`;
+      if (result.newEmailsSent > 0 && result.updateEmailsSent > 0) {
+        message = `${result.synced} Termine synchronisiert, ${result.newEmailsSent} neue + ${result.updateEmailsSent} Update-E-Mails versendet`;
+      }
+
+      if (result.emailErrors.length > 0) {
+        toast.error(message, {
+          id: 'sync',
+          description: result.emailErrors.join('\n'),
+          duration: Infinity,
+        });
+      } else {
+        toast.success(message, {
+          id: 'sync',
+          duration: 5000,
+        });
+      }
+      persistLastSync(new Date().toISOString());
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Sync & E-Mail-Versand fehlgeschlagen';
+      toast.error(msg, { id: 'sync', duration: Infinity });
+    } finally {
+      setIsSyncing(false);
+    }
+  }
+
   async function triggerMemberSync(memberId: number): Promise<void> {
     if (isSyncing) return;
     setIsSyncing(true);
@@ -219,7 +259,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <SyncContext.Provider
-      value={{ isSyncing, lastSyncAt, caldavSyncError, triggerSync, triggerMemberSync, cancel }}
+      value={{
+        isSyncing,
+        lastSyncAt,
+        caldavSyncError,
+        triggerSync,
+        triggerSyncAndNotify,
+        triggerMemberSync,
+        cancel,
+      }}
     >
       {children}
     </SyncContext.Provider>

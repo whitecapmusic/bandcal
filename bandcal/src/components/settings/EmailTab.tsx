@@ -142,8 +142,40 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     }
   }
 
+  async function handleAutoSendToggle(checked: boolean) {
+    await api
+      .updateSetting('auto_send_mail_on_sync', checked ? '1' : '0')
+      .catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
+    refresh();
+  }
+
   return (
     <div className="space-y-8">
+      {/* Section: Auto-Send on Sync */}
+      <section>
+        <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">
+          Automatischer E-Mail-Versand
+        </h3>
+
+        <div className="max-w-sm space-y-1.5">
+          <label className="flex items-center gap-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={settings.auto_send_mail_on_sync === 1}
+              onChange={(e) => handleAutoSendToggle(e.target.checked)}
+              className="h-4 w-4 rounded border-border text-primary focus:ring-primary accent-primary"
+            />
+            <span className="text-sm font-medium text-foreground">
+              E-Mails bei Synchronisierung automatisch versenden
+            </span>
+          </label>
+          <p className="text-xs text-muted-foreground ml-7">
+            Beim Klick auf den Sync-Button werden automatisch E-Mail-Einladungen fuer neue und
+            geaenderte Termine versendet.
+          </p>
+        </div>
+      </section>
+
       {/* Section: SMTP-Server */}
       <section>
         <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">

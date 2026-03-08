@@ -1,10 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useLocation } from 'react-router';
 import { Sun, Moon, RefreshCw, X } from 'lucide-react';
+import { AlertDialog } from 'radix-ui';
 import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { useTheme } from '../../hooks/useTheme';
 import { useSyncState } from '../../hooks/useSyncState';
+import { api } from '@/lib/api';
 import { Button } from '../ui/button';
 
 const routeTitles: Record<string, string> = {
@@ -18,14 +20,57 @@ const routeTitles: Record<string, string> = {
 export default function Header() {
   const { theme, toggle } = useTheme();
   const location = useLocation();
-  const { isSyncing, lastSyncAt, triggerSync, cancel } = useSyncState();
+  const { isSyncing, lastSyncAt, triggerSync, triggerSyncAndNotify, cancel } = useSyncState();
   const [, setTick] = useState(0);
+  const [showSyncConfirm, setShowSyncConfirm] = useState(false);
+  const [autoSendEnabled, setAutoSendEnabled] = useState(false);
 
   useEffect(() => {
     if (isSyncing || !lastSyncAt) return;
     const id = setInterval(() => setTick((t) => t + 1), 60_000);
     return () => clearInterval(id);
   }, [isSyncing, lastSyncAt]);
+
+  // Check if auto-send should be offered (setting on + SMTP configured + CalDAV connected)
+  const loadAutoSendState = useCallback(async () => {
+    try {
+      const settings = await api.getSettings();
+      const smtpConfigured = settings.smtp_host.trim() !== '';
+      const caldavConnected = settings.caldav_connected === 1;
+      setAutoSendEnabled(
+        settings.auto_send_mail_on_sync === 1 && smtpConfigured && caldavConnected,
+      );
+    } catch {
+      setAutoSendEnabled(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAutoSendState();
+  }, [loadAutoSendState]);
+
+  // Refresh auto-send state when navigating (settings may have changed)
+  useEffect(() => {
+    void loadAutoSendState();
+  }, [location.pathname, loadAutoSendState]);
+
+  function handleSyncClick() {
+    if (autoSendEnabled) {
+      setShowSyncConfirm(true);
+    } else {
+      void triggerSync();
+    }
+  }
+
+  function handleSyncOnly() {
+    setShowSyncConfirm(false);
+    void triggerSync();
+  }
+
+  function handleSyncAndNotify() {
+    setShowSyncConfirm(false);
+    void triggerSyncAndNotify();
+  }
 
   const pageTitle = routeTitles[location.pathname] ?? 'BandCal';
 
@@ -51,7 +96,7 @@ export default function Header() {
             Abbrechen
           </Button>
         ) : (
-          <Button variant="outline" size="sm" onClick={triggerSync}>
+          <Button variant="outline" size="sm" onClick={handleSyncClick}>
             <RefreshCw size={14} className="mr-1" />
             Alle Feeds synchen
           </Button>
@@ -68,6 +113,37 @@ export default function Header() {
           {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
         </Button>
       </div>
+
+      {/* Sync confirmation dialog */}
+      <AlertDialog.Root open={showSyncConfirm} onOpenChange={setShowSyncConfirm}>
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
+          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] rounded-lg border border-border bg-card p-6 shadow-xl">
+            <AlertDialog.Title className="text-base font-semibold mb-2">
+              Synchronisieren und E-Mails versenden
+            </AlertDialog.Title>
+            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
+              Termine werden mit iCloud synchronisiert. Fuer neue und geaenderte Gig-Termine werden
+              automatisch E-Mail-Einladungen an alle zugewiesenen Mitglieder versendet.
+            </AlertDialog.Description>
+            <div className="flex justify-end gap-2">
+              <AlertDialog.Cancel asChild>
+                <Button variant="outline" size="sm">
+                  Abbrechen
+                </Button>
+              </AlertDialog.Cancel>
+              <Button variant="outline" size="sm" onClick={handleSyncOnly}>
+                Nur synchronisieren
+              </Button>
+              <AlertDialog.Action asChild>
+                <Button size="sm" onClick={handleSyncAndNotify}>
+                  Synchronisieren & E-Mails senden
+                </Button>
+              </AlertDialog.Action>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
     </header>
   );
 }
