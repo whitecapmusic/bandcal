@@ -953,16 +953,34 @@ pub async fn send_event_cancel(
     let event_type: String = event.get("event_type");
     let event_seq: i64 = event.get("sequence");
 
-    // Load all non-Manager active event members (recipients)
+    // Load only members who previously received a REQUEST for this event
     let members = sqlx::query(
-        "SELECT m.id, m.name, m.email, m.role \
+        "SELECT DISTINCT m.id, m.name, m.email, m.role \
          FROM members m \
          JOIN event_members em ON em.member_id = m.id \
-         WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1",
+         JOIN event_send_log esl ON esl.event_id = em.event_id AND esl.member_id = m.id \
+         WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1 \
+           AND esl.method = 'REQUEST' AND esl.status = 'sent'",
     )
     .bind(event_id)
     .fetch_all(&state.db)
     .await?;
+
+    // Count total event members for logging
+    let total_event_members: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM event_members em \
+         JOIN members m ON m.id = em.member_id \
+         WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1",
+    )
+    .bind(event_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    log::info!(
+        "Cancel mail: {} of {} event members previously received REQUEST",
+        members.len(),
+        total_event_members
+    );
 
     // All active members for ATTENDEE list in ICS
     let all_members = sqlx::query(
