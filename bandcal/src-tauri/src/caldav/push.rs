@@ -7,8 +7,262 @@ use crate::commands::events::Event;
 use crate::ics::{escape_text, fold_line, to_berlin_local, VTIMEZONE_BERLIN};
 use chrono::{NaiveDate, TimeDelta};
 use sqlx::Row;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 use super::client;
+
+// ---------------------------------------------------------------------------
+// Segment types and computation
+// ---------------------------------------------------------------------------
+
+/// A merged time segment with combined member initials.
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub start: String,
+    pub end: String,
+    pub initials: Vec<String>,
+    pub all_day: bool,
+}
+
+/// Extract initials from a member name.
+///
+/// "Rolf Lehmann" -> "RL", "Flo K" -> "FK", "Madonna" -> "MA"
+pub fn derive_initials(name: &str) -> String {
+    let parts: Vec<&str> = name.split_whitespace().collect();
+    match parts.len() {
+        0 => "??".to_string(),
+        1 => {
+            let mut chars = parts[0].chars();
+            let first = chars.next().unwrap_or('?');
+            let second = chars.next().unwrap_or('?');
+            format!("{}{}", first, second).to_uppercase()
+        }
+        _ => {
+            let first = parts[0].chars().next().unwrap_or('?');
+            let last = parts[parts.len() - 1].chars().next().unwrap_or('?');
+            format!("{}{}", first, last).to_uppercase()
+        }
+    }
+}
+
+/// Compute a stable hash ID for a segment based on its boundaries and initials.
+pub fn compute_segment_hash(start: &str, end: &str, initials: &[String]) -> i64 {
+    let mut hasher = DefaultHasher::new();
+    start.hash(&mut hasher);
+    end.hash(&mut hasher);
+    for ini in initials {
+        ini.hash(&mut hasher);
+    }
+    let hash = hasher.finish();
+    (hash as i64) & 0x7FFFFFFFFFFFFFFF
+}
+
+/// Compute merged time segments from overlapping blockers.
+///
+/// Input tuples: (start_at, end_at, initials, all_day).
+/// Separates all-day and timed blockers. For each group, splits at boundary
+/// points, finds overlapping members per sub-interval, then merges adjacent
+/// sub-intervals with identical member sets.
+pub fn compute_segments(blockers: &[(String, String, String, bool)]) -> Vec<Segment> {
+    let mut result = Vec::new();
+
+    // Separate into all_day and timed groups
+    let all_day_blockers: Vec<&(String, String, String, bool)> =
+        blockers.iter().filter(|b| b.3).collect();
+    let timed_blockers: Vec<&(String, String, String, bool)> =
+        blockers.iter().filter(|b| !b.3).collect();
+
+    for (group, is_all_day) in [(&all_day_blockers, true), (&timed_blockers, false)] {
+        if group.is_empty() {
+            continue;
+        }
+
+        // Collect all boundary points
+        let mut boundaries: Vec<String> = Vec::new();
+        for b in group {
+            boundaries.push(b.0.clone()); // start
+            boundaries.push(b.1.clone()); // end
+        }
+        boundaries.sort();
+        boundaries.dedup();
+
+        if boundaries.len() < 2 {
+            continue;
+        }
+
+        // For each consecutive pair, find overlapping blockers
+        let mut sub_intervals: Vec<(String, String, Vec<String>)> = Vec::new();
+        for i in 0..boundaries.len() - 1 {
+            let seg_start = &boundaries[i];
+            let seg_end = &boundaries[i + 1];
+
+            let mut initials: Vec<String> = Vec::new();
+            for b in group {
+                // blocker overlaps if blocker.start <= seg_start AND blocker.end >= seg_end
+                if b.0 <= *seg_start && b.1 >= *seg_end {
+                    if !initials.contains(&b.2) {
+                        initials.push(b.2.clone());
+                    }
+                }
+            }
+            initials.sort();
+
+            if !initials.is_empty() {
+                sub_intervals.push((seg_start.clone(), seg_end.clone(), initials));
+            }
+        }
+
+        // Merge adjacent sub-intervals with identical initials
+        let mut i = 0;
+        while i < sub_intervals.len() {
+            let merged_start = sub_intervals[i].0.clone();
+            let mut merged_end = sub_intervals[i].1.clone();
+            let merged_initials = sub_intervals[i].2.clone();
+
+            while i + 1 < sub_intervals.len()
+                && sub_intervals[i + 1].0 == merged_end
+                && sub_intervals[i + 1].2 == merged_initials
+            {
+                i += 1;
+                merged_end = sub_intervals[i].1.clone();
+            }
+
+            result.push(Segment {
+                start: merged_start,
+                end: merged_end,
+                initials: merged_initials,
+                all_day: is_all_day,
+            });
+
+            i += 1;
+        }
+    }
+
+    result
+}
+
+/// Build a VCALENDAR ICS string for a merged blocker segment.
+pub fn build_segment_ics(
+    segment_uid: &str,
+    summary: &str,
+    start_at: &str,
+    end_at: &str,
+    all_day: bool,
+) -> String {
+    let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+
+    let mut ics = String::new();
+
+    ics.push_str("BEGIN:VCALENDAR\r\n");
+    ics.push_str("VERSION:2.0\r\n");
+    ics.push_str("PRODID:-//BandCal//BandCal 1.0//DE\r\n");
+
+    if !all_day {
+        ics.push_str(VTIMEZONE_BERLIN);
+    }
+
+    ics.push_str("BEGIN:VEVENT\r\n");
+    ics.push_str(&format!("UID:{}\r\n", segment_uid));
+    ics.push_str(&format!("DTSTAMP:{}\r\n", dtstamp));
+
+    if all_day {
+        let start_date_str = &start_at[..10];
+        let dtstart = start_date_str.replace('-', "");
+
+        let end_date_str = &end_at[..10];
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
+            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        let dtend_date = end_date + TimeDelta::days(1);
+        let dtend = dtend_date.format("%Y%m%d").to_string();
+
+        ics.push_str(&format!("DTSTART;VALUE=DATE:{}\r\n", dtstart));
+        ics.push_str(&format!("DTEND;VALUE=DATE:{}\r\n", dtend));
+    } else {
+        ics.push_str(&format!(
+            "DTSTART;TZID=Europe/Berlin:{}\r\n",
+            to_berlin_local(start_at)
+        ));
+        ics.push_str(&format!(
+            "DTEND;TZID=Europe/Berlin:{}\r\n",
+            to_berlin_local(end_at)
+        ));
+    }
+
+    ics.push_str(&fold_line(&format!("SUMMARY:{}", escape_text(summary))));
+    ics.push_str(&fold_line(&format!(
+        "DESCRIPTION:Sperrtermine: {}",
+        escape_text(summary)
+    )));
+    ics.push_str("TRANSP:OPAQUE\r\n");
+    ics.push_str("STATUS:CONFIRMED\r\n");
+    ics.push_str("END:VEVENT\r\n");
+    ics.push_str("END:VCALENDAR\r\n");
+
+    ics
+}
+
+/// Push a single merged segment to CalDAV.
+pub async fn push_single_segment(
+    http_client: &reqwest::Client,
+    db: &sqlx::SqlitePool,
+    base_calendar_url: &str,
+    username: &str,
+    password: &str,
+    segment_hash: i64,
+    segment_uid: &str,
+    summary: &str,
+    start_at: &str,
+    end_at: &str,
+    all_day: bool,
+) -> Result<(), String> {
+    let base = if base_calendar_url.ends_with('/') {
+        base_calendar_url.to_string()
+    } else {
+        format!("{}/", base_calendar_url)
+    };
+    let resource_url = format!("{}bandcal-segment-{}.ics", base, segment_hash);
+    log::info!("Push Segment {} ({}) -> {}", segment_hash, summary, resource_url);
+
+    let etag: Option<String> = sqlx::query(
+        "SELECT caldav_etag FROM caldav_push_log WHERE item_type = 'blocker_segment' AND item_id = ?",
+    )
+    .bind(segment_hash)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| format!("DB-Fehler: {}", e))?
+    .and_then(|row| row.get("caldav_etag"));
+
+    let ics_body = build_segment_ics(segment_uid, summary, start_at, end_at, all_day);
+
+    let new_etag = client::caldav_put(
+        http_client,
+        &resource_url,
+        username,
+        password,
+        &ics_body,
+        etag.as_deref(),
+    )
+    .await?;
+
+    log::info!("Segment {} gepusht, ETag={:?}", segment_hash, new_etag);
+
+    sqlx::query(
+        "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
+         VALUES ('blocker_segment', ?, ?, ?, ?) \
+         ON CONFLICT(item_type, item_id) DO UPDATE SET \
+           caldav_etag=excluded.caldav_etag, caldav_href=excluded.caldav_href, updated_at=datetime('now')",
+    )
+    .bind(segment_hash)
+    .bind(segment_uid)
+    .bind(&resource_url)
+    .bind(&new_etag)
+    .execute(db)
+    .await
+    .map_err(|e| format!("DB-Fehler beim Speichern des Push-Logs: {}", e))?;
+
+    Ok(())
+}
 
 // ---------------------------------------------------------------------------
 // VEVENT generation: Blockers
