@@ -409,16 +409,22 @@ mod tests {
         );
     }
 
+    /// Helper: unfold an ICS string by removing CRLF+SPACE continuations.
+    fn unfold_ics(ics: &str) -> String {
+        ics.replace("\r\n ", "")
+    }
+
     #[test]
     fn test_attendee_role_mapping() {
         let ics = build_request_ics();
+        let unfolded = unfold_ics(&ics);
         assert!(
-            ics.contains("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Lisa:mailto:lisa@test.de\r\n"),
-            "Musiker must have ROLE=REQ-PARTICIPANT"
+            unfolded.contains("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"Lisa\":mailto:lisa@test.de\r\n"),
+            "Musiker must have ROLE=REQ-PARTICIPANT with quoted CN"
         );
         assert!(
-            ics.contains("ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Tom:mailto:tom@test.de\r\n"),
-            "Crew must have ROLE=OPT-PARTICIPANT"
+            unfolded.contains("ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"Tom\":mailto:tom@test.de\r\n"),
+            "Crew must have ROLE=OPT-PARTICIPANT with quoted CN"
         );
     }
 
@@ -440,8 +446,8 @@ mod tests {
     fn test_organizer_line() {
         let ics = build_request_ics();
         assert!(
-            ics.contains("ORGANIZER;CN=Max Mustermann:mailto:max@band.de\r\n"),
-            "ORGANIZER line must use correct format"
+            ics.contains("ORGANIZER;CN=\"Max Mustermann\":mailto:max@band.de\r\n"),
+            "ORGANIZER line must use quoted CN format"
         );
     }
 
@@ -580,6 +586,92 @@ mod tests {
             ics.contains("STATUS:CONFIRMED\r\n"),
             "STATUS must be CONFIRMED"
         );
+    }
+
+    #[test]
+    fn test_cn_with_comma() {
+        // Names with commas must be safely quoted in CN
+        let attendees = vec![AttendeeInfo {
+            email: "hans@test.de".to_string(),
+            name: "Mueller, Hans".to_string(),
+            role: "Musiker".to_string(),
+        }];
+        let ics = build_ics(
+            "REQUEST",
+            "cn-comma-test",
+            0,
+            "CONFIRMED",
+            "Test Event",
+            None,
+            None,
+            "2026-03-15T18:00:00Z",
+            "2026-03-15T20:00:00Z",
+            false,
+            "Mueller, Hans",
+            "hans@test.de",
+            &attendees,
+        );
+        assert_crlf(&ics);
+        assert!(
+            ics.contains("CN=\"Mueller, Hans\""),
+            "CN with comma must be double-quoted"
+        );
+        // Organizer also has comma in name
+        assert!(
+            ics.contains("ORGANIZER;CN=\"Mueller, Hans\":mailto:hans@test.de"),
+            "ORGANIZER CN with comma must be double-quoted"
+        );
+    }
+
+    #[test]
+    fn test_long_attendee_folded() {
+        // Create an attendee with a very long name + email to exceed 75 octets
+        let long_name = "Maximilian Alexander von Hohenzollern-Sigmaringen";
+        let long_email = "maximilian.alexander.von.hohenzollern-sigmaringen@very-long-domain-name-example.de";
+        let attendees = vec![AttendeeInfo {
+            email: long_email.to_string(),
+            name: long_name.to_string(),
+            role: "Musiker".to_string(),
+        }];
+        let ics = build_ics(
+            "REQUEST",
+            "fold-test",
+            0,
+            "CONFIRMED",
+            "Test",
+            None,
+            None,
+            "2026-03-15T18:00:00Z",
+            "2026-03-15T20:00:00Z",
+            false,
+            long_name,
+            long_email,
+            &attendees,
+        );
+        assert_crlf(&ics);
+
+        // Both ORGANIZER and ATTENDEE lines should be folded (contain CRLF+SPACE continuation)
+        // Extract the raw folded content for ATTENDEE
+        let attendee_start = ics.find("ATTENDEE;").expect("ATTENDEE line must exist");
+        let attendee_section = &ics[attendee_start..];
+        // The folded line should have at least one continuation (CRLF + SPACE)
+        assert!(
+            attendee_section.contains("\r\n "),
+            "Long ATTENDEE line must be folded with CRLF+SPACE continuation"
+        );
+
+        // Verify each physical line is <= 75 octets
+        for line in ics.split("\r\n") {
+            if line.is_empty() {
+                continue;
+            }
+            assert!(
+                line.len() <= 75,
+                "Line exceeds 75 octets ({} octets): '{}'",
+                line.len(),
+                line
+            );
+        }
     }
 
     #[test]
