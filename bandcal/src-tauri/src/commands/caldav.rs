@@ -972,9 +972,10 @@ pub async fn read_caldav_push_settings(
     Ok(Some((calendar_url, username, password)))
 }
 
-/// Push all manual blockers (source='manual') to the connected CalDAV calendar.
-/// Skips feed-sourced blockers (they come FROM external calendars).
-/// Also cleans up push_log entries for blockers that no longer exist.
+/// Push all blockers (manual + feed) as merged segments to the connected CalDAV calendar.
+/// Overlapping blockers are split into time segments with combined member initials.
+/// Old individual blocker pushes (item_type='blocker') are cleaned up on first run.
+/// Orphan segments no longer needed are HTTP DELETEd from iCloud.
 #[tauri::command]
 pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
     let settings = read_caldav_push_settings(&state.db, "blocker").await?;
@@ -991,92 +992,122 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
-    // Query all manual blockers with future end_at and member names
+    // Query ALL blockers (manual + feed) with future end_at
     let rows = sqlx::query(
         "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
          b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
          FROM blockers b JOIN members m ON m.id = b.member_id \
-         WHERE b.source = 'manual' AND b.end_at >= datetime('now')",
+         WHERE (b.source = 'manual' OR b.source = 'feed') AND b.end_at >= datetime('now')",
     )
     .fetch_all(&state.db)
     .await?;
 
-    log::info!("Push Blocker gestartet: {} manuelle Blocker", rows.len());
+    log::info!("Push Blocker-Segmente gestartet: {} Blocker geladen", rows.len());
 
-    // Clear stale push_log entries from previous URL scheme (e.g., double-path bug)
-    // Ensures fresh pushes use If-None-Match: * instead of stale If-Match etags
+    // Clear stale push_log entries from previous URL scheme
     let current_base = if calendar_url.ends_with('/') {
         calendar_url.clone()
     } else {
         format!("{}/", calendar_url)
     };
     sqlx::query(
-        "DELETE FROM caldav_push_log WHERE item_type = 'blocker' AND caldav_href NOT LIKE ?",
+        "DELETE FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment') AND caldav_href NOT LIKE ?",
     )
     .bind(format!("{}%", current_base))
     .execute(&state.db)
     .await
-    .ok(); // Non-fatal: best-effort cleanup
+    .ok();
 
     let mut pushed = 0usize;
+    let mut deleted = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    for row in &rows {
-        let id: i64 = row.get("id");
-        let title: String = row.get("title");
-        let start_at: String = row.get("start_at");
-        let end_at: String = row.get("end_at");
-        let all_day: i64 = row.get("all_day");
-        let member_name: String = row.get("member_name");
-        let note: Option<String> = row.get("note");
-        let manager_notes: Option<String> = row.get("manager_notes");
-
-        match caldav::push::push_single_blocker(
-            &client,
-            &state.db,
-            &calendar_url,
-            &username,
-            &password,
-            id,
-            &title,
-            &start_at,
-            &end_at,
-            all_day == 1,
-            &member_name,
-            note.as_deref(),
-            manager_notes.as_deref(),
-        )
-        .await
-        {
-            Ok(()) => pushed += 1,
-            Err(e) => errors.push(format!("Blocker {}: {}", id, e)),
-        }
-    }
-
-    // Cleanup orphaned push entries -- blockers deleted from BandCal but still tracked
-    let orphans = sqlx::query(
-        "SELECT item_id FROM caldav_push_log \
-         WHERE item_type = 'blocker' \
-         AND item_id NOT IN (SELECT id FROM blockers WHERE source = 'manual')",
+    // Migration cleanup: delete ALL old individual blocker pushes from CalDAV
+    let old_blockers = sqlx::query(
+        "SELECT item_id, caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = 'blocker'",
     )
     .fetch_all(&state.db)
     .await?;
 
-    let mut deleted = 0usize;
-    for orphan in &orphans {
-        let item_id: i64 = orphan.get("item_id");
+    for old in &old_blockers {
+        let item_id: i64 = old.get("item_id");
         match caldav::push::delete_pushed_item(
             &client, &state.db, &username, &password, "blocker", item_id,
         )
         .await
         {
-            Ok(()) => deleted += 1,
-            Err(e) => errors.push(format!("Cleanup Blocker {}: {}", item_id, e)),
+            Ok(()) => {
+                deleted += 1;
+                log::info!("Alten Einzel-Blocker {} von iCloud geloescht", item_id);
+            }
+            Err(e) => errors.push(format!("Cleanup alter Blocker {}: {}", item_id, e)),
+        }
+    }
+
+    // Build input tuples for segment computation
+    let blocker_inputs: Vec<(String, String, String, bool)> = rows
+        .iter()
+        .map(|row| {
+            let start_at: String = row.get("start_at");
+            let end_at: String = row.get("end_at");
+            let member_name: String = row.get("member_name");
+            let all_day: i64 = row.get("all_day");
+            let initials = caldav::push::derive_initials(&member_name);
+            (start_at, end_at, initials, all_day == 1)
+        })
+        .collect();
+
+    // Compute merged segments
+    let segments = caldav::push::compute_segments(&blocker_inputs);
+    log::info!("{} Segmente berechnet aus {} Blockern", segments.len(), rows.len());
+
+    // Push each segment
+    let mut pushed_hashes: Vec<i64> = Vec::new();
+    for seg in &segments {
+        let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
+        let seg_uid = format!("bandcal-segment-{}@bandcal.app", seg_hash);
+        let summary = seg.initials.join(" + ");
+
+        match caldav::push::push_single_segment(
+            &client, &state.db, &calendar_url, &username, &password,
+            seg_hash, &seg_uid, &summary, &seg.start, &seg.end, seg.all_day,
+        )
+        .await
+        {
+            Ok(()) => {
+                pushed += 1;
+                pushed_hashes.push(seg_hash);
+            }
+            Err(e) => errors.push(format!("Segment {}: {}", summary, e)),
+        }
+    }
+
+    // Orphan cleanup: remove segments no longer computed
+    let all_segment_logs = sqlx::query(
+        "SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'",
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    for seg_log in &all_segment_logs {
+        let item_id: i64 = seg_log.get("item_id");
+        if !pushed_hashes.contains(&item_id) {
+            match caldav::push::delete_pushed_item(
+                &client, &state.db, &username, &password, "blocker_segment", item_id,
+            )
+            .await
+            {
+                Ok(()) => {
+                    deleted += 1;
+                    log::info!("Orphan-Segment {} geloescht", item_id);
+                }
+                Err(e) => errors.push(format!("Cleanup Segment {}: {}", item_id, e)),
+            }
         }
     }
 
     log::info!(
-        "Push Blocker abgeschlossen: {} gepusht, {} geloescht, {} Fehler",
+        "Push Blocker-Segmente abgeschlossen: {} Segmente gepusht, {} geloescht, {} Fehler",
         pushed, deleted, errors.len()
     );
 
@@ -1446,6 +1477,7 @@ async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldav
 }
 
 /// Internal push blockers helper (without Tauri State wrapper).
+/// Uses segment-based approach identical to push_blockers_to_caldav.
 async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldavResponse> {
     let settings = read_caldav_push_settings(db, "blocker").await?;
     let (calendar_url, username, password) = match settings {
@@ -1465,7 +1497,7 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
         "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
          b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
          FROM blockers b JOIN members m ON m.id = b.member_id \
-         WHERE b.source = 'manual' AND b.end_at >= datetime('now')",
+         WHERE (b.source = 'manual' OR b.source = 'feed') AND b.end_at >= datetime('now')",
     )
     .fetch_all(db)
     .await?;
@@ -1476,7 +1508,7 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
         format!("{}/", calendar_url)
     };
     sqlx::query(
-        "DELETE FROM caldav_push_log WHERE item_type = 'blocker' AND caldav_href NOT LIKE ?",
+        "DELETE FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment') AND caldav_href NOT LIKE ?",
     )
     .bind(format!("{}%", current_base))
     .execute(db)
@@ -1484,48 +1516,84 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
     .ok();
 
     let mut pushed = 0usize;
+    let mut deleted = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    for row in &rows {
-        let id: i64 = row.get("id");
-        let title: String = row.get("title");
-        let start_at: String = row.get("start_at");
-        let end_at: String = row.get("end_at");
-        let all_day: i64 = row.get("all_day");
-        let member_name: String = row.get("member_name");
-        let note: Option<String> = row.get("note");
-        let manager_notes: Option<String> = row.get("manager_notes");
-
-        match caldav::push::push_single_blocker(
-            &client, db, &calendar_url, &username, &password,
-            id, &title, &start_at, &end_at, all_day == 1, &member_name,
-            note.as_deref(), manager_notes.as_deref(),
-        )
-        .await
-        {
-            Ok(()) => pushed += 1,
-            Err(e) => errors.push(format!("Blocker {}: {}", id, e)),
-        }
-    }
-
-    let orphans = sqlx::query(
-        "SELECT item_id FROM caldav_push_log \
-         WHERE item_type = 'blocker' \
-         AND item_id NOT IN (SELECT id FROM blockers WHERE source = 'manual')",
+    // Migration cleanup: delete ALL old individual blocker pushes from CalDAV
+    let old_blockers = sqlx::query(
+        "SELECT item_id, caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = 'blocker'",
     )
     .fetch_all(db)
     .await?;
 
-    let mut deleted = 0usize;
-    for orphan in &orphans {
-        let item_id: i64 = orphan.get("item_id");
+    for old in &old_blockers {
+        let item_id: i64 = old.get("item_id");
         match caldav::push::delete_pushed_item(
             &client, db, &username, &password, "blocker", item_id,
         )
         .await
         {
-            Ok(()) => deleted += 1,
-            Err(e) => errors.push(format!("Cleanup Blocker {}: {}", item_id, e)),
+            Ok(()) => {
+                deleted += 1;
+                log::info!("Alten Einzel-Blocker {} von iCloud geloescht (inner)", item_id);
+            }
+            Err(e) => errors.push(format!("Cleanup alter Blocker {}: {}", item_id, e)),
+        }
+    }
+
+    // Build input tuples for segment computation
+    let blocker_inputs: Vec<(String, String, String, bool)> = rows
+        .iter()
+        .map(|row| {
+            let start_at: String = row.get("start_at");
+            let end_at: String = row.get("end_at");
+            let member_name: String = row.get("member_name");
+            let all_day: i64 = row.get("all_day");
+            let initials = caldav::push::derive_initials(&member_name);
+            (start_at, end_at, initials, all_day == 1)
+        })
+        .collect();
+
+    let segments = caldav::push::compute_segments(&blocker_inputs);
+
+    let mut pushed_hashes: Vec<i64> = Vec::new();
+    for seg in &segments {
+        let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
+        let seg_uid = format!("bandcal-segment-{}@bandcal.app", seg_hash);
+        let summary = seg.initials.join(" + ");
+
+        match caldav::push::push_single_segment(
+            &client, db, &calendar_url, &username, &password,
+            seg_hash, &seg_uid, &summary, &seg.start, &seg.end, seg.all_day,
+        )
+        .await
+        {
+            Ok(()) => {
+                pushed += 1;
+                pushed_hashes.push(seg_hash);
+            }
+            Err(e) => errors.push(format!("Segment {}: {}", summary, e)),
+        }
+    }
+
+    // Orphan cleanup: remove segments no longer computed
+    let all_segment_logs = sqlx::query(
+        "SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'",
+    )
+    .fetch_all(db)
+    .await?;
+
+    for seg_log in &all_segment_logs {
+        let item_id: i64 = seg_log.get("item_id");
+        if !pushed_hashes.contains(&item_id) {
+            match caldav::push::delete_pushed_item(
+                &client, db, &username, &password, "blocker_segment", item_id,
+            )
+            .await
+            {
+                Ok(()) => deleted += 1,
+                Err(e) => errors.push(format!("Cleanup Segment {}: {}", item_id, e)),
+            }
         }
     }
 
