@@ -207,6 +207,57 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         let start_rfc = start.to_rfc3339();
         let end_rfc = end.to_rfc3339();
 
+        // --- Detect BandCal-pushed events deleted on iCloud ---
+        // If a pushed event's caldav_uid is no longer in the REPORT, iCloud deleted it.
+        // Cancel locally instead of re-pushing.
+        let pushed_events_result = sqlx::query_as::<_, (i64, String)>(
+            "SELECT cpl.item_id, cpl.caldav_uid \
+             FROM caldav_push_log cpl \
+             INNER JOIN events e ON cpl.item_id = e.id \
+             WHERE cpl.item_type = 'event' \
+               AND e.status != 'CANCELLED' \
+               AND e.end_at >= ?"
+        )
+        .bind(&start_rfc)
+        .fetch_all(db)
+        .await;
+
+        match pushed_events_result {
+            Ok(pushed_rows) => {
+                let mut remote_deleted_count = 0usize;
+                for (item_id, caldav_uid) in &pushed_rows {
+                    if !fetched_uids.contains(&caldav_uid.as_str()) {
+                        // Event was pushed but no longer on iCloud -> cancel locally
+                        if let Err(e) = sqlx::query(
+                            "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, updated_at = datetime('now') WHERE id = ?"
+                        )
+                        .bind(item_id)
+                        .execute(db)
+                        .await
+                        {
+                            errors.push(format!("Remote-Loeschung UPDATE-Fehler fuer Event {}: {}", item_id, e));
+                            continue;
+                        }
+                        if let Err(e) = sqlx::query(
+                            "DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?"
+                        )
+                        .bind(item_id)
+                        .execute(db)
+                        .await
+                        {
+                            errors.push(format!("Remote-Loeschung push_log DELETE-Fehler fuer Event {}: {}", item_id, e));
+                        }
+                        log::info!("CalDAV Sync: Remote-Loeschung erkannt fuer Event {} (UID {}), lokal abgesagt", item_id, caldav_uid);
+                        remote_deleted_count += 1;
+                    }
+                }
+                if remote_deleted_count > 0 {
+                    log::info!("CalDAV Sync: {} Events nach iCloud-Loeschung lokal abgesagt", remote_deleted_count);
+                }
+            }
+            Err(e) => errors.push(format!("Remote-Loeschung-Erkennung-Fehler: {}", e)),
+        }
+
         // Build dynamic IN clause: "?,?,?" with one placeholder per UID
         let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
 
