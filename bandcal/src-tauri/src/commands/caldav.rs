@@ -1044,6 +1044,147 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
     Ok(changes)
 }
 
+/// Apply detected iCloud changes to forwarded BandCal events.
+/// Modified iCloud events update the BandCal event fields + increment sequence.
+/// Deleted iCloud events set the BandCal event to CANCELLED + increment sequence.
+/// Returns (modified_count, cancelled_count).
+async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
+    let rows = sqlx::query(
+        "SELECT ief.icloud_event_id, ief.bandcal_event_id, \
+         ief.source_etag, ief.source_title, ief.source_start_at, ief.source_end_at, \
+         ief.source_location, ief.source_description, \
+         ie.id AS current_id, ie.etag AS current_etag, ie.title AS current_title, \
+         ie.start_at AS current_start_at, ie.end_at AS current_end_at, \
+         ie.location AS current_location, ie.description AS current_description \
+         FROM icloud_event_forwards ief \
+         LEFT JOIN icloud_events ie ON ie.id = ief.icloud_event_id",
+    )
+    .fetch_all(db)
+    .await?;
+
+    let mut modified_count: usize = 0;
+    let mut cancelled_count: usize = 0;
+
+    for row in &rows {
+        let icloud_event_id: i64 = row.get("icloud_event_id");
+        let bandcal_event_id: i64 = row.get("bandcal_event_id");
+        let current_id: Option<i64> = row.get("current_id");
+
+        if current_id.is_none() {
+            // iCloud event deleted -> cancel BandCal event (guard: only if not already cancelled)
+            let result = sqlx::query(
+                "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
+                 updated_at = datetime('now') WHERE id = ? AND status != 'CANCELLED'",
+            )
+            .bind(bandcal_event_id)
+            .execute(db)
+            .await?;
+
+            if result.rows_affected() > 0 {
+                log::info!(
+                    "iCloud-Event geloescht -> BandCal Event {} auf CANCELLED gesetzt",
+                    bandcal_event_id
+                );
+                cancelled_count += 1;
+            }
+            continue;
+        }
+
+        // Compare snapshot fields against current values (non-etag fields only)
+        let source_title: String = row.get("source_title");
+        let current_title: String = row.get("current_title");
+        let source_start: String = row.get("source_start_at");
+        let current_start: String = row.get("current_start_at");
+        let source_end: String = row.get("source_end_at");
+        let current_end: String = row.get("current_end_at");
+        let source_location: Option<String> = row.get("source_location");
+        let current_location: Option<String> = row.get("current_location");
+        let source_description: Option<String> = row.get("source_description");
+        let current_description: Option<String> = row.get("current_description");
+        let source_etag: Option<String> = row.get("source_etag");
+        let current_etag: Option<String> = row.get("current_etag");
+
+        let mut changed_fields: Vec<String> = Vec::new();
+        if source_title != current_title {
+            changed_fields.push("title".to_string());
+        }
+        if source_start != current_start {
+            changed_fields.push("start_at".to_string());
+        }
+        if source_end != current_end {
+            changed_fields.push("end_at".to_string());
+        }
+        if source_location != current_location {
+            changed_fields.push("location".to_string());
+        }
+        if source_description != current_description {
+            changed_fields.push("description".to_string());
+        }
+
+        let etag_changed = source_etag != current_etag;
+
+        if !changed_fields.is_empty() {
+            // Content changed -> update BandCal event + increment sequence
+            sqlx::query(
+                "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, \
+                 description = ?, sequence = sequence + 1, updated_at = datetime('now') \
+                 WHERE id = ?",
+            )
+            .bind(&current_title)
+            .bind(&current_start)
+            .bind(&current_end)
+            .bind(&current_location)
+            .bind(&current_description)
+            .bind(bandcal_event_id)
+            .execute(db)
+            .await?;
+
+            // Update snapshot in icloud_event_forwards
+            sqlx::query(
+                "UPDATE icloud_event_forwards SET source_etag = ?, source_title = ?, \
+                 source_start_at = ?, source_end_at = ?, source_location = ?, \
+                 source_description = ? \
+                 WHERE icloud_event_id = ? AND bandcal_event_id = ?",
+            )
+            .bind(&current_etag)
+            .bind(&current_title)
+            .bind(&current_start)
+            .bind(&current_end)
+            .bind(&current_location)
+            .bind(&current_description)
+            .bind(icloud_event_id)
+            .bind(bandcal_event_id)
+            .execute(db)
+            .await?;
+
+            log::info!(
+                "iCloud-Aenderungen auf BandCal Event {} uebernommen: {}",
+                bandcal_event_id,
+                changed_fields.join(", ")
+            );
+            modified_count += 1;
+        } else if etag_changed {
+            // Only etag changed (no content change) -> update snapshot etag only (no sequence increment)
+            sqlx::query(
+                "UPDATE icloud_event_forwards SET source_etag = ? \
+                 WHERE icloud_event_id = ? AND bandcal_event_id = ?",
+            )
+            .bind(&current_etag)
+            .bind(icloud_event_id)
+            .bind(bandcal_event_id)
+            .execute(db)
+            .await?;
+        }
+    }
+
+    log::info!(
+        "apply_icloud_changes: {} aktualisiert, {} abgesagt",
+        modified_count, cancelled_count
+    );
+
+    Ok((modified_count, cancelled_count))
+}
+
 // ---------------------------------------------------------------------------
 // CalDAV Push Commands
 // ---------------------------------------------------------------------------
