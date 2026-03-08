@@ -10,14 +10,14 @@ fn format_utc_canonical(dt: chrono::DateTime<chrono::Utc>) -> String {
 
 /// Convert an icalendar `DatePerhapsTime` to a UTC ISO 8601 / RFC 3339 string.
 ///
-/// - `VALUE=DATE` (all-day): expand to full-day range in Europe/Berlin
-///   - start: 00:00:00 Berlin then converted to UTC
-///   - end: 23:59:59 Berlin then converted to UTC (DTEND is exclusive per RFC 5545, so subtract one day first)
+/// - `VALUE=DATE` (all-day): store as local midnight without timezone conversion
+///   - start: `YYYY-MM-DDT00:00:00.000Z` (Z represents Berlin local per BandCal convention)
+///   - end: subtract 1 day (exclusive DTEND per RFC 5545), store as `YYYY-MM-DDT23:59:59.000Z`
 /// - `CalendarDateTime::Utc`: direct conversion
 /// - `CalendarDateTime::Floating`: treat as Europe/Berlin local time
 /// - `CalendarDateTime::WithTimezone`: fallback to Europe/Berlin (icalendar crate limitation)
 pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -> String {
-    use chrono::{NaiveTime, TimeZone, Utc};
+    use chrono::{TimeZone, Utc};
     use chrono_tz::Europe::Berlin;
     use icalendar::CalendarDateTime;
 
@@ -25,13 +25,13 @@ pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -
         // All-day event: VALUE=DATE
         icalendar::DatePerhapsTime::Date(naive_date) => {
             if is_end {
-                // DTEND for all-day is exclusive per RFC 5545: subtract 1 day, store 23:59:59 Berlin -> UTC
+                // DTEND for all-day is exclusive per RFC 5545: subtract 1 day, store 23:59:59
+                // No timezone conversion — Z suffix represents Berlin local per BandCal convention
                 let d = naive_date.pred_opt().unwrap_or(naive_date);
-                let dt = d.and_time(NaiveTime::from_hms_opt(23, 59, 59).unwrap());
-                format_utc_canonical(Berlin.from_local_datetime(&dt).unwrap().with_timezone(&Utc))
+                format!("{}T23:59:59.000Z", d.format("%Y-%m-%d"))
             } else {
-                let dt = naive_date.and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
-                format_utc_canonical(Berlin.from_local_datetime(&dt).unwrap().with_timezone(&Utc))
+                // Store as local midnight — no timezone conversion for DATE values
+                format!("{}T00:00:00.000Z", naive_date.format("%Y-%m-%d"))
             }
         }
         icalendar::DatePerhapsTime::DateTime(cal_dt) => match cal_dt {
@@ -109,17 +109,29 @@ mod tests {
         let date = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
         let dpt = DatePerhapsTime::Date(date);
         let result = date_perhaps_time_to_utc(dpt, false);
-        // July 15 is CEST (UTC+2), so 00:00 Berlin = 22:00 UTC on July 14
-        assert_eq!(result, "2026-07-14T22:00:00.000Z");
+        // All-day DATE: no timezone conversion, store as local midnight
+        assert_eq!(result, "2026-07-15T00:00:00.000Z");
     }
 
     #[test]
     fn test_date_perhaps_time_allday_end() {
-        // DTEND for all-day is exclusive per RFC 5545: subtract 1 day, store 23:59:59 Berlin
+        // DTEND for all-day is exclusive per RFC 5545: subtract 1 day, store 23:59:59
         let date = NaiveDate::from_ymd_opt(2026, 7, 16).unwrap();
         let dpt = DatePerhapsTime::Date(date);
         let result = date_perhaps_time_to_utc(dpt, true);
-        // July 15 23:59:59 Berlin (CEST = UTC+2) = July 15 21:59:59 UTC
-        assert_eq!(result, "2026-07-15T21:59:59.000Z");
+        // No timezone conversion — date stays as July 15
+        assert_eq!(result, "2026-07-15T23:59:59.000Z");
+    }
+
+    #[test]
+    fn test_allday_march_no_day_shift() {
+        // The original bug: March 25 all-day shifted to March 24 due to CET->UTC
+        let date = NaiveDate::from_ymd_opt(2026, 3, 25).unwrap();
+        let start = date_perhaps_time_to_utc(DatePerhapsTime::Date(date), false);
+        assert_eq!(start, "2026-03-25T00:00:00.000Z");
+
+        let end_exclusive = NaiveDate::from_ymd_opt(2026, 3, 26).unwrap();
+        let end = date_perhaps_time_to_utc(DatePerhapsTime::Date(end_exclusive), true);
+        assert_eq!(end, "2026-03-25T23:59:59.000Z");
     }
 }
