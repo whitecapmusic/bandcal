@@ -1513,6 +1513,17 @@ pub async fn sync_and_notify(
     let sync_result = sync_caldav_inner(&state.db).await?;
     let synced = sync_result.synced as i64;
 
+    // Apply iCloud changes to forwarded BandCal events (non-fatal)
+    // Must run after sync (which includes auto-import) and before push + mail detection
+    match apply_icloud_changes_inner(&state.db).await {
+        Ok((m, c)) => {
+            if m > 0 || c > 0 {
+                log::info!("Sync-and-Notify: {} Events aktualisiert, {} abgesagt", m, c);
+            }
+        }
+        Err(e) => log::warn!("Sync-and-Notify: Apply-Changes-Fehler: {}", e),
+    }
+
     // Push events to iCloud (non-fatal)
     let _ = push_events_to_caldav_inner(&state.db).await;
 
