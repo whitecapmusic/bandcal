@@ -213,7 +213,7 @@ async fn sync_member_feed_inner(
             };
 
             // Get title (SUMMARY)
-            let title = event.get_summary().unwrap_or("Kein Titel").to_string();
+            let title = crate::caldav::push::derive_initials(&feed.member_name);
 
             // Defense-in-depth: normalize datetimes before DB write
             let start_utc = normalize_datetime_to_canonical(&start_utc);
