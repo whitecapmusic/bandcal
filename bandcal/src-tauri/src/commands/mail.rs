@@ -769,6 +769,27 @@ pub(crate) async fn send_invitation_inner(
         let member_name: String = member.get("name");
         let member_email: String = member.get("email");
 
+        // Per-member duplicate guard: skip if already sent at this or higher sequence
+        let already_sent: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM event_send_log \
+             WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
+             AND method = 'REQUEST' AND status = 'sent'"
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(event_seq)
+        .fetch_one(db)
+        .await
+        .unwrap_or(0) > 0;
+
+        if already_sent {
+            log::debug!(
+                "Ueberspringe {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                member_email, event_seq, event_id
+            );
+            continue;
+        }
+
         // Build ICS for this send
         let ics = build_ics(
             "REQUEST",
@@ -1034,6 +1055,27 @@ pub async fn send_event_cancel(
         let member_id: i64 = member.get("id");
         let member_name: String = member.get("name");
         let member_email: String = member.get("email");
+
+        // Per-member duplicate guard: skip if already sent CANCEL at this or higher sequence
+        let already_sent: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM event_send_log \
+             WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
+             AND method = 'CANCEL' AND status = 'sent'"
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(event_seq)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0) > 0;
+
+        if already_sent {
+            log::debug!(
+                "Ueberspringe CANCEL {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                member_email, event_seq, event_id
+            );
+            continue;
+        }
 
         // Build CANCEL ICS
         let ics = build_ics(
