@@ -1663,6 +1663,30 @@ pub async fn sync_and_notify(
     }
     let updated_event_ids: Vec<i64> = upd_query.fetch_all(&state.db).await.unwrap_or_default();
 
+    for eid in &new_event_ids {
+        let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
+            .bind(eid)
+            .fetch_optional(&state.db)
+            .await;
+        if let Ok(Some(r)) = row {
+            let title: String = r.get("title");
+            let seq: i64 = r.get("sequence");
+            log::info!("  Neues Event fuer Versand: ID={}, Titel='{}', Sequenz={}", eid, title, seq);
+        }
+    }
+
+    for eid in &updated_event_ids {
+        let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
+            .bind(eid)
+            .fetch_optional(&state.db)
+            .await;
+        if let Ok(Some(r)) = row {
+            let title: String = r.get("title");
+            let seq: i64 = r.get("sequence");
+            log::info!("  Aktualisiertes Event fuer Versand: ID={}, Titel='{}', Sequenz={}", eid, title, seq);
+        }
+    }
+
     log::info!(
         "Sync-and-Notify: {} neue Events, {} aktualisierte Events fuer E-Mail-Versand",
         new_event_ids.len(), updated_event_ids.len()
