@@ -187,6 +187,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           duration: 5000,
         });
       }
+
+      // Show sync errors as warning (separate from email errors)
+      if (result.syncErrors.length > 0) {
+        toast.warning('CalDAV-Sync teilweise fehlgeschlagen', {
+          description: result.syncErrors.join('\n'),
+          duration: 10000,
+        });
+      }
+
       persistLastSync(new Date().toISOString());
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Sync & E-Mail-Versand fehlgeschlagen';

@@ -282,6 +282,7 @@ export interface SyncAndNotifyResult {
   newEmailsSent: number;
   updateEmailsSent: number;
   emailErrors: string[];
+  syncErrors: string[];
 }
 
 export const api = {
