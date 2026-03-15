@@ -50,22 +50,3 @@ pub struct DiscoveryResult {
     pub calendar_home_url: String,
 }
 
-/// Aggregate result returned after a CalDAV sync operation.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct SyncCaldavResult {
-    /// Number of events successfully synced (upserted)
-    pub synced: usize,
-    /// Number of events deleted from cache (no longer in source)
-    pub deleted: usize,
-    /// Errors encountered during sync
-    pub errors: Vec<String>,
-}
-
-/// Result of a CalDAV push operation.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PushCaldavResult {
-    pub pushed: usize,
-    pub deleted: usize,
-    pub errors: Vec<String>,
-}
