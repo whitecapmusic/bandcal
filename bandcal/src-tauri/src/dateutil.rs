@@ -50,12 +50,17 @@ pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -
             // UTC datetime: direct conversion
             CalendarDateTime::Utc(utc_dt) => format_utc_canonical(utc_dt),
             // Floating: treat as Europe/Berlin local time
-            CalendarDateTime::Floating(naive_dt) => format_utc_canonical(
+            CalendarDateTime::Floating(naive_dt) => {
                 Berlin
                     .from_local_datetime(&naive_dt)
-                    .unwrap()
-                    .with_timezone(&Utc),
-            ),
+                    .latest()
+                    .or_else(|| Berlin.from_local_datetime(&naive_dt).earliest())
+                    .map(|dt| format_utc_canonical(dt.with_timezone(&Utc)))
+                    .unwrap_or_else(|| {
+                        // Last resort: treat as UTC (DST spring-forward gap — time does not exist)
+                        format_utc_canonical(naive_dt.and_utc())
+                    })
+            }
             // WithTimezone: fallback to Berlin local (library limitation per RESEARCH.md Pitfall 2)
             CalendarDateTime::WithTimezone { date_time, tzid: _ } => {
                 // Use .latest() to resolve ambiguous local time (DST overlap)
