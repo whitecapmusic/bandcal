@@ -52,8 +52,22 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
     unlistenRef.current = unlisten;
 
     try {
-      await api.sendEventCancel(event.id, cancelReason.trim() || undefined);
-      toast.success('Absage gesendet', { duration: 4000 });
+      const result = await api.sendEventCancel(event.id, cancelReason.trim() || undefined);
+      const { succeeded, failed, errors } = result;
+      const total = succeeded + failed;
+
+      if (failed === 0) {
+        toast.success(`${succeeded}/${total} Absagen gesendet`, { duration: 4000 });
+      } else if (succeeded > 0) {
+        toast.warning(`${succeeded}/${total} Absagen gesendet, ${failed} fehlgeschlagen`, {
+          duration: Infinity,
+        });
+      } else {
+        toast.error(`Absage fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
+          duration: Infinity,
+        });
+      }
+
       onCancelled();
       onOpenChange(false);
     } catch (err) {
