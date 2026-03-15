@@ -766,18 +766,29 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     }
 
     // Build initials -> member_id map
-    let mut initials_map: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let mut initials_map: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
     for row in &member_rows {
         let id: i64 = row.get("id");
         let name: String = row.get("name");
         let initials = crate::caldav::push::derive_initials(&name);
-        initials_map.insert(initials, id);
+        initials_map.entry(initials).or_default().push(id);
     }
     let first_member_id = member_rows.first().map(|r| r.get::<i64, _>("id"));
 
-    log::info!("CalDAV Blocker-Sync: {} Mitglieder-Kuerzel geladen: {:?}",
+    // Log warning for any initials collisions
+    for (initials, ids) in &initials_map {
+        if ids.len() > 1 {
+            log::warn!(
+                "CalDAV Blocker-Sync: Kuerzel-Kollision '{}' betrifft {} Mitglieder (IDs: {:?})",
+                initials, ids.len(), ids
+            );
+        }
+    }
+
+    log::info!("CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen: {:?}",
+        member_rows.len(),
         initials_map.len(),
-        initials_map.keys().collect::<Vec<_>>());
+        initials_map.iter().map(|(k, v)| format!("{}({})", k, v.len())).collect::<Vec<_>>());
 
     // Load pushed blocker UIDs to avoid re-importing BandCal's own pushes
     let pushed_uids: std::collections::HashSet<String> = sqlx::query_scalar(
@@ -811,8 +822,10 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
 
         // Resolve to member_ids
         let mut target_member_ids: Vec<i64> = parsed_initials.iter()
-            .filter_map(|init| initials_map.get(init).copied())
+            .flat_map(|init| initials_map.get(init).into_iter().flatten().copied())
             .collect();
+        target_member_ids.sort_unstable();
+        target_member_ids.dedup();
 
         // Fallback: if no initials matched, assign to first active member
         if target_member_ids.is_empty() {
