@@ -881,7 +881,9 @@ pub(crate) async fn send_invitation_inner(
         .bind(log_status)
         .bind(log_error.as_deref())
         .execute(db)
-        .await?;
+        .await
+        .map_err(|e| log::error!("Send-Log INSERT fehlgeschlagen fuer member_id={}: {}", member_id, e))
+        .ok();
 
         // Update counters
         if send_result.is_ok() {
@@ -1168,7 +1170,9 @@ pub async fn send_event_cancel(
         .bind(log_status)
         .bind(log_error.as_deref())
         .execute(&state.db)
-        .await?;
+        .await
+        .map_err(|e| log::error!("Send-Log INSERT fehlgeschlagen fuer member_id={}: {}", member_id, e))
+        .ok();
 
         if send_result.is_ok() {
             succeeded += 1;
