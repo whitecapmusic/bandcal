@@ -1,6 +1,7 @@
 use crate::caldav;
 use crate::commands::events::Event;
 use crate::commands::mail::send_invitation_inner;
+use crate::dateutil::format_utc_canonical;
 use crate::{
     db::AppState,
     error::{AppError, Result},
@@ -204,8 +205,8 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     if fetched_uids.is_empty() {
         log::warn!("CalDAV Sync: Keine Events im REPORT - ueberspringe Zombie-Cleanup");
     } else {
-        let start_rfc = start.to_rfc3339();
-        let end_rfc = end.to_rfc3339();
+        let start_rfc = format_utc_canonical(start);
+        let end_rfc = format_utc_canonical(end);
 
         // --- Detect BandCal-pushed events deleted on iCloud ---
         // If a pushed event's caldav_uid is no longer in the REPORT, iCloud deleted it.
@@ -361,7 +362,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     }
 
     // Delete cached events whose start_at < 30 days ago (cleanup)
-    let cutoff = (now - chrono::Duration::days(30)).to_rfc3339();
+    let cutoff = format_utc_canonical(now - chrono::Duration::days(30));
     let delete_result = sqlx::query("DELETE FROM icloud_events WHERE start_at < ?")
         .bind(&cutoff)
         .execute(db)
@@ -554,7 +555,7 @@ pub async fn test_caldav_connection(
             .map_err(AppError::Other)?;
 
     // Update test metadata
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = format_utc_canonical(chrono::Utc::now());
     sqlx::query(
         "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1",
     )
@@ -923,7 +924,7 @@ pub struct ICloudChangeInfo {
 /// List cached iCloud events with forward status.
 #[tauri::command]
 pub async fn list_icloud_events(state: State<'_, AppState>) -> Result<Vec<ICloudEventRow>> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(7)).to_rfc3339();
+    let cutoff = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(7));
 
     let rows = sqlx::query(
         "SELECT ie.id, ie.uid, ie.etag, ie.href, ie.title, ie.start_at, ie.end_at, \

@@ -4,7 +4,7 @@
 ///
 /// This avoids the `+00:00` suffix produced by `to_rfc3339()` which breaks SQLite
 /// lexicographic date comparisons against JS-generated `.000Z` strings.
-fn format_utc_canonical(dt: chrono::DateTime<chrono::Utc>) -> String {
+pub fn format_utc_canonical(dt: chrono::DateTime<chrono::Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
