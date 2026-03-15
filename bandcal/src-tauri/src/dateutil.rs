@@ -170,4 +170,31 @@ mod tests {
         let end = date_perhaps_time_to_utc(DatePerhapsTime::Date(end_exclusive), true);
         assert_eq!(end, "2026-03-25T23:59:59.000Z");
     }
+
+    #[test]
+    fn test_floating_dst_spring_forward_gap() {
+        // 2026-03-29 02:30 does NOT exist in Europe/Berlin (clocks jump 02:00 -> 03:00)
+        // The Floating arm must NOT panic; it should fall back to treating as UTC.
+        let naive = NaiveDate::from_ymd_opt(2026, 3, 29)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap();
+        let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Floating(naive));
+        let result = date_perhaps_time_to_utc(dpt, false);
+        // Both .latest() and .earliest() return None for a gap time, so fallback is UTC
+        assert_eq!(result, "2026-03-29T02:30:00.000Z");
+    }
+
+    #[test]
+    fn test_floating_dst_fall_back_ambiguity() {
+        // 2026-10-25 02:30 exists TWICE in Europe/Berlin (clocks fall back 03:00 -> 02:00)
+        // .latest() should resolve to CET (standard time): 02:30 CET = 01:30 UTC
+        let naive = NaiveDate::from_ymd_opt(2026, 10, 25)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap();
+        let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Floating(naive));
+        let result = date_perhaps_time_to_utc(dpt, false);
+        assert_eq!(result, "2026-10-25T01:30:00.000Z");
+    }
 }
