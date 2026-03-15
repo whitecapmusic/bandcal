@@ -169,6 +169,15 @@ pub async fn update_event_status(
 ) -> Result<()> {
     log::info!("Event-Status geaendert: {} -> {}", id, status);
 
+    const VALID_STATUSES: &[&str] = &["TENTATIVE", "NEGOTIATING", "CONFIRMED", "CANCELLED"];
+
+    if !VALID_STATUSES.contains(&status.as_str()) {
+        return Err(crate::error::AppError::Other(format!(
+            "Ungültiger Status: {}",
+            status
+        )));
+    }
+
     sqlx::query(
         "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
          WHERE id = ?",
