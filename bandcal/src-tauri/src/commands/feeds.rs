@@ -145,9 +145,12 @@ pub async fn toggle_member_feed(
 }
 
 /// Delete a feed by id and clean up its imported blockers.
+/// After deletion, re-syncs remaining feeds for the member to restore their blockers.
 #[tauri::command]
 pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Result<()> {
-    log::info!("Feed geloescht: {}", feed_id);
+    use sqlx::Row;
+
+    log::info!("Feed geloescht: {}, re-sync verbleibender Feeds", feed_id);
 
     // Find the member_id before deleting so we can clean up orphaned blockers
     let member_id: Option<i64> =
@@ -156,17 +159,47 @@ pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Res
             .fetch_optional(&state.db)
             .await?;
 
+    // Delete the feed row
     sqlx::query("DELETE FROM member_feeds WHERE id = ?")
         .bind(feed_id)
         .execute(&state.db)
         .await?;
 
-    // Remove all feed-sourced blockers for this member
     if let Some(mid) = member_id {
+        // Remove ALL feed-sourced blockers for this member (we'll restore from remaining feeds)
         sqlx::query("DELETE FROM blockers WHERE member_id = ? AND source = 'feed'")
             .bind(mid)
             .execute(&state.db)
             .await?;
+
+        // Query remaining enabled feeds for this member
+        let rows = sqlx::query(
+            "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
+             FROM member_feeds mf \
+             JOIN members m ON m.id = mf.member_id \
+             WHERE mf.enabled = 1 AND mf.member_id = ?",
+        )
+        .bind(mid)
+        .fetch_all(&state.db)
+        .await?;
+
+        let remaining_feeds: Vec<super::blockers::FeedRow> = rows
+            .into_iter()
+            .map(|r| super::blockers::FeedRow {
+                member_id: r.get("member_id"),
+                url: r.get("url"),
+                filter_mode: r.get("filter_mode"),
+                member_name: r.get("member_name"),
+            })
+            .collect();
+
+        // Re-sync each remaining feed sequentially to restore their blockers
+        for feed in &remaining_feeds {
+            match super::blockers::sync_member_feed_inner(&state.db, feed).await {
+                Ok(count) => log::info!("Re-sync Feed {}: {} Blocker wiederhergestellt", feed.url, count),
+                Err(e) => log::warn!("Re-sync Feed {} fehlgeschlagen: {}", feed.url, e),
+            }
+        }
     }
 
     Ok(())
