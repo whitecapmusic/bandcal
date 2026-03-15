@@ -95,14 +95,14 @@ use crate::dateutil::{date_perhaps_time_to_utc, normalize_datetime_to_canonical}
 // Internal: sync one member's feed
 // ---------------------------------------------------------------------------
 
-struct FeedRow {
-    member_id: i64,
-    url: String,
-    filter_mode: String,
-    member_name: String,
+pub(crate) struct FeedRow {
+    pub(crate) member_id: i64,
+    pub(crate) url: String,
+    pub(crate) filter_mode: String,
+    pub(crate) member_name: String,
 }
 
-async fn sync_member_feed_inner(
+pub(crate) async fn sync_member_feed_inner(
     db: &sqlx::SqlitePool,
     feed: &FeedRow,
 ) -> std::result::Result<usize, String> {
