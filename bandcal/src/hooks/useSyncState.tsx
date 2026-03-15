@@ -86,6 +86,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       try {
         const settings = await api.getSettings();
         if (settings.caldav_connected) {
+          const pushErrors: string[] = [];
           toast.loading('iCloud-Kalender wird synchronisiert...', { id: 'sync' });
           caldavResult = await api.syncCaldav();
 
@@ -93,6 +94,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           try {
             eventPushResult = await api.pushEventsToCaldav();
           } catch (err) {
+            const errStr =
+              typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+            pushErrors.push(`Event-Push: ${errStr}`);
             console.error('[BandCal] CalDAV event push error:', err);
           }
 
@@ -100,6 +104,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           try {
             blockerPushResult = await api.pushBlockersToCaldav();
           } catch (err) {
+            const errStr =
+              typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+            pushErrors.push(`Blocker-Push: ${errStr}`);
             console.error('[BandCal] CalDAV blocker push error:', err);
           }
 
@@ -108,8 +115,19 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             try {
               blockerPullResult = await api.syncCaldavBlockers();
             } catch (err) {
+              const errStr =
+                typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+              pushErrors.push(`Blocker-Pull: ${errStr}`);
               console.error('[BandCal] CalDAV blocker pull error:', err);
             }
+          }
+
+          // Show push/pull errors as warning toast (separate from main sync toast)
+          if (pushErrors.length > 0) {
+            toast.warning('CalDAV-Sync teilweise fehlgeschlagen', {
+              description: pushErrors.join('\n'),
+              duration: 10000,
+            });
           }
         }
       } catch (err) {
