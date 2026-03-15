@@ -744,6 +744,12 @@ pub(crate) async fn send_invitation_inner(
             .build(),
     };
 
+    // Test SMTP connection before sending to avoid N identical errors
+    mailer.test_connection().await.map_err(|e| {
+        log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+        AppError::Smtp(e)
+    })?;
+
     let total = members.len();
     log::info!(
         "E-Mail-Einladung senden: Event {} an {} Empfaenger",
@@ -1035,6 +1041,12 @@ pub async fn send_event_cancel(
             .credentials(creds)
             .build(),
     };
+
+    // Test SMTP connection before sending to avoid N identical errors
+    mailer.test_connection().await.map_err(|e| {
+        log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+        AppError::Smtp(e)
+    })?;
 
     let total = members.len();
     let mut succeeded = 0usize;
