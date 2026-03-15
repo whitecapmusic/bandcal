@@ -1565,6 +1565,7 @@ pub struct SyncAndNotifyResult {
     pub new_emails_sent: i64,
     pub update_emails_sent: i64,
     pub email_errors: Vec<String>,
+    pub sync_errors: Vec<String>,
 }
 
 /// Combined sync-and-notify: run full CalDAV sync, then auto-send ICS emails
@@ -1591,14 +1592,26 @@ pub async fn sync_and_notify(
         Err(e) => log::warn!("Sync-and-Notify: Apply-Changes-Fehler: {}", e),
     }
 
+    // Collect non-fatal sync errors
+    let mut sync_errors: Vec<String> = Vec::new();
+
     // Push events to iCloud (non-fatal)
-    let _ = push_events_to_caldav_inner(&state.db).await;
+    if let Err(e) = push_events_to_caldav_inner(&state.db).await {
+        log::warn!("Sync-and-Notify: Event-Push-Fehler: {}", e);
+        sync_errors.push(format!("Event-Push: {}", e));
+    }
 
     // Push blockers to iCloud (non-fatal)
-    let _ = push_blockers_to_caldav_inner(&state.db).await;
+    if let Err(e) = push_blockers_to_caldav_inner(&state.db).await {
+        log::warn!("Sync-and-Notify: Blocker-Push-Fehler: {}", e);
+        sync_errors.push(format!("Blocker-Push: {}", e));
+    }
 
     // Pull blockers from iCloud blocker calendar (non-fatal)
-    let _ = sync_caldav_blockers_inner(&state.db).await;
+    if let Err(e) = sync_caldav_blockers_inner(&state.db).await {
+        log::warn!("Sync-and-Notify: Blocker-Pull-Fehler: {}", e);
+        sync_errors.push(format!("Blocker-Pull: {}", e));
+    }
 
     // Step 2: Find events that need email notifications
     let settings = crate::commands::settings::get_settings_inner(&state.db).await?;
@@ -1614,6 +1627,7 @@ pub async fn sync_and_notify(
             new_emails_sent: 0,
             update_emails_sent: 0,
             email_errors: vec![],
+            sync_errors,
         });
     }
 
@@ -1728,8 +1742,8 @@ pub async fn sync_and_notify(
     }
 
     log::info!(
-        "Sync-and-Notify abgeschlossen: {} synchronisiert, {} neue E-Mails, {} Update-E-Mails, {} Fehler",
-        synced, new_emails_sent, update_emails_sent, email_errors.len()
+        "Sync-and-Notify abgeschlossen: {} synchronisiert, {} neue E-Mails, {} Update-E-Mails, {} E-Mail-Fehler, {} Sync-Fehler",
+        synced, new_emails_sent, update_emails_sent, email_errors.len(), sync_errors.len()
     );
 
     Ok(SyncAndNotifyResult {
@@ -1737,6 +1751,7 @@ pub async fn sync_and_notify(
         new_emails_sent,
         update_emails_sent,
         email_errors,
+        sync_errors,
     })
 }
 
