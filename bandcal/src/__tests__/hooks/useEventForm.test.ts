@@ -34,7 +34,7 @@ describe('useEventForm', () => {
 
       // Assert — wait for the useEffect to run
       await waitFor(() => {
-        expect(result.current.eventType).toBe('Probe');
+        expect(result.current.eventType).toBe('Gig');
       });
       expect(result.current.title).toBe('');
       expect(result.current.startTime).toBe('19:00');
@@ -64,7 +64,7 @@ describe('useEventForm', () => {
 
       // Wait for form initialization
       await waitFor(() => {
-        expect(result.current.eventType).toBe('Probe');
+        expect(result.current.eventType).toBe('Gig');
       });
 
       // Act — save without setting title
@@ -81,7 +81,7 @@ describe('useEventForm', () => {
       const { result } = renderHook(() => useEventForm(makeParams()));
 
       await waitFor(() => {
-        expect(result.current.eventType).toBe('Probe');
+        expect(result.current.eventType).toBe('Gig');
       });
 
       // Act — clear event type then try to save
@@ -168,11 +168,11 @@ describe('useEventForm', () => {
       // Arrange & Act
       const { result } = renderHook(() => useEventForm(makeParams()));
 
-      // Assert — default eventType is 'Probe'
+      // Assert — default eventType is 'Gig'
       await waitFor(() => {
-        expect(result.current.eventType).toBe('Probe');
+        expect(result.current.eventType).toBe('Gig');
       });
-      expect(result.current.accentColor).toBe(EVENT_TYPE_COLORS['Probe']);
+      expect(result.current.accentColor).toBe(EVENT_TYPE_COLORS['Gig']);
     });
   });
 });
