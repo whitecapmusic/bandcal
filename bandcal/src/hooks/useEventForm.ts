@@ -161,9 +161,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       let endAt: string;
 
       if (allDay) {
-        // All-day: use date-only with T00:00:00.000Z suffix
+        // All-day: start at midnight, end at 23:59:59 (inclusive day)
         startAt = format(startDate, 'yyyy-MM-dd') + 'T00:00:00.000Z';
-        endAt = format(endDate, 'yyyy-MM-dd') + 'T00:00:00.000Z';
+        endAt = format(endDate, 'yyyy-MM-dd') + 'T23:59:59.000Z';
       } else {
         startAt = buildLocalISO(startDate, startTime);
         endAt = buildLocalISO(endDate, endTime);
@@ -350,7 +350,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     : null;
   const conflictEndAt = endDate
     ? allDay
-      ? format(endDate, 'yyyy-MM-dd') + 'T00:00:00.000Z'
+      ? format(endDate, 'yyyy-MM-dd') + 'T23:59:59.000Z'
       : buildLocalISO(endDate, endTime)
     : null;
   const conflicts: ConflictInfo[] = useConflicts(conflictStartAt, conflictEndAt, recipientIds);

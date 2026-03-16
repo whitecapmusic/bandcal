@@ -79,10 +79,15 @@ function getDefaultStartDate(): Date {
   return addDays(new Date(), 1);
 }
 
-function buildDateTimeISO(date: Date | null, time: string, isAllDay: boolean): string {
+function buildDateTimeISO(
+  date: Date | null,
+  time: string,
+  isAllDay: boolean,
+  isEnd: boolean = false,
+): string {
   if (!date) return '';
   if (isAllDay) {
-    return `${format(date, 'yyyy-MM-dd')}T00:00:00.000Z`;
+    return `${format(date, 'yyyy-MM-dd')}T${isEnd ? '23:59:59' : '00:00:00'}.000Z`;
   }
   return `${format(date, 'yyyy-MM-dd')}T${time}:00.000Z`;
 }
@@ -130,8 +135,8 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
         throw new Error('Start- und Enddatum sind erforderlich');
       }
 
-      const startAt = buildDateTimeISO(startDate, startTime, allDay);
-      const endAt = buildDateTimeISO(endDate, endTime, allDay);
+      const startAt = buildDateTimeISO(startDate, startTime, allDay, false);
+      const endAt = buildDateTimeISO(endDate, endTime, allDay, true);
 
       if (isEdit && editBlocker) {
         await api.updateBlocker(
