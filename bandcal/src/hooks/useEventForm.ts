@@ -169,7 +169,11 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         endAt = buildLocalISO(endDate, endTime);
       }
 
-      // Skip end > start validation for all-day (same-day events have equal timestamps)
+      // All-day: block end date strictly before start date (same-day is valid)
+      if (allDay && endDate < startDate) {
+        throw new Error('Enddatum muss nach dem Startdatum liegen');
+      }
+      // Timed: block end at or before start (must be strictly after)
       if (!allDay && endAt <= startAt) {
         throw new Error('Enddatum muss nach dem Startdatum liegen');
       }
