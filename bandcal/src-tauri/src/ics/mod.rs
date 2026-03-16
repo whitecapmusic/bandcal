@@ -221,7 +221,10 @@ pub fn build_ics(
         // DTEND is exclusive: parse end date and add 1 day
         let end_date_str = &dtend[..10];
         let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+            .unwrap_or_else(|e| {
+                log::error!("build_ics: NaiveDate parse failed for '{}': {}", end_date_str, e);
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+            });
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
 

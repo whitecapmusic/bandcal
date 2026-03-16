@@ -172,7 +172,10 @@ pub fn build_segment_ics(
 
         let end_date_str = &end_at[..10];
         let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+            .unwrap_or_else(|e| {
+                log::error!("build_segment_ics: NaiveDate parse failed for '{}': {}", end_date_str, e);
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+            });
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend = dtend_date.format("%Y%m%d").to_string();
 
@@ -301,7 +304,10 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
 
         let end_date_str = &event.end_at[..10];
         let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
-            .unwrap_or_else(|_| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+            .unwrap_or_else(|e| {
+                log::error!("build_event_ics: NaiveDate parse failed for '{}': {}", end_date_str, e);
+                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+            });
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
 
