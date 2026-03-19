@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { useLocation } from 'react-router';
 import { Sun, Moon, RefreshCw, X } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
@@ -6,7 +6,7 @@ import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { useTheme } from '../../hooks/useTheme';
 import { useSyncState } from '../../hooks/useSyncState';
-import { api } from '@/lib/api';
+import { useSettings } from '@/hooks/useSettings';
 import { Button } from '../ui/button';
 
 const routeTitles: Record<string, string> = {
@@ -32,27 +32,17 @@ export default function Header() {
   }, [isSyncing, lastSyncAt]);
 
   // Check if auto-send should be offered (setting on + SMTP configured + CalDAV connected)
-  const loadAutoSendState = useCallback(async () => {
-    try {
-      const settings = await api.getSettings();
-      const smtpConfigured = settings.smtp_host.trim() !== '';
-      const caldavConnected = settings.caldav_connected === 1;
-      setAutoSendEnabled(
-        settings.auto_send_mail_on_sync === 1 && smtpConfigured && caldavConnected,
-      );
-    } catch {
+  const { settings } = useSettings();
+
+  useEffect(() => {
+    if (!settings) {
       setAutoSendEnabled(false);
+      return;
     }
-  }, []);
-
-  useEffect(() => {
-    void loadAutoSendState();
-  }, [loadAutoSendState]);
-
-  // Refresh auto-send state when navigating (settings may have changed)
-  useEffect(() => {
-    void loadAutoSendState();
-  }, [location.pathname, loadAutoSendState]);
+    const smtpConfigured = settings.smtp_host.trim() !== '';
+    const caldavConnected = settings.caldav_connected === 1;
+    setAutoSendEnabled(settings.auto_send_mail_on_sync === 1 && smtpConfigured && caldavConnected);
+  }, [settings]);
 
   function handleSyncClick() {
     if (autoSendEnabled) {

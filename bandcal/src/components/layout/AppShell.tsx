@@ -5,8 +5,8 @@ import Sidebar from './Sidebar';
 import Header from './Header';
 import { ErrorFallback } from './ErrorFallback';
 import { Toaster } from '../ui/sonner';
-import { SyncProvider } from '../../hooks/useSyncState';
-import { useSyncState } from '../../hooks/useSyncState';
+import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
+import { SettingsProvider } from '../../hooks/useSettings';
 
 // Nav paths matching sidebar order: Dashboard, Mitglieder, Sperrtermine, Termine, Kalender, Einstellungen
 const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/settings'];
@@ -70,9 +70,11 @@ function AppShellInner() {
 
 export default function AppShell() {
   return (
-    <SyncProvider>
-      <AppShellInner />
-      <Toaster position="bottom-right" richColors />
-    </SyncProvider>
+    <SettingsProvider>
+      <SyncProvider>
+        <AppShellInner />
+        <Toaster position="bottom-right" richColors />
+      </SyncProvider>
+    </SettingsProvider>
   );
 }

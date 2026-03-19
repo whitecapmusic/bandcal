@@ -1,21 +1,15 @@
 import { useState, useEffect } from 'react';
 import { api } from '../lib/api';
+import { useSettings } from './useSettings';
 
 export function useSidebar() {
   const [collapsed, setCollapsed] = useState(false);
+  const { settings } = useSettings();
 
   useEffect(() => {
-    // On mount: read from DB (DB is truth)
-    api
-      .getSettings()
-      .then((settings) => {
-        setCollapsed(settings.sidebar_collapsed === 1);
-      })
-      .catch(() => {
-        // Default to expanded if DB unavailable
-        setCollapsed(false);
-      });
-  }, []);
+    if (!settings) return;
+    setCollapsed(settings.sidebar_collapsed === 1);
+  }, [settings]);
 
   function toggle() {
     const newCollapsed = !collapsed;
