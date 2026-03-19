@@ -81,6 +81,7 @@ pub fn run() {
             commands::blockers::delete_blocker,
             commands::mail::check_send_conflicts,
             commands::mail::get_event_send_status,
+            commands::mail::get_send_statuses_batch,
             commands::mail::send_event_invitation,
             commands::mail::send_event_cancel,
             commands::conflicts::check_conflicts,

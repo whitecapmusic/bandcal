@@ -383,6 +383,8 @@ export const api = {
     invoke('check_send_conflicts', { eventId }),
   getEventSendStatus: (eventId: number): Promise<EventSendStatus> =>
     invoke('get_event_send_status', { eventId }),
+  getSendStatusesBatch: (eventIds: number[]): Promise<Record<number, EventSendStatus>> =>
+    invoke('get_send_statuses_batch', { eventIds }),
   sendEventInvitation: (eventId: number): Promise<SendResult> =>
     invoke('send_event_invitation', { eventId }),
   sendEventCancel: (eventId: number, cancelReason?: string): Promise<SendResult> =>

@@ -620,6 +620,168 @@ pub async fn get_event_send_status(
     })
 }
 
+/// Get send statuses for multiple events in a single batch call.
+///
+/// Instead of N individual `get_event_send_status` IPC calls (one per event),
+/// this command fetches all statuses in just two SQL queries total.
+/// Returns a HashMap of event_id -> EventSendStatus.
+#[tauri::command]
+pub async fn get_send_statuses_batch(
+    state: State<'_, AppState>,
+    event_ids: Vec<i64>,
+) -> Result<std::collections::HashMap<i64, EventSendStatus>> {
+    use sqlx::Row;
+    use std::collections::HashMap;
+
+    if event_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    // Build positional placeholder string: ?,?,?...
+    let placeholders = event_ids
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // --- Query 1: Recipients with latest send log per (event_id, member_id) ---
+    let sql_recipients = format!(
+        "SELECT em.event_id, m.id AS member_id, m.name AS member_name, \
+                l.status AS log_status, l.sent_at, l.error, l.method \
+         FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         LEFT JOIN ( \
+           SELECT event_id, member_id, status, sent_at, error, method, \
+                  ROW_NUMBER() OVER (PARTITION BY event_id, member_id ORDER BY sent_at DESC) AS rn \
+           FROM event_send_log \
+           WHERE event_id IN ({placeholders}) \
+         ) l ON l.member_id = m.id AND l.event_id = em.event_id AND l.rn = 1 \
+         WHERE em.event_id IN ({placeholders}) AND m.active = 1 AND m.role != 'Manager'",
+        placeholders = placeholders,
+    );
+
+    let mut q = sqlx::query(&sql_recipients);
+    // Bind event_ids twice (subquery + outer WHERE)
+    for &id in &event_ids {
+        q = q.bind(id);
+    }
+    for &id in &event_ids {
+        q = q.bind(id);
+    }
+    let rows = q.fetch_all(&state.db).await?;
+
+    // Group results by event_id
+    struct EventData {
+        recipients: Vec<RecipientStatus>,
+        last_sent_at: Option<String>,
+        last_method: Option<String>,
+    }
+
+    let mut per_event: HashMap<i64, EventData> = HashMap::new();
+
+    for row in &rows {
+        let event_id: i64 = row.get("event_id");
+        let member_id: i64 = row.get("member_id");
+        let member_name: String = row.get("member_name");
+        let log_status: Option<String> = row.get("log_status");
+        let sent_at: Option<String> = row.get("sent_at");
+        let error: Option<String> = row.get("error");
+        let method: Option<String> = row.get("method");
+
+        let status = log_status.unwrap_or_else(|| "ausstehend".to_string());
+
+        let data = per_event.entry(event_id).or_insert_with(|| EventData {
+            recipients: Vec::new(),
+            last_sent_at: None,
+            last_method: None,
+        });
+
+        // Track global last sent and method per event
+        if let Some(ref ts) = sent_at {
+            match &data.last_sent_at {
+                None => {
+                    data.last_sent_at = Some(ts.clone());
+                }
+                Some(current) if ts > current => {
+                    data.last_sent_at = Some(ts.clone());
+                }
+                _ => {}
+            }
+        }
+        if data.last_method.is_none() {
+            if let Some(ref m) = method {
+                data.last_method = Some(m.clone());
+            }
+        }
+
+        data.recipients.push(RecipientStatus {
+            member_id,
+            member_name,
+            status,
+            sent_at,
+            error,
+        });
+    }
+
+    // --- Query 2: Pending updates (sequence comparison) ---
+    let sql_pending = format!(
+        "SELECT e.id AS event_id, e.sequence, COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent \
+         FROM events e \
+         LEFT JOIN event_send_log l ON l.event_id = e.id AND l.status = 'sent' \
+         WHERE e.id IN ({placeholders}) \
+         GROUP BY e.id",
+        placeholders = placeholders,
+    );
+
+    let mut q2 = sqlx::query(&sql_pending);
+    for &id in &event_ids {
+        q2 = q2.bind(id);
+    }
+    let pending_rows = q2.fetch_all(&state.db).await?;
+
+    let mut pending_map: HashMap<i64, bool> = HashMap::new();
+    for row in &pending_rows {
+        let eid: i64 = row.get("event_id");
+        let sequence: i64 = row.get("sequence");
+        let last_seq_sent: i64 = row.get("last_seq_sent");
+        pending_map.insert(eid, last_seq_sent >= 0 && sequence > last_seq_sent);
+    }
+
+    // --- Combine into final result ---
+    let mut result: HashMap<i64, EventSendStatus> = HashMap::new();
+    for &eid in &event_ids {
+        let data = per_event.remove(&eid);
+        let has_pending_update = pending_map.get(&eid).copied().unwrap_or(false);
+
+        match data {
+            Some(d) => {
+                result.insert(
+                    eid,
+                    EventSendStatus {
+                        last_sent_at: d.last_sent_at,
+                        has_pending_update,
+                        recipients: d.recipients,
+                        method: d.last_method,
+                    },
+                );
+            }
+            None => {
+                result.insert(
+                    eid,
+                    EventSendStatus {
+                        last_sent_at: None,
+                        has_pending_update,
+                        recipients: Vec::new(),
+                        method: None,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok(result)
+}
+
 /// Send event invitations (METHOD:REQUEST) to all non-Manager active members.
 ///
 /// For each recipient:
