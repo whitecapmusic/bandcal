@@ -89,7 +89,7 @@ export default function Events({ defaultView }: EventsProps) {
       {page.view !== 'icloud' && (
         <div className="flex flex-wrap items-center gap-3">
           {/* Status filters */}
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5" role="group" aria-label="Status-Filter">
             <TooltipProvider delayDuration={400}>
               {ALL_STATUSES.map((status) => {
                 const isActive = page.activeStatuses.has(status);
@@ -132,7 +132,7 @@ export default function Events({ defaultView }: EventsProps) {
           <div className="w-px h-5 bg-border" />
 
           {/* Type filters */}
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5" role="group" aria-label="Typ-Filter">
             {ALL_TYPES.map((type) => {
               const isActive = page.activeTypes.has(type);
               return (

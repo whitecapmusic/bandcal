@@ -123,6 +123,7 @@ export default function Sidebar() {
               'hover:bg-sidebar-accent/10 transition-colors',
             )}
             title={collapsed ? 'Sidebar aufklappen' : 'Sidebar zuklappen'}
+            aria-label={collapsed ? 'Sidebar aufklappen' : 'Sidebar zuklappen'}
           >
             {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
           </button>

@@ -108,6 +108,7 @@ export default function Header() {
           size="icon"
           onClick={toggle}
           title={theme === 'dark' ? 'Zu Hellmodus wechseln' : 'Zu Dunkelmodus wechseln'}
+          aria-label={theme === 'dark' ? 'Zu Hellmodus wechseln' : 'Zu Dunkelmodus wechseln'}
           className="text-muted-foreground hover:text-foreground"
         >
           {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
