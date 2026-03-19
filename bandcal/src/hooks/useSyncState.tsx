@@ -1,4 +1,12 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
 import {
@@ -70,7 +78,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
-  async function triggerSync(): Promise<void> {
+  const triggerSync = useCallback(async (): Promise<void> => {
     if (isSyncing) return;
     setIsSyncing(true);
     setCaldavSyncError(null);
@@ -174,9 +182,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsSyncing(false);
     }
-  }
+  }, [isSyncing]);
 
-  async function triggerSyncAndNotify(): Promise<void> {
+  const triggerSyncAndNotify = useCallback(async (): Promise<void> => {
     if (isSyncing) return;
     setIsSyncing(true);
     setCaldavSyncError(null);
@@ -221,42 +229,45 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsSyncing(false);
     }
-  }
+  }, [isSyncing]);
 
-  async function triggerMemberSync(memberId: number): Promise<void> {
-    if (isSyncing) return;
-    setIsSyncing(true);
-    toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
-    try {
-      const result: SyncResult = await api.syncSingleMemberFeed(memberId);
-      const { message, description } = formatSyncResult(result);
-      const hasErrors = result.failed.length > 0;
-      if (hasErrors) {
-        toast.error(message, {
-          id: 'sync',
-          description,
-          duration: Infinity,
-        });
-      } else {
-        toast.success(message, {
-          id: 'sync',
-          description,
-          duration: 5000,
-        });
+  const triggerMemberSync = useCallback(
+    async (memberId: number): Promise<void> => {
+      if (isSyncing) return;
+      setIsSyncing(true);
+      toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
+      try {
+        const result: SyncResult = await api.syncSingleMemberFeed(memberId);
+        const { message, description } = formatSyncResult(result);
+        const hasErrors = result.failed.length > 0;
+        if (hasErrors) {
+          toast.error(message, {
+            id: 'sync',
+            description,
+            duration: Infinity,
+          });
+        } else {
+          toast.success(message, {
+            id: 'sync',
+            description,
+            duration: 5000,
+          });
+        }
+        persistLastSync(new Date().toISOString());
+      } catch (err) {
+        const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
+        toast.error(msg, { id: 'sync', duration: Infinity });
+      } finally {
+        setIsSyncing(false);
       }
-      persistLastSync(new Date().toISOString());
-    } catch (err) {
-      const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
-      toast.error(msg, { id: 'sync', duration: Infinity });
-    } finally {
-      setIsSyncing(false);
-    }
-  }
+    },
+    [isSyncing],
+  );
 
-  function cancel(): void {
+  const cancel = useCallback((): void => {
     api.cancelSync().catch((err) => showApiError(err, 'Sync konnte nicht abgebrochen werden'));
     toast.info('Sync wird abgebrochen...', { id: 'sync', duration: 3000 });
-  }
+  }, []);
 
   // Tauri event listener for live sync progress updates
   useEffect(() => {
@@ -284,21 +295,28 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  return (
-    <SyncContext.Provider
-      value={{
-        isSyncing,
-        lastSyncAt,
-        caldavSyncError,
-        triggerSync,
-        triggerSyncAndNotify,
-        triggerMemberSync,
-        cancel,
-      }}
-    >
-      {children}
-    </SyncContext.Provider>
+  const contextValue = useMemo(
+    () => ({
+      isSyncing,
+      lastSyncAt,
+      caldavSyncError,
+      triggerSync,
+      triggerSyncAndNotify,
+      triggerMemberSync,
+      cancel,
+    }),
+    [
+      isSyncing,
+      lastSyncAt,
+      caldavSyncError,
+      triggerSync,
+      triggerSyncAndNotify,
+      triggerMemberSync,
+      cancel,
+    ],
   );
+
+  return <SyncContext.Provider value={contextValue}>{children}</SyncContext.Provider>;
 }
 
 export function useSyncState(): SyncState {
