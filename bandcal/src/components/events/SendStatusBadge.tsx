@@ -10,6 +10,8 @@ interface SendStatusBadgeProps {
   updatedAt?: string;
   /** Increment this counter to force a re-fetch (e.g. after sending emails) */
   refreshCounter?: number;
+  /** Pre-fetched send status from batch loading (skips individual IPC call) */
+  sendStatus?: EventSendStatus;
   className?: string;
 }
 
@@ -17,29 +19,33 @@ export function SendStatusBadge({
   eventId,
   updatedAt,
   refreshCounter,
+  sendStatus,
   className,
 }: SendStatusBadgeProps) {
-  const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
+  const [fetchedStatus, setFetchedStatus] = useState<EventSendStatus | null>(null);
 
   useEffect(() => {
+    if (sendStatus) return;
     api
       .getEventSendStatus(eventId)
-      .then((status) => setSendStatus(status))
+      .then((s) => setFetchedStatus(s))
       .catch((err) => {
         showApiError(err, 'Sendestatus konnte nicht geladen werden');
       });
-  }, [eventId, updatedAt, refreshCounter]);
+  }, [eventId, updatedAt, refreshCounter, sendStatus]);
 
-  if (!sendStatus) return null;
+  const resolvedStatus = sendStatus ?? fetchedStatus;
+
+  if (!resolvedStatus) return null;
 
   // No send log rows at all — never sent, show nothing
-  if (!sendStatus.last_sent_at) return null;
+  if (!resolvedStatus.last_sent_at) return null;
 
-  const failedCount = sendStatus.recipients.filter((r) => r.status === 'failed').length;
+  const failedCount = resolvedStatus.recipients.filter((r) => r.status === 'failed').length;
   const failedSuffix = failedCount > 0 ? ` (${failedCount} fehlgeschlagen)` : '';
 
   // Determine badge type
-  if (sendStatus.method === 'CANCEL') {
+  if (resolvedStatus.method === 'CANCEL') {
     return (
       <span
         className={cn(
@@ -53,7 +59,7 @@ export function SendStatusBadge({
     );
   }
 
-  if (sendStatus.has_pending_update) {
+  if (resolvedStatus.has_pending_update) {
     return (
       <span
         className={cn(

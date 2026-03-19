@@ -10,6 +10,7 @@ import {
   type EventStatus,
   type EventType,
   type EventConflict,
+  type EventSendStatus,
 } from '@/lib/api';
 import { useTheme } from '@/hooks/useTheme';
 import { showApiError } from '@/lib/errors';
@@ -31,6 +32,7 @@ export interface UseEventsPageReturn {
   filteredEvents: BandEvent[];
   memberMap: Record<number, number[]>;
   conflictMap: Map<number, EventConflict[]>;
+  sendStatusMap: Map<number, EventSendStatus>;
   blockers: Blocker[];
   members: Member[];
 
@@ -93,6 +95,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   const [events, setEvents] = useState<BandEvent[]>([]);
   const [memberMap, setMemberMap] = useState<Record<number, number[]>>({});
   const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
+  const [sendStatusMap, setSendStatusMap] = useState<Map<number, EventSendStatus>>(new Map());
   const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [editEvent, setEditEvent] = useState<BandEvent | null>(null);
@@ -214,6 +217,24 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         }
       } else {
         setConflictMap(new Map());
+      }
+
+      // Batch-load send statuses for all events
+      if (list.length > 0) {
+        try {
+          const eventIds = list.map((e) => e.id);
+          const statusRecord = await api.getSendStatusesBatch(eventIds);
+          const sMap = new Map<number, EventSendStatus>();
+          for (const [idStr, status] of Object.entries(statusRecord)) {
+            sMap.set(Number(idStr), status);
+          }
+          setSendStatusMap(sMap);
+        } catch (err) {
+          showApiError(err, 'Sendestatus konnte nicht geladen werden');
+          setSendStatusMap(new Map());
+        }
+      } else {
+        setSendStatusMap(new Map());
       }
 
       // Increment refreshCounter so SendStatusBadges re-fetch on every reload,
@@ -346,6 +367,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     filteredEvents,
     memberMap,
     conflictMap,
+    sendStatusMap,
     blockers,
     members,
 

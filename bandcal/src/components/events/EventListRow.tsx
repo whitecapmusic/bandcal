@@ -2,7 +2,13 @@ import { format } from 'date-fns';
 import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
 import { MapPin } from 'lucide-react';
-import { type BandEvent, type EventStatus, type EventConflict, EVENT_TYPE_COLORS } from '@/lib/api';
+import {
+  type BandEvent,
+  type EventStatus,
+  type EventConflict,
+  type EventSendStatus,
+  EVENT_TYPE_COLORS,
+} from '@/lib/api';
 import { StatusBadge } from './StatusBadge';
 import { SendStatusBadge } from './SendStatusBadge';
 import { ConflictBadge } from './ConflictBadge';
@@ -16,6 +22,8 @@ interface EventListRowProps {
   refreshCounter?: number;
   /** Conflicts for this event — shown as a ConflictBadge */
   conflicts?: EventConflict[];
+  /** Pre-fetched send status from batch loading */
+  sendStatus?: EventSendStatus;
 }
 
 export function EventListRow({
@@ -24,6 +32,7 @@ export function EventListRow({
   onStatusChange,
   refreshCounter,
   conflicts = [],
+  sendStatus,
 }: EventListRowProps) {
   const isCancelled = event.status === 'CANCELLED';
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
@@ -109,6 +118,7 @@ export function EventListRow({
           eventId={event.id}
           updatedAt={event.updated_at}
           refreshCounter={refreshCounter}
+          sendStatus={sendStatus}
         />
       </div>
     </div>

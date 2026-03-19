@@ -1,4 +1,9 @@
-import { type BandEvent, type EventStatus, type EventConflict } from '@/lib/api';
+import {
+  type BandEvent,
+  type EventStatus,
+  type EventConflict,
+  type EventSendStatus,
+} from '@/lib/api';
 import { EventListRow } from './EventListRow';
 
 interface EventListProps {
@@ -9,6 +14,8 @@ interface EventListProps {
   refreshCounter?: number;
   /** Map of eventId -> EventConflict[] for rendering conflict badges per row */
   conflictMap?: Map<number, EventConflict[]>;
+  /** Map of eventId -> EventSendStatus for batch-loaded send statuses */
+  sendStatusMap?: Map<number, EventSendStatus>;
 }
 
 export function EventList({
@@ -17,6 +24,7 @@ export function EventList({
   onStatusChange,
   refreshCounter,
   conflictMap,
+  sendStatusMap,
 }: EventListProps) {
   return (
     <div className="space-y-4">
@@ -35,6 +43,7 @@ export function EventList({
               onStatusChange={onStatusChange}
               refreshCounter={refreshCounter}
               conflicts={conflictMap?.get(event.id)}
+              sendStatus={sendStatusMap?.get(event.id)}
             />
           ))}
         </div>

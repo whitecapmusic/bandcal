@@ -187,6 +187,7 @@ export default function Events({ defaultView }: EventsProps) {
           onStatusChange={page.handleStatusChange}
           refreshCounter={page.refreshCounter}
           conflictMap={page.conflictMap}
+          sendStatusMap={page.sendStatusMap}
         />
       ) : page.view === 'calendar' ? (
         <CalendarView
