@@ -70,7 +70,7 @@ export interface UseEventsPageReturn {
   importTabRefreshRef: React.MutableRefObject<(() => void) | null>;
 
   // Handlers
-  loadEvents: () => Promise<void>;
+  loadEvents: () => Promise<BandEvent[]>;
   handleNewEvent: () => void;
   handleEdit: (event: BandEvent) => void;
   handleModalOpenChange: (open: boolean) => void;
@@ -161,7 +161,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   // Cancel dialog state -- shown automatically when status changes to CANCELLED
   const [cancelDialogEvent, setCancelDialogEvent] = useState<BandEvent | null>(null);
 
-  const loadEvents = useCallback(async () => {
+  const loadEvents = useCallback(async (): Promise<BandEvent[]> => {
     try {
       const list = await api.listEvents();
       setEvents(list);
@@ -220,8 +220,11 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       // including after sending emails (where event.updated_at doesn't change).
       refreshCounterRef.current += 1;
       setRefreshCounter(refreshCounterRef.current);
+
+      return list;
     } catch (err) {
       showApiError(err, 'Termine konnten nicht geladen werden');
+      return [];
     }
   }, []);
 
@@ -257,11 +260,10 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   async function handleStatusChange(id: number, status: EventStatus) {
     try {
       await api.updateEventStatus(id, status);
-      await loadEvents();
+      const updatedEvents = await loadEvents();
 
       // Prompt to send cancel emails immediately when an event is marked cancelled
       if (status === 'CANCELLED') {
-        const updatedEvents = await api.listEvents();
         const cancelledEvent = updatedEvents.find((e) => e.id === id) ?? null;
         if (cancelledEvent) {
           setCancelDialogEvent(cancelledEvent);
