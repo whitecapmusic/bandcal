@@ -238,7 +238,7 @@ export function BatchForwardDialog({
                 onClick={handleClose}
                 disabled={forwarding}
                 className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground disabled:opacity-50"
-                aria-label="Schliessen"
+                aria-label="Schließen"
               >
                 <X size={16} />
               </button>

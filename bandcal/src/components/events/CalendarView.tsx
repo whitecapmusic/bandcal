@@ -118,7 +118,7 @@ export function CalendarView({
             type="button"
             onClick={handlePrev}
             className="p-1.5 rounded-md hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-            aria-label="Zurueck"
+            aria-label="Zurück"
           >
             <ChevronLeft size={16} />
           </button>

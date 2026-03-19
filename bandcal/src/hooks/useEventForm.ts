@@ -268,7 +268,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
         if (prefill) {
           // iCloud forward mode: pre-fill from iCloud event data
-          setEventType(null as unknown as EventType);
+          setEventType(null);
           setTitle(prefill.title);
           setStartDate(parseLocalISO(prefill.startAt));
           setStartTime(parseTimeFromISO(prefill.startAt));
