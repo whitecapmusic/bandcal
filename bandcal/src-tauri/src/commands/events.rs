@@ -24,6 +24,43 @@ pub struct Event {
     pub updated_at: String,
 }
 
+/// Validate event status value, NEGOTIATING type restriction, and CANCELLED finality.
+///
+/// - `status`: the new status to set
+/// - `event_type`: the event's type (e.g. "Gig", "Probe", "Meeting", "Sonstiges")
+/// - `current_status`: the event's current status in DB (`None` for create operations)
+fn validate_event_status(
+    status: &str,
+    event_type: &str,
+    current_status: Option<&str>,
+) -> crate::error::Result<()> {
+    const VALID_STATUSES: &[&str] = &["TENTATIVE", "NEGOTIATING", "CONFIRMED", "CANCELLED"];
+
+    // 1. Whitelist check
+    if !VALID_STATUSES.contains(&status) {
+        return Err(crate::error::AppError::Other(format!(
+            "Ungueltiger Status: {}",
+            status
+        )));
+    }
+
+    // 2. NEGOTIATING only for Gig/Sonstiges
+    if status == "NEGOTIATING" && event_type != "Gig" && event_type != "Sonstiges" {
+        return Err(crate::error::AppError::Other(
+            "Status 'Vertrag' ist nur fuer Gig und Sonstiges erlaubt".to_string(),
+        ));
+    }
+
+    // 3. CANCELLED is final — no transitions out
+    if current_status == Some("CANCELLED") {
+        return Err(crate::error::AppError::Other(
+            "Abgesagte Termine koennen nicht mehr geaendert werden".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// List all events ordered by start_at ascending.
 #[tauri::command]
 pub async fn list_events(state: State<'_, AppState>) -> Result<Vec<Event>> {
