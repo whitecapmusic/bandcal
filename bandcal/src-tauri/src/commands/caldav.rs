@@ -792,7 +792,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
 
     // Load pushed blocker UIDs to avoid re-importing BandCal's own pushes
     let pushed_uids: std::collections::HashSet<String> = sqlx::query_scalar(
-        "SELECT caldav_uid FROM caldav_push_log WHERE item_type = 'blocker'"
+        "SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')"
     )
     .fetch_all(db)
     .await
@@ -881,7 +881,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
         let delete_sql = format!(
             "DELETE FROM blockers WHERE source = 'caldav' AND feed_uid NOT IN ({}) \
-             AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type = 'blocker')",
+             AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment'))",
             uid_placeholders
         );
         let mut delete_query = sqlx::query(&delete_sql);
@@ -1475,7 +1475,8 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     let events = sqlx::query_as::<_, Event>(
         "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
          all_day, event_type, status, sequence, created_at, updated_at \
-         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now')",
+         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now') \
+         AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
     )
     .fetch_all(&state.db)
     .await?;
@@ -1536,7 +1537,8 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     let orphans = sqlx::query(
         "SELECT item_id FROM caldav_push_log \
          WHERE item_type = 'event' \
-         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED')",
+         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED') \
+         AND item_id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
     )
     .fetch_all(&state.db)
     .await?;
