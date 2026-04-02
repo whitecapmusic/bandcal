@@ -93,6 +93,8 @@ pub async fn create_event(
 ) -> Result<i64> {
     log::info!("Event erstellt: {} ({})", title, event_type);
 
+    validate_event_status(&status, &event_type, None)?;
+
     // Normalize datetimes to canonical .000Z format before DB write
     let start_at = normalize_datetime_to_canonical(&start_at);
     let end_at = normalize_datetime_to_canonical(&end_at);
@@ -153,6 +155,12 @@ pub async fn update_event(
 ) -> Result<()> {
     log::info!("Event aktualisiert: {}", id);
 
+    let current = sqlx::query_scalar::<_, String>("SELECT status FROM events WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    validate_event_status(&status, &event_type, Some(&current))?;
+
     // Normalize datetimes to canonical .000Z format before DB write
     let start_at = normalize_datetime_to_canonical(&start_at);
     let end_at = normalize_datetime_to_canonical(&end_at);
@@ -206,14 +214,13 @@ pub async fn update_event_status(
 ) -> Result<()> {
     log::info!("Event-Status geaendert: {} -> {}", id, status);
 
-    const VALID_STATUSES: &[&str] = &["TENTATIVE", "NEGOTIATING", "CONFIRMED", "CANCELLED"];
-
-    if !VALID_STATUSES.contains(&status.as_str()) {
-        return Err(crate::error::AppError::Other(format!(
-            "Ungültiger Status: {}",
-            status
-        )));
-    }
+    let row = sqlx::query("SELECT status, event_type FROM events WHERE id = ?")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+    let current_status: String = row.get("status");
+    let event_type: String = row.get("event_type");
+    validate_event_status(&status, &event_type, Some(&current_status))?;
 
     sqlx::query(
         "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
