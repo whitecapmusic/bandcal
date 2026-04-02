@@ -25,11 +25,10 @@ pub fn normalize_datetime_to_canonical(s: &str) -> String {
 /// - `VALUE=DATE` (all-day): store as local midnight without timezone conversion
 ///   - start: `YYYY-MM-DDT00:00:00.000Z` (Z represents Berlin local per BandCal convention)
 ///   - end: subtract 1 day (exclusive DTEND per RFC 5545), store as `YYYY-MM-DDT23:59:59.000Z`
-/// - `CalendarDateTime::Utc`: direct conversion
-/// - `CalendarDateTime::Floating`: treat as Europe/Berlin local time
-/// - `CalendarDateTime::WithTimezone`: fallback to Europe/Berlin (icalendar crate limitation)
+/// - `CalendarDateTime::Utc`: convert to Berlin local, store as pseudo-UTC
+/// - `CalendarDateTime::Floating`: treat as Berlin local wall-clock (no conversion)
+/// - `CalendarDateTime::WithTimezone`: treat as Berlin local wall-clock (icalendar crate limitation)
 pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -> String {
-    use chrono::{TimeZone, Utc};
     use chrono_tz::Europe::Berlin;
     use icalendar::CalendarDateTime;
 
@@ -47,32 +46,18 @@ pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -
             }
         }
         icalendar::DatePerhapsTime::DateTime(cal_dt) => match cal_dt {
-            // UTC datetime: direct conversion
-            CalendarDateTime::Utc(utc_dt) => format_utc_canonical(utc_dt),
-            // Floating: treat as Europe/Berlin local time
-            CalendarDateTime::Floating(naive_dt) => {
-                Berlin
-                    .from_local_datetime(&naive_dt)
-                    .latest()
-                    .or_else(|| Berlin.from_local_datetime(&naive_dt).earliest())
-                    .map(|dt| format_utc_canonical(dt.with_timezone(&Utc)))
-                    .unwrap_or_else(|| {
-                        // Last resort: treat as UTC (DST spring-forward gap — time does not exist)
-                        format_utc_canonical(naive_dt.and_utc())
-                    })
+            // UTC datetime: convert to Berlin local, store as pseudo-UTC
+            CalendarDateTime::Utc(utc_dt) => {
+                let berlin_local = utc_dt.with_timezone(&Berlin);
+                format!("{}.000Z", berlin_local.format("%Y-%m-%dT%H:%M:%S"))
             }
-            // WithTimezone: fallback to Berlin local (library limitation per RESEARCH.md Pitfall 2)
+            // Floating: already Berlin local wall-clock — format directly as pseudo-UTC
+            CalendarDateTime::Floating(naive_dt) => {
+                format!("{}.000Z", naive_dt.format("%Y-%m-%dT%H:%M:%S"))
+            }
+            // WithTimezone: treat as Berlin local wall-clock (icalendar crate limitation)
             CalendarDateTime::WithTimezone { date_time, tzid: _ } => {
-                // Use .latest() to resolve ambiguous local time (DST overlap)
-                Berlin
-                    .from_local_datetime(&date_time)
-                    .latest()
-                    .or_else(|| Berlin.from_local_datetime(&date_time).earliest())
-                    .map(|dt| format_utc_canonical(dt.with_timezone(&Utc)))
-                    .unwrap_or_else(|| {
-                        // Last resort: treat as UTC
-                        format_utc_canonical(date_time.and_utc())
-                    })
+                format!("{}.000Z", date_time.format("%Y-%m-%dT%H:%M:%S"))
             }
         },
     }
@@ -98,6 +83,7 @@ mod tests {
 
     #[test]
     fn test_date_perhaps_time_utc_datetime() {
+        // UTC 18:00 on March 15 (CET, UTC+1) → Berlin local 19:00 → pseudo-UTC "19:00Z"
         let naive = NaiveDate::from_ymd_opt(2026, 3, 15)
             .unwrap()
             .and_hms_opt(18, 0, 0)
@@ -105,20 +91,32 @@ mod tests {
         let utc_dt = Utc.from_utc_datetime(&naive);
         let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Utc(utc_dt));
         let result = date_perhaps_time_to_utc(dpt, false);
-        assert_eq!(result, "2026-03-15T18:00:00.000Z");
+        assert_eq!(result, "2026-03-15T19:00:00.000Z");
+    }
+
+    #[test]
+    fn test_date_perhaps_time_utc_summer() {
+        // UTC 18:00 on July 15 (CEST, UTC+2) → Berlin local 20:00 → pseudo-UTC "20:00Z"
+        let naive = NaiveDate::from_ymd_opt(2026, 7, 15)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap();
+        let utc_dt = Utc.from_utc_datetime(&naive);
+        let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Utc(utc_dt));
+        let result = date_perhaps_time_to_utc(dpt, false);
+        assert_eq!(result, "2026-07-15T20:00:00.000Z");
     }
 
     #[test]
     fn test_date_perhaps_time_floating() {
-        // Floating 18:00 treated as Berlin local -> UTC (CET = UTC+1 in March before DST)
+        // Floating 18:00 is Berlin local wall-clock → pseudo-UTC "18:00Z" (no conversion)
         let naive = NaiveDate::from_ymd_opt(2026, 3, 1)
             .unwrap()
             .and_hms_opt(18, 0, 0)
             .unwrap();
         let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Floating(naive));
         let result = date_perhaps_time_to_utc(dpt, false);
-        // March 1 is before DST (CET = UTC+1), so 18:00 Berlin = 17:00 UTC
-        assert_eq!(result, "2026-03-01T17:00:00.000Z");
+        assert_eq!(result, "2026-03-01T18:00:00.000Z");
     }
 
     #[test]
@@ -193,13 +191,13 @@ mod tests {
     #[test]
     fn test_floating_dst_fall_back_ambiguity() {
         // 2026-10-25 02:30 exists TWICE in Europe/Berlin (clocks fall back 03:00 -> 02:00)
-        // .latest() should resolve to CET (standard time): 02:30 CET = 01:30 UTC
+        // Floating is Berlin wall-clock → store as-is (no UTC conversion)
         let naive = NaiveDate::from_ymd_opt(2026, 10, 25)
             .unwrap()
             .and_hms_opt(2, 30, 0)
             .unwrap();
         let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Floating(naive));
         let result = date_perhaps_time_to_utc(dpt, false);
-        assert_eq!(result, "2026-10-25T01:30:00.000Z");
+        assert_eq!(result, "2026-10-25T02:30:00.000Z");
     }
 }
