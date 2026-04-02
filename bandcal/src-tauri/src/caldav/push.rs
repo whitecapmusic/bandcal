@@ -337,7 +337,7 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
     }
 
     // DESCRIPTION: include event description + participant list + manager notes
-    let participants = format!("Teilnehmer: {}", member_names.join(", "));
+    let participants = escape_text(&format!("Teilnehmer: {}", member_names.join(", ")));
     let mut desc = match &event.description {
         Some(d) if !d.is_empty() => format!("{}\\n\\n{}", escape_text(d), participants),
         _ => participants,
