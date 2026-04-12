@@ -906,7 +906,11 @@ pub(crate) async fn send_invitation_inner(
             .build(),
     };
 
-    // Test SMTP connection before sending to avoid N identical errors
+    // D-02 (Phase 14): Verified — no events-table writes occur before this gate.
+    // send_invitation_inner (the body of the send_event_invitation/"update" command)
+    // only SELECTs from events; status/sequence/updated_at are owned by update_event
+    // and never mutated here. Any future addition MUST stay below this line.
+    // Test SMTP connection before sending to avoid N identical errors.
     mailer.test_connection().await.map_err(|e| {
         log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
         AppError::Smtp(e)
