@@ -7,6 +7,8 @@ use crate::{
     error::{AppError, Result},
 };
 use sqlx::Row;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tauri::State;
 
 // ---------------------------------------------------------------------------
@@ -45,19 +47,24 @@ pub struct ICloudEventRow {
 }
 
 /// Result of a CalDAV sync operation (camelCase for frontend).
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCaldavResponse {
     pub synced: usize,
     pub deleted: usize,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 // ---------------------------------------------------------------------------
 // Internal sync logic (shared by sync_caldav command and select_caldav_calendar)
 // ---------------------------------------------------------------------------
 
-pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavResponse> {
+pub async fn sync_caldav_inner(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<SyncCaldavResponse> {
     log::info!("CalDAV Sync gestartet");
 
     // Read CalDAV settings
@@ -70,11 +77,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
 
     let connected: i64 = row.get("caldav_connected");
     if connected == 0 {
-        return Ok(SyncCaldavResponse {
-            synced: 0,
-            deleted: 0,
-            errors: vec![],
-        });
+        return Ok(SyncCaldavResponse::default());
     }
 
     let server_url: String = row.get("caldav_server_url");
@@ -87,6 +90,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
             synced: 0,
             deleted: 0,
             errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
+            cancelled: false,
         });
     }
 
@@ -99,8 +103,8 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     let end_utc = end.format("%Y%m%dT%H%M%SZ").to_string();
 
     // Resolve calendar_path against server_url origin to avoid path duplication
-    let calendar_url = caldav::client::resolve_url(&server_url, &calendar_path)
-        .map_err(AppError::Other)?;
+    let calendar_url =
+        caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
 
     // Build CalDAV client
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
@@ -131,8 +135,34 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
+    // D-13 (Phase 14): cancel check before entering upsert loop
+    if cancel.load(Ordering::SeqCst) {
+        log::info!("CalDAV Sync abgebrochen durch Benutzer (vor Upsert-Loop)");
+        return Ok(SyncCaldavResponse {
+            synced: 0,
+            deleted: 0,
+            errors,
+            cancelled: true,
+        });
+    }
+
     // Upsert each event into icloud_events table
     for event in &events {
+        // D-13 (Phase 14): cancel check per iteration
+        if cancel.load(Ordering::SeqCst) {
+            log::info!(
+                "CalDAV Sync abgebrochen durch Benutzer (Upsert-Loop, {} von {} verarbeitet)",
+                synced,
+                events.len()
+            );
+            return Ok(SyncCaldavResponse {
+                synced,
+                deleted: 0,
+                errors,
+                cancelled: true,
+            });
+        }
+
         let result = sqlx::query(
             "INSERT INTO icloud_events (uid, etag, href, title, start_at, end_at, location, description, all_day, raw_ics, last_synced_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) \
@@ -170,7 +200,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     let fwd_del = sqlx::query(
         "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
          SELECT ie.id FROM icloud_events ie \
-         INNER JOIN events e ON ie.uid = e.uid || '@bandcal.app')"
+         INNER JOIN events e ON ie.uid = e.uid || '@bandcal.app')",
     )
     .execute(db)
     .await;
@@ -181,7 +211,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     // Step B: Delete the duplicate icloud_events themselves
     let dup_del = sqlx::query(
         "DELETE FROM icloud_events WHERE uid IN (\
-         SELECT e.uid || '@bandcal.app' FROM events e)"
+         SELECT e.uid || '@bandcal.app' FROM events e)",
     )
     .execute(db)
     .await;
@@ -202,6 +232,17 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
     let mut zombie_deleted = 0usize;
     let fetched_uids: Vec<&str> = events.iter().map(|e| e.uid.as_str()).collect();
 
+    // D-13 (Phase 14): cancel check before zombie-cleanup block
+    if cancel.load(Ordering::SeqCst) {
+        log::info!("CalDAV Sync abgebrochen durch Benutzer (vor Zombie-Cleanup)");
+        return Ok(SyncCaldavResponse {
+            synced,
+            deleted: 0,
+            errors,
+            cancelled: true,
+        });
+    }
+
     if fetched_uids.is_empty() {
         log::warn!("CalDAV Sync: Keine Events im REPORT - ueberspringe Zombie-Cleanup");
     } else {
@@ -217,7 +258,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
              INNER JOIN events e ON cpl.item_id = e.id \
              WHERE cpl.item_type = 'event' \
                AND e.status != 'CANCELLED' \
-               AND e.end_at >= ?"
+               AND e.end_at >= ?",
         )
         .bind(&start_rfc)
         .fetch_all(db)
@@ -227,6 +268,18 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
             Ok(pushed_rows) => {
                 let mut remote_deleted_count = 0usize;
                 for (item_id, caldav_uid) in &pushed_rows {
+                    // D-13 (Phase 14): cancel check in remote-deletion loop
+                    if cancel.load(Ordering::SeqCst) {
+                        log::info!(
+                            "CalDAV Sync abgebrochen durch Benutzer (Remote-Loeschungs-Loop)"
+                        );
+                        return Ok(SyncCaldavResponse {
+                            synced,
+                            deleted: zombie_deleted,
+                            errors,
+                            cancelled: true,
+                        });
+                    }
                     if !fetched_uids.contains(&caldav_uid.as_str()) {
                         // Event was pushed but no longer on iCloud -> cancel locally
                         if let Err(e) = sqlx::query(
@@ -240,27 +293,37 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
                             continue;
                         }
                         if let Err(e) = sqlx::query(
-                            "DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?"
+                            "DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
                         )
                         .bind(item_id)
                         .execute(db)
                         .await
                         {
-                            errors.push(format!("Remote-Loeschung push_log DELETE-Fehler fuer Event {}: {}", item_id, e));
+                            errors.push(format!(
+                                "Remote-Loeschung push_log DELETE-Fehler fuer Event {}: {}",
+                                item_id, e
+                            ));
                         }
                         log::info!("CalDAV Sync: Remote-Loeschung erkannt fuer Event {} (UID {}), lokal abgesagt", item_id, caldav_uid);
                         remote_deleted_count += 1;
                     }
                 }
                 if remote_deleted_count > 0 {
-                    log::info!("CalDAV Sync: {} Events nach iCloud-Loeschung lokal abgesagt", remote_deleted_count);
+                    log::info!(
+                        "CalDAV Sync: {} Events nach iCloud-Loeschung lokal abgesagt",
+                        remote_deleted_count
+                    );
                 }
             }
             Err(e) => errors.push(format!("Remote-Loeschung-Erkennung-Fehler: {}", e)),
         }
 
         // Build dynamic IN clause: "?,?,?" with one placeholder per UID
-        let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let uid_placeholders: String = fetched_uids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
 
         // Step 0: Find forwarded BandCal event IDs for zombie icloud_events and cascade-delete them
         let find_forwarded_sql = format!(
@@ -285,33 +348,50 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
 
         // Cascade-delete forwarded BandCal events (manual cascade, no PRAGMA foreign_keys)
         for ev_id in &forwarded_event_ids {
-            if let Err(e) = sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
-                .bind(ev_id)
-                .execute(db)
-                .await
+            if let Err(e) =
+                sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
+                    .bind(ev_id)
+                    .execute(db)
+                    .await
             {
-                log::warn!("Zombie cascade: failed to delete caldav_push_log for event {}: {}", ev_id, e);
+                log::warn!(
+                    "Zombie cascade: failed to delete caldav_push_log for event {}: {}",
+                    ev_id,
+                    e
+                );
             }
             if let Err(e) = sqlx::query("DELETE FROM event_members WHERE event_id = ?")
                 .bind(ev_id)
                 .execute(db)
                 .await
             {
-                log::warn!("Zombie cascade: failed to delete event_members for event {}: {}", ev_id, e);
+                log::warn!(
+                    "Zombie cascade: failed to delete event_members for event {}: {}",
+                    ev_id,
+                    e
+                );
             }
             if let Err(e) = sqlx::query("DELETE FROM event_send_log WHERE event_id = ?")
                 .bind(ev_id)
                 .execute(db)
                 .await
             {
-                log::warn!("Zombie cascade: failed to delete event_send_log for event {}: {}", ev_id, e);
+                log::warn!(
+                    "Zombie cascade: failed to delete event_send_log for event {}: {}",
+                    ev_id,
+                    e
+                );
             }
             if let Err(e) = sqlx::query("DELETE FROM events WHERE id = ?")
                 .bind(ev_id)
                 .execute(db)
                 .await
             {
-                log::warn!("Zombie cascade: failed to delete events for event {}: {}", ev_id, e);
+                log::warn!(
+                    "Zombie cascade: failed to delete events for event {}: {}",
+                    ev_id,
+                    e
+                );
             }
         }
         if !forwarded_event_ids.is_empty() {
@@ -327,9 +407,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
              SELECT id FROM icloud_events WHERE start_at >= ? AND start_at <= ? AND uid NOT IN ({}))",
             uid_placeholders
         );
-        let mut forwards_query = sqlx::query(&forwards_sql)
-            .bind(&start_rfc)
-            .bind(&end_rfc);
+        let mut forwards_query = sqlx::query(&forwards_sql).bind(&start_rfc).bind(&end_rfc);
         for uid in &fetched_uids {
             forwards_query = forwards_query.bind(*uid);
         }
@@ -342,9 +420,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
             "DELETE FROM icloud_events WHERE start_at >= ? AND start_at <= ? AND uid NOT IN ({})",
             uid_placeholders
         );
-        let mut events_query = sqlx::query(&events_sql)
-            .bind(&start_rfc)
-            .bind(&end_rfc);
+        let mut events_query = sqlx::query(&events_sql).bind(&start_rfc).bind(&end_rfc);
         for uid in &fetched_uids {
             events_query = events_query.bind(*uid);
         }
@@ -368,13 +444,14 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         .execute(db)
         .await;
 
-    let deleted = zombie_deleted + match delete_result {
-        Ok(r) => r.rows_affected() as usize,
-        Err(e) => {
-            errors.push(format!("Cleanup-Fehler: {}", e));
-            0
-        }
-    };
+    let deleted = zombie_deleted
+        + match delete_result {
+            Ok(r) => r.rows_affected() as usize,
+            Err(e) => {
+                errors.push(format!("Cleanup-Fehler: {}", e));
+                0
+            }
+        };
 
     // Auto-import new iCloud events as BandCal Gig events
     let auto_imported = auto_import_icloud_events(db).await.unwrap_or_else(|e| {
@@ -382,12 +459,18 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         0
     });
     if auto_imported > 0 {
-        log::info!("CalDAV Sync: {} Events automatisch importiert", auto_imported);
+        log::info!(
+            "CalDAV Sync: {} Events automatisch importiert",
+            auto_imported
+        );
     }
 
     log::info!(
         "CalDAV Sync abgeschlossen: {} synchronisiert, {} geloescht, {} importiert, {} Fehler",
-        synced, deleted, auto_imported, errors.len()
+        synced,
+        deleted,
+        auto_imported,
+        errors.len()
     );
     for err in &errors {
         log::error!("CalDAV Sync-Fehler: {}", err);
@@ -397,6 +480,7 @@ pub async fn sync_caldav_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavRespon
         synced,
         deleted,
         errors,
+        cancelled: false,
     })
 }
 
@@ -408,7 +492,7 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     let rows = sqlx::query(
         "SELECT id, uid, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
-         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)"
+         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)",
     )
     .fetch_all(db)
     .await?;
@@ -441,7 +525,7 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         let insert_result = sqlx::query(
             "INSERT INTO events (title, location, description, start_at, end_at, \
              event_type, all_day, status, sequence, uid) \
-             VALUES (?, ?, ?, ?, ?, 'Gig', ?, 'TENTATIVE', 0, ?)"
+             VALUES (?, ?, ?, ?, ?, 'Gig', ?, 'TENTATIVE', 0, ?)",
         )
         .bind(&title)
         .bind(&location)
@@ -456,7 +540,11 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         let new_event_id = match insert_result {
             Ok(r) => r.last_insert_rowid(),
             Err(e) => {
-                log::warn!("Auto-Import: Event '{}' konnte nicht erstellt werden: {}", title, e);
+                log::warn!(
+                    "Auto-Import: Event '{}' konnte nicht erstellt werden: {}",
+                    title,
+                    e
+                );
                 continue;
             }
         };
@@ -464,7 +552,7 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         // Assign all active members
         for member_id in &member_ids {
             if let Err(e) = sqlx::query(
-                "INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, ?)"
+                "INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, ?)",
             )
             .bind(new_event_id)
             .bind(member_id)
@@ -503,7 +591,10 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         count += 1;
     }
 
-    log::info!("Auto-Import: {} neue iCloud-Events als BandCal-Gigs importiert", count);
+    log::info!(
+        "Auto-Import: {} neue iCloud-Events als BandCal-Gigs importiert",
+        count
+    );
     Ok(count)
 }
 
@@ -591,7 +682,11 @@ pub async fn select_caldav_calendar(
     calendar_path: String,
     calendar_name: String,
 ) -> Result<()> {
-    log::info!("Kalender ausgewaehlt: {} ({})", calendar_name, calendar_path);
+    log::info!(
+        "Kalender ausgewaehlt: {} ({})",
+        calendar_name,
+        calendar_path
+    );
 
     // Check if a different calendar was previously connected
     let prev =
@@ -622,7 +717,7 @@ pub async fn select_caldav_calendar(
     .await?;
 
     // Trigger immediate sync of the selected calendar
-    let _ = sync_caldav_inner(&state.db).await;
+    let _ = sync_caldav_inner(&state.db, &state.sync_cancel).await;
 
     Ok(())
 }
@@ -636,7 +731,8 @@ pub async fn select_caldav_blocker_calendar(
 ) -> Result<()> {
     log::info!(
         "Blocker-Kalender ausgewaehlt: {} ({})",
-        calendar_name, calendar_path
+        calendar_name,
+        calendar_path
     );
 
     sqlx::query(
@@ -693,7 +789,9 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
 /// Sync CalDAV events from the connected calendar.
 #[tauri::command]
 pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavResponse> {
-    sync_caldav_inner(&state.db).await
+    // D-11 (Phase 14): reset cancel flag at start of top-level sync
+    state.sync_cancel.store(false, Ordering::SeqCst);
+    sync_caldav_inner(&state.db, &state.sync_cancel).await
 }
 
 // ---------------------------------------------------------------------------
@@ -709,11 +807,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         Some(s) => s,
         None => {
             log::info!("CalDAV Blocker-Sync: Kein Blocker-Kalender konfiguriert, uebersprungen");
-            return Ok(SyncCaldavResponse {
-                synced: 0,
-                deleted: 0,
-                errors: vec![],
-            });
+            return Ok(SyncCaldavResponse::default());
         }
     };
 
@@ -758,15 +852,12 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
 
     if member_rows.is_empty() {
         log::warn!("CalDAV Blocker-Sync: Keine aktiven Mitglieder gefunden");
-        return Ok(SyncCaldavResponse {
-            synced: 0,
-            deleted: 0,
-            errors: vec![],
-        });
+        return Ok(SyncCaldavResponse::default());
     }
 
     // Build initials -> member_id map
-    let mut initials_map: std::collections::HashMap<String, Vec<i64>> = std::collections::HashMap::new();
+    let mut initials_map: std::collections::HashMap<String, Vec<i64>> =
+        std::collections::HashMap::new();
     for row in &member_rows {
         let id: i64 = row.get("id");
         let name: String = row.get("name");
@@ -780,19 +871,26 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         if ids.len() > 1 {
             log::warn!(
                 "CalDAV Blocker-Sync: Kuerzel-Kollision '{}' betrifft {} Mitglieder (IDs: {:?})",
-                initials, ids.len(), ids
+                initials,
+                ids.len(),
+                ids
             );
         }
     }
 
-    log::info!("CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen: {:?}",
+    log::info!(
+        "CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen: {:?}",
         member_rows.len(),
         initials_map.len(),
-        initials_map.iter().map(|(k, v)| format!("{}({})", k, v.len())).collect::<Vec<_>>());
+        initials_map
+            .iter()
+            .map(|(k, v)| format!("{}({})", k, v.len()))
+            .collect::<Vec<_>>()
+    );
 
     // Load pushed blocker UIDs to avoid re-importing BandCal's own pushes
     let pushed_uids: std::collections::HashSet<String> = sqlx::query_scalar(
-        "SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')"
+        "SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
     )
     .fetch_all(db)
     .await
@@ -800,7 +898,10 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     .into_iter()
     .collect();
 
-    log::info!("CalDAV Blocker-Sync: {} eigene Push-UIDs werden uebersprungen", pushed_uids.len());
+    log::info!(
+        "CalDAV Blocker-Sync: {} eigene Push-UIDs werden uebersprungen",
+        pushed_uids.len()
+    );
 
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -808,20 +909,25 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     // Upsert each fetched event as a blocker for MATCHED members (by initials)
     for event in &events {
         if pushed_uids.contains(&event.uid) {
-            log::debug!("CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}", event.uid);
+            log::debug!(
+                "CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}",
+                event.uid
+            );
             continue;
         }
         let all_day_val: i64 = if event.all_day { 1 } else { 0 };
 
         // Parse initials from SUMMARY: "FK + JL" -> ["FK", "JL"]
-        let parsed_initials: Vec<String> = event.title
+        let parsed_initials: Vec<String> = event
+            .title
             .split('+')
             .map(|s| s.trim().to_uppercase())
             .filter(|s| !s.is_empty())
             .collect();
 
         // Resolve to member_ids
-        let mut target_member_ids: Vec<i64> = parsed_initials.iter()
+        let mut target_member_ids: Vec<i64> = parsed_initials
+            .iter()
             .flat_map(|init| initials_map.get(init).into_iter().flatten().copied())
             .collect();
         target_member_ids.sort_unstable();
@@ -878,7 +984,11 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         log::warn!("CalDAV Blocker-Sync: Keine Events im REPORT - ueberspringe Cleanup");
     } else {
         // Build dynamic IN clause
-        let uid_placeholders: String = fetched_uids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let uid_placeholders: String = fetched_uids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(",");
         let delete_sql = format!(
             "DELETE FROM blockers WHERE source = 'caldav' AND feed_uid NOT IN ({}) \
              AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment'))",
@@ -896,7 +1006,9 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
 
     log::info!(
         "CalDAV Blocker-Sync abgeschlossen: {} synchronisiert, {} geloescht, {} Fehler",
-        synced, deleted, errors.len()
+        synced,
+        deleted,
+        errors.len()
     );
     for err in &errors {
         log::error!("CalDAV Blocker-Sync-Fehler: {}", err);
@@ -906,6 +1018,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         synced,
         deleted,
         errors,
+        cancelled: false,
     })
 }
 
@@ -916,12 +1029,14 @@ pub async fn sync_caldav_blockers(state: State<'_, AppState>) -> Result<SyncCald
 }
 
 /// Result of a CalDAV push operation (camelCase for frontend).
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PushCaldavResponse {
     pub pushed: usize,
     pub deleted: usize,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// Change detection info for forwarded iCloud events.
@@ -985,7 +1100,8 @@ pub async fn forward_icloud_event(
 ) -> Result<()> {
     log::info!(
         "iCloud Event {} -> BandCal Event {}",
-        icloud_event_id, bandcal_event_id
+        icloud_event_id,
+        bandcal_event_id
     );
 
     // Read current iCloud event data for the snapshot
@@ -1259,7 +1375,8 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
 
     log::info!(
         "apply_icloud_changes: {} aktualisiert, {} abgesagt",
-        modified_count, cancelled_count
+        modified_count,
+        cancelled_count
     );
 
     Ok((modified_count, cancelled_count))
@@ -1302,8 +1419,8 @@ pub async fn read_caldav_push_settings(
 
     // Resolve calendar_path (absolute path like /12345/calendars/ABC/)
     // against just the origin of server_url to avoid path duplication.
-    let calendar_url = caldav::client::resolve_url(&server_url, &calendar_path)
-        .map_err(AppError::Other)?;
+    let calendar_url =
+        caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
     Ok(Some((calendar_url, username, password)))
 }
 
@@ -1313,15 +1430,15 @@ pub async fn read_caldav_push_settings(
 /// Orphan segments no longer needed are HTTP DELETEd from iCloud.
 #[tauri::command]
 pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
+    // D-11 (Phase 14): reset cancel flag at start of top-level push
+    state.sync_cancel.store(false, Ordering::SeqCst);
+    let cancel = &state.sync_cancel;
+
     let settings = read_caldav_push_settings(&state.db, "blocker").await?;
     let (calendar_url, username, password) = match settings {
         Some(s) => s,
         None => {
-            return Ok(PushCaldavResponse {
-                pushed: 0,
-                deleted: 0,
-                errors: vec![],
-            });
+            return Ok(PushCaldavResponse::default());
         }
     };
 
@@ -1337,7 +1454,10 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
     .fetch_all(&state.db)
     .await?;
 
-    log::info!("Push Blocker-Segmente gestartet: {} Blocker geladen", rows.len());
+    log::info!(
+        "Push Blocker-Segmente gestartet: {} Blocker geladen",
+        rows.len()
+    );
 
     // Clear stale push_log entries from previous URL scheme
     let current_base = if calendar_url.ends_with('/') {
@@ -1365,6 +1485,16 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
     .await?;
 
     for old in &old_blockers {
+        // D-13 (Phase 14): cancel check per iteration
+        if cancel.load(Ordering::SeqCst) {
+            log::info!("CalDAV Blocker-Push abgebrochen durch Benutzer (alte Blocker-Cleanup)");
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let item_id: i64 = old.get("item_id");
         match caldav::push::delete_pushed_item(
             &client, &state.db, &username, &password, "blocker", item_id,
@@ -1394,18 +1524,45 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
     // Compute merged segments
     let segments = caldav::push::compute_segments(&blocker_inputs);
-    log::info!("{} Segmente berechnet aus {} Blockern", segments.len(), rows.len());
+    log::info!(
+        "{} Segmente berechnet aus {} Blockern",
+        segments.len(),
+        rows.len()
+    );
 
     // Push each segment
     let mut pushed_hashes: Vec<i64> = Vec::new();
     for seg in &segments {
+        // D-13 (Phase 14): cancel check per segment
+        if cancel.load(Ordering::SeqCst) {
+            log::info!(
+                "CalDAV Blocker-Push abgebrochen durch Benutzer (Segment-Loop, {} von {} gepusht)",
+                pushed,
+                segments.len()
+            );
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
         let seg_uid = format!("bandcal-segment-{}@bandcal.app", seg_hash);
         let summary = seg.initials.join(" + ");
 
         match caldav::push::push_single_segment(
-            &client, &state.db, &calendar_url, &username, &password,
-            seg_hash, &seg_uid, &summary, &seg.start, &seg.end, seg.all_day,
+            &client,
+            &state.db,
+            &calendar_url,
+            &username,
+            &password,
+            seg_hash,
+            &seg_uid,
+            &summary,
+            &seg.start,
+            &seg.end,
+            seg.all_day,
         )
         .await
         {
@@ -1417,18 +1574,43 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
         }
     }
 
+    // D-13 (Phase 14): cancel check before orphan cleanup
+    if cancel.load(Ordering::SeqCst) {
+        log::info!("CalDAV Blocker-Push abgebrochen durch Benutzer (vor Orphan-Cleanup)");
+        return Ok(PushCaldavResponse {
+            pushed,
+            deleted,
+            errors,
+            cancelled: true,
+        });
+    }
+
     // Orphan cleanup: remove segments no longer computed
-    let all_segment_logs = sqlx::query(
-        "SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'",
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let all_segment_logs =
+        sqlx::query("SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'")
+            .fetch_all(&state.db)
+            .await?;
 
     for seg_log in &all_segment_logs {
+        // D-13 (Phase 14): cancel check per orphan
+        if cancel.load(Ordering::SeqCst) {
+            log::info!("CalDAV Blocker-Push abgebrochen durch Benutzer (Orphan-Loop)");
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let item_id: i64 = seg_log.get("item_id");
         if !pushed_hashes.contains(&item_id) {
             match caldav::push::delete_pushed_item(
-                &client, &state.db, &username, &password, "blocker_segment", item_id,
+                &client,
+                &state.db,
+                &username,
+                &password,
+                "blocker_segment",
+                item_id,
             )
             .await
             {
@@ -1443,13 +1625,16 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
     log::info!(
         "Push Blocker-Segmente abgeschlossen: {} Segmente gepusht, {} geloescht, {} Fehler",
-        pushed, deleted, errors.len()
+        pushed,
+        deleted,
+        errors.len()
     );
 
     Ok(PushCaldavResponse {
         pushed,
         deleted,
         errors,
+        cancelled: false,
     })
 }
 
@@ -1457,15 +1642,15 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 /// Also cleans up push_log entries for deleted/cancelled events.
 #[tauri::command]
 pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
+    // D-11 (Phase 14): reset cancel flag at start of top-level push
+    state.sync_cancel.store(false, Ordering::SeqCst);
+    let cancel = &state.sync_cancel;
+
     let settings = read_caldav_push_settings(&state.db, "event").await?;
     let (calendar_url, username, password) = match settings {
         Some(s) => s,
         None => {
-            return Ok(PushCaldavResponse {
-                pushed: 0,
-                deleted: 0,
-                errors: vec![],
-            });
+            return Ok(PushCaldavResponse::default());
         }
     };
 
@@ -1490,18 +1675,30 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     } else {
         format!("{}/", calendar_url)
     };
-    sqlx::query(
-        "DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?",
-    )
-    .bind(format!("{}%", current_base))
-    .execute(&state.db)
-    .await
-    .ok(); // Non-fatal: best-effort cleanup
+    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?")
+        .bind(format!("{}%", current_base))
+        .execute(&state.db)
+        .await
+        .ok(); // Non-fatal: best-effort cleanup
 
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     for event in &events {
+        // D-13 (Phase 14): cancel check per event
+        if cancel.load(Ordering::SeqCst) {
+            log::info!(
+                "CalDAV Event-Push abgebrochen durch Benutzer ({} von {} gepusht)",
+                pushed,
+                events.len()
+            );
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted: 0,
+                errors,
+                cancelled: true,
+            });
+        }
         // Query member names for this event
         let member_rows = sqlx::query(
             "SELECT m.name FROM event_members em JOIN members m ON m.id = em.member_id \
@@ -1533,6 +1730,17 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
         }
     }
 
+    // D-13 (Phase 14): cancel check before orphan cleanup
+    if cancel.load(Ordering::SeqCst) {
+        log::info!("CalDAV Event-Push abgebrochen durch Benutzer (vor Orphan-Cleanup)");
+        return Ok(PushCaldavResponse {
+            pushed,
+            deleted: 0,
+            errors,
+            cancelled: true,
+        });
+    }
+
     // Cleanup: orphaned push entries (event deleted or cancelled)
     let orphans = sqlx::query(
         "SELECT item_id FROM caldav_push_log \
@@ -1545,6 +1753,16 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
 
     let mut deleted = 0usize;
     for orphan in &orphans {
+        // D-13 (Phase 14): cancel check per orphan
+        if cancel.load(Ordering::SeqCst) {
+            log::info!("CalDAV Event-Push abgebrochen durch Benutzer (Orphan-Loop)");
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let item_id: i64 = orphan.get("item_id");
         match caldav::push::delete_pushed_item(
             &client, &state.db, &username, &password, "event", item_id,
@@ -1558,13 +1776,16 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
 
     log::info!(
         "Push Events abgeschlossen: {} gepusht, {} geloescht, {} Fehler",
-        pushed, deleted, errors.len()
+        pushed,
+        deleted,
+        errors.len()
     );
 
     Ok(PushCaldavResponse {
         pushed,
         deleted,
         errors,
+        cancelled: false,
     })
 }
 
@@ -1573,7 +1794,7 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
 // ---------------------------------------------------------------------------
 
 /// Result of a combined sync-and-notify operation (camelCase for frontend).
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncAndNotifyResult {
     pub synced: i64,
@@ -1581,6 +1802,8 @@ pub struct SyncAndNotifyResult {
     pub update_emails_sent: i64,
     pub email_errors: Vec<String>,
     pub sync_errors: Vec<String>,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// Combined sync-and-notify: run full CalDAV sync, then auto-send ICS emails
@@ -1592,9 +1815,25 @@ pub async fn sync_and_notify(
 ) -> Result<SyncAndNotifyResult> {
     log::info!("Sync-and-Notify gestartet");
 
+    // D-11 (Phase 14): reset cancel flag at start of top-level sync
+    state.sync_cancel.store(false, Ordering::SeqCst);
+
     // Step 1: Run full sync flow (same as triggerSync in frontend)
-    let sync_result = sync_caldav_inner(&state.db).await?;
+    let sync_result = sync_caldav_inner(&state.db, &state.sync_cancel).await?;
     let synced = sync_result.synced as i64;
+
+    // D-14 (Phase 14): short-circuit on cancel from sync_caldav_inner
+    if sync_result.cancelled {
+        log::info!("Sync-and-Notify abgebrochen nach sync_caldav_inner");
+        return Ok(SyncAndNotifyResult {
+            synced,
+            new_emails_sent: 0,
+            update_emails_sent: 0,
+            email_errors: vec![],
+            sync_errors: vec![],
+            cancelled: true,
+        });
+    }
 
     // Apply iCloud changes to forwarded BandCal events (non-fatal)
     // Must run after sync (which includes auto-import) and before push + mail detection
@@ -1610,19 +1849,48 @@ pub async fn sync_and_notify(
     // Collect non-fatal sync errors
     let mut sync_errors: Vec<String> = Vec::new();
 
-    // Push events to iCloud (non-fatal)
-    if let Err(e) = push_events_to_caldav_inner(&state.db).await {
-        log::warn!("Sync-and-Notify: Event-Push-Fehler: {}", e);
-        sync_errors.push(format!("Event-Push: {}", e));
+    // Push events to iCloud (non-fatal) + cancel propagation
+    match push_events_to_caldav_inner(&state.db, &state.sync_cancel).await {
+        Ok(r) if r.cancelled => {
+            log::info!("Sync-and-Notify: Event-Push abgebrochen");
+            return Ok(SyncAndNotifyResult {
+                synced,
+                new_emails_sent: 0,
+                update_emails_sent: 0,
+                email_errors: vec![],
+                sync_errors,
+                cancelled: true,
+            });
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("Sync-and-Notify: Event-Push-Fehler: {}", e);
+            sync_errors.push(format!("Event-Push: {}", e));
+        }
     }
 
-    // Push blockers to iCloud (non-fatal)
-    if let Err(e) = push_blockers_to_caldav_inner(&state.db).await {
-        log::warn!("Sync-and-Notify: Blocker-Push-Fehler: {}", e);
-        sync_errors.push(format!("Blocker-Push: {}", e));
+    // Push blockers to iCloud (non-fatal) + cancel propagation
+    match push_blockers_to_caldav_inner(&state.db, &state.sync_cancel).await {
+        Ok(r) if r.cancelled => {
+            log::info!("Sync-and-Notify: Blocker-Push abgebrochen");
+            return Ok(SyncAndNotifyResult {
+                synced,
+                new_emails_sent: 0,
+                update_emails_sent: 0,
+                email_errors: vec![],
+                sync_errors,
+                cancelled: true,
+            });
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("Sync-and-Notify: Blocker-Push-Fehler: {}", e);
+            sync_errors.push(format!("Blocker-Push: {}", e));
+        }
     }
 
     // Pull blockers from iCloud blocker calendar (non-fatal)
+    // Note: sync_caldav_blockers_inner is OUT OF SCOPE per Phase 14 D-11; it stays unthreaded.
     if let Err(e) = sync_caldav_blockers_inner(&state.db).await {
         log::warn!("Sync-and-Notify: Blocker-Pull-Fehler: {}", e);
         sync_errors.push(format!("Blocker-Pull: {}", e));
@@ -1630,7 +1898,9 @@ pub async fn sync_and_notify(
 
     // Step 2: Find events that need email notifications
     let settings = crate::commands::settings::get_settings_inner(&state.db).await?;
-    let enabled_types: Vec<String> = settings.enabled_event_types.split(',')
+    let enabled_types: Vec<String> = settings
+        .enabled_event_types
+        .split(',')
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
@@ -1643,11 +1913,16 @@ pub async fn sync_and_notify(
             update_emails_sent: 0,
             email_errors: vec![],
             sync_errors,
+            cancelled: false,
         });
     }
 
     // Build dynamic IN clause for event types
-    let type_placeholders: String = enabled_types.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let type_placeholders: String = enabled_types
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
 
     // Find NEW events: events with enabled type, assigned members, NOT CANCELLED,
     // and NO successful REQUEST send in event_send_log for ANY member
@@ -1701,7 +1976,12 @@ pub async fn sync_and_notify(
         if let Ok(Some(r)) = row {
             let title: String = r.get("title");
             let seq: i64 = r.get("sequence");
-            log::info!("  Neues Event fuer Versand: ID={}, Titel='{}', Sequenz={}", eid, title, seq);
+            log::info!(
+                "  Neues Event fuer Versand: ID={}, Titel='{}', Sequenz={}",
+                eid,
+                title,
+                seq
+            );
         }
     }
 
@@ -1713,13 +1993,19 @@ pub async fn sync_and_notify(
         if let Ok(Some(r)) = row {
             let title: String = r.get("title");
             let seq: i64 = r.get("sequence");
-            log::info!("  Aktualisiertes Event fuer Versand: ID={}, Titel='{}', Sequenz={}", eid, title, seq);
+            log::info!(
+                "  Aktualisiertes Event fuer Versand: ID={}, Titel='{}', Sequenz={}",
+                eid,
+                title,
+                seq
+            );
         }
     }
 
     log::info!(
         "Sync-and-Notify: {} neue Events, {} aktualisierte Events fuer E-Mail-Versand",
-        new_event_ids.len(), updated_event_ids.len()
+        new_event_ids.len(),
+        updated_event_ids.len()
     );
 
     let mut new_emails_sent: i64 = 0;
@@ -1767,20 +2053,20 @@ pub async fn sync_and_notify(
         update_emails_sent,
         email_errors,
         sync_errors,
+        cancelled: false,
     })
 }
 
 /// Internal push events helper (without Tauri State wrapper).
-async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldavResponse> {
+async fn push_events_to_caldav_inner(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PushCaldavResponse> {
     let settings = read_caldav_push_settings(db, "event").await?;
     let (calendar_url, username, password) = match settings {
         Some(s) => s,
         None => {
-            return Ok(PushCaldavResponse {
-                pushed: 0,
-                deleted: 0,
-                errors: vec![],
-            });
+            return Ok(PushCaldavResponse::default());
         }
     };
 
@@ -1800,18 +2086,30 @@ async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldav
     } else {
         format!("{}/", calendar_url)
     };
-    sqlx::query(
-        "DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?",
-    )
-    .bind(format!("{}%", current_base))
-    .execute(db)
-    .await
-    .ok();
+    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?")
+        .bind(format!("{}%", current_base))
+        .execute(db)
+        .await
+        .ok();
 
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
     for event in &events {
+        // D-13 (Phase 14): cancel check per event
+        if cancel.load(Ordering::SeqCst) {
+            log::info!(
+                "CalDAV Event-Push (inner) abgebrochen durch Benutzer ({} von {} gepusht)",
+                pushed,
+                events.len()
+            );
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted: 0,
+                errors,
+                cancelled: true,
+            });
+        }
         let member_rows = sqlx::query(
             "SELECT m.name FROM event_members em JOIN members m ON m.id = em.member_id \
              WHERE em.event_id = ?",
@@ -1827,13 +2125,30 @@ async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldav
             .collect();
 
         match caldav::push::push_single_event(
-            &client, db, &calendar_url, &username, &password, event, &member_names,
+            &client,
+            db,
+            &calendar_url,
+            &username,
+            &password,
+            event,
+            &member_names,
         )
         .await
         {
             Ok(()) => pushed += 1,
             Err(e) => errors.push(format!("Event {}: {}", event.id, e)),
         }
+    }
+
+    // D-13 (Phase 14): cancel check before orphan cleanup
+    if cancel.load(Ordering::SeqCst) {
+        log::info!("CalDAV Event-Push (inner) abgebrochen durch Benutzer (vor Orphan-Cleanup)");
+        return Ok(PushCaldavResponse {
+            pushed,
+            deleted: 0,
+            errors,
+            cancelled: true,
+        });
     }
 
     let orphans = sqlx::query(
@@ -1847,11 +2162,19 @@ async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldav
 
     let mut deleted = 0usize;
     for orphan in &orphans {
+        // D-13 (Phase 14): cancel check per orphan
+        if cancel.load(Ordering::SeqCst) {
+            log::info!("CalDAV Event-Push (inner) abgebrochen durch Benutzer (Orphan-Loop)");
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let item_id: i64 = orphan.get("item_id");
-        match caldav::push::delete_pushed_item(
-            &client, db, &username, &password, "event", item_id,
-        )
-        .await
+        match caldav::push::delete_pushed_item(&client, db, &username, &password, "event", item_id)
+            .await
         {
             Ok(()) => deleted += 1,
             Err(e) => errors.push(format!("Cleanup Event {}: {}", item_id, e)),
@@ -1862,21 +2185,21 @@ async fn push_events_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldav
         pushed,
         deleted,
         errors,
+        cancelled: false,
     })
 }
 
 /// Internal push blockers helper (without Tauri State wrapper).
 /// Uses segment-based approach identical to push_blockers_to_caldav.
-async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCaldavResponse> {
+async fn push_blockers_to_caldav_inner(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PushCaldavResponse> {
     let settings = read_caldav_push_settings(db, "blocker").await?;
     let (calendar_url, username, password) = match settings {
         Some(s) => s,
         None => {
-            return Ok(PushCaldavResponse {
-                pushed: 0,
-                deleted: 0,
-                errors: vec![],
-            });
+            return Ok(PushCaldavResponse::default());
         }
     };
 
@@ -1916,6 +2239,18 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
     .await?;
 
     for old in &old_blockers {
+        // D-13 (Phase 14): cancel check per iteration
+        if cancel.load(Ordering::SeqCst) {
+            log::info!(
+                "CalDAV Blocker-Push (inner) abgebrochen durch Benutzer (alte Blocker-Cleanup)"
+            );
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let item_id: i64 = old.get("item_id");
         match caldav::push::delete_pushed_item(
             &client, db, &username, &password, "blocker", item_id,
@@ -1924,7 +2259,10 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
         {
             Ok(()) => {
                 deleted += 1;
-                log::info!("Alten Einzel-Blocker {} von iCloud geloescht (inner)", item_id);
+                log::info!(
+                    "Alten Einzel-Blocker {} von iCloud geloescht (inner)",
+                    item_id
+                );
             }
             Err(e) => errors.push(format!("Cleanup alter Blocker {}: {}", item_id, e)),
         }
@@ -1947,13 +2285,36 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
 
     let mut pushed_hashes: Vec<i64> = Vec::new();
     for seg in &segments {
+        // D-13 (Phase 14): cancel check per segment
+        if cancel.load(Ordering::SeqCst) {
+            log::info!(
+                "CalDAV Blocker-Push (inner) abgebrochen durch Benutzer (Segment-Loop, {} von {} gepusht)",
+                pushed,
+                segments.len()
+            );
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
         let seg_uid = format!("bandcal-segment-{}@bandcal.app", seg_hash);
         let summary = seg.initials.join(" + ");
 
         match caldav::push::push_single_segment(
-            &client, db, &calendar_url, &username, &password,
-            seg_hash, &seg_uid, &summary, &seg.start, &seg.end, seg.all_day,
+            &client,
+            db,
+            &calendar_url,
+            &username,
+            &password,
+            seg_hash,
+            &seg_uid,
+            &summary,
+            &seg.start,
+            &seg.end,
+            seg.all_day,
         )
         .await
         {
@@ -1965,18 +2326,43 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
         }
     }
 
+    // D-13 (Phase 14): cancel check before orphan cleanup
+    if cancel.load(Ordering::SeqCst) {
+        log::info!("CalDAV Blocker-Push (inner) abgebrochen durch Benutzer (vor Orphan-Cleanup)");
+        return Ok(PushCaldavResponse {
+            pushed,
+            deleted,
+            errors,
+            cancelled: true,
+        });
+    }
+
     // Orphan cleanup: remove segments no longer computed
-    let all_segment_logs = sqlx::query(
-        "SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'",
-    )
-    .fetch_all(db)
-    .await?;
+    let all_segment_logs =
+        sqlx::query("SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'")
+            .fetch_all(db)
+            .await?;
 
     for seg_log in &all_segment_logs {
+        // D-13 (Phase 14): cancel check per orphan
+        if cancel.load(Ordering::SeqCst) {
+            log::info!("CalDAV Blocker-Push (inner) abgebrochen durch Benutzer (Orphan-Loop)");
+            return Ok(PushCaldavResponse {
+                pushed,
+                deleted,
+                errors,
+                cancelled: true,
+            });
+        }
         let item_id: i64 = seg_log.get("item_id");
         if !pushed_hashes.contains(&item_id) {
             match caldav::push::delete_pushed_item(
-                &client, db, &username, &password, "blocker_segment", item_id,
+                &client,
+                db,
+                &username,
+                &password,
+                "blocker_segment",
+                item_id,
             )
             .await
             {
@@ -1990,5 +2376,6 @@ async fn push_blockers_to_caldav_inner(db: &sqlx::SqlitePool) -> Result<PushCald
         pushed,
         deleted,
         errors,
+        cancelled: false,
     })
 }

@@ -22,8 +22,7 @@ pub fn read_config(app_data_dir: &Path) -> DbConfig {
 
 pub fn write_config(app_data_dir: &Path, config: &DbConfig) -> std::io::Result<()> {
     std::fs::create_dir_all(app_data_dir)?;
-    let json = serde_json::to_string_pretty(config)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let json = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
     std::fs::write(config_path(app_data_dir), json)
 }
 

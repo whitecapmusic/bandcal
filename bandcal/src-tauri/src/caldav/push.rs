@@ -100,10 +100,8 @@ pub fn compute_segments(blockers: &[(String, String, String, bool)]) -> Vec<Segm
             let mut initials: Vec<String> = Vec::new();
             for b in group {
                 // blocker overlaps if blocker.start <= seg_start AND blocker.end >= seg_end
-                if b.0 <= *seg_start && b.1 >= *seg_end {
-                    if !initials.contains(&b.2) {
-                        initials.push(b.2.clone());
-                    }
+                if b.0 <= *seg_start && b.1 >= *seg_end && !initials.contains(&b.2) {
+                    initials.push(b.2.clone());
                 }
             }
             initials.sort();
@@ -171,11 +169,14 @@ pub fn build_segment_ics(
         let dtstart = start_date_str.replace('-', "");
 
         let end_date_str = &end_at[..10];
-        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
-            .unwrap_or_else(|e| {
-                log::error!("build_segment_ics: NaiveDate parse failed for '{}': {}", end_date_str, e);
-                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
-            });
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").unwrap_or_else(|e| {
+            log::error!(
+                "build_segment_ics: NaiveDate parse failed for '{}': {}",
+                end_date_str,
+                e
+            );
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+        });
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend = dtend_date.format("%Y%m%d").to_string();
 
@@ -206,6 +207,7 @@ pub fn build_segment_ics(
 }
 
 /// Push a single merged segment to CalDAV.
+#[allow(clippy::too_many_arguments)]
 pub async fn push_single_segment(
     http_client: &reqwest::Client,
     db: &sqlx::SqlitePool,
@@ -225,7 +227,12 @@ pub async fn push_single_segment(
         format!("{}/", base_calendar_url)
     };
     let resource_url = format!("{}bandcal-segment-{}.ics", base, segment_hash);
-    log::info!("Push Segment {} ({}) -> {}", segment_hash, summary, resource_url);
+    log::info!(
+        "Push Segment {} ({}) -> {}",
+        segment_hash,
+        summary,
+        resource_url
+    );
 
     let etag: Option<String> = sqlx::query(
         "SELECT caldav_etag FROM caldav_push_log WHERE item_type = 'blocker_segment' AND item_id = ?",
@@ -303,11 +310,14 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
         let dtstart_date = start_date_str.replace('-', "");
 
         let end_date_str = &event.end_at[..10];
-        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
-            .unwrap_or_else(|e| {
-                log::error!("build_event_ics: NaiveDate parse failed for '{}': {}", end_date_str, e);
-                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
-            });
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").unwrap_or_else(|e| {
+            log::error!(
+                "build_event_ics: NaiveDate parse failed for '{}': {}",
+                end_date_str,
+                e
+            );
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+        });
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
 
@@ -392,7 +402,12 @@ pub async fn push_single_event(
         format!("{}/", base_calendar_url)
     };
     let resource_url = format!("{}{}.ics", base, event.uid);
-    log::info!("Push Event {} (uid={}) -> {}", event.id, event.uid, resource_url);
+    log::info!(
+        "Push Event {} (uid={}) -> {}",
+        event.id,
+        event.uid,
+        resource_url
+    );
 
     // Only fetch etag from push_log for conditional update
     let etag: Option<String> = sqlx::query(
@@ -471,8 +486,14 @@ pub async fn delete_pushed_item(
 
         // DELETE from CalDAV if we have a resource URL
         if let Some(ref resource_url) = href {
-            client::caldav_delete(http_client, resource_url, username, password, etag.as_deref())
-                .await?;
+            client::caldav_delete(
+                http_client,
+                resource_url,
+                username,
+                password,
+                etag.as_deref(),
+            )
+            .await?;
         }
 
         // Remove tracking record
@@ -484,7 +505,11 @@ pub async fn delete_pushed_item(
             .map_err(|e| format!("DB-Fehler beim Loeschen des Push-Logs: {}", e))?;
     } else {
         // If not found in push_log: no-op (was never pushed)
-        log::debug!("Kein Push-Log fuer {} {} -- uebersprungen", item_type, item_id);
+        log::debug!(
+            "Kein Push-Log fuer {} {} -- uebersprungen",
+            item_type,
+            item_id
+        );
     }
 
     Ok(())

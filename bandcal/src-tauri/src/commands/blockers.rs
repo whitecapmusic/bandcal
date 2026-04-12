@@ -249,7 +249,7 @@ pub(crate) async fn sync_member_feed_inner(
         // this is likely a server glitch (empty body on 200 OK). Skip deletion
         // to prevent data loss.
         let existing_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM blockers WHERE member_id = ? AND source = 'feed'"
+            "SELECT COUNT(*) FROM blockers WHERE member_id = ? AND source = 'feed'",
         )
         .bind(feed.member_id)
         .fetch_one(db)
@@ -368,7 +368,10 @@ pub async fn sync_all_feeds(
 
         log::info!(
             "Sync Feed {} ({}/{}): {}",
-            feed.member_name, idx + 1, total, feed.url
+            feed.member_name,
+            idx + 1,
+            total,
+            feed.url
         );
 
         let result = sync_member_feed_inner(&state.db, feed).await;
@@ -377,15 +380,13 @@ pub async fn sync_all_feeds(
                 succeeded += 1;
                 log::info!(
                     "Feed-Sync erfolgreich fuer {}: {} Blocker",
-                    feed.member_name, count
+                    feed.member_name,
+                    count
                 );
                 (true, None)
             }
             Err(e) => {
-                log::error!(
-                    "Feed-Sync Fehler fuer {}: {}",
-                    feed.member_name, e
-                );
+                log::error!("Feed-Sync Fehler fuer {}: {}", feed.member_name, e);
                 // Update last_error in member_feeds
                 let _ = sqlx::query(
                     "UPDATE member_feeds SET last_error = ? WHERE member_id = ? AND url = ?",
@@ -427,7 +428,8 @@ pub async fn sync_all_feeds(
 
     log::info!(
         "Feed-Sync abgeschlossen: {} Feeds erfolgreich, {} fehlgeschlagen",
-        succeeded, failed.len()
+        succeeded,
+        failed.len()
     );
 
     Ok(SyncResult {
@@ -544,7 +546,8 @@ pub async fn create_blocker(
 
     log::info!(
         "Blocker erstellt: '{}' fuer {} Mitglieder",
-        title, member_ids.len()
+        title,
+        member_ids.len()
     );
 
     // Validate date input length before string slicing (INTG-06)
@@ -725,6 +728,7 @@ pub async fn list_blockers(
 
 /// Update a manual blocker (feed-sourced blockers are read-only).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn update_blocker(
     state: State<'_, AppState>,
     id: i64,
@@ -772,10 +776,7 @@ pub async fn delete_blocker(
     id: i64,
     delete_series: bool,
 ) -> Result<()> {
-    log::info!(
-        "Blocker geloescht: {} (Serie: {})",
-        id, delete_series
-    );
+    log::info!("Blocker geloescht: {} (Serie: {})", id, delete_series);
 
     if delete_series {
         // Look up the recurrence_group_id for this blocker
