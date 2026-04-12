@@ -638,11 +638,7 @@ pub async fn get_send_statuses_batch(
     }
 
     // Build positional placeholder string: ?,?,?...
-    let placeholders = event_ids
-        .iter()
-        .map(|_| "?")
-        .collect::<Vec<_>>()
-        .join(",");
+    let placeholders = event_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
 
     // --- Query 1: Recipients with latest send log per (event_id, member_id) ---
     let sql_recipients = format!(
@@ -835,7 +831,11 @@ pub(crate) async fn send_invitation_inner(
 
     let event_uid: String = event.get("uid");
     let event_title: String = event.get("title");
-    log::info!("E-Mail-Einladung vorbereiten: Event {} ('{}')", event_id, event_title);
+    log::info!(
+        "E-Mail-Einladung vorbereiten: Event {} ('{}')",
+        event_id,
+        event_title
+    );
     let event_start: String = event.get("start_at");
     let event_end: String = event.get("end_at");
     let event_location: Option<String> = event.get("location");
@@ -915,7 +915,8 @@ pub(crate) async fn send_invitation_inner(
     let total = members.len();
     log::info!(
         "E-Mail-Einladung senden: Event {} an {} Empfaenger",
-        event_id, total
+        event_id,
+        total
     );
 
     let mut succeeded = 0usize;
@@ -941,19 +942,22 @@ pub(crate) async fn send_invitation_inner(
         let already_sent: bool = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM event_send_log \
              WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
-             AND method = 'REQUEST' AND status = 'sent'"
+             AND method = 'REQUEST' AND status = 'sent'",
         )
         .bind(event_id)
         .bind(member_id)
         .bind(event_seq)
         .fetch_one(db)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if already_sent {
             log::debug!(
                 "Ueberspringe {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                member_email, event_seq, event_id
+                member_email,
+                event_seq,
+                event_id
             );
             continue;
         }
@@ -1050,7 +1054,13 @@ pub(crate) async fn send_invitation_inner(
         .bind(log_error.as_deref())
         .execute(db)
         .await
-        .map_err(|e| log::error!("Send-Log INSERT fehlgeschlagen fuer member_id={}: {}", member_id, e))
+        .map_err(|e| {
+            log::error!(
+                "Send-Log INSERT fehlgeschlagen fuer member_id={}: {}",
+                member_id,
+                e
+            )
+        })
         .ok();
 
         // Update counters
@@ -1077,7 +1087,8 @@ pub(crate) async fn send_invitation_inner(
 
     log::info!(
         "E-Mail-Einladung abgeschlossen: {} erfolgreich, {} fehlgeschlagen",
-        succeeded, failed
+        succeeded,
+        failed
     );
 
     Ok(SendResult {
@@ -1115,17 +1126,10 @@ pub async fn send_event_cancel(
         ));
     }
 
-    // Update event status to 'CANCELLED' (uppercase, consistent with app EventStatus type)
-    // and increment SEQUENCE before sending so the ICS has the correct sequence number.
-    sqlx::query(
-        "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-         updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(event_id)
-    .execute(&state.db)
-    .await?;
-
-    // Load updated event (with new sequence)
+    // D-01 (Phase 14): Load the event BEFORE any mutation. The status update
+    // and sequence increment are deferred until after the SMTP gate
+    // (mailer.test_connection) succeeds, so that a failed SMTP connection
+    // leaves the events row completely unchanged.
     let event = sqlx::query(
         "SELECT id, uid, title, start_at, end_at, location, description, \
          all_day, event_type, status, sequence FROM events WHERE id = ?",
@@ -1142,7 +1146,9 @@ pub async fn send_event_cancel(
     let event_desc: Option<String> = event.get("description");
     let event_all_day: i64 = event.get("all_day");
     let event_type: String = event.get("event_type");
-    let event_seq: i64 = event.get("sequence");
+    // Note: `sequence` is intentionally NOT read here. It will be loaded fresh
+    // AFTER the SMTP gate and the UPDATE have run, so the ICS carries the
+    // post-increment value. See D-01 (Phase 14).
 
     // Load only members who previously received a REQUEST for this event
     let members = sqlx::query(
@@ -1204,11 +1210,31 @@ pub async fn send_event_cancel(
             .build(),
     };
 
-    // Test SMTP connection before sending to avoid N identical errors
+    // D-01 (Phase 14): Gate — no events-table status/sequence writes may occur before this call.
+    // Test SMTP connection before sending to avoid N identical errors AND before any DB mutation,
+    // so that a failed SMTP connection leaves the event row untouched.
     mailer.test_connection().await.map_err(|e| {
         log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
         AppError::Smtp(e)
     })?;
+
+    // D-01: UPDATE status only AFTER SMTP connectivity confirmed.
+    // Before this point, any early return leaves the event in its prior status.
+    // Per D-04/D-05 the sequence is NOT rolled back on partial send failure —
+    // as long as this UPDATE ran, the status stays CANCELLED.
+    sqlx::query(
+        "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
+         updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(event_id)
+    .execute(&state.db)
+    .await?;
+
+    // Reload the (now incremented) sequence for ICS generation.
+    let event_seq: i64 = sqlx::query_scalar::<_, i64>("SELECT sequence FROM events WHERE id = ?")
+        .bind(event_id)
+        .fetch_one(&state.db)
+        .await?;
 
     let total = members.len();
     let mut succeeded = 0usize;
@@ -1236,19 +1262,22 @@ pub async fn send_event_cancel(
         let already_sent: bool = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM event_send_log \
              WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
-             AND method = 'CANCEL' AND status = 'sent'"
+             AND method = 'CANCEL' AND status = 'sent'",
         )
         .bind(event_id)
         .bind(member_id)
         .bind(event_seq)
         .fetch_one(&state.db)
         .await
-        .unwrap_or(0) > 0;
+        .unwrap_or(0)
+            > 0;
 
         if already_sent {
             log::debug!(
                 "Ueberspringe CANCEL {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                member_email, event_seq, event_id
+                member_email,
+                event_seq,
+                event_id
             );
             continue;
         }
@@ -1345,7 +1374,13 @@ pub async fn send_event_cancel(
         .bind(log_error.as_deref())
         .execute(&state.db)
         .await
-        .map_err(|e| log::error!("Send-Log INSERT fehlgeschlagen fuer member_id={}: {}", member_id, e))
+        .map_err(|e| {
+            log::error!(
+                "Send-Log INSERT fehlgeschlagen fuer member_id={}: {}",
+                member_id,
+                e
+            )
+        })
         .ok();
 
         if send_result.is_ok() {
