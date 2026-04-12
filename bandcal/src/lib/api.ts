@@ -262,6 +262,7 @@ export interface SyncCaldavResult {
   synced: number;
   deleted: number;
   errors: string[];
+  cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
 }
 
 export interface ICloudChangeInfo {
@@ -275,6 +276,7 @@ export interface PushCaldavResult {
   pushed: number;
   deleted: number;
   errors: string[];
+  cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
 }
 
 export interface SyncAndNotifyResult {
@@ -283,6 +285,7 @@ export interface SyncAndNotifyResult {
   updateEmailsSent: number;
   emailErrors: string[];
   syncErrors: string[];
+  cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
 }
 
 export const api = {

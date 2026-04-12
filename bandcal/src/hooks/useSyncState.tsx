@@ -146,6 +146,20 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         setCaldavSyncError(errMsg);
       }
 
+      // D-14/D-15 (Phase 14): if ANY CalDAV leg was cancelled by the user,
+      // surface a dedicated German info toast and skip the normal success/error toast.
+      const wasCancelled =
+        caldavResult?.cancelled === true ||
+        eventPushResult?.cancelled === true ||
+        blockerPushResult?.cancelled === true;
+
+      if (wasCancelled) {
+        console.info('[BandCal] CalDAV sync cancelled by user');
+        toast.info('Sync abgebrochen', { id: 'sync', duration: 4000 });
+        persistLastSync(new Date().toISOString());
+        return;
+      }
+
       const { message, description } = formatSyncResult(result);
       const hasErrors = result.failed.length > 0;
 
@@ -195,6 +209,16 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
       // Then run combined CalDAV sync + email notifications
       const result: SyncAndNotifyResult = await api.syncAndNotify();
+
+      // D-14/D-15 (Phase 14): if sync-and-notify was cancelled by user,
+      // surface dedicated German info toast and skip normal success/error branch.
+      if (result.cancelled === true) {
+        console.info('[BandCal] Sync-and-Notify cancelled by user');
+        toast.info('Sync abgebrochen', { id: 'sync', duration: 4000 });
+        persistLastSync(new Date().toISOString());
+        return;
+      }
+
       const totalEmails = result.newEmailsSent + result.updateEmailsSent;
       let message = `${result.synced} Termine synchronisiert, ${totalEmails} E-Mails versendet`;
       if (result.newEmailsSent > 0 && result.updateEmailsSent > 0) {
