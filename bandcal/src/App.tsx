@@ -1,5 +1,8 @@
 import { createHashRouter, RouterProvider } from 'react-router';
+import { ErrorBoundary } from 'react-error-boundary';
 import AppShell from './components/layout/AppShell';
+import { ErrorFallback } from './components/layout/ErrorFallback';
+import { RouteCrasher } from './components/debug/RouteCrasher';
 import Dashboard from './routes/Dashboard';
 import Members from './routes/Members';
 import Events from './routes/Events';
@@ -21,8 +24,35 @@ const router = createHashRouter([
   },
 ]);
 
+/**
+ * Phase 14 / D-10: DEV-only route crasher for ErrorBoundary smoke tests.
+ * Visiting any URL with `debug=crash` in the hash fragment renders a
+ * component that throws during render, verifying the root-level boundary.
+ * In production builds the `import.meta.env.DEV` branch is dead code; the
+ * RouteCrasher import itself is tiny (~17 lines) and never executed.
+ */
+function DevCrashProbe() {
+  if (!import.meta.env.DEV) return null;
+  if (!window.location.hash.includes('debug=crash')) return null;
+  return <RouteCrasher />;
+}
+
+/**
+ * Phase 14 / D-07, D-08:
+ * Root-level ErrorBoundary around RouterProvider. Catches render exceptions
+ * in AppShell chrome (Sidebar, Header, SettingsProvider, SyncProvider) that
+ * the inner Outlet-level boundary in AppShell.tsx cannot see. Reset strategy
+ * is a hard window.location.reload() per D-08 (consistent with the inner
+ * boundary). We intentionally do NOT migrate to react-router `errorElement`
+ * (D-09) because that only catches loader/action errors, not render throws.
+ */
 function App() {
-  return <RouterProvider router={router} />;
+  return (
+    <ErrorBoundary FallbackComponent={ErrorFallback} onReset={() => window.location.reload()}>
+      <DevCrashProbe />
+      <RouterProvider router={router} />
+    </ErrorBoundary>
+  );
 }
 
 export default App;
