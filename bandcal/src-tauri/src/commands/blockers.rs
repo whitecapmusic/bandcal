@@ -865,4 +865,50 @@ mod tests {
             "http://example.com/cal.ics"
         );
     }
+
+    // ---------------------------------------------------------------------
+    // BE-ERR-03 / D-10 (Phase 15): days_in_month edge-case coverage.
+    // Replaces the previous panic chain `.unwrap().pred_opt().unwrap()`
+    // with proper `Result<u32, AppError>` propagation. Tests cover:
+    //   - Schaltjahr-Februar (2024-02 -> 29)
+    //   - Nicht-Schaltjahr-Februar (2025-02 -> 28)
+    //   - Dezember mit Year-Overflow (2025-12 -> 31)
+    //   - April Standard (2026-04 -> 30)
+    //   - Ungueltiger Monat liefert deutschen Err statt Panic
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn test_days_in_month_leap_year_february() {
+        assert_eq!(days_in_month(2024, 2).unwrap(), 29);
+    }
+
+    #[test]
+    fn test_days_in_month_non_leap_year_february() {
+        assert_eq!(days_in_month(2025, 2).unwrap(), 28);
+    }
+
+    #[test]
+    fn test_days_in_month_december_year_overflow() {
+        // Dezember triggert den `if month == 12` Pfad mit year+1 lookup.
+        assert_eq!(days_in_month(2025, 12).unwrap(), 31);
+    }
+
+    #[test]
+    fn test_days_in_month_april_standard_30() {
+        assert_eq!(days_in_month(2026, 4).unwrap(), 30);
+    }
+
+    #[test]
+    fn test_days_in_month_invalid_month_returns_err() {
+        // month = 13 ist ungueltig; chrono gibt None -> AppError::Other
+        // mit deutschem Fehlertext statt Panic.
+        let result = days_in_month(2026, 13);
+        assert!(result.is_err(), "month=13 should be Err, got {:?}", result);
+        let msg = format!("{}", result.unwrap_err());
+        assert!(
+            msg.contains("Ungültiges Datum"),
+            "error message should be German: {}",
+            msg
+        );
+    }
 }
