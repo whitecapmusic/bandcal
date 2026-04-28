@@ -323,12 +323,13 @@ pub async fn sync_all_feeds(
 
     use sqlx::Row;
 
-    // Query all enabled feeds with member names
+    // CDAV-02 / D-14 (Phase 15): inactive members are filtered out at query time.
+    // Per D-15 already-imported feed blockers stay in the DB (no active cleanup).
     let rows = sqlx::query(
         "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
-         WHERE mf.enabled = 1",
+         WHERE mf.enabled = 1 AND m.active = 1",
     )
     .fetch_all(&state.db)
     .await?;
@@ -450,6 +451,13 @@ pub async fn sync_single_member_feed(
 
     use sqlx::Row;
 
+    // CDAV-02 / D-14 audit (Phase 15): this query also JOINs members m ON m.id = mf.member_id.
+    // Disposition: NOT FILTERED on `m.active = 1`. Rationale: this command is invoked from the
+    // UI per explicit user action for a specific `member_id`. The user already chose which
+    // member to sync; defaulting to "skip if inactive" would silently drop the request and
+    // surprise the user. The bulk path (sync_all_feeds) IS filtered (D-14) because the user
+    // does not pick individual members there. If this proves wrong in practice, add
+    // `AND m.active = 1` here too — the change is trivial.
     let rows = sqlx::query(
         "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
          FROM member_feeds mf \
