@@ -200,4 +200,30 @@ mod tests {
         let result = date_perhaps_time_to_utc(dpt, false);
         assert_eq!(result, "2026-10-25T02:30:00.000Z");
     }
+
+    /// BE-ERR-04 / D-13 (Phase 15): A Berlin-wallclock-as-UTC ".000Z" string
+    /// stored in the DB MUST be byte-identical to format_utc_canonical of the
+    /// same chrono::DateTime<Utc>, otherwise lexicographic comparison breaks.
+    #[test]
+    fn test_format_utc_canonical_matches_db_pseudo_utc_string() {
+        let stored: &str = "2026-06-15T14:00:00.000Z";
+        let dt = chrono::DateTime::parse_from_rfc3339(stored)
+            .expect("Pseudo-UTC parse")
+            .with_timezone(&chrono::Utc);
+        let formatted = format_utc_canonical(dt);
+        assert_eq!(
+            formatted, stored,
+            "format_utc_canonical must produce byte-identical strings for SQL lex compare"
+        );
+    }
+
+    /// BE-ERR-04 / D-13 (Phase 15): Negative control. to_rfc3339 produces a
+    /// "+00:00" suffix that does NOT match the Pseudo-UTC ".000Z" form.
+    #[test]
+    fn test_to_rfc3339_does_not_match_db_pseudo_utc_string() {
+        let dt = Utc.with_ymd_and_hms(2026, 6, 15, 14, 0, 0).unwrap();
+        let rfc = dt.to_rfc3339();
+        assert_ne!(rfc, "2026-06-15T14:00:00.000Z");
+        assert!(rfc.ends_with("+00:00"));
+    }
 }
