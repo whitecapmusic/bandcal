@@ -323,12 +323,13 @@ pub async fn sync_all_feeds(
 
     use sqlx::Row;
 
-    // Query all enabled feeds with member names
+    // CDAV-02 / D-14 (Phase 15): inactive members are filtered out at query time.
+    // Per D-15 already-imported feed blockers stay in the DB (no active cleanup).
     let rows = sqlx::query(
         "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
-         WHERE mf.enabled = 1",
+         WHERE mf.enabled = 1 AND m.active = 1",
     )
     .fetch_all(&state.db)
     .await?;
@@ -450,6 +451,13 @@ pub async fn sync_single_member_feed(
 
     use sqlx::Row;
 
+    // CDAV-02 / D-14 audit (Phase 15): this query also JOINs members m ON m.id = mf.member_id.
+    // Disposition: NOT FILTERED on `m.active = 1`. Rationale: this command is invoked from the
+    // UI per explicit user action for a specific `member_id`. The user already chose which
+    // member to sync; defaulting to "skip if inactive" would silently drop the request and
+    // surprise the user. The bulk path (sync_all_feeds) IS filtered (D-14) because the user
+    // does not pick individual members there. If this proves wrong in practice, add
+    // `AND m.active = 1` here too — the change is trivial.
     let rows = sqlx::query(
         "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
          FROM member_feeds mf \
@@ -615,7 +623,7 @@ pub async fn create_blocker(
                     let (new_y, new_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
                     let day = current_start.day();
                     // Clamp to last day of new month
-                    let last_day = days_in_month(new_y, new_m);
+                    let last_day = days_in_month(new_y, new_m)?;
                     current_start = NaiveDate::from_ymd_opt(new_y, new_m, day.min(last_day))
                         .unwrap_or(current_start + chrono::Duration::days(30));
                 }
@@ -818,16 +826,32 @@ pub async fn delete_blocker(
 // Helper: days in month (for monthly recurrence)
 // ---------------------------------------------------------------------------
 
-fn days_in_month(year: i32, month: u32) -> u32 {
+/// BE-ERR-03 / D-09 (Phase 15): returns the number of days in the given month.
+/// Replaces the previous `.unwrap().pred_opt().unwrap()` panic chain with
+/// proper Result propagation. Errors carry a German message that surfaces
+/// as a Toast instead of a process crash.
+fn days_in_month(year: i32, month: u32) -> Result<u32> {
     use chrono::Datelike;
     use chrono::NaiveDate;
+
     let first_next_month = if month == 12 {
         NaiveDate::from_ymd_opt(year + 1, 1, 1)
     } else {
         NaiveDate::from_ymd_opt(year, month + 1, 1)
     };
-    let last_day = first_next_month.unwrap().pred_opt().unwrap();
-    last_day.day()
+
+    let first = first_next_month.ok_or_else(|| {
+        AppError::Other(format!("Ungültiges Datum: Jahr {}, Monat {}", year, month))
+    })?;
+
+    let last_day = first.pred_opt().ok_or_else(|| {
+        AppError::Other(format!(
+            "Ungültiges Datum: Jahr {}, Monat {} (kein Vortag berechenbar)",
+            year, month
+        ))
+    })?;
+
+    Ok(last_day.day())
 }
 
 #[cfg(test)]
@@ -863,6 +887,52 @@ mod tests {
         assert_eq!(
             normalize_feed_url("http://example.com/cal.ics"),
             "http://example.com/cal.ics"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // BE-ERR-03 / D-10 (Phase 15): days_in_month edge-case coverage.
+    // Replaces the previous panic chain `.unwrap().pred_opt().unwrap()`
+    // with proper `Result<u32, AppError>` propagation. Tests cover:
+    //   - Schaltjahr-Februar (2024-02 -> 29)
+    //   - Nicht-Schaltjahr-Februar (2025-02 -> 28)
+    //   - Dezember mit Year-Overflow (2025-12 -> 31)
+    //   - April Standard (2026-04 -> 30)
+    //   - Ungueltiger Monat liefert deutschen Err statt Panic
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn test_days_in_month_leap_year_february() {
+        assert_eq!(days_in_month(2024, 2).unwrap(), 29);
+    }
+
+    #[test]
+    fn test_days_in_month_non_leap_year_february() {
+        assert_eq!(days_in_month(2025, 2).unwrap(), 28);
+    }
+
+    #[test]
+    fn test_days_in_month_december_year_overflow() {
+        // Dezember triggert den `if month == 12` Pfad mit year+1 lookup.
+        assert_eq!(days_in_month(2025, 12).unwrap(), 31);
+    }
+
+    #[test]
+    fn test_days_in_month_april_standard_30() {
+        assert_eq!(days_in_month(2026, 4).unwrap(), 30);
+    }
+
+    #[test]
+    fn test_days_in_month_invalid_month_returns_err() {
+        // month = 13 ist ungueltig; chrono gibt None -> AppError::Other
+        // mit deutschem Fehlertext statt Panic.
+        let result = days_in_month(2026, 13);
+        assert!(result.is_err(), "month=13 should be Err, got {:?}", result);
+        let msg = format!("{}", result.unwrap_err());
+        assert!(
+            msg.contains("Ungültiges Datum"),
+            "error message should be German: {}",
+            msg
         );
     }
 }
