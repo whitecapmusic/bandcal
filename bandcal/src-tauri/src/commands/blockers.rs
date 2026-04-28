@@ -615,7 +615,7 @@ pub async fn create_blocker(
                     let (new_y, new_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
                     let day = current_start.day();
                     // Clamp to last day of new month
-                    let last_day = days_in_month(new_y, new_m);
+                    let last_day = days_in_month(new_y, new_m)?;
                     current_start = NaiveDate::from_ymd_opt(new_y, new_m, day.min(last_day))
                         .unwrap_or(current_start + chrono::Duration::days(30));
                 }
@@ -818,16 +818,32 @@ pub async fn delete_blocker(
 // Helper: days in month (for monthly recurrence)
 // ---------------------------------------------------------------------------
 
-fn days_in_month(year: i32, month: u32) -> u32 {
+/// BE-ERR-03 / D-09 (Phase 15): returns the number of days in the given month.
+/// Replaces the previous `.unwrap().pred_opt().unwrap()` panic chain with
+/// proper Result propagation. Errors carry a German message that surfaces
+/// as a Toast instead of a process crash.
+fn days_in_month(year: i32, month: u32) -> Result<u32> {
     use chrono::Datelike;
     use chrono::NaiveDate;
+
     let first_next_month = if month == 12 {
         NaiveDate::from_ymd_opt(year + 1, 1, 1)
     } else {
         NaiveDate::from_ymd_opt(year, month + 1, 1)
     };
-    let last_day = first_next_month.unwrap().pred_opt().unwrap();
-    last_day.day()
+
+    let first = first_next_month.ok_or_else(|| {
+        AppError::Other(format!("Ungültiges Datum: Jahr {}, Monat {}", year, month))
+    })?;
+
+    let last_day = first.pred_opt().ok_or_else(|| {
+        AppError::Other(format!(
+            "Ungültiges Datum: Jahr {}, Monat {} (kein Vortag berechenbar)",
+            year, month
+        ))
+    })?;
+
+    Ok(last_day.day())
 }
 
 #[cfg(test)]
