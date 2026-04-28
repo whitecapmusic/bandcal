@@ -875,6 +875,32 @@ pub(crate) async fn send_invitation_inner(
     .fetch_all(db)
     .await?;
 
+    // BE-ERR-02 / D-01: removed-member CANCEL diff.
+    // Members who got a successful REQUEST mail in the past but are no longer
+    // in event_members. They must receive a METHOD:CANCEL ICS so their calendar
+    // clients drop the event. NOTE: deliberately NO `m.active = 1` filter — an
+    // inactive ex-member still deserves the cancellation (D-01).
+    let removed_members = sqlx::query(
+        "SELECT DISTINCT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_send_log esl ON esl.member_id = m.id \
+         WHERE esl.event_id = ? \
+           AND esl.method = 'REQUEST' \
+           AND esl.status = 'sent' \
+           AND m.id NOT IN (SELECT member_id FROM event_members WHERE event_id = ?)",
+    )
+    .bind(event_id)
+    .bind(event_id)
+    .fetch_all(db)
+    .await?;
+
+    log::info!(
+        "send_invitation_inner: {} removed members will receive CANCEL, {} active members will receive REQUEST (event {})",
+        removed_members.len(),
+        members.len(),
+        event_id
+    );
+
     // Determine if this is an update (prior successful REQUEST send exists)
     let prior_send = sqlx::query(
         "SELECT COUNT(*) as cnt FROM event_send_log \
@@ -916,7 +942,7 @@ pub(crate) async fn send_invitation_inner(
         AppError::Smtp(e)
     })?;
 
-    let total = members.len();
+    let total = members.len() + removed_members.len();
     log::info!(
         "E-Mail-Einladung senden: Event {} an {} Empfaenger",
         event_id,
@@ -926,6 +952,8 @@ pub(crate) async fn send_invitation_inner(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    // D-04: Both CANCEL and REQUEST bundles aggregate into the same
+    // succeeded/failed/errors counters. Final SendResult is the union.
 
     // Build attendee list for ICS (all active members)
     let attendees: Vec<AttendeeInfo> = all_members
