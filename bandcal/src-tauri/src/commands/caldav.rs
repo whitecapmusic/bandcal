@@ -46,6 +46,17 @@ pub struct ICloudEventRow {
     pub forwarded_event_id: Option<i64>,
 }
 
+/// Result of select_caldav_calendar (camelCase for frontend).
+/// BE-ERR-01 / D-06 (Phase 15): `ok` is always true on success;
+/// `sync_warning` carries the (non-fatal) error message of the post-select
+/// sync_caldav_inner attempt, if any. Settings are persisted regardless (D-08).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectCalendarResponse {
+    pub ok: bool,
+    pub sync_warning: Option<String>,
+}
+
 /// Result of a CalDAV sync operation (camelCase for frontend).
 #[derive(Debug, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -227,6 +238,32 @@ pub async fn sync_caldav_inner(
         }
         Err(e) => errors.push(format!("Duplikat-Cleanup-Fehler: {}", e)),
     }
+
+    // BE-ERR-04 / D-11/D-12 (Phase 15): Pseudo-UTC consistency audit.
+    //
+    // All cutoff- and start_at/end_at-comparisons in this module use
+    // crate::dateutil::format_utc_canonical (Quick-53). The DB stores
+    // Berlin-wallclock-as-UTC strings ending in ".000Z". to_rfc3339()
+    // would produce a "+00:00" suffix that breaks lexicographic SQL
+    // comparison.
+    //
+    // Audited stellen in caldav.rs:160-:362 (line numbers as of this commit):
+    //   :249 start_rfc      = format_utc_canonical(start)              -> OK
+    //   :250 end_rfc        = format_utc_canonical(end)                -> OK
+    //   :261 .bind(&start_rfc) used against e.end_at >= ?              -> OK (start_rfc canonical)
+    //   :336 .bind(&start_rfc) + :337 .bind(&end_rfc) gegen ie.start_at -> OK
+    //   :410 .bind(&start_rfc) + :411 .bind(&end_rfc) im forwards-DELETE -> OK
+    //   :423 .bind(&start_rfc) + :423 .bind(&end_rfc) im events-DELETE  -> OK
+    //
+    // Audit-Pass: keine to_rfc3339()-Aufrufe und keine manuellen
+    // format("%Y-%m-%dT%H:%M:%SZ")-Strings im Bereich verbleiben.
+    // start_utc/end_utc (Zeilen 102-103) nutzen CalDAV-REPORT-Format
+    // %Y%m%dT%H%M%SZ - das ist korrekt fuer CalDAV-Filter und NICHT mit
+    // DB-start_at-Strings vergleichbar; ausgenommen vom Pseudo-UTC-Audit.
+    //
+    // If any future code adds a cutoff or start_at/end_at format in
+    // this region, it MUST go through format_utc_canonical or carry an
+    // explicit "exempt because ..." comment in this audit list.
 
     // --- Zombie cleanup: remove icloud_events within sync window that were NOT in the REPORT ---
     let mut zombie_deleted = 0usize;
@@ -681,7 +718,7 @@ pub async fn select_caldav_calendar(
     state: State<'_, AppState>,
     calendar_path: String,
     calendar_name: String,
-) -> Result<()> {
+) -> Result<SelectCalendarResponse> {
     log::info!(
         "Kalender ausgewaehlt: {} ({})",
         calendar_name,
@@ -716,10 +753,25 @@ pub async fn select_caldav_calendar(
     .execute(&state.db)
     .await?;
 
-    // Trigger immediate sync of the selected calendar
-    let _ = sync_caldav_inner(&state.db, &state.sync_cancel).await;
+    // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
+    // Der initiale Sync ist best-effort; sein Fehler wird nicht-fatal als
+    // sync_warning an das Frontend zurueckgereicht (Quick-56-Pattern).
+    let sync_result = sync_caldav_inner(&state.db, &state.sync_cancel).await;
+    let sync_warning = match sync_result {
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!(
+                "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
+                e
+            );
+            Some(format!("Initialer Sync fehlgeschlagen: {}", e))
+        }
+    };
 
-    Ok(())
+    Ok(SelectCalendarResponse {
+        ok: true,
+        sync_warning,
+    })
 }
 
 /// Select a CalDAV calendar for blocker push (separate from the main event calendar).
@@ -1444,12 +1496,17 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
-    // Query ALL blockers (manual + feed) with future end_at
+    // Query ALL blockers (manual + feed) with future end_at.
+    // CDAV-01 / D-14 (Phase 15): filter inactive members. D-15 dictates
+    // we do NOT clean up already-pushed iCloud entries - only suppress
+    // future pushes.
     let rows = sqlx::query(
         "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
          b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
          FROM blockers b JOIN members m ON m.id = b.member_id \
-         WHERE (b.source = 'manual' OR b.source = 'feed') AND b.end_at >= datetime('now')",
+         WHERE (b.source = 'manual' OR b.source = 'feed') \
+           AND b.end_at >= datetime('now') \
+           AND m.active = 1",
     )
     .fetch_all(&state.db)
     .await?;
@@ -2205,11 +2262,16 @@ async fn push_blockers_to_caldav_inner(
 
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
+    // CDAV-01 / D-14 (Phase 15): filter inactive members. D-15 dictates
+    // we do NOT clean up already-pushed iCloud entries - only suppress
+    // future pushes.
     let rows = sqlx::query(
         "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
          b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
          FROM blockers b JOIN members m ON m.id = b.member_id \
-         WHERE (b.source = 'manual' OR b.source = 'feed') AND b.end_at >= datetime('now')",
+         WHERE (b.source = 'manual' OR b.source = 'feed') \
+           AND b.end_at >= datetime('now') \
+           AND m.active = 1",
     )
     .fetch_all(db)
     .await?;

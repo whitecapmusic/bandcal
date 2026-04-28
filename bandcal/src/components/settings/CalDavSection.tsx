@@ -80,8 +80,17 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
     setIsConnecting(true);
     try {
-      await api.selectCaldavCalendar(cal.href, cal.displayName);
-      toast.success(`Bandkalender "${cal.displayName}" verbunden`, { duration: 5000 });
+      const response = await api.selectCaldavCalendar(cal.href, cal.displayName);
+      if (response.syncWarning) {
+        // BE-ERR-01 / D-07 (Phase 15): kein roter Fehler -- Auswahl OK,
+        // nur initialer Sync gescheitert (Quick-56-Pattern).
+        toast.warning(`Bandkalender "${cal.displayName}" ausgewaehlt`, {
+          description: response.syncWarning,
+          duration: Infinity,
+        });
+      } else {
+        toast.success(`Bandkalender "${cal.displayName}" verbunden`, { duration: 5000 });
+      }
       onRefresh();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Kalender konnte nicht verbunden werden';

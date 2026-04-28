@@ -258,6 +258,11 @@ export interface CalendarInfo {
   ctag: string | null;
 }
 
+export interface SelectCalendarResponse {
+  ok: boolean;
+  syncWarning: string | null;
+}
+
 export interface SyncCaldavResult {
   synced: number;
   deleted: number;
@@ -463,7 +468,7 @@ export const api = {
     username: string,
     password: string,
   ): Promise<CalendarInfo[]> => invoke('test_caldav_connection', { caldavUrl, username, password }),
-  selectCaldavCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
+  selectCaldavCalendar: (calendarPath: string, calendarName: string): Promise<SelectCalendarResponse> =>
     invoke('select_caldav_calendar', { calendarPath, calendarName }),
   selectCaldavBlockerCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
     invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
