@@ -875,6 +875,32 @@ pub(crate) async fn send_invitation_inner(
     .fetch_all(db)
     .await?;
 
+    // BE-ERR-02 / D-01: removed-member CANCEL diff.
+    // Members who got a successful REQUEST mail in the past but are no longer
+    // in event_members. They must receive a METHOD:CANCEL ICS so their calendar
+    // clients drop the event. NOTE: deliberately NO `m.active = 1` filter — an
+    // inactive ex-member still deserves the cancellation (D-01).
+    let removed_members = sqlx::query(
+        "SELECT DISTINCT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_send_log esl ON esl.member_id = m.id \
+         WHERE esl.event_id = ? \
+           AND esl.method = 'REQUEST' \
+           AND esl.status = 'sent' \
+           AND m.id NOT IN (SELECT member_id FROM event_members WHERE event_id = ?)",
+    )
+    .bind(event_id)
+    .bind(event_id)
+    .fetch_all(db)
+    .await?;
+
+    log::info!(
+        "send_invitation_inner: {} removed members will receive CANCEL, {} active members will receive REQUEST (event {})",
+        removed_members.len(),
+        members.len(),
+        event_id
+    );
+
     // Determine if this is an update (prior successful REQUEST send exists)
     let prior_send = sqlx::query(
         "SELECT COUNT(*) as cnt FROM event_send_log \
@@ -916,7 +942,7 @@ pub(crate) async fn send_invitation_inner(
         AppError::Smtp(e)
     })?;
 
-    let total = members.len();
+    let total = members.len() + removed_members.len();
     log::info!(
         "E-Mail-Einladung senden: Event {} an {} Empfaenger",
         event_id,
@@ -926,6 +952,8 @@ pub(crate) async fn send_invitation_inner(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    // D-04: Both CANCEL and REQUEST bundles aggregate into the same
+    // succeeded/failed/errors counters. Final SendResult is the union.
 
     // Build attendee list for ICS (all active members)
     let attendees: Vec<AttendeeInfo> = all_members
@@ -936,6 +964,161 @@ pub(crate) async fn send_invitation_inner(
             role: m.get::<String, _>("role"),
         })
         .collect();
+
+    // D-01..D-04: CANCEL bundle for removed members.
+    // Sent BEFORE the REQUEST bundle so a removed member is informed first.
+    // Shares the same SEQUENCE (event_seq) as the REQUEST bundle (D-02) and
+    // the same SMTP gate (single test_connection above, D-03).
+    for (rm_idx, member) in removed_members.iter().enumerate() {
+        let member_id: i64 = member.get("id");
+        let member_name: String = member.get("name");
+        let member_email: String = member.get("email");
+
+        // Per-member duplicate guard: skip if CANCEL already sent at >= this sequence
+        let already_sent: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM event_send_log \
+             WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
+             AND method = 'CANCEL' AND status = 'sent'",
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(event_seq)
+        .fetch_one(db)
+        .await
+        .unwrap_or(0)
+            > 0;
+
+        if already_sent {
+            log::debug!(
+                "Ueberspringe CANCEL (removed member) {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                member_email,
+                event_seq,
+                event_id
+            );
+            continue;
+        }
+
+        // Build CANCEL ICS — same argument shape as send_event_cancel.
+        let ics = build_ics(
+            "CANCEL",
+            &event_uid,
+            event_seq,
+            "CANCELLED",
+            &event_title,
+            event_desc.as_deref(),
+            event_location.as_deref(),
+            &event_start,
+            &event_end,
+            event_all_day == 1,
+            &settings.organizer_name,
+            &settings.organizer_email,
+            &attendees,
+        );
+
+        let subject = build_subject("CANCEL", &event_type, &event_title, false);
+        let plain = build_plain_text(
+            &event_title,
+            &event_type,
+            "abgesagt",
+            &event_start,
+            &event_end,
+            event_location.as_deref(),
+            event_desc.as_deref(),
+            &settings.organizer_name,
+            &settings.organizer_email,
+            "CANCEL",
+            None, // No reason: removed-member-CANCEL is implicit (member dropped from event).
+        );
+        let html = build_html_email(
+            &settings.band_name,
+            &event_title,
+            &event_type,
+            "abgesagt",
+            &event_start,
+            &event_end,
+            event_location.as_deref(),
+            event_desc.as_deref(),
+            &settings.organizer_name,
+            &settings.organizer_email,
+            "CANCEL",
+            None,
+            None,
+        );
+
+        let send_result = match build_mime_email(
+            &settings.organizer_email,
+            &settings.organizer_name,
+            &member_email,
+            &member_name,
+            &subject,
+            &plain,
+            &html,
+            &ics,
+            "CANCEL",
+        ) {
+            Ok(email) => mailer
+                .send(email)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+
+        let (log_status, log_error) = match &send_result {
+            Ok(_) => {
+                log::info!(
+                    "Removed-member CANCEL erfolgreich gesendet an {} (Event {})",
+                    member_email,
+                    event_id
+                );
+                ("sent", None)
+            }
+            Err(e) => {
+                log::error!("Removed-member CANCEL Fehler fuer {}: {}", member_email, e);
+                ("failed", Some(e.clone()))
+            }
+        };
+
+        sqlx::query(
+            "INSERT INTO event_send_log \
+             (event_id, member_id, sequence_sent, method, status, error) \
+             VALUES (?, ?, ?, 'CANCEL', ?, ?)",
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(event_seq)
+        .bind(log_status)
+        .bind(log_error.as_deref())
+        .execute(db)
+        .await
+        .map_err(|e| {
+            log::error!(
+                "Send-Log INSERT (CANCEL removed-member) fehlgeschlagen fuer member_id={}: {}",
+                member_id,
+                e
+            )
+        })
+        .ok();
+
+        if send_result.is_ok() {
+            succeeded += 1;
+        } else {
+            failed += 1;
+            if let Err(e) = send_result {
+                errors.push(format!("{}: {}", member_name, e));
+            }
+        }
+
+        let _ = app.emit(
+            "send_progress",
+            SendProgress {
+                current: rm_idx + 1,
+                total,
+                member_name: member_name.clone(),
+                success: log_status == "sent",
+            },
+        );
+    }
 
     for (i, member) in members.iter().enumerate() {
         let member_id: i64 = member.get("id");
@@ -1081,7 +1264,7 @@ pub(crate) async fn send_invitation_inner(
         let _ = app.emit(
             "send_progress",
             SendProgress {
-                current: i + 1,
+                current: removed_members.len() + i + 1,
                 total,
                 member_name: member_name.clone(),
                 success: log_status == "sent",
