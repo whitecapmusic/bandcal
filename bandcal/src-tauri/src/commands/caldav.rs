@@ -1301,7 +1301,8 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
         "SELECT ief.icloud_event_id, ief.bandcal_event_id, \
          ief.source_etag, ief.source_title, ief.source_start_at, ief.source_end_at, \
          ief.source_location, ief.source_description, \
-         ie.id AS current_id, ie.etag AS current_etag, ie.title AS current_title, \
+         ie.id AS current_id, ie.uid AS current_uid, ie.etag AS current_etag, \
+         ie.title AS current_title, \
          ie.start_at AS current_start_at, ie.end_at AS current_end_at, \
          ie.location AS current_location, ie.description AS current_description \
          FROM icloud_event_forwards ief \
@@ -1351,9 +1352,19 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
         let current_description: Option<String> = row.get("current_description");
         let source_etag: Option<String> = row.get("source_etag");
         let current_etag: Option<String> = row.get("current_etag");
+        let current_uid: Option<String> = row.get("current_uid");
+
+        // Events with a "@bandcal.app" UID were pushed BY BandCal — title and description
+        // are owned by BandCal's push-side template. Pulling them back creates a feedback
+        // loop where the [<event_type>] suffix and "Teilnehmer:" trailer accumulate on
+        // every round-trip. For BandCal-owned events, ignore title/description from iCloud.
+        let is_bandcal_owned = current_uid
+            .as_deref()
+            .map(|u| u.ends_with("@bandcal.app"))
+            .unwrap_or(false);
 
         let mut changed_fields: Vec<String> = Vec::new();
-        if source_title != current_title {
+        if !is_bandcal_owned && source_title != current_title {
             changed_fields.push("title".to_string());
         }
         if source_start != current_start {
@@ -1365,27 +1376,45 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
         if source_location != current_location {
             changed_fields.push("location".to_string());
         }
-        if source_description != current_description {
+        if !is_bandcal_owned && source_description != current_description {
             changed_fields.push("description".to_string());
         }
 
         let etag_changed = source_etag != current_etag;
+        // For BandCal-owned events, title/description drift is round-trip noise: silently
+        // refresh the snapshot so the next pull does not re-detect the same false positive.
+        let snapshot_drift_only = is_bandcal_owned
+            && (source_title != current_title || source_description != current_description);
 
         if !changed_fields.is_empty() {
             // Content changed -> update BandCal event + increment sequence
-            sqlx::query(
-                "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, \
-                 description = ?, sequence = sequence + 1, updated_at = datetime('now') \
-                 WHERE id = ?",
-            )
-            .bind(&current_title)
-            .bind(&current_start)
-            .bind(&current_end)
-            .bind(&current_location)
-            .bind(&current_description)
-            .bind(bandcal_event_id)
-            .execute(db)
-            .await?;
+            if is_bandcal_owned {
+                sqlx::query(
+                    "UPDATE events SET start_at = ?, end_at = ?, location = ?, \
+                     sequence = sequence + 1, updated_at = datetime('now') \
+                     WHERE id = ?",
+                )
+                .bind(&current_start)
+                .bind(&current_end)
+                .bind(&current_location)
+                .bind(bandcal_event_id)
+                .execute(db)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, \
+                     description = ?, sequence = sequence + 1, updated_at = datetime('now') \
+                     WHERE id = ?",
+                )
+                .bind(&current_title)
+                .bind(&current_start)
+                .bind(&current_end)
+                .bind(&current_location)
+                .bind(&current_description)
+                .bind(bandcal_event_id)
+                .execute(db)
+                .await?;
+            }
 
             // Update snapshot in icloud_event_forwards
             sqlx::query(
@@ -1411,6 +1440,24 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
                 changed_fields.join(", ")
             );
             modified_count += 1;
+        } else if snapshot_drift_only {
+            // BandCal-owned title/description drift only — refresh full snapshot, no events change
+            sqlx::query(
+                "UPDATE icloud_event_forwards SET source_etag = ?, source_title = ?, \
+                 source_start_at = ?, source_end_at = ?, source_location = ?, \
+                 source_description = ? \
+                 WHERE icloud_event_id = ? AND bandcal_event_id = ?",
+            )
+            .bind(&current_etag)
+            .bind(&current_title)
+            .bind(&current_start)
+            .bind(&current_end)
+            .bind(&current_location)
+            .bind(&current_description)
+            .bind(icloud_event_id)
+            .bind(bandcal_event_id)
+            .execute(db)
+            .await?;
         } else if etag_changed {
             // Only etag changed (no content change) -> update snapshot etag only (no sequence increment)
             sqlx::query(
