@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import { createContext, useContext, useEffect, useState, useCallback, useMemo } from 'react';
 import { api, type Settings } from '../lib/api';
 
 interface SettingsContextValue {
@@ -28,11 +28,12 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     void refreshSettings();
   }, [refreshSettings]);
 
-  return (
-    <SettingsContext.Provider value={{ settings, loading, refreshSettings }}>
-      {children}
-    </SettingsContext.Provider>
+  const value = useMemo(
+    () => ({ settings, loading, refreshSettings }),
+    [settings, loading, refreshSettings],
   );
+
+  return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 }
 
 export function useSettings(): SettingsContextValue {
