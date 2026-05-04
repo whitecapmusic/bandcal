@@ -704,4 +704,85 @@ mod tests {
             "DTEND must use TZID=Europe/Berlin with the DB wall-clock time (no UTC conversion)"
         );
     }
+
+    // --- strip_crlf unit tests (phase 16 SEC-02) ---
+
+    #[test]
+    fn test_strip_crlf_identity_clean_string() {
+        assert_eq!(strip_crlf("normal"), "normal");
+    }
+
+    #[test]
+    fn test_strip_crlf_removes_crlf_sequence() {
+        assert_eq!(strip_crlf("foo\r\nbar"), "foobar");
+    }
+
+    #[test]
+    fn test_strip_crlf_removes_bare_lf() {
+        assert_eq!(strip_crlf("foo\nbar"), "foobar");
+    }
+
+    #[test]
+    fn test_strip_crlf_removes_bare_cr() {
+        assert_eq!(strip_crlf("foo\rbar"), "foobar");
+    }
+
+    // --- ICS injection integration test (phase 16 SEC-02 D-13.5) ---
+
+    #[test]
+    fn test_ics_no_header_injection_via_attendee_name() {
+        // Simulate an attacker-controlled name with embedded CRLF that tries to
+        // inject a BCC header line into the ATTENDEE block.
+        let malicious_attendees = vec![AttendeeInfo {
+            email: "lisa@test.de".to_string(),
+            name: "Mallory\r\nBCC: evil@x.de".to_string(),
+            role: "Musiker".to_string(),
+        }];
+
+        let ics = build_ics(
+            "REQUEST",
+            "abc-123",
+            0,
+            "CONFIRMED",
+            "Gig im Jazzkeller",
+            Some("Ein toller Gig"),
+            Some("Jazzkeller Berlin"),
+            "2026-03-15T18:00:00Z",
+            "2026-03-15T20:00:00Z",
+            false,
+            "Max Mustermann",
+            "max@band.de",
+            &malicious_attendees,
+        );
+
+        // 1. RFC 5545 CRLF compliance — assert_crlf must not panic.
+        assert_crlf(&ics);
+
+        // 2. No injected BCC header line.
+        let bcc_count = ics.lines().filter(|l| l.starts_with("BCC")).count();
+        assert_eq!(
+            bcc_count, 0,
+            "ICS must not contain any BCC header line (CRLF injection blocked)"
+        );
+
+        // 3. The stripped CN value must be present after unfolding.
+        // strip_crlf produces "MalloryBCC: evil@x.de" (concat without CRLF).
+        // Unfold first because line folding may split the CN value across physical lines.
+        let unfolded = unfold_ics(&ics);
+        assert!(
+            unfolded.contains("CN=\"MalloryBCC: evil@x.de\""),
+            "ATTENDEE CN must contain the CRLF-stripped concatenation (after unfold). ICS was:\n{}",
+            ics
+        );
+
+        // 4. Exactly one ATTENDEE line for this single attendee (check unfolded).
+        let attendee_count = unfolded
+            .lines()
+            .filter(|l| l.starts_with("ATTENDEE"))
+            .count();
+        assert_eq!(
+            attendee_count, 1,
+            "Exactly one ATTENDEE line expected for one attendee"
+        );
+    }
 }
