@@ -150,7 +150,11 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings> {
 ///
 /// Minimal validation: requires exactly one `@`, non-empty local and domain
 /// parts, at least one `.` in the domain, and a TLD of at least 2 characters.
-fn is_valid_email(email: &str) -> bool {
+/// Rejects strings containing whitespace or control characters before structural validation.
+pub(crate) fn is_valid_email(email: &str) -> bool {
+    if email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
     let parts: Vec<&str> = email.splitn(2, '@').collect();
     if parts.len() != 2 {
         return false;
@@ -824,5 +828,30 @@ mod tests {
     #[test]
     fn test_invalid_email_short_tld() {
         assert!(!is_valid_email("user@example.x"));
+    }
+
+    #[test]
+    fn test_invalid_email_contains_space() {
+        assert!(!is_valid_email("foo bar@x.de"));
+    }
+
+    #[test]
+    fn test_invalid_email_contains_crlf() {
+        assert!(!is_valid_email("foo\r\nbar@x.de"));
+    }
+
+    #[test]
+    fn test_invalid_email_leading_tab() {
+        assert!(!is_valid_email("\tfoo@x.de"));
+    }
+
+    #[test]
+    fn test_invalid_email_contains_nul() {
+        assert!(!is_valid_email("foo\0@x.de"));
+    }
+
+    #[test]
+    fn test_invalid_email_leading_cr() {
+        assert!(!is_valid_email("\rfoo@x.de"));
     }
 }
