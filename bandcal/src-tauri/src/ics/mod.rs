@@ -134,6 +134,19 @@ pub fn escape_text(text: &str) -> String {
         .replace(['\r', '\n'], "\\n")
 }
 
+/// Strip CR and LF characters from a string.
+///
+/// Used at ICS output time (not at DB save) for ORGANIZER and ATTENDEE
+/// CN/mailto values, where embedded `\r\n` would inject extra ICS header
+/// lines. RFC 5545 §3.1 does not provide an escape mechanism inside
+/// quoted-string param values, so we strip rather than escape.
+///
+/// Scope is strictly `\r` and `\n` only (per phase-16 D-08). Other
+/// CN-problematic characters (e.g. `"`) are out of scope here.
+pub(crate) fn strip_crlf(s: &str) -> String {
+    s.replace(['\r', '\n'], "")
+}
+
 /// Assert that the ICS string has no bare LF — every \n must be preceded by \r.
 ///
 /// Panics with a descriptive message if a bare LF is found.
