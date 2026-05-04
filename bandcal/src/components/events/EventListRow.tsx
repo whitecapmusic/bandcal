@@ -37,8 +37,15 @@ export function EventListRow({
   const isCancelled = event.status === 'CANCELLED';
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
 
-  const startFormatted = format(parseLocalISO(event.start_at), 'dd.MM.yyyy HH:mm', { locale: de });
-  const endFormatted = format(parseLocalISO(event.end_at), 'HH:mm', { locale: de });
+  // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
+  let startFormatted = 'Datum ungültig';
+  let endFormatted = '--:--';
+  try {
+    startFormatted = format(parseLocalISO(event.start_at), 'dd.MM.yyyy HH:mm', { locale: de });
+    endFormatted = format(parseLocalISO(event.end_at), 'HH:mm', { locale: de });
+  } catch {
+    /* korruptes ISO — Fallback-Werte bleiben */
+  }
 
   return (
     <div

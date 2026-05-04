@@ -30,8 +30,13 @@ import { showApiError } from '@/lib/errors';
 // ---------------------------------------------------------------------------
 
 function formatEventDate(isoString: string): string {
-  const d = parseLocalISO(isoString);
-  return format(d, 'EEE, d. MMM yyyy, HH:mm', { locale: de });
+  // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
+  try {
+    const d = parseLocalISO(isoString);
+    return format(d, 'EEE, d. MMM yyyy, HH:mm', { locale: de });
+  } catch {
+    return 'Datum ungültig';
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -126,10 +131,20 @@ export default function Dashboard() {
         const upcoming = allEvents
           .filter((e) => {
             if (e.status === 'CANCELLED') return false;
-            return parseLocalISO(e.start_at) > now;
+            // [FE-BUG-04 / D-10] Render-Pfad: kaputtes start_at → Event nicht filtern.
+            try {
+              return parseLocalISO(e.start_at) > now;
+            } catch {
+              return false;
+            }
           })
           .sort((a, b) => {
-            return parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime();
+            // [FE-BUG-04 / D-10] Render-Pfad: kaputtes ISO → ans Ende sortieren.
+            try {
+              return parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime();
+            } catch {
+              return 0;
+            }
           })
           .slice(0, 5);
 

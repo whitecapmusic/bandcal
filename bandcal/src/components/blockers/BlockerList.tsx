@@ -44,8 +44,15 @@ function groupBlockersByDate(blockers: Blocker[]): GroupedBlockers {
   const sorted = Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
 
   return sorted.map(([dateKey, dayBlockers]) => {
-    const date = parseLocalISO(dateKey);
-    const dateLabel = format(date, 'EEEE, dd.MM.yyyy', { locale: de });
+    // [FE-BUG-04 / D-10] Render-Pfad: dateKey aus format(...) — sollte nie kaputt sein,
+    // aber guard als Sicherheitsnetz.
+    let dateLabel = dateKey;
+    try {
+      const date = parseLocalISO(dateKey);
+      dateLabel = format(date, 'EEEE, dd.MM.yyyy', { locale: de });
+    } catch {
+      /* korrupter dateKey — Fallback auf Rohstring */
+    }
     return { dateKey, dateLabel, blockers: dayBlockers };
   });
 }

@@ -23,8 +23,15 @@ export function CalendarEventBar({
   hasConflict = false,
 }: CalendarEventBarProps) {
   const color = EVENT_TYPE_COLORS[event.event_type];
-  const startTime = format(parseLocalISO(event.start_at), 'HH:mm');
-  const endTime = format(parseLocalISO(event.end_at), 'HH:mm');
+  // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
+  let startTime = '--:--';
+  let endTime = '--:--';
+  try {
+    startTime = format(parseLocalISO(event.start_at), 'HH:mm');
+    endTime = format(parseLocalISO(event.end_at), 'HH:mm');
+  } catch {
+    /* korruptes ISO — Fallback-Werte bleiben */
+  }
 
   function handleClick(e: React.MouseEvent<HTMLDivElement>) {
     e.stopPropagation();

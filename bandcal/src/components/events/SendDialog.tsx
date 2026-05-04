@@ -143,8 +143,14 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
   const isUpdate = sendStatus?.has_pending_update ?? false;
   const failedRecipients = sendStatus?.recipients.filter((r) => r.status === 'failed') ?? [];
 
-  const startDate = parseLocalISO(event.start_at);
-  const formattedDate = format(startDate, "EEEE, d. MMMM yyyy, HH:mm 'Uhr'", { locale: de });
+  // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
+  let formattedDate = 'Datum ungültig';
+  try {
+    const startDate = parseLocalISO(event.start_at);
+    formattedDate = format(startDate, "EEEE, d. MMMM yyyy, HH:mm 'Uhr'", { locale: de });
+  } catch {
+    /* korruptes ISO — Fallback-Wert bleibt */
+  }
 
   // Count non-manager recipients from sendStatus if available, otherwise show all
   const recipientCount = sendStatus?.recipients.length ?? 0;

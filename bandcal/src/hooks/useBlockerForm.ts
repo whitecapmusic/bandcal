@@ -191,15 +191,29 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
         setNote(editBlocker.note ?? '');
         setManagerNotes(editBlocker.manager_notes ?? '');
         setAllDay(editBlocker.all_day === 1);
+        // [FE-BUG-04 / W2] parseTimeFromISO kann jetzt werfen (D-09 → parseLocalISO-Throw kaskadiert).
+        // Form-Init crasht sonst Edit-Open bei korruptem DB-Wert.
         try {
           setStartDate(parseLocalISO(editBlocker.start_at));
-          setStartTime(parseTimeFromISO(editBlocker.start_at));
-          setEndDate(parseLocalISO(editBlocker.end_at));
-          setEndTime(parseTimeFromISO(editBlocker.end_at));
         } catch {
-          const tomorrow = getDefaultStartDate();
-          setStartDate(tomorrow);
-          setEndDate(tomorrow);
+          setStartDate(getDefaultStartDate());
+        }
+        try {
+          setStartTime(parseTimeFromISO(editBlocker.start_at));
+        } catch (err) {
+          console.warn('[useBlockerForm] parseTimeFromISO(start_at) failed, using default', err);
+          setStartTime('00:00');
+        }
+        try {
+          setEndDate(parseLocalISO(editBlocker.end_at));
+        } catch {
+          setEndDate(getDefaultStartDate());
+        }
+        try {
+          setEndTime(parseTimeFromISO(editBlocker.end_at));
+        } catch (err) {
+          console.warn('[useBlockerForm] parseTimeFromISO(end_at) failed, using default', err);
+          setEndTime('23:59');
         }
         setSelectedMemberIds([editBlocker.member_id]);
         setRecurrencePattern('');

@@ -72,11 +72,19 @@ export function EventDetailPopup({
   if (!event) return null;
 
   const typeColor = EVENT_TYPE_COLORS[event.event_type];
-  const startDate = parseLocalISO(event.start_at);
-  const endDate = parseLocalISO(event.end_at);
-  const dateStr = format(startDate, 'dd.MM.yyyy', { locale: de });
-  const startTime = format(startDate, 'HH:mm');
-  const endTime = format(endDate, 'HH:mm');
+  // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
+  let dateStr = 'Datum ungültig';
+  let startTime = '--:--';
+  let endTime = '--:--';
+  try {
+    const startDate = parseLocalISO(event.start_at);
+    const endDate = parseLocalISO(event.end_at);
+    dateStr = format(startDate, 'dd.MM.yyyy', { locale: de });
+    startTime = format(startDate, 'HH:mm');
+    endTime = format(endDate, 'HH:mm');
+  } catch {
+    /* korruptes ISO — Fallback-Werte bleiben */
+  }
 
   const isCancelled = event.status === 'CANCELLED';
   const statusDescription = STATUS_DESCRIPTIONS[event.status];

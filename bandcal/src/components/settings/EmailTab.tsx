@@ -58,12 +58,18 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     recipientEmail.trim() !== '';
 
   // Format last test date
-  const lastTestDisplay = settings.smtp_last_test_at
-    ? parseLocalISO(settings.smtp_last_test_at).toLocaleString('de-DE', {
+  // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
+  let lastTestDisplay: string | null = null;
+  if (settings.smtp_last_test_at) {
+    try {
+      lastTestDisplay = parseLocalISO(settings.smtp_last_test_at).toLocaleString('de-DE', {
         dateStyle: 'short',
         timeStyle: 'short',
-      })
-    : null;
+      });
+    } catch {
+      /* korruptes ISO — lastTestDisplay bleibt null */
+    }
+  }
 
   async function handlePresetChange(presetName: string) {
     setSelectedPreset(presetName);

@@ -147,7 +147,17 @@ export function MemberDetailPanel({ member, feeds, onClose, onEdit }: MemberDeta
                       {feed.event_count !== null && <span>{feed.event_count} Events</span>}
                       {feed.last_synced_at && (
                         <span>
-                          Sync: {parseLocalISO(feed.last_synced_at).toLocaleDateString('de-DE')}
+                          {/* [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen. */}
+                          Sync:{' '}
+                          {(() => {
+                            try {
+                              return parseLocalISO(feed.last_synced_at!).toLocaleDateString(
+                                'de-DE',
+                              );
+                            } catch {
+                              return 'Datum ungültig';
+                            }
+                          })()}
                         </span>
                       )}
                     </div>
