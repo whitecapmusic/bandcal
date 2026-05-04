@@ -277,7 +277,7 @@ pub fn build_ics(
     // ORGANIZER — CN quoted per RFC 5545, folded if > 75 octets
     let organizer_line = format!(
         "ORGANIZER;CN=\"{}\":mailto:{}",
-        organizer_name, organizer_email
+        strip_crlf(organizer_name), strip_crlf(organizer_email)
     );
     ics.push_str(&fold_line(&organizer_line));
 
@@ -293,7 +293,7 @@ pub fn build_ics(
         };
         let attendee_line = format!(
             "ATTENDEE;ROLE={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"{}\":mailto:{}",
-            ics_role, att.name, att.email
+            ics_role, strip_crlf(&att.name), strip_crlf(&att.email)
         );
         ics.push_str(&fold_line(&attendee_line));
     }
