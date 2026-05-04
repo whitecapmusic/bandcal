@@ -169,19 +169,20 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       const list = await api.listEvents();
       setEvents(list);
 
-      // Load member IDs per event + blockers + members in parallel
-      const map: Record<number, number[]> = {};
-      const [, blkrs, mbrs] = await Promise.all([
-        Promise.all(
-          list.map(async (e) => {
-            try {
-              map[e.id] = await api.getEventMembers(e.id);
-            } catch (err) {
-              showApiError(err, `Teilnehmer fuer Termin ${e.id} konnten nicht geladen werden`);
-              map[e.id] = [];
-            }
-          }),
-        ),
+      // Load member IDs per event in ONE batch call (FE-PERF-03 / D-14),
+      // plus blockers + members in parallel.
+      let map: Record<number, number[]> = {};
+      if (list.length > 0) {
+        try {
+          const ids = list.map((e) => e.id);
+          const record = await api.getEventMembersBatch(ids);
+          // Tauri JSON serialization gibt string-keys zurück (HashMap<i64, ...> → Record<string, ...>).
+          map = Object.fromEntries(Object.entries(record).map(([k, v]) => [Number(k), v]));
+        } catch (err) {
+          showApiError(err, 'Teilnehmer konnten nicht geladen werden');
+        }
+      }
+      const [blkrs, mbrs] = await Promise.all([
         api.listBlockers(undefined, false).catch((err) => {
           showApiError(err, 'Sperrtermine konnten nicht geladen werden');
           return [] as Blocker[];
