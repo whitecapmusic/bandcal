@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { Cloud, Check, Loader2, ExternalLink, Unplug, Upload } from 'lucide-react';
 import { toast } from 'sonner';
@@ -22,6 +22,17 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   const [username, setUsername] = useState(settings.caldav_username);
   const [password, setPassword] = useState(settings.caldav_password);
 
+  // [FE-BUG-01 / D-03] Re-sync local input state when settings prop refreshes —
+  // only when not connected, so an active connect/test flow doesn't lose user input
+  // mid-edit. Connected view doesn't use these states for display.
+  useEffect(() => {
+    if (!isConnected) {
+      setCaldavUrl(settings.caldav_url || 'https://caldav.icloud.com');
+      setUsername(settings.caldav_username);
+      setPassword(settings.caldav_password);
+    }
+  }, [settings.caldav_url, settings.caldav_username, settings.caldav_password, isConnected]);
+
   // Test state
   const [isTesting, setIsTesting] = useState(false);
   const [calendars, setCalendars] = useState<CalendarInfo[] | null>(null);
@@ -42,12 +53,18 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   const [isDisconnecting, setIsDisconnecting] = useState(false);
 
   // Format last test date (same pattern as SMTP)
-  const lastTestDisplay = settings.caldav_last_test_at
-    ? parseLocalISO(settings.caldav_last_test_at).toLocaleString('de-DE', {
+  // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
+  let lastTestDisplay: string | null = null;
+  if (settings.caldav_last_test_at) {
+    try {
+      lastTestDisplay = parseLocalISO(settings.caldav_last_test_at).toLocaleString('de-DE', {
         dateStyle: 'short',
         timeStyle: 'short',
-      })
-    : null;
+      });
+    } catch {
+      /* korruptes ISO — lastTestDisplay bleibt null */
+    }
+  }
 
   // ---- Not connected: test + connect flow ----
 

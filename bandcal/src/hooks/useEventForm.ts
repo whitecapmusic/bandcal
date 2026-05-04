@@ -243,9 +243,21 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setEventType(event.event_type);
         setTitle(event.title);
         setStartDate(parseLocalISO(event.start_at));
-        setStartTime(parseTimeFromISO(event.start_at));
+        // [FE-BUG-04 / W2] parseTimeFromISO kann jetzt werfen (D-09 → parseLocalISO-Throw kaskadiert).
+        // Form-Init crasht sonst Edit-Open bei korruptem DB-Wert.
+        try {
+          setStartTime(parseTimeFromISO(event.start_at));
+        } catch (err) {
+          console.warn('[useEventForm] parseTimeFromISO(event.start_at) failed, using default', err);
+          setStartTime('19:00');
+        }
         setEndDate(parseLocalISO(event.end_at));
-        setEndTime(parseTimeFromISO(event.end_at));
+        try {
+          setEndTime(parseTimeFromISO(event.end_at));
+        } catch (err) {
+          console.warn('[useEventForm] parseTimeFromISO(event.end_at) failed, using default', err);
+          setEndTime('22:00');
+        }
         setLocation(event.location ?? '');
         setDescription(event.description ?? '');
         setManagerNotes(event.manager_notes ?? '');
@@ -271,9 +283,20 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           setEventType(null);
           setTitle(prefill.title);
           setStartDate(parseLocalISO(prefill.startAt));
-          setStartTime(parseTimeFromISO(prefill.startAt));
+          // [FE-BUG-04 / W2] parseTimeFromISO kann jetzt werfen — Fallback auf default Zeit.
+          try {
+            setStartTime(parseTimeFromISO(prefill.startAt));
+          } catch (err) {
+            console.warn('[useEventForm] parseTimeFromISO(prefill.startAt) failed, using default', err);
+            setStartTime('19:00');
+          }
           setEndDate(parseLocalISO(prefill.endAt));
-          setEndTime(parseTimeFromISO(prefill.endAt));
+          try {
+            setEndTime(parseTimeFromISO(prefill.endAt));
+          } catch (err) {
+            console.warn('[useEventForm] parseTimeFromISO(prefill.endAt) failed, using default', err);
+            setEndTime('22:00');
+          }
           setLocation(prefill.location);
           setDescription(prefill.description);
           setManagerNotes('');

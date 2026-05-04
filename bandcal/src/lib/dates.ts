@@ -20,7 +20,11 @@ export function parseLocalISO(isoString: string): Date {
       `[dates] parseLocalISO: expected trailing Z per project convention, got "${isoString}"`,
     );
   }
-  return new Date(normalized);
+  const d = new Date(normalized);
+  if (isNaN(d.getTime())) {
+    throw new Error(`Ungültiges Datum: "${isoString}"`);
+  }
+  return d;
 }
 
 /**

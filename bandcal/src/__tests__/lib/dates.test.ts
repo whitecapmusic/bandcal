@@ -52,6 +52,22 @@ describe('parseLocalISO', () => {
     expect(result.getMinutes()).toBe(0);
     expect(result.getDate()).toBe(15);
   });
+
+  it('should throw with German error message on garbage input', () => {
+    expect(() => parseLocalISO('foo')).toThrow(/Ungültiges Datum/);
+  });
+
+  it('should throw on empty string', () => {
+    expect(() => parseLocalISO('')).toThrow();
+  });
+
+  it('should throw on Invalid Date string', () => {
+    expect(() => parseLocalISO('Invalid')).toThrow();
+  });
+
+  it('should include the input string in the thrown error message', () => {
+    expect(() => parseLocalISO('garbage')).toThrow(/"garbage"/);
+  });
 });
 
 describe('parseTimeFromISO', () => {

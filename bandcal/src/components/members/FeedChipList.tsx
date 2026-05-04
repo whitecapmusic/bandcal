@@ -221,10 +221,17 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
                 {feed.last_synced_at && (
                   <span className="text-xs text-muted-foreground">
                     Zuletzt:{' '}
-                    {formatDistanceToNow(parseLocalISO(feed.last_synced_at), {
-                      addSuffix: true,
-                      locale: de,
-                    })}
+                    {/* [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen. */}
+                    {(() => {
+                      try {
+                        return formatDistanceToNow(parseLocalISO(feed.last_synced_at!), {
+                          addSuffix: true,
+                          locale: de,
+                        });
+                      } catch {
+                        return 'Datum ungültig';
+                      }
+                    })()}
                   </span>
                 )}
                 {feed.last_error && (
