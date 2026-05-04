@@ -1,4 +1,4 @@
-import { useRef, useEffect } from 'react';
+import { useRef, useEffect, useMemo } from 'react';
 import {
   startOfMonth,
   endOfMonth,
@@ -9,7 +9,6 @@ import {
   isSameDay,
   isToday,
   startOfDay,
-  endOfDay,
   format,
   addDays,
   addMonths,
@@ -49,35 +48,6 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
     chunks.push(arr.slice(i, i + size));
   }
   return chunks;
-}
-
-function getEventsForDay(events: BandEvent[], day: Date): BandEvent[] {
-  const dayStart = startOfDay(day);
-  const dayEnd = endOfDay(day);
-  return events.filter((e) => {
-    try {
-      const start = parseLocalISO(e.start_at);
-      const end = parseLocalISO(e.end_at);
-      // Event touches this day if it starts before day ends AND ends after day starts
-      return start <= dayEnd && end >= dayStart;
-    } catch {
-      return false;
-    }
-  });
-}
-
-function getBlockersForDay(blockers: Blocker[], day: Date): Blocker[] {
-  const dayStart = startOfDay(day);
-  const dayEnd = endOfDay(day);
-  return blockers.filter((b) => {
-    try {
-      const start = parseLocalISO(b.start_at);
-      const end = parseLocalISO(b.end_at);
-      return start <= dayEnd && end >= dayStart;
-    } catch {
-      return false;
-    }
-  });
 }
 
 export function CalendarMonth({
@@ -160,6 +130,40 @@ export function CalendarMonth({
   const allDays = eachDayOfInterval({ start: calStart, end: calEnd });
   const weeks = chunkArray(allDays, 7);
 
+  const { eventsByDay, blockersByDay } = useMemo(() => {
+    const eMap = new Map<string, BandEvent[]>();
+    for (const e of events) {
+      try {
+        const start = startOfDay(parseLocalISO(e.start_at));
+        const end = startOfDay(parseLocalISO(e.end_at));
+        for (let d = start; d <= end; d = addDays(d, 1)) {
+          const key = format(d, 'yyyy-MM-dd');
+          const list = eMap.get(key);
+          if (list) list.push(e);
+          else eMap.set(key, [e]);
+        }
+      } catch {
+        // skip kaputte ISO-Strings — gleiche Semantik wie alter getEventsForDay
+      }
+    }
+    const bMap = new Map<string, Blocker[]>();
+    for (const b of blockers ?? []) {
+      try {
+        const start = startOfDay(parseLocalISO(b.start_at));
+        const end = startOfDay(parseLocalISO(b.end_at));
+        for (let d = start; d <= end; d = addDays(d, 1)) {
+          const key = format(d, 'yyyy-MM-dd');
+          const list = bMap.get(key);
+          if (list) list.push(b);
+          else bMap.set(key, [b]);
+        }
+      } catch {
+        // skip kaputte ISO-Strings
+      }
+    }
+    return { eventsByDay: eMap, blockersByDay: bMap };
+  }, [events, blockers]);
+
   return (
     <div className="flex flex-col flex-1 min-h-0">
       {/* Weekday header */}
@@ -190,8 +194,9 @@ export function CalendarMonth({
             {week.map((day) => {
               const isCurrentMonth = isSameMonth(day, currentDate);
               const isTodayDay = isToday(day);
-              const dayEvents = getEventsForDay(events, day);
-              const dayBlockers = blockers ? getBlockersForDay(blockers, day) : [];
+              const dayKey = format(day, 'yyyy-MM-dd');
+              const dayEvents = eventsByDay.get(dayKey) ?? [];
+              const dayBlockers = blockersByDay.get(dayKey) ?? [];
               const visibleEvents = dayEvents.slice(0, MAX_VISIBLE_EVENTS);
               const hiddenCount = dayEvents.length - visibleEvents.length;
 

@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useMemo } from 'react';
 import {
   startOfWeek,
+  startOfDay,
   addDays,
   isToday,
   format,
@@ -43,23 +44,6 @@ interface PositionedEvent {
 function getWeekDays(currentDate: Date): Date[] {
   const weekStart = startOfWeek(currentDate, { weekStartsOn: 1 });
   return Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
-}
-
-function getDayEvents(events: BandEvent[], day: Date): BandEvent[] {
-  return events.filter((e) => {
-    try {
-      const start = parseLocalISO(e.start_at);
-      const end = parseLocalISO(e.end_at);
-      // Event spans this day if it starts before end-of-day AND ends after start-of-day
-      const dayStart = new Date(day);
-      dayStart.setHours(0, 0, 0, 0);
-      const dayEnd = new Date(day);
-      dayEnd.setHours(23, 59, 59, 999);
-      return start <= dayEnd && end >= dayStart;
-    } catch {
-      return false;
-    }
-  });
 }
 
 function layoutEvents(events: BandEvent[], day: Date): PositionedEvent[] {
@@ -141,22 +125,6 @@ function getCurrentTimeTop(): number {
   return (h - START_HOUR) * HOUR_HEIGHT + m;
 }
 
-function getDayBlockers(blockers: Blocker[], day: Date): Blocker[] {
-  return blockers.filter((b) => {
-    try {
-      const start = parseLocalISO(b.start_at);
-      const end = parseLocalISO(b.end_at);
-      const dayStart = new Date(day);
-      dayStart.setHours(0, 0, 0, 0);
-      const dayEnd = new Date(day);
-      dayEnd.setHours(23, 59, 59, 999);
-      return start <= dayEnd && end >= dayStart;
-    } catch {
-      return false;
-    }
-  });
-}
-
 export function CalendarWeek({
   currentDate,
   events,
@@ -196,6 +164,40 @@ export function CalendarWeek({
 
   const totalHeight = HOURS.length * HOUR_HEIGHT;
   const currentTimeTop = isCurrentWeek ? getCurrentTimeTop() : null;
+
+  const { eventsByDay, blockersByDay } = useMemo(() => {
+    const eMap = new Map<string, BandEvent[]>();
+    for (const e of events) {
+      try {
+        const start = startOfDay(parseLocalISO(e.start_at));
+        const end = startOfDay(parseLocalISO(e.end_at));
+        for (let d = start; d <= end; d = addDays(d, 1)) {
+          const key = format(d, 'yyyy-MM-dd');
+          const list = eMap.get(key);
+          if (list) list.push(e);
+          else eMap.set(key, [e]);
+        }
+      } catch {
+        // skip kaputte ISO-Strings
+      }
+    }
+    const bMap = new Map<string, Blocker[]>();
+    for (const b of blockers ?? []) {
+      try {
+        const start = startOfDay(parseLocalISO(b.start_at));
+        const end = startOfDay(parseLocalISO(b.end_at));
+        for (let d = start; d <= end; d = addDays(d, 1)) {
+          const key = format(d, 'yyyy-MM-dd');
+          const list = bMap.get(key);
+          if (list) list.push(b);
+          else bMap.set(key, [b]);
+        }
+      } catch {
+        // skip kaputte ISO-Strings
+      }
+    }
+    return { eventsByDay: eMap, blockersByDay: bMap };
+  }, [events, blockers]);
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -254,9 +256,10 @@ export function CalendarWeek({
 
           {/* Day columns */}
           {weekDays.map((day) => {
-            const dayEvents = getDayEvents(events, day);
+            const dayKey = format(day, 'yyyy-MM-dd');
+            const dayEvents = eventsByDay.get(dayKey) ?? [];
             const positioned = layoutEvents(dayEvents, day);
-            const dayBlockerList = blockers ? getDayBlockers(blockers, day) : [];
+            const dayBlockerList = blockersByDay.get(dayKey) ?? [];
 
             // Unique blocker member names for this day
             const blockerMembers =

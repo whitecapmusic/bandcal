@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import {
   startOfMonth,
   endOfMonth,
@@ -7,8 +8,8 @@ import {
   isSameMonth,
   isToday,
   startOfDay,
-  endOfDay,
   format,
+  addDays,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { type BandEvent, EVENT_TYPE_COLORS } from '@/lib/api';
@@ -23,30 +24,13 @@ interface CalendarYearProps {
 
 const WEEKDAYS_SHORT = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
 
-function getFirstEventColorForDay(events: BandEvent[], day: Date): string | null {
-  const dayStart = startOfDay(day);
-  const dayEnd = endOfDay(day);
-
-  const found = events.find((e) => {
-    try {
-      const start = parseLocalISO(e.start_at);
-      const end = parseLocalISO(e.end_at);
-      return start <= dayEnd && end >= dayStart;
-    } catch {
-      return false;
-    }
-  });
-
-  return found ? EVENT_TYPE_COLORS[found.event_type] : null;
-}
-
 interface MiniMonthProps {
   month: Date;
-  events: BandEvent[];
+  eventsByDay: Map<string, BandEvent[]>;
   onClick: () => void;
 }
 
-function MiniMonth({ month, events, onClick }: MiniMonthProps) {
+function MiniMonth({ month, eventsByDay, onClick }: MiniMonthProps) {
   const monthStart = startOfMonth(month);
   const monthEnd = endOfMonth(month);
   const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
@@ -82,7 +66,12 @@ function MiniMonth({ month, events, onClick }: MiniMonthProps) {
         {days.map((day) => {
           const isCurrentMonth = isSameMonth(day, month);
           const isTodayDay = isToday(day);
-          const eventColor = isCurrentMonth ? getFirstEventColorForDay(events, day) : null;
+          const dayKey = format(day, 'yyyy-MM-dd');
+          const dayEventsForColor = isCurrentMonth ? (eventsByDay.get(dayKey) ?? []) : [];
+          const eventColor =
+            dayEventsForColor.length > 0
+              ? (EVENT_TYPE_COLORS[dayEventsForColor[0].event_type] ?? null)
+              : null;
 
           return (
             <div key={day.toISOString()} className="flex flex-col items-center">
@@ -116,6 +105,25 @@ function MiniMonth({ month, events, onClick }: MiniMonthProps) {
 export function CalendarYear({ year, events, onMonthClick }: CalendarYearProps) {
   const months = Array.from({ length: 12 }, (_, i) => new Date(year, i, 1));
 
+  const eventsByDay = useMemo(() => {
+    const eMap = new Map<string, BandEvent[]>();
+    for (const e of events) {
+      try {
+        const start = startOfDay(parseLocalISO(e.start_at));
+        const end = startOfDay(parseLocalISO(e.end_at));
+        for (let d = start; d <= end; d = addDays(d, 1)) {
+          const key = format(d, 'yyyy-MM-dd');
+          const list = eMap.get(key);
+          if (list) list.push(e);
+          else eMap.set(key, [e]);
+        }
+      } catch {
+        // skip kaputte ISO-Strings
+      }
+    }
+    return eMap;
+  }, [events]);
+
   return (
     <div className="flex-1 overflow-y-auto p-2">
       <div className="grid grid-cols-3 md:grid-cols-4 gap-4">
@@ -123,7 +131,7 @@ export function CalendarYear({ year, events, onMonthClick }: CalendarYearProps) 
           <MiniMonth
             key={month.toISOString()}
             month={month}
-            events={events}
+            eventsByDay={eventsByDay}
             onClick={() => onMonthClick(month)}
           />
         ))}
