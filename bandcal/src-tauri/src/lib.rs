@@ -71,6 +71,7 @@ pub fn run() {
             commands::events::update_event_status,
             commands::events::list_events,
             commands::events::get_event_members,
+            commands::events::get_event_members_batch,
             commands::events::delete_event,
             commands::blockers::sync_all_feeds,
             commands::blockers::sync_single_member_feed,

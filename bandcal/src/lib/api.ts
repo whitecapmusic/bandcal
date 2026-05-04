@@ -460,6 +460,8 @@ export const api = {
   updateEventStatus: (id: number, status: string): Promise<void> =>
     invoke('update_event_status', { id, status }),
   getEventMembers: (eventId: number): Promise<number[]> => invoke('get_event_members', { eventId }),
+  getEventMembersBatch: (eventIds: number[]): Promise<Record<number, number[]>> =>
+    invoke('get_event_members_batch', { eventIds }),
   deleteEvent: (id: number): Promise<void> => invoke('delete_event', { id }),
 
   // CalDAV / iCloud commands
@@ -468,7 +470,10 @@ export const api = {
     username: string,
     password: string,
   ): Promise<CalendarInfo[]> => invoke('test_caldav_connection', { caldavUrl, username, password }),
-  selectCaldavCalendar: (calendarPath: string, calendarName: string): Promise<SelectCalendarResponse> =>
+  selectCaldavCalendar: (
+    calendarPath: string,
+    calendarName: string,
+  ): Promise<SelectCalendarResponse> =>
     invoke('select_caldav_calendar', { calendarPath, calendarName }),
   selectCaldavBlockerCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
     invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
