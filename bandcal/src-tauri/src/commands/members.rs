@@ -1,4 +1,5 @@
-use crate::{db::AppState, error::Result};
+use crate::{db::AppState, error::{AppError, Result}};
+use crate::commands::settings::is_valid_email;
 use tauri::State;
 
 /// Mirrors the `members` table schema.
@@ -39,6 +40,11 @@ pub async fn create_member(
     instrument: Option<String>,
     tags: Option<String>,
 ) -> Result<i64> {
+    if !is_valid_email(&email) {
+        return Err(AppError::Other(
+            "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format".to_string(),
+        ));
+    }
     let result = sqlx::query(
         "INSERT INTO members (name, email, role, instrument, tags) VALUES (?, ?, ?, ?, ?)",
     )
@@ -64,6 +70,11 @@ pub async fn update_member(
     instrument: Option<String>,
     tags: Option<String>,
 ) -> Result<()> {
+    if !is_valid_email(&email) {
+        return Err(AppError::Other(
+            "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format".to_string(),
+        ));
+    }
     sqlx::query(
         "UPDATE members SET name = ?, email = ?, role = ?, instrument = ?, tags = ?, \
          updated_at = datetime('now') WHERE id = ?",
