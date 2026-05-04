@@ -77,6 +77,13 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     setIsSending(true);
     setProgress({ current: 0, total: 0, memberName: '' });
 
+    // [FE-BUG-02 / D-05] Cleanup vorherigen Listener vor Re-Registration
+    // (verhindert Listener-Leak bei Retry via Toast-Action oder Doppelklick).
+    if (unlistenRef.current) {
+      unlistenRef.current();
+      unlistenRef.current = null;
+    }
+
     // Register Tauri event listener for send progress
     const unlisten = await listen<SendProgress>('send_progress', (ev) => {
       const p = ev.payload;
@@ -105,7 +112,11 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
         });
       }
 
-      onSent();
+      // [FE-BUG-06 / D-15] onSent() nur bei mindestens partiellem Erfolg —
+      // bei succeeded === 0 würde der Caller fälschlich UI als "erfolgreich" refreshen.
+      if (succeeded > 0) {
+        onSent();
+      }
       onOpenChange(false);
     } catch (err) {
       toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {

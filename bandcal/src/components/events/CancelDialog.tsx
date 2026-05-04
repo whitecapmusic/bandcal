@@ -45,6 +45,13 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
     setIsCancelling(true);
     setProgress({ current: 0, total: 0, memberName: '' });
 
+    // [FE-BUG-02 / D-05] Cleanup vorherigen Listener vor Re-Registration
+    // (verhindert Listener-Leak bei Retry oder Doppelklick).
+    if (unlistenRef.current) {
+      unlistenRef.current();
+      unlistenRef.current = null;
+    }
+
     const unlisten = await listen<SendProgress>('send_progress', (ev) => {
       const p = ev.payload;
       setProgress({ current: p.current, total: p.total, memberName: p.member_name });
@@ -68,7 +75,11 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
         });
       }
 
-      onCancelled();
+      // [FE-BUG-06 / D-15] onCancelled() nur bei mindestens partiellem Erfolg —
+      // bei succeeded === 0 würde der Caller fälschlich UI als "erfolgreich" refreshen.
+      if (succeeded > 0) {
+        onCancelled();
+      }
       onOpenChange(false);
     } catch (err) {
       toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
