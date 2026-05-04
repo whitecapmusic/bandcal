@@ -147,7 +147,12 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       .filter((e) => {
         // Calendar/iCloud always shows events for visible period; list hides past by default
         if (view === 'calendar' || view === 'icloud' || showPast) return true;
-        return !isPast(parseLocalISO(e.end_at));
+        // [FE-BUG-04 / D-10] Render-Pfad: kaputtes end_at → Event nicht filtern (zeige es).
+        try {
+          return !isPast(parseLocalISO(e.end_at));
+        } catch {
+          return true;
+        }
       })
       .sort((a, b) => a.start_at.localeCompare(b.start_at));
   }, [events, activeStatuses, activeTypes, showPast, view]);
@@ -164,9 +169,18 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   // Cancel dialog state -- shown automatically when status changes to CANCELLED
   const [cancelDialogEvent, setCancelDialogEvent] = useState<BandEvent | null>(null);
 
+  // [FE-BUG-05 / D-12] Race-Counter für loadEvents — verhindert dass langsamere
+  // ältere Calls die UI-State-Setter NACH einem schnelleren neueren Call aufrufen.
+  // Separat von refreshCounterRef (Z.157), das eine andere Semantik hat (D-14).
+  const loadSeqRef = useRef(0);
+
   const loadEvents = useCallback(async (): Promise<BandEvent[]> => {
+    // [FE-BUG-05 / D-12] Sequence-Counter: jeder Call kriegt eine eindeutige ID.
+    // Wenn nach einem await ein NEUERER Call gestartet wurde, return früh ohne Setter.
+    const myId = ++loadSeqRef.current;
     try {
       const list = await api.listEvents();
+      if (myId !== loadSeqRef.current) return [];
       setEvents(list);
 
       // Load member IDs per event in ONE batch call (FE-PERF-03 / D-14),
@@ -176,9 +190,11 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         try {
           const ids = list.map((e) => e.id);
           const record = await api.getEventMembersBatch(ids);
+          if (myId !== loadSeqRef.current) return [];
           // Tauri JSON serialization gibt string-keys zurück (HashMap<i64, ...> → Record<string, ...>).
           map = Object.fromEntries(Object.entries(record).map(([k, v]) => [Number(k), v]));
         } catch (err) {
+          if (myId !== loadSeqRef.current) return [];
           showApiError(err, 'Teilnehmer konnten nicht geladen werden');
         }
       }
@@ -192,6 +208,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
           return [] as Member[];
         }),
       ]);
+      if (myId !== loadSeqRef.current) return [];
       setMemberMap(map);
       setBlockers(blkrs);
       setMembers(mbrs);
@@ -201,6 +218,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         try {
           const eventIds = list.map((e) => e.id);
           const allConflicts = await api.getConflictsForEvents(eventIds);
+          if (myId !== loadSeqRef.current) return [];
           // Build Map<eventId, EventConflict[]> for O(1) lookup by event
           const cMap = new Map<number, EventConflict[]>();
           for (const conflict of allConflicts) {
@@ -225,6 +243,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         try {
           const eventIds = list.map((e) => e.id);
           const statusRecord = await api.getSendStatusesBatch(eventIds);
+          if (myId !== loadSeqRef.current) return [];
           const sMap = new Map<number, EventSendStatus>();
           for (const [idStr, status] of Object.entries(statusRecord)) {
             sMap.set(Number(idStr), status);
@@ -240,11 +259,13 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
 
       // Increment refreshCounter so SendStatusBadges re-fetch on every reload,
       // including after sending emails (where event.updated_at doesn't change).
+      // [FE-BUG-05 / D-14] refreshCounterRef bleibt unangetastet — andere Semantik.
       refreshCounterRef.current += 1;
       setRefreshCounter(refreshCounterRef.current);
 
       return list;
     } catch (err) {
+      if (myId !== loadSeqRef.current) return [];
       showApiError(err, 'Termine konnten nicht geladen werden');
       return [];
     }

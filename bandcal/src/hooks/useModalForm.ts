@@ -38,7 +38,9 @@ export function useModalForm({
       await onSubmit();
       onSuccess();
     } catch (err) {
-      setSaveError(String(err));
+      // [FE-BUG-03 / D-07] err.message ohne "Error:"-Präfix für inline saveError-Anzeige.
+      // showApiError unten extrahiert die Message bereits selbst.
+      setSaveError(err instanceof Error ? err.message : String(err));
       showApiError(err, errorContext);
     } finally {
       setSaving(false);
