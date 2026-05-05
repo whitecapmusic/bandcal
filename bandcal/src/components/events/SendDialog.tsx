@@ -34,6 +34,8 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     memberName: string;
   } | null>(null);
 
+  const [liveStatus, setLiveStatus] = useState('');
+
   const unlistenRef = useRef<(() => void) | null>(null);
 
   // Load conflict data and send status when dialog opens
@@ -76,6 +78,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
   async function handleSend() {
     setIsSending(true);
     setProgress({ current: 0, total: 0, memberName: '' });
+    setLiveStatus(''); // Reset live-Region
 
     // [FE-BUG-02 / D-05] Cleanup vorherigen Listener vor Re-Registration
     // (verhindert Listener-Leak bei Retry via Toast-Action oder Doppelklick).
@@ -91,14 +94,22 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     });
     unlistenRef.current = unlisten;
 
+    // Ankündigung: Versand startet (nach Listener-Registrierung, vor API-Call)
+    const currentRecipientCount = sendStatus?.recipients.length ?? recipientCount;
+    setLiveStatus(`Versand startet, ${currentRecipientCount} Empfänger`);
+
     try {
       const result = await api.sendEventInvitation(event.id);
       const { succeeded, failed, errors } = result;
       const total = succeeded + failed;
 
       if (failed === 0) {
+        setLiveStatus(`Versand abgeschlossen: ${succeeded} von ${total} erfolgreich`);
         toast.success(`${succeeded}/${total} Einladungen gesendet`, { duration: 4000 });
       } else if (succeeded > 0) {
+        setLiveStatus(
+          `Versand abgeschlossen: ${succeeded} von ${total} erfolgreich, ${failed} fehlgeschlagen`,
+        );
         toast.warning(`${succeeded}/${total} gesendet, ${failed} fehlgeschlagen`, {
           duration: Infinity,
           action: {
@@ -107,6 +118,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
           },
         });
       } else {
+        setLiveStatus(`Versand fehlgeschlagen: 0 von ${total}`);
         toast.error(`Versand fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
           duration: Infinity,
         });
@@ -125,6 +137,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
       onSent();
       onOpenChange(false);
     } catch (err) {
+      setLiveStatus('Versand fehlgeschlagen');
       toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
         duration: Infinity,
       });
@@ -174,6 +187,9 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
         <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
+          {/* aria-live Region — IMMER im DOM (nicht innerhalb von isSending), damit SR den Mount-stabilen Container sieht */}
+          <div role="status" aria-live="polite" className="sr-only">{liveStatus}</div>
+
           <AlertDialog.Title className="text-base font-semibold mb-1">
             {isUpdate ? 'Einladung erneut senden' : 'Einladung senden'}
           </AlertDialog.Title>
@@ -217,7 +233,14 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
               {/* Send progress */}
               {isSending && progress && (
                 <div className="space-y-1.5">
-                  <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
+                  <div
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={progress.total > 0 ? progress.total : 1}
+                    aria-valuenow={progress.current}
+                    aria-label="Versand-Fortschritt"
+                    className="h-2 w-full rounded-full bg-muted overflow-hidden"
+                  >
                     <div
                       className="h-full rounded-full bg-primary transition-all duration-300"
                       style={{ width: `${progressPercent}%` }}

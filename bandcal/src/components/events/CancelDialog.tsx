@@ -20,6 +20,8 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
     memberName: string;
   } | null>(null);
 
+  const [liveStatus, setLiveStatus] = useState('');
+
   const unlistenRef = useRef<(() => void) | null>(null);
 
   // Reset state on open
@@ -28,6 +30,7 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
       setCancelReason('');
       setProgress(null);
       setIsCancelling(false);
+      setLiveStatus('');
     }
   }, [open]);
 
@@ -44,6 +47,7 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
   async function handleCancel() {
     setIsCancelling(true);
     setProgress({ current: 0, total: 0, memberName: '' });
+    setLiveStatus(''); // Reset live-Region
 
     // [FE-BUG-02 / D-05] Cleanup vorherigen Listener vor Re-Registration
     // (verhindert Listener-Leak bei Retry oder Doppelklick).
@@ -58,18 +62,26 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
     });
     unlistenRef.current = unlisten;
 
+    // Ankündigung: Absage startet (nach Listener-Registrierung, vor API-Call)
+    setLiveStatus('Absage startet');
+
     try {
       const result = await api.sendEventCancel(event.id, cancelReason.trim() || undefined);
       const { succeeded, failed, errors } = result;
       const total = succeeded + failed;
 
       if (failed === 0) {
+        setLiveStatus(`Absage abgeschlossen: ${succeeded} von ${total} erfolgreich`);
         toast.success(`${succeeded}/${total} Absagen gesendet`, { duration: 4000 });
       } else if (succeeded > 0) {
+        setLiveStatus(
+          `Absage abgeschlossen: ${succeeded} von ${total} erfolgreich, ${failed} fehlgeschlagen`,
+        );
         toast.warning(`${succeeded}/${total} Absagen gesendet, ${failed} fehlgeschlagen`, {
           duration: Infinity,
         });
       } else {
+        setLiveStatus(`Absage fehlgeschlagen: 0 von ${total}`);
         toast.error(`Absage fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
           duration: Infinity,
         });
@@ -82,6 +94,7 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
       }
       onOpenChange(false);
     } catch (err) {
+      setLiveStatus('Absage fehlgeschlagen');
       toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
         duration: Infinity,
       });
@@ -112,6 +125,9 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
         <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
+          {/* aria-live Region — IMMER im DOM (nicht innerhalb von isCancelling), damit SR den Mount-stabilen Container sieht */}
+          <div role="status" aria-live="polite" className="sr-only">{liveStatus}</div>
+
           <AlertDialog.Title className="text-base font-semibold mb-1">
             Termin absagen
           </AlertDialog.Title>
@@ -142,7 +158,14 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
             {/* Progress */}
             {isCancelling && progress && (
               <div className="space-y-1.5">
-                <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
+                <div
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={progress.total > 0 ? progress.total : 1}
+                  aria-valuenow={progress.current}
+                  aria-label="Abbruch-Fortschritt"
+                  className="h-2 w-full rounded-full bg-muted overflow-hidden"
+                >
                   <div
                     className="h-full rounded-full bg-destructive transition-all duration-300"
                     style={{ width: `${progressPercent}%` }}
