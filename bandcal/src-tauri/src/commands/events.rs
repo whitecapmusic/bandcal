@@ -137,7 +137,12 @@ pub async fn create_event(
     Ok(event_id)
 }
 
-/// Update an existing event. Increments SEQUENCE. Never modifies uid.
+/// Update an existing event. Increments SEQUENCE only if at least one ICS-relevant field
+/// (title, start_at, end_at, location, description, status, all_day, recipient_ids) changed.
+/// Per RFC 5545 §3.8.7.4: SEQUENCE bumps signal "significant change" to attendees.
+/// Non-ICS field updates (manager_notes, event_type) do not bump SEQUENCE so the
+/// "Pending update since last send" badge does not falsely trigger after non-meeting edits.
+/// Never modifies uid.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn update_event(
@@ -156,21 +161,51 @@ pub async fn update_event(
 ) -> Result<()> {
     log::info!("Event aktualisiert: {}", id);
 
-    let current = sqlx::query_scalar::<_, String>("SELECT status FROM events WHERE id = ?")
-        .bind(id)
-        .fetch_one(&state.db)
-        .await?;
-    validate_event_status(&status, &event_type, Some(&current))?;
+    let existing = sqlx::query(
+        "SELECT title, start_at, end_at, location, description, all_day, status \
+         FROM events WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await?;
+    let old_title: String = existing.get("title");
+    let old_start_at: String = existing.get("start_at");
+    let old_end_at: String = existing.get("end_at");
+    let old_location: Option<String> = existing.get("location");
+    let old_description: Option<String> = existing.get("description");
+    let old_all_day: i64 = existing.get("all_day");
+    let old_status: String = existing.get("status");
+    validate_event_status(&status, &event_type, Some(&old_status))?;
 
-    // Normalize datetimes to canonical .000Z format before DB write
+    let mut old_recipients: Vec<i64> =
+        sqlx::query_scalar("SELECT member_id FROM event_members WHERE event_id = ?")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await?;
+    old_recipients.sort();
+
+    // Normalize datetimes to canonical .000Z format before DB write (and before diff)
     let start_at = normalize_datetime_to_canonical(&start_at);
     let end_at = normalize_datetime_to_canonical(&end_at);
+
+    let mut new_recipients = recipient_ids.clone();
+    new_recipients.sort();
+    let new_all_day_int: i64 = if all_day { 1 } else { 0 };
+
+    let ics_changed = old_title != title
+        || old_start_at != start_at
+        || old_end_at != end_at
+        || old_location != location
+        || old_description != description
+        || old_all_day != new_all_day_int
+        || old_status != status
+        || old_recipients != new_recipients;
 
     let mut tx = state.db.begin().await?;
 
     sqlx::query(
         "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, description = ?, \
-         manager_notes = ?, all_day = ?, event_type = ?, status = ?, sequence = sequence + 1, updated_at = datetime('now') \
+         manager_notes = ?, all_day = ?, event_type = ?, status = ?, sequence = sequence + ?, updated_at = datetime('now') \
          WHERE id = ?",
     )
     .bind(&title)
@@ -179,9 +214,10 @@ pub async fn update_event(
     .bind(&location)
     .bind(&description)
     .bind(&manager_notes)
-    .bind(if all_day { 1i64 } else { 0i64 })
+    .bind(new_all_day_int)
     .bind(&event_type)
     .bind(&status)
+    .bind(if ics_changed { 1i64 } else { 0i64 })
     .bind(id)
     .execute(&mut *tx)
     .await?;
