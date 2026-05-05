@@ -154,6 +154,7 @@ export function RecipientPicker({
         {/* Alle */}
         <button
           type="button"
+          aria-pressed={allSelected}
           onClick={toggleAll}
           className={cn(
             'px-2.5 py-1 rounded text-xs font-medium border transition-colors',
@@ -173,6 +174,7 @@ export function RecipientPicker({
             <button
               key={role}
               type="button"
+              aria-pressed={selected}
               onClick={() => toggleRole(role)}
               className={cn(
                 'px-2.5 py-1 rounded text-xs font-medium border transition-colors',
@@ -198,6 +200,7 @@ export function RecipientPicker({
             <button
               key={tag}
               type="button"
+              aria-pressed={selected}
               onClick={() => toggleTag(tag)}
               className={cn(
                 'px-2.5 py-1 rounded text-xs font-medium border transition-colors',
@@ -234,6 +237,7 @@ export function RecipientPicker({
                   <div key={member.id} className="flex flex-col gap-0.5">
                     <button
                       type="button"
+                      aria-pressed={isSelected}
                       onClick={() => toggleMember(member.id)}
                       className={cn(
                         'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',

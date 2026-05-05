@@ -140,6 +140,7 @@ export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(funct
             const v = e.target.value;
             onMemberFilterChange(v === '' ? null : Number(v));
           }}
+          aria-label="Mitglied filtern"
           className="text-xs rounded border border-input bg-background px-2 py-1 focus:outline-none focus:ring-1 focus:ring-ring"
         >
           <option value="">Alle Mitglieder</option>

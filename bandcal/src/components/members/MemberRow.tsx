@@ -101,6 +101,7 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
                 e.stopPropagation();
                 onEdit();
               }}
+              aria-label={`${member.name} bearbeiten`}
               className="p-1.5 rounded-md hover:bg-accent hover:text-accent-foreground transition-colors text-muted-foreground"
               title="Bearbeiten"
             >
@@ -112,6 +113,7 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
                 e.stopPropagation();
                 onToggleActive();
               }}
+              aria-label={`${member.name} ${isActive ? 'deaktivieren' : 'reaktivieren'}`}
               className="p-1.5 rounded-md hover:bg-accent hover:text-accent-foreground transition-colors text-muted-foreground"
               title={isActive ? 'Deaktivieren' : 'Reaktivieren'}
             >
@@ -123,6 +125,7 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
                 e.stopPropagation();
                 setConfirmOpen(true);
               }}
+              aria-label={`${member.name} löschen`}
               className="p-1.5 rounded-md hover:bg-destructive/10 hover:text-destructive transition-colors text-muted-foreground"
               title="Löschen"
             >

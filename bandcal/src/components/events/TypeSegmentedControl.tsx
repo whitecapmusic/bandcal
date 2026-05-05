@@ -16,7 +16,7 @@ export function TypeSegmentedControl({ value, onChange, enabledTypes }: TypeSegm
     : EVENT_TYPES;
 
   return (
-    <div className="flex">
+    <div role="group" aria-label="Termin-Typ" className="flex">
       {visibleTypes.map((type, index) => {
         const isSelected = value === type;
         const isFirst = index === 0;
@@ -26,6 +26,7 @@ export function TypeSegmentedControl({ value, onChange, enabledTypes }: TypeSegm
           <button
             key={type}
             type="button"
+            aria-pressed={isSelected}
             onClick={() => onChange(type)}
             className={cn(
               'flex-1 py-1.5 px-3 text-sm font-medium transition-colors border border-border -ml-px first:ml-0',
