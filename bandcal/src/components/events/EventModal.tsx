@@ -235,6 +235,8 @@ export function EventModal(props: EventModalProps) {
                     <button
                       type="button"
                       onClick={() => setTeilnehmerOpen((o) => !o)}
+                      aria-expanded={teilnehmerOpen}
+                      aria-controls="event-modal-teilnehmer-content"
                       className="w-full flex items-center justify-between px-3 py-2 hover:bg-muted transition-colors text-left"
                     >
                       <span className="text-sm font-medium">Teilnehmer</span>
@@ -256,7 +258,10 @@ export function EventModal(props: EventModalProps) {
 
                     {/* Expanded content */}
                     {teilnehmerOpen && (
-                      <div className="px-3 pb-3 pt-2 border-t border-border">
+                      <div
+                        id="event-modal-teilnehmer-content"
+                        className="px-3 pb-3 pt-2 border-t border-border"
+                      >
                         <RecipientPicker
                           selectedIds={form.recipientIds}
                           onChange={form.setRecipientIds}

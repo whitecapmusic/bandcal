@@ -279,6 +279,7 @@ export function CalendarWeek({
                     key={hour}
                     role="button"
                     tabIndex={0}
+                    aria-label={`${format(day, 'EEEE, d. MMMM yyyy', { locale: de })} um ${String(hour).padStart(2, '0')}:00 Uhr`}
                     className="absolute w-full border-t border-border/50 cursor-pointer hover:bg-accent/10 transition-colors"
                     style={{
                       top: `${(hour - START_HOUR) * HOUR_HEIGHT}px`,

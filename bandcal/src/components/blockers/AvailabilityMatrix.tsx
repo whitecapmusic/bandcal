@@ -256,6 +256,7 @@ export function AvailabilityMatrix({
                       key={dayNum}
                       role="button"
                       tabIndex={0}
+                      aria-label={`${member.name}, ${format(day, 'd. MMMM yyyy', { locale: de })}, frei`}
                       className={cn(
                         'relative border-l border-border/30 cursor-pointer',
                         'hover:bg-accent/20 transition-colors',
@@ -301,11 +302,28 @@ export function AvailabilityMatrix({
                         const widthPct = (seg.span / daysInMonth) * 100;
                         const topPx = rowIdx * 18 + 7; // vertical offset per stacked row
 
+                        // Compute date range for aria-label
+                        const rangeStart = new Date(
+                          currentMonth.getFullYear(),
+                          currentMonth.getMonth(),
+                          seg.startDay,
+                        );
+                        const rangeEnd = new Date(
+                          currentMonth.getFullYear(),
+                          currentMonth.getMonth(),
+                          seg.startDay + seg.span - 1,
+                        );
+                        const blockerAriaLabel =
+                          seg.span === 1
+                            ? `Sperre für ${member.name} am ${format(rangeStart, 'd. MMMM yyyy', { locale: de })}${seg.blocker.title ? `: ${seg.blocker.title}` : ''}`
+                            : `Sperre für ${member.name} vom ${format(rangeStart, 'd. MMMM', { locale: de })} bis ${format(rangeEnd, 'd. MMMM yyyy', { locale: de })}${seg.blocker.title ? `: ${seg.blocker.title}` : ''}`;
+
                         return (
                           <div
                             key={`${seg.blocker.id}-${rowIdx}`}
                             role="button"
                             tabIndex={0}
+                            aria-label={blockerAriaLabel}
                             className={cn(
                               'absolute h-4 cursor-pointer pointer-events-auto',
                               'transition-opacity hover:opacity-80',
