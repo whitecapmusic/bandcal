@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, forwardRef, type KeyboardEvent } from 'react';
 import { Pencil, UserX, UserCheck, CircleDot, X } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { RoleBadge } from './RoleBadge';
@@ -13,6 +13,9 @@ interface MemberRowProps {
   onDelete: () => void;
   onRowClick: () => void;
   onRoleClick: (role: string) => void;
+  tabIndex: number;
+  onKeyDown: (e: KeyboardEvent<HTMLTableRowElement>) => void;
+  onFocus: () => void;
 }
 
 function getFeedStatus(feeds: MemberFeed[]): 'none' | 'error' | 'active' {
@@ -23,15 +26,21 @@ function getFeedStatus(feeds: MemberFeed[]): 'none' | 'error' | 'active' {
   return 'none';
 }
 
-export function MemberRow({
-  member,
-  feeds,
-  onEdit,
-  onToggleActive,
-  onDelete,
-  onRowClick,
-  onRoleClick,
-}: MemberRowProps) {
+export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(function MemberRow(
+  {
+    member,
+    feeds,
+    onEdit,
+    onToggleActive,
+    onDelete,
+    onRowClick,
+    onRoleClick,
+    tabIndex,
+    onKeyDown,
+    onFocus,
+  },
+  ref,
+) {
   const isActive = member.active === 1;
   const feedStatus = getFeedStatus(feeds);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -45,9 +54,16 @@ export function MemberRow({
   return (
     <>
       <tr
+        ref={ref}
+        role="button"
+        tabIndex={tabIndex}
+        aria-label={`${member.name} öffnen`}
+        onKeyDown={onKeyDown}
+        onFocus={onFocus}
         onClick={onRowClick}
         className={cn(
           'border-b border-border cursor-pointer hover:bg-muted/50 transition-colors',
+          'outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-inset',
           !isActive && 'opacity-40',
         )}
       >
@@ -154,4 +170,4 @@ export function MemberRow({
       </AlertDialog.Root>
     </>
   );
-}
+});
