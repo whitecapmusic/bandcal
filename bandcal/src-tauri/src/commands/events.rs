@@ -379,37 +379,48 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
                 if !href_val.is_empty() {
                     // 2c. Read CalDAV credentials
                     match super::caldav::read_caldav_push_settings(db, "event").await {
-                        Ok(Some((_, username, password))) => {
-                            // Build HTTP client and send DELETE
-                            match caldav::client::build_caldav_client() {
-                                Ok(client) => {
-                                    match caldav::client::caldav_delete(
-                                        &client,
-                                        href_val,
-                                        &username,
-                                        &password,
-                                        etag.as_deref(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(()) => {
-                                            log::info!(
-                                                "iCloud-Quell-Event geloescht via CalDAV: {}",
-                                                href_val
-                                            );
-                                        }
-                                        Err(e) => {
-                                            log::warn!(
-                                                "CalDAV DELETE fehlgeschlagen fuer {}: {} -- lokales Loeschen wird fortgesetzt",
-                                                href_val,
-                                                e
-                                            );
+                        Ok(Some((calendar_url, username, password))) => {
+                            // iCloud-Quell-href ist Path-only -- vor reqwest
+                            // zu absoluter URL machen (sonst "builder error").
+                            let resolved = caldav::client::resolve_url(&calendar_url, href_val);
+                            match resolved {
+                                Ok(absolute_url) => match caldav::client::build_caldav_client() {
+                                    Ok(client) => {
+                                        match caldav::client::caldav_delete(
+                                            &client,
+                                            &absolute_url,
+                                            &username,
+                                            &password,
+                                            etag.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => {
+                                                log::info!(
+                                                    "iCloud-Quell-Event geloescht via CalDAV: {}",
+                                                    absolute_url
+                                                );
+                                            }
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "CalDAV DELETE fehlgeschlagen fuer {}: {} -- lokales Loeschen wird fortgesetzt",
+                                                    absolute_url,
+                                                    e
+                                                );
+                                            }
                                         }
                                     }
-                                }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "CalDAV HTTP-Client konnte nicht erstellt werden: {} -- lokales Loeschen wird fortgesetzt",
+                                            e
+                                        );
+                                    }
+                                },
                                 Err(e) => {
                                     log::warn!(
-                                        "CalDAV HTTP-Client konnte nicht erstellt werden: {} -- lokales Loeschen wird fortgesetzt",
+                                        "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- lokales Loeschen wird fortgesetzt",
+                                        href_val,
                                         e
                                     );
                                 }
@@ -459,12 +470,26 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
         if let Some(ref href_val) = href {
             if !href_val.is_empty() {
                 match super::caldav::read_caldav_push_settings(db, "event").await {
-                    Ok(Some((_, username, password))) => {
+                    Ok(Some((calendar_url, username, password))) => {
+                        // Push-href ist normalerweise schon absolut, aber
+                        // resolve_url ist no-op fuer absolute URLs und
+                        // schuetzt vor zukuenftigen Path-only-Faellen.
+                        let absolute_url = match caldav::client::resolve_url(&calendar_url, href_val) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                log::warn!(
+                                    "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- lokales Loeschen wird fortgesetzt",
+                                    href_val,
+                                    e
+                                );
+                                href_val.to_string()
+                            }
+                        };
                         match caldav::client::build_caldav_client() {
                             Ok(client) => {
                                 match caldav::client::caldav_delete(
                                     &client,
-                                    href_val,
+                                    &absolute_url,
                                     &username,
                                     &password,
                                     etag.as_deref(),
@@ -474,7 +499,7 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
                                     Ok(()) => {
                                         log::info!(
                                             "Gepushtes Event von iCloud geloescht: {}",
-                                            href_val
+                                            absolute_url
                                         );
                                     }
                                     Err(e) => {
@@ -608,12 +633,19 @@ pub async fn cancel_and_delete_event(
         if let Some(ref href_val) = href {
             if !href_val.is_empty() {
                 match super::caldav::read_caldav_push_settings(&state.db, "event").await? {
-                    Some((_, username, password)) => {
+                    Some((calendar_url, username, password)) => {
+                        // Resolve href into absolute URL. CalDAV-XML hrefs are
+                        // typically path-only (e.g. "/12345/cal/HOME/abc.ics");
+                        // reqwest::Client::delete fails with "builder error"
+                        // (RelativeUrlWithoutBase) if a path-only string is passed.
+                        let absolute_url =
+                            caldav::client::resolve_url(&calendar_url, href_val)
+                                .map_err(crate::error::AppError::Other)?;
                         let client = caldav::client::build_caldav_client()
                             .map_err(crate::error::AppError::Other)?;
                         caldav::client::caldav_delete(
                             &client,
-                            href_val,
+                            &absolute_url,
                             &username,
                             &password,
                             etag.as_deref(),
@@ -625,7 +657,7 @@ pub async fn cancel_and_delete_event(
                                 e
                             ))
                         })?;
-                        log::info!("Gepushtes Event von iCloud geloescht: {}", href_val);
+                        log::info!("Gepushtes Event von iCloud geloescht: {}", absolute_url);
                     }
                     None => {
                         log::info!(
@@ -667,12 +699,19 @@ pub async fn cancel_and_delete_event(
             if let Some(ref href_val) = href {
                 if !href_val.is_empty() {
                     match super::caldav::read_caldav_push_settings(&state.db, "event").await? {
-                        Some((_, username, password)) => {
+                        Some((calendar_url, username, password)) => {
+                            // iCloud-Quell-href stammt aus parse_calendar_events
+                            // (CalDAV-REPORT-XML) und ist Path-only. Vor reqwest
+                            // muss er zu absoluter URL gemacht werden, sonst:
+                            // "CalDAV DELETE fehlgeschlagen: builder error".
+                            let absolute_url =
+                                caldav::client::resolve_url(&calendar_url, href_val)
+                                    .map_err(crate::error::AppError::Other)?;
                             let client = caldav::client::build_caldav_client()
                                 .map_err(crate::error::AppError::Other)?;
                             caldav::client::caldav_delete(
                                 &client,
-                                href_val,
+                                &absolute_url,
                                 &username,
                                 &password,
                                 etag.as_deref(),
@@ -686,7 +725,7 @@ pub async fn cancel_and_delete_event(
                             })?;
                             log::info!(
                                 "iCloud-Quell-Event geloescht via CalDAV: {}",
-                                href_val
+                                absolute_url
                             );
                         }
                         None => {
