@@ -174,6 +174,14 @@ pub async fn sync_caldav_inner(
             });
         }
 
+        // Skip BandCal-pushed events at INSERT-time. Without this filter the
+        // post-loop cleanup (Step A/B below) would delete the same N rows every
+        // sync (INSERT-then-DELETE churn, "7 BandCal-Duplikate entfernt" pro Sync).
+        // Same predicate as caldav.rs:1371 (apply_icloud_changes_inner round-trip-fix).
+        if event.uid.ends_with("@bandcal.app") {
+            continue;
+        }
+
         let result = sqlx::query(
             "INSERT INTO icloud_events (uid, etag, href, title, start_at, end_at, location, description, all_day, raw_ics, last_synced_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) \
@@ -1166,7 +1174,7 @@ pub async fn forward_icloud_event(
 
     // Read current iCloud event data for the snapshot
     let row = sqlx::query(
-        "SELECT etag, title, start_at, end_at, location, description FROM icloud_events WHERE id = ?"
+        "SELECT etag, uid, title, start_at, end_at, location, description FROM icloud_events WHERE id = ?"
     )
     .bind(icloud_event_id)
     .fetch_optional(&state.db)
@@ -1175,6 +1183,18 @@ pub async fn forward_icloud_event(
     let row = row.ok_or_else(|| {
         AppError::Other(format!("iCloud-Event {} nicht gefunden", icloud_event_id))
     })?;
+
+    // Defense-in-depth: BandCal-eigene Events (UID *@bandcal.app) duerfen nie
+    // forwarded werden — sie sind interne Roundtrip-Duplikate, keine echten
+    // iCloud-Quellevents. Heute durch Upstream-Filter (caldav.rs:181) unerreichbar,
+    // diese Pruefung haertet den Vertrag fuer Legacy-Daten und kuenftige Regressionen.
+    let uid: String = row.get("uid");
+    if uid.ends_with("@bandcal.app") {
+        return Err(AppError::Other(format!(
+            "iCloud-Event {} ist ein BandCal-eigenes Event ({}); Forwarding nicht zulaessig",
+            icloud_event_id, uid
+        )));
+    }
 
     let etag: Option<String> = row.get("etag");
     let title: String = row.get("title");
@@ -2572,4 +2592,29 @@ async fn push_blockers_to_caldav_inner(
         errors,
         cancelled: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Verifies the BandCal-owned UID predicate truth table. This predicate is
+    /// used at three sites (caldav.rs upsert filter, apply_icloud_changes_inner,
+    /// forward_icloud_event guard) and must remain consistent.
+    #[test]
+    fn bandcal_owned_uid_predicate() {
+        let cases = [
+            ("abc@bandcal.app", true),
+            ("abc@example.com", false),
+            ("bandcal-segment-123@bandcal.app", true),
+            ("", false),
+            ("@bandcal.app", true), // edge case: suffix-only matches
+        ];
+        for (uid, expected) in cases {
+            assert_eq!(
+                uid.ends_with("@bandcal.app"),
+                expected,
+                "predicate failed for uid={:?}",
+                uid
+            );
+        }
+    }
 }
