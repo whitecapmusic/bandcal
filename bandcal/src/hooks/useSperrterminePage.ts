@@ -284,7 +284,13 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     [members],
   );
 
-  const isEmpty = !loading && blockers.length === 0;
+  // Globaler Empty-State NUR, wenn keine Filter aktiv sind. Sonst würde ein
+  // Member-Filter ohne Treffer das gesamte Layout (inkl. Filter-Select) ausblenden
+  // und dem User keine Möglichkeit lassen, den Filter zurückzusetzen.
+  // Bei aktivem Filter zeigt BlockerList intern "Keine Sperrtermine gefunden."
+  // und behält den Filter-Header bedienbar.
+  const isEmpty =
+    !loading && blockers.length === 0 && memberFilter === null && includePast === false;
 
   const memberName = useCallback(
     (memberId: number): string => {
