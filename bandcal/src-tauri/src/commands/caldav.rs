@@ -370,7 +370,28 @@ pub async fn sync_caldav_inner(
             .collect::<Vec<_>>()
             .join(",");
 
-        // Step 0: Find forwarded BandCal event IDs for zombie icloud_events and cascade-delete them
+        // Step 0: iPhone-Delete-Cascade (siehe debug session iphone-delete-hard-deletes)
+        //
+        // Wenn eine icloud_events-Row aus dem REPORT verschwindet, hatte das
+        // bisher einen 4-Tabellen-hard-DELETE der weitergeleiteten BandCal-
+        // Events zur Folge. Das hat den UPDATE...CANCELLED-Pfad und den
+        // CANCEL-Mail-Loop (siehe :2191) komplett ueberholt -> Termin
+        // verschwand silent, keine CANCEL-Mail, Y@bandcal.app blieb auf
+        // iCloud als Geister-Termin bei Mitgliedern.
+        //
+        // Soll-Verhalten (symmetrisch zu cancel_and_delete_event in
+        // events.rs:579):
+        //   1. CalDAV-DELETE der Y@bandcal.app-Mirror-Kopie auf iCloud
+        //      (nur wenn caldav_push_log eine PUT-Row haelt - das traegt
+        //      Beweis fuer Mirror-Existenz; bei Fehler: log::warn +
+        //      weiter, KEIN Sync-Abbruch)
+        //   2. UPDATE events SET status='CANCELLED', sequence=sequence+1
+        //      -> Mail-Loop bei :2191 picked das automatisch auf
+        //   3. UPDATE icloud_event_forwards SET suppressed_at=...
+        //      -> Re-Import-Schutz (tragender Mechanismus, nicht der DELETE)
+        //   4. caldav_push_log nur loeschen NACH erfolgreichem CalDAV-DELETE
+        //      (oder bei 404 "schon weg") - bei Fehler vorher behalten
+        //   5. event_members + event_send_log BLEIBEN -> Mail-Loop braucht sie
         let find_forwarded_sql = format!(
             "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief \
              INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id \
@@ -391,58 +412,190 @@ pub async fn sync_caldav_inner(
             }
         };
 
-        // Cascade-delete forwarded BandCal events (manual cascade, no PRAGMA foreign_keys)
+        // CalDAV-Credentials einmal pro Sync laden (None = nicht verbunden,
+        // dann skippen wir den Remote-DELETE).
+        let caldav_creds: Option<(String, String, String)> = if !forwarded_event_ids.is_empty() {
+            match read_caldav_push_settings(db, "event").await {
+                Ok(c) => c,
+                Err(e) => {
+                    log::warn!(
+                        "Zombie cascade: read_caldav_push_settings fehlgeschlagen, ueberspringe Remote-DELETE: {}",
+                        e
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let caldav_client = caldav_creds.as_ref().and_then(|_| {
+            match caldav::client::build_caldav_client() {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::warn!(
+                        "Zombie cascade: build_caldav_client fehlgeschlagen, ueberspringe Remote-DELETE: {}",
+                        e
+                    );
+                    None
+                }
+            }
+        });
+
+        let mut cancelled_count = 0usize;
         for ev_id in &forwarded_event_ids {
-            if let Err(e) =
-                sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
-                    .bind(ev_id)
-                    .execute(db)
-                    .await
+            // 1) Y@bandcal-Mirror auf iCloud loeschen, sofern wir je gepusht
+            //    haben. caldav_push_log traegt ausschliesslich erfolgreiche
+            //    PUTs (Schema: 20260301000008_caldav_push_tracking.sql) -
+            //    eine Row hier ist Beweis dass die Mirror-Kopie auf iCloud
+            //    liegt. Fehler hier sind soft (log::warn): Sync darf an
+            //    iCloud-Hustern nicht zerschellen, push_log bleibt fuer
+            //    naechsten Versuch erhalten.
+            let push_row = sqlx::query(
+                "SELECT caldav_href, caldav_etag FROM caldav_push_log \
+                 WHERE item_type = 'event' AND item_id = ?",
+            )
+            .bind(ev_id)
+            .fetch_optional(db)
+            .await;
+
+            let mut remote_delete_ok = true; // true = push_log-Eintrag darf weg
+            let mut had_push_log = false;
+
+            match push_row {
+                Ok(Some(row)) => {
+                    had_push_log = true;
+                    let href: Option<String> = row.try_get("caldav_href").ok();
+                    let etag: Option<String> = row.try_get("caldav_etag").ok();
+
+                    if let (Some(href_val), Some((calendar_url, username, password)), Some(client)) =
+                        (href.as_ref(), caldav_creds.as_ref(), caldav_client.as_ref())
+                    {
+                        if !href_val.is_empty() {
+                            match caldav::client::resolve_url(calendar_url, href_val) {
+                                Ok(absolute_url) => {
+                                    match caldav::client::caldav_delete(
+                                        client,
+                                        &absolute_url,
+                                        username,
+                                        password,
+                                        etag.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => {
+                                            log::info!(
+                                                "Zombie cascade: Y@bandcal-Mirror auf iCloud geloescht fuer Event {} ({})",
+                                                ev_id,
+                                                absolute_url
+                                            );
+                                        }
+                                        Err(e) => {
+                                            // Soft-Error: Sync laeuft weiter, push_log
+                                            // bleibt fuer naechsten Versuch.
+                                            log::warn!(
+                                                "Zombie cascade: CalDAV-DELETE Y@bandcal fuer Event {} fehlgeschlagen ({}), push_log bleibt erhalten",
+                                                ev_id,
+                                                e
+                                            );
+                                            remote_delete_ok = false;
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Zombie cascade: resolve_url fuer Event {} fehlgeschlagen ({}), push_log bleibt erhalten",
+                                        ev_id,
+                                        e
+                                    );
+                                    remote_delete_ok = false;
+                                }
+                            }
+                        }
+                    } else {
+                        // CalDAV nicht verbunden / kein Client / kein href
+                        // -> push_log behalten, naechster Sync versucht es neu.
+                        log::info!(
+                            "Zombie cascade: CalDAV nicht verbunden oder kein href, ueberspringe Remote-DELETE fuer Event {}",
+                            ev_id
+                        );
+                        remote_delete_ok = false;
+                    }
+                }
+                Ok(None) => {
+                    // Kein push_log-Eintrag -> wir haben nie gepusht, nichts
+                    // auf iCloud zu loeschen, nichts aufzuraeumen.
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Zombie cascade: caldav_push_log lookup fuer Event {} fehlgeschlagen: {}",
+                        ev_id,
+                        e
+                    );
+                    remote_delete_ok = false;
+                }
+            }
+
+            // 2) Status auf CANCELLED + sequence++ -> Mail-Loop (:2191)
+            //    picked das automatisch auf und sendet CANCEL an alle
+            //    Mitglieder mit prior REQUEST (Join auf event_send_log).
+            if let Err(e) = sqlx::query(
+                "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
+                 updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            )
+            .bind(ev_id)
+            .execute(db)
+            .await
             {
                 log::warn!(
-                    "Zombie cascade: failed to delete caldav_push_log for event {}: {}",
+                    "Zombie cascade: UPDATE events CANCELLED fuer Event {} fehlgeschlagen: {}",
+                    ev_id,
+                    e
+                );
+                continue;
+            }
+
+            // 3) Re-Import-Schutz: Auto-Import-Filter (:544-548) skippt
+            //    suppressed Forwards. Tragender Mechanismus.
+            if let Err(e) = sqlx::query(
+                "UPDATE icloud_event_forwards SET suppressed_at = CURRENT_TIMESTAMP \
+                 WHERE bandcal_event_id = ?",
+            )
+            .bind(ev_id)
+            .execute(db)
+            .await
+            {
+                log::warn!(
+                    "Zombie cascade: UPDATE icloud_event_forwards.suppressed_at fuer Event {} fehlgeschlagen: {}",
                     ev_id,
                     e
                 );
             }
-            if let Err(e) = sqlx::query("DELETE FROM event_members WHERE event_id = ?")
+
+            // 4) caldav_push_log nur loeschen wenn Remote-DELETE erfolgreich
+            //    (oder es gab nie einen REQUEST-Push). Bei Fehler: behalten,
+            //    naechster Sync nimmt einen erneuten Anlauf.
+            if had_push_log && remote_delete_ok {
+                if let Err(e) = sqlx::query(
+                    "DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
+                )
                 .bind(ev_id)
                 .execute(db)
                 .await
-            {
-                log::warn!(
-                    "Zombie cascade: failed to delete event_members for event {}: {}",
-                    ev_id,
-                    e
-                );
+                {
+                    log::warn!(
+                        "Zombie cascade: caldav_push_log DELETE fuer Event {} fehlgeschlagen: {}",
+                        ev_id,
+                        e
+                    );
+                }
             }
-            if let Err(e) = sqlx::query("DELETE FROM event_send_log WHERE event_id = ?")
-                .bind(ev_id)
-                .execute(db)
-                .await
-            {
-                log::warn!(
-                    "Zombie cascade: failed to delete event_send_log for event {}: {}",
-                    ev_id,
-                    e
-                );
-            }
-            if let Err(e) = sqlx::query("DELETE FROM events WHERE id = ?")
-                .bind(ev_id)
-                .execute(db)
-                .await
-            {
-                log::warn!(
-                    "Zombie cascade: failed to delete events for event {}: {}",
-                    ev_id,
-                    e
-                );
-            }
+
+            cancelled_count += 1;
         }
-        if !forwarded_event_ids.is_empty() {
+        if cancelled_count > 0 {
             log::info!(
-                "CalDAV Sync: {} weitergeleitete BandCal-Events geloescht (Quelle auf iCloud entfernt)",
-                forwarded_event_ids.len()
+                "CalDAV Sync: {} weitergeleitete BandCal-Events auf CANCELLED gesetzt (iCloud-Quelle entfernt) - Mail-Loop versendet CANCEL beim naechsten Lauf",
+                cancelled_count
             );
         }
 
