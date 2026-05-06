@@ -9,6 +9,14 @@ interface EventModalDialogsProps {
   deleteConfirmOpen: boolean;
   onDeleteConfirmOpenChange: (open: boolean) => void;
   onDelete: () => Promise<void>;
+  /**
+   * True if a REQUEST mail has already been sent for this event.
+   * When true, the delete confirmation dialog uses the
+   * "Termin absagen und löschen" wording so the user understands that
+   * METHOD:CANCEL mails will go out as part of the action.
+   * Wired from `useEventForm.sendStatus?.last_sent_at`.
+   */
+  hasBeenSent?: boolean;
   sendDialogOpen: boolean;
   onSendDialogOpenChange: (open: boolean) => void;
   onSent: () => void;
@@ -23,6 +31,7 @@ export function EventModalDialogs({
   deleteConfirmOpen,
   onDeleteConfirmOpenChange,
   onDelete,
+  hasBeenSent = false,
   sendDialogOpen,
   onSendDialogOpenChange,
   onSent,
@@ -30,18 +39,28 @@ export function EventModalDialogs({
   onCancelDialogOpenChange,
   onCancelled,
 }: EventModalDialogsProps) {
+  // Title + description + button label switch based on whether the event has
+  // already been sent. The cancel-and-delete path also flips the event to
+  // CANCELLED and emits METHOD:CANCEL mails -- the user must understand that
+  // before clicking the destructive button.
+  const dialogTitle = hasBeenSent ? 'Termin absagen und löschen?' : 'Termin löschen?';
+  const dialogDescription = hasBeenSent
+    ? 'Allen Teilnehmern wird eine Absage-E-Mail (ICS METHOD:CANCEL) gesendet, die iCloud-Kopie wird entfernt und der Termin wird als „Abgesagt" markiert. Diese Aktion kann nicht rückgängig gemacht werden.'
+    : 'Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.';
+  const confirmLabel = hasBeenSent ? 'Absagen und löschen' : 'Löschen';
+
   return (
     <>
       {/* Delete confirmation dialog */}
       <AlertDialog.Root open={deleteConfirmOpen} onOpenChange={onDeleteConfirmOpenChange}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[440px] rounded-lg border border-border bg-card p-6 shadow-xl">
             <AlertDialog.Title className="text-base font-semibold mb-2">
-              Termin löschen?
+              {dialogTitle}
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.
+              {dialogDescription}
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>
@@ -58,7 +77,7 @@ export function EventModalDialogs({
                   onClick={onDelete}
                   className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
                 >
-                  Löschen
+                  {confirmLabel}
                 </button>
               </AlertDialog.Action>
             </div>

@@ -288,6 +288,9 @@ export interface SyncAndNotifyResult {
   synced: number;
   newEmailsSent: number;
   updateEmailsSent: number;
+  /** Cancel-mails (METHOD:CANCEL) sent for events that became CANCELLED
+   *  since the last successful REQUEST. */
+  cancelEmailsSent?: number;
   emailErrors: string[];
   syncErrors: string[];
   cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
@@ -463,6 +466,15 @@ export const api = {
   getEventMembersBatch: (eventIds: number[]): Promise<Record<number, number[]>> =>
     invoke('get_event_members_batch', { eventIds }),
   deleteEvent: (id: number): Promise<void> => invoke('delete_event', { id }),
+  /**
+   * Cancel-and-delete: flips the event to CANCELLED, sends METHOD:CANCEL
+   * mails to all members who previously got a REQUEST, then performs the
+   * CalDAV-DELETE for both the pushed copy and (if applicable) the
+   * iCloud source. The events row stays as CANCELLED for audit trail.
+   * Use this whenever event_send_log already has a REQUEST entry.
+   */
+  cancelAndDeleteEvent: (id: number, reason?: string): Promise<void> =>
+    invoke('cancel_and_delete_event', { id, reason: reason ?? null }),
 
   // CalDAV / iCloud commands
   testCaldavConnection: (

@@ -219,10 +219,15 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      const totalEmails = result.newEmailsSent + result.updateEmailsSent;
+      const cancelEmails = result.cancelEmailsSent ?? 0;
+      const totalEmails = result.newEmailsSent + result.updateEmailsSent + cancelEmails;
       let message = `${result.synced} Termine synchronisiert, ${totalEmails} E-Mails versendet`;
-      if (result.newEmailsSent > 0 && result.updateEmailsSent > 0) {
-        message = `${result.synced} Termine synchronisiert, ${result.newEmailsSent} neue + ${result.updateEmailsSent} Update-E-Mails versendet`;
+      const parts: string[] = [];
+      if (result.newEmailsSent > 0) parts.push(`${result.newEmailsSent} neue`);
+      if (result.updateEmailsSent > 0) parts.push(`${result.updateEmailsSent} Update`);
+      if (cancelEmails > 0) parts.push(`${cancelEmails} Absage`);
+      if (parts.length > 1) {
+        message = `${result.synced} Termine synchronisiert, ${parts.join(' + ')}-E-Mails versendet`;
       }
 
       if (result.emailErrors.length > 0) {

@@ -353,13 +353,38 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   async function handleDelete(): Promise<void> {
     if (!event) return;
+    // Bug post-19 (delete-event-no-cancel-mails): if a REQUEST mail has
+    // ever been sent for this event, we must NOT hard-delete. Instead we
+    // route through cancel_and_delete_event so the members receive a
+    // METHOD:CANCEL mail and the iCloud-forwarded source gets cleanly
+    // suppressed (no auto-import re-trigger).
+    //
+    // sendStatus is already loaded by the modal's init effect and
+    // `last_sent_at != null` is exactly the "REQUEST has gone out"
+    // signal we need.
+    const hasBeenSent = !!sendStatus?.last_sent_at;
     try {
-      await api.deleteEvent(event.id);
+      if (hasBeenSent) {
+        await api.cancelAndDeleteEvent(event.id);
+      } else {
+        await api.deleteEvent(event.id);
+      }
       onSaved();
       onOpenChange(false);
     } catch (err) {
-      setSaveError(typeof err === 'string' ? err : 'Löschen fehlgeschlagen');
-      showApiError(err, 'Termin konnte nicht geloescht werden');
+      setSaveError(
+        typeof err === 'string'
+          ? err
+          : hasBeenSent
+            ? 'Absage und Löschen fehlgeschlagen'
+            : 'Löschen fehlgeschlagen',
+      );
+      showApiError(
+        err,
+        hasBeenSent
+          ? 'Termin konnte nicht abgesagt und geloescht werden'
+          : 'Termin konnte nicht geloescht werden',
+      );
     } finally {
       setDeleteConfirmOpen(false);
     }

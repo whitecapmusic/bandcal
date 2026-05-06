@@ -1287,14 +1287,39 @@ pub(crate) async fn send_invitation_inner(
 
 /// Send cancellation emails (METHOD:CANCEL) to all non-Manager active event members.
 ///
-/// Also updates the event status to 'abgesagt' and increments SEQUENCE before sending.
+/// Also updates the event status to 'CANCELLED' and increments SEQUENCE before sending.
 /// Sends METHOD:CANCEL ICS with red HTML template variant.
+///
+/// Thin wrapper around `send_cancel_inner` with `mutate_status_and_seq = true`,
+/// because this Tauri command is invoked by the CancelDialog and is responsible
+/// for the status flip.
 #[tauri::command]
 pub async fn send_event_cancel(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
     event_id: i64,
     cancel_reason: Option<String>,
+) -> Result<SendResult> {
+    send_cancel_inner(&state.db, &app, event_id, cancel_reason, true).await
+}
+
+/// Inner implementation of send_event_cancel, callable without Tauri State wrapper.
+///
+/// Used by both the Tauri command (`send_event_cancel`) and `sync_and_notify`.
+///
+/// `mutate_status_and_seq`:
+/// - `true`  -> sets event status to CANCELLED and bumps sequence (used by the
+///              CancelDialog flow where the event has not yet been flipped).
+/// - `false` -> assumes the caller already flipped status to CANCELLED and bumped
+///              the sequence (used by `sync_and_notify` after `update_event` has
+///              already done both). The function still loads the (current)
+///              sequence from the DB so the ICS carries the right value.
+pub(crate) async fn send_cancel_inner(
+    db: &sqlx::SqlitePool,
+    app: &tauri::AppHandle,
+    event_id: i64,
+    cancel_reason: Option<String>,
+    mutate_status_and_seq: bool,
 ) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::{build_ics, AttendeeInfo};
@@ -1303,9 +1328,13 @@ pub async fn send_event_cancel(
     use sqlx::Row;
     use tauri::Emitter;
 
-    log::info!("Absage-E-Mail senden: Event {}", event_id);
+    log::info!(
+        "Absage-E-Mail senden (inner): Event {} (mutate_status_and_seq={})",
+        event_id,
+        mutate_status_and_seq
+    );
 
-    let settings = get_settings_inner(&state.db).await?;
+    let settings = get_settings_inner(db).await?;
 
     if settings.smtp_host.trim().is_empty() {
         return Err(AppError::Other(
@@ -1313,16 +1342,13 @@ pub async fn send_event_cancel(
         ));
     }
 
-    // D-01 (Phase 14): Load the event BEFORE any mutation. The status update
-    // and sequence increment are deferred until after the SMTP gate
-    // (mailer.test_connection) succeeds, so that a failed SMTP connection
-    // leaves the events row completely unchanged.
+    // Load the event metadata. Sequence is read AFTER any potential UPDATE below.
     let event = sqlx::query(
         "SELECT id, uid, title, start_at, end_at, location, description, \
          all_day, event_type, status, sequence FROM events WHERE id = ?",
     )
     .bind(event_id)
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .await?;
 
     let event_uid: String = event.get("uid");
@@ -1333,9 +1359,6 @@ pub async fn send_event_cancel(
     let event_desc: Option<String> = event.get("description");
     let event_all_day: i64 = event.get("all_day");
     let event_type: String = event.get("event_type");
-    // Note: `sequence` is intentionally NOT read here. It will be loaded fresh
-    // AFTER the SMTP gate and the UPDATE have run, so the ICS carries the
-    // post-increment value. See D-01 (Phase 14).
 
     // Load only members who previously received a REQUEST for this event
     let members = sqlx::query(
@@ -1347,21 +1370,20 @@ pub async fn send_event_cancel(
            AND esl.method = 'REQUEST' AND esl.status = 'sent'",
     )
     .bind(event_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
 
-    // Count total event members for logging
     let total_event_members: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM event_members em \
          JOIN members m ON m.id = em.member_id \
          WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1",
     )
     .bind(event_id)
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .await?;
 
     log::info!(
-        "Cancel mail: {} of {} event members previously received REQUEST",
+        "Cancel mail (inner): {} of {} event members previously received REQUEST",
         members.len(),
         total_event_members
     );
@@ -1374,7 +1396,7 @@ pub async fn send_event_cancel(
          WHERE em.event_id = ? AND m.active = 1",
     )
     .bind(event_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
 
     // Build SMTP transport
@@ -1397,30 +1419,27 @@ pub async fn send_event_cancel(
             .build(),
     };
 
-    // D-01 (Phase 14): Gate — no events-table status/sequence writes may occur before this call.
-    // Test SMTP connection before sending to avoid N identical errors AND before any DB mutation,
-    // so that a failed SMTP connection leaves the event row untouched.
+    // SMTP gate before any DB mutation, mirroring the public command's contract.
     mailer.test_connection().await.map_err(|e| {
         log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
         AppError::Smtp(e)
     })?;
 
-    // D-01: UPDATE status only AFTER SMTP connectivity confirmed.
-    // Before this point, any early return leaves the event in its prior status.
-    // Per D-04/D-05 the sequence is NOT rolled back on partial send failure —
-    // as long as this UPDATE ran, the status stays CANCELLED.
-    sqlx::query(
-        "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-         updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(event_id)
-    .execute(&state.db)
-    .await?;
+    if mutate_status_and_seq {
+        // Public command path: flip status + bump sequence after SMTP gate.
+        sqlx::query(
+            "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
+             updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(event_id)
+        .execute(db)
+        .await?;
+    }
 
-    // Reload the (now incremented) sequence for ICS generation.
+    // Reload the (now incremented, or already-bumped) sequence for ICS generation.
     let event_seq: i64 = sqlx::query_scalar::<_, i64>("SELECT sequence FROM events WHERE id = ?")
         .bind(event_id)
-        .fetch_one(&state.db)
+        .fetch_one(db)
         .await?;
 
     let total = members.len();
@@ -1428,7 +1447,6 @@ pub async fn send_event_cancel(
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    // Build attendee list for ICS
     let attendees: Vec<AttendeeInfo> = all_members
         .iter()
         .map(|m| AttendeeInfo {
@@ -1454,7 +1472,7 @@ pub async fn send_event_cancel(
         .bind(event_id)
         .bind(member_id)
         .bind(event_seq)
-        .fetch_one(&state.db)
+        .fetch_one(db)
         .await
         .unwrap_or(0)
             > 0;
@@ -1469,7 +1487,6 @@ pub async fn send_event_cancel(
             continue;
         }
 
-        // Build CANCEL ICS
         let ics = build_ics(
             "CANCEL",
             &event_uid,
@@ -1546,9 +1563,6 @@ pub async fn send_event_cancel(
             }
         };
 
-        // Send log INSERT: single statement, inherently atomic in SQLite.
-        // Intentionally NOT wrapped in a multi-statement transaction because
-        // the SMTP send above is an irreversible external side effect (INTG-04).
         sqlx::query(
             "INSERT INTO event_send_log \
              (event_id, member_id, sequence_sent, method, status, error) \
@@ -1559,7 +1573,7 @@ pub async fn send_event_cancel(
         .bind(event_seq)
         .bind(log_status)
         .bind(log_error.as_deref())
-        .execute(&state.db)
+        .execute(db)
         .await
         .map_err(|e| {
             log::error!(
@@ -1579,7 +1593,6 @@ pub async fn send_event_cancel(
             }
         }
 
-        // Emit progress event
         let _ = app.emit(
             "send_progress",
             SendProgress {

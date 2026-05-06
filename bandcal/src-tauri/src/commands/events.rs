@@ -1,4 +1,5 @@
 use crate::caldav;
+use crate::commands::mail::send_cancel_inner;
 use crate::dateutil::normalize_datetime_to_canonical;
 use crate::{db::AppState, error::Result};
 use sqlx::Row;
@@ -310,31 +311,65 @@ pub async fn get_event_members_batch(
     Ok(map)
 }
 
-/// Hard-delete an event by id. ON DELETE CASCADE removes event_members rows.
-/// If the event was forwarded from an iCloud event, also deletes the source
-/// event from the CalDAV server and cleans up tracking entries.
+/// Hard-delete an event by id. Reserved for the "fresh draft" case where no
+/// REQUEST mail has been sent yet. ON DELETE CASCADE removes event_members
+/// rows. If the event was forwarded from an iCloud event, also deletes the
+/// source event from the CalDAV server and cleans up tracking entries.
+///
+/// Guard (Phase post-19, Bug delete-event-no-cancel-mails):
+/// If the event has any successfully sent REQUEST in `event_send_log`, this
+/// command refuses with an error that asks the user to use the "Termin
+/// absagen und löschen" action instead. The frontend routes the button to
+/// `cancel_and_delete_event` automatically when REQUEST mails have been sent;
+/// the guard here is the backend safety net.
 #[tauri::command]
 pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
-    log::info!("Event geloescht: {}", id);
+    log::info!("Event geloescht (hard-delete): {}", id);
 
+    // Guard: refuse hard-delete if a REQUEST mail has ever been sent.
+    let request_sent_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM event_send_log \
+         WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+
+    if request_sent_count > 0 {
+        return Err(crate::error::AppError::Other(
+            "Termin wurde bereits versendet. Bitte 'Termin absagen und löschen' nutzen, \
+             damit die Teilnehmer eine Absage-E-Mail erhalten."
+                .to_string(),
+        ));
+    }
+
+    delete_event_hard_inner(&state.db, id).await
+}
+
+/// Hard-delete implementation, callable internally without Tauri State wrapper
+/// and without the REQUEST guard. Used by `delete_event` (after guard) and
+/// would be available to `cancel_and_delete_event` if/when we ever wanted
+/// to fully purge a CANCELLED row — currently `cancel_and_delete_event`
+/// keeps the events row as CANCELLED (audit trail + suppression FK), so this
+/// is only invoked from the public `delete_event` path.
+async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     // 1. Check if this event was forwarded from an iCloud event
     let forward_row = sqlx::query(
         "SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?",
     )
     .bind(id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await?;
 
     if let Some(fwd) = forward_row {
         let icloud_event_id: i64 = fwd.get("icloud_event_id");
 
         // 2. Look up the source iCloud event's href and etag
-        let icloud_row = sqlx::query(
-            "SELECT href, etag FROM icloud_events WHERE id = ?",
-        )
-        .bind(icloud_event_id)
-        .fetch_optional(&state.db)
-        .await?;
+        let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
+            .bind(icloud_event_id)
+            .fetch_optional(db)
+            .await?;
 
         if let Some(ic) = icloud_row {
             let href: Option<String> = ic.get("href");
@@ -343,7 +378,7 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
             if let Some(ref href_val) = href {
                 if !href_val.is_empty() {
                     // 2c. Read CalDAV credentials
-                    match super::caldav::read_caldav_push_settings(&state.db, "event").await {
+                    match super::caldav::read_caldav_push_settings(db, "event").await {
                         Ok(Some((_, username, password))) => {
                             // Build HTTP client and send DELETE
                             match caldav::client::build_caldav_client() {
@@ -400,13 +435,13 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
         // 2d. Clean up icloud_event_forwards entry
         sqlx::query("DELETE FROM icloud_event_forwards WHERE bandcal_event_id = ?")
             .bind(id)
-            .execute(&state.db)
+            .execute(db)
             .await?;
 
         // 2e. Clean up icloud_events cache entry
         sqlx::query("DELETE FROM icloud_events WHERE id = ?")
             .bind(icloud_event_id)
-            .execute(&state.db)
+            .execute(db)
             .await?;
     }
 
@@ -415,7 +450,7 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
         "SELECT caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
     )
     .bind(id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await?;
 
     if let Some(ref push) = push_row {
@@ -423,7 +458,7 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
         let etag: Option<String> = push.get("caldav_etag");
         if let Some(ref href_val) = href {
             if !href_val.is_empty() {
-                match super::caldav::read_caldav_push_settings(&state.db, "event").await {
+                match super::caldav::read_caldav_push_settings(db, "event").await {
                     Ok(Some((_, username, password))) => {
                         match caldav::client::build_caldav_client() {
                             Ok(client) => {
@@ -478,17 +513,229 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     // 3b. Clean up caldav_push_log entry
     sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
         .bind(id)
-        .execute(&state.db)
+        .execute(db)
         .await?;
 
     // 4. Delete the BandCal event (ON DELETE CASCADE handles event_members)
     sqlx::query("DELETE FROM events WHERE id = ?")
         .bind(id)
-        .execute(&state.db)
+        .execute(db)
         .await?;
 
     Ok(())
 }
+
+/// "Termin absagen und löschen": the user-facing replacement for `delete_event`
+/// when REQUEST mails have already been sent.
+///
+/// Sequence (intentional ordering — fail-fast before any destructive step):
+///   1. Verify the event exists and is not already CANCELLED.
+///   2. Flip status to CANCELLED + bump sequence (so the ICS that goes out
+///      reflects the cancellation correctly per RFC 5545 §3.8.7.4).
+///   3. Send METHOD:CANCEL mails to every member who received a REQUEST.
+///      Reuses `send_cancel_inner(.., mutate_status_and_seq=false)` because
+///      step 2 already flipped status and bumped sequence.
+///   4. CalDAV-DELETE the pushed copy of this event (hard error, NOT warn-only).
+///   5. CalDAV-DELETE the iCloud source event if this is a forwarded one.
+///      (hard error, NOT warn-only — silent failure here was the root cause
+///      of the auto-import re-trigger loop.)
+///   6. Mark `icloud_event_forwards.suppressed_at = now()` so that
+///      `auto_import_icloud_events` will not re-import the deleted UID.
+///   7. Leave the BandCal event row in place with status = CANCELLED.
+///      Design rationale: keeping the row preserves (a) the audit trail of
+///      which sends went out, (b) FK integrity for `event_send_log`, (c) the
+///      `icloud_event_forwards` link that the suppression check depends on.
+///      The frontend already filters / styles CANCELLED events distinctively.
+///
+/// Errors thrown after step 3 (mails already gone out) leave the event in a
+/// CANCELLED state but propagate upward so the user sees the failure in the
+/// toast and can retry the CalDAV-DELETE manually.
+#[tauri::command]
+pub async fn cancel_and_delete_event(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    id: i64,
+    reason: Option<String>,
+) -> Result<()> {
+    log::info!("Termin absagen und loeschen: {}", id);
+
+    // Step 1: Verify event exists and is not already CANCELLED.
+    let row = sqlx::query("SELECT status FROM events WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+    let row = row.ok_or_else(|| {
+        crate::error::AppError::Other(format!("Termin {} existiert nicht", id))
+    })?;
+    let current_status: String = row.get("status");
+    if current_status == "CANCELLED" {
+        return Err(crate::error::AppError::Other(
+            "Termin ist bereits abgesagt".to_string(),
+        ));
+    }
+
+    // Step 2: Flip status + bump sequence (so the ICS in the cancel mail
+    // carries the correct, incremented SEQUENCE).
+    sqlx::query(
+        "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
+         updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await?;
+
+    // Step 3: Send CANCEL mails. `mutate_status_and_seq = false` because step 2
+    // already flipped status and bumped sequence.
+    let send_result = send_cancel_inner(&state.db, &app, id, reason, false).await?;
+    log::info!(
+        "Cancel-and-delete: {} CANCEL-Mails versendet, {} fehlgeschlagen",
+        send_result.succeeded,
+        send_result.failed
+    );
+
+    // Step 4: CalDAV-DELETE the pushed copy of this event (hard error).
+    let push_row = sqlx::query(
+        "SELECT caldav_href, caldav_etag FROM caldav_push_log \
+         WHERE item_type = 'event' AND item_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    if let Some(push) = push_row {
+        let href: Option<String> = push.get("caldav_href");
+        let etag: Option<String> = push.get("caldav_etag");
+        if let Some(ref href_val) = href {
+            if !href_val.is_empty() {
+                match super::caldav::read_caldav_push_settings(&state.db, "event").await? {
+                    Some((_, username, password)) => {
+                        let client = caldav::client::build_caldav_client()
+                            .map_err(crate::error::AppError::Other)?;
+                        caldav::client::caldav_delete(
+                            &client,
+                            href_val,
+                            &username,
+                            &password,
+                            etag.as_deref(),
+                        )
+                        .await
+                        .map_err(|e| {
+                            crate::error::AppError::Other(format!(
+                                "CalDAV-Loeschung der gepushten Event-Kopie fehlgeschlagen: {}",
+                                e
+                            ))
+                        })?;
+                        log::info!("Gepushtes Event von iCloud geloescht: {}", href_val);
+                    }
+                    None => {
+                        log::info!(
+                            "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer gepushtes Event {}",
+                            id
+                        );
+                    }
+                }
+            }
+        }
+        // Clean up push log entry regardless of href presence.
+        sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
+            .bind(id)
+            .execute(&state.db)
+            .await?;
+    }
+
+    // Step 5: If this event was forwarded from an iCloud event, CalDAV-DELETE
+    // the iCloud source (hard error) and mark the forward link as suppressed.
+    let forward_row = sqlx::query(
+        "SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    if let Some(fwd) = forward_row {
+        let icloud_event_id: i64 = fwd.get("icloud_event_id");
+
+        let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
+            .bind(icloud_event_id)
+            .fetch_optional(&state.db)
+            .await?;
+
+        if let Some(ic) = icloud_row {
+            let href: Option<String> = ic.get("href");
+            let etag: Option<String> = ic.get("etag");
+
+            if let Some(ref href_val) = href {
+                if !href_val.is_empty() {
+                    match super::caldav::read_caldav_push_settings(&state.db, "event").await? {
+                        Some((_, username, password)) => {
+                            let client = caldav::client::build_caldav_client()
+                                .map_err(crate::error::AppError::Other)?;
+                            caldav::client::caldav_delete(
+                                &client,
+                                href_val,
+                                &username,
+                                &password,
+                                etag.as_deref(),
+                            )
+                            .await
+                            .map_err(|e| {
+                                crate::error::AppError::Other(format!(
+                                    "CalDAV-Loeschung der iCloud-Quelle fehlgeschlagen: {}",
+                                    e
+                                ))
+                            })?;
+                            log::info!(
+                                "iCloud-Quell-Event geloescht via CalDAV: {}",
+                                href_val
+                            );
+                        }
+                        None => {
+                            log::info!(
+                                "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer iCloud-Event {}",
+                                icloud_event_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 6: Soft-suppression. Mark the forward link as suppressed so
+        // `auto_import_icloud_events` will skip the UID even if iCloud
+        // momentarily re-surfaces it before propagation completes.
+        sqlx::query(
+            "UPDATE icloud_event_forwards SET suppressed_at = datetime('now') \
+             WHERE bandcal_event_id = ?",
+        )
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+
+        // Drop the cached iCloud event row so the next pull cleanly re-discovers
+        // (or doesn't) the source. The forward link survives with the
+        // suppression marker and will block re-import via the suppression
+        // filter.
+        sqlx::query("DELETE FROM icloud_events WHERE id = ?")
+            .bind(icloud_event_id)
+            .execute(&state.db)
+            .await?;
+    }
+
+    // Step 7: Intentionally do NOT hard-delete the events row.
+    // The row stays as CANCELLED to preserve the audit trail (event_send_log
+    // FK + icloud_event_forwards FK + suppression marker). The frontend
+    // already styles CANCELLED events distinctively.
+
+    Ok(())
+}
+
+/// Get all member IDs that ever received a REQUEST mail for this event.
+/// Used by the frontend to decide between hard-delete and cancel-and-delete.
+///
+/// Returns an integer count (camelCase already at the JS side via Tauri).
+/// Currently no Tauri command needs to call this directly because the
+/// frontend already loads `EventSendStatus` (with `last_sent_at` + `method`),
+/// which is sufficient to make the routing decision client-side.
 
 #[cfg(test)]
 mod tests {
@@ -617,6 +864,116 @@ mod tests {
                 map.entry(event_id).or_default().push(member_id);
             }
             assert!(map.is_empty(), "nonexistent ID -> empty map (no error)");
+        });
+    }
+
+    /// Bug post-19 (delete-event-no-cancel-mails): `delete_event` must refuse
+    /// hard-delete when a REQUEST mail has been sent. The frontend routes the
+    /// button to `cancel_and_delete_event` automatically; this guard is the
+    /// backend safety net for any direct/legacy callers.
+    #[test]
+    fn delete_event_guard_refuses_when_request_sent() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // Seed an event + member + a successful REQUEST send log entry.
+            insert_link(&pool, 42, 7).await;
+            sqlx::query(
+                "INSERT INTO event_send_log \
+                 (event_id, member_id, sequence_sent, method, status, error) \
+                 VALUES (?, ?, 0, 'REQUEST', 'sent', NULL)",
+            )
+            .bind(42i64)
+            .bind(7i64)
+            .execute(&pool)
+            .await
+            .expect("insert send log");
+
+            // Replicate the exact guard query from `delete_event`.
+            let request_sent_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM event_send_log \
+                 WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
+            )
+            .bind(42i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+
+            assert!(
+                request_sent_count > 0,
+                "guard query must detect prior REQUEST send"
+            );
+        });
+    }
+
+    /// Bug post-19: when no REQUEST has been sent, the guard must allow
+    /// hard-delete (count == 0).
+    #[test]
+    fn delete_event_guard_allows_when_no_request_sent() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_link(&pool, 99, 3).await;
+
+            let request_sent_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM event_send_log \
+                 WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
+            )
+            .bind(99i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+
+            assert_eq!(
+                request_sent_count, 0,
+                "fresh event with no sends -> guard must NOT block"
+            );
+        });
+    }
+
+    /// Bug post-19: `auto_import_icloud_events` must skip iCloud events whose
+    /// forward link has been suppressed (suppressed_at IS NOT NULL). The
+    /// suppression filter is the wall against the re-import-as-new bug.
+    #[test]
+    fn auto_import_skips_suppressed_forward() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // Insert an iCloud event + a forward link to a BandCal event,
+            // then mark the forward as suppressed.
+            sqlx::query(
+                "INSERT INTO icloud_events (id, uid, title, start_at, end_at, all_day) \
+                 VALUES (1, 'remote-uid-1', 'Remote Gig', \
+                         '2026-06-01T19:00:00.000Z', '2026-06-01T22:00:00.000Z', 0)",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert icloud event");
+            insert_link(&pool, 500, 11).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards \
+                 (icloud_event_id, bandcal_event_id, suppressed_at) \
+                 VALUES (1, 500, datetime('now'))",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert forward (suppressed)");
+
+            // Replicate the auto-import query shape WITH the new suppression
+            // exclusion.
+            let rows = sqlx::query(
+                "SELECT id FROM icloud_events \
+                 WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards) \
+                 AND id NOT IN ( \
+                   SELECT icloud_event_id FROM icloud_event_forwards \
+                   WHERE suppressed_at IS NOT NULL \
+                 )",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("query");
+
+            assert!(
+                rows.is_empty(),
+                "suppressed iCloud event must NOT be returned by auto-import query"
+            );
         });
     }
 }

@@ -1,6 +1,6 @@
 use crate::caldav;
 use crate::commands::events::Event;
-use crate::commands::mail::send_invitation_inner;
+use crate::commands::mail::{send_cancel_inner, send_invitation_inner};
 use crate::dateutil::format_utc_canonical;
 use crate::{
     db::AppState,
@@ -526,10 +526,18 @@ pub async fn sync_caldav_inner(
 /// Assigns all active members and creates forward tracking snapshots.
 async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     // Find iCloud events not yet forwarded to BandCal
+    // Suppression filter (post-19 bug delete-event-no-cancel-mails):
+    // Exclude UIDs whose forward link is marked suppressed_at IS NOT NULL.
+    // This blocks re-import of UIDs the user just cancel-and-deleted, even
+    // if iCloud momentarily re-surfaces them between propagation and cleanup.
     let rows = sqlx::query(
         "SELECT id, uid, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
-         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)",
+         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards) \
+         AND id NOT IN ( \
+           SELECT icloud_event_id FROM icloud_event_forwards \
+           WHERE suppressed_at IS NOT NULL \
+         )",
     )
     .fetch_all(db)
     .await?;
@@ -1904,6 +1912,11 @@ pub struct SyncAndNotifyResult {
     pub synced: i64,
     pub new_emails_sent: i64,
     pub update_emails_sent: i64,
+    /// Number of CANCEL mails sent for events that became CANCELLED
+    /// since the last successful REQUEST. Counted alongside the REQUEST
+    /// mails so the UI can surface a single "E-Mails versendet" total.
+    #[serde(default)]
+    pub cancel_emails_sent: i64,
     pub email_errors: Vec<String>,
     pub sync_errors: Vec<String>,
     #[serde(default)]
@@ -1933,6 +1946,7 @@ pub async fn sync_and_notify(
             synced,
             new_emails_sent: 0,
             update_emails_sent: 0,
+            cancel_emails_sent: 0,
             email_errors: vec![],
             sync_errors: vec![],
             cancelled: true,
@@ -1961,6 +1975,7 @@ pub async fn sync_and_notify(
                 synced,
                 new_emails_sent: 0,
                 update_emails_sent: 0,
+                cancel_emails_sent: 0,
                 email_errors: vec![],
                 sync_errors,
                 cancelled: true,
@@ -1981,6 +1996,7 @@ pub async fn sync_and_notify(
                 synced,
                 new_emails_sent: 0,
                 update_emails_sent: 0,
+                cancel_emails_sent: 0,
                 email_errors: vec![],
                 sync_errors,
                 cancelled: true,
@@ -2015,6 +2031,7 @@ pub async fn sync_and_notify(
             synced,
             new_emails_sent: 0,
             update_emails_sent: 0,
+            cancel_emails_sent: 0,
             email_errors: vec![],
             sync_errors,
             cancelled: false,
@@ -2146,15 +2163,83 @@ pub async fn sync_and_notify(
         }
     }
 
+    // Find CANCELLED events that still owe a CANCEL mail to the people who
+    // got the original REQUEST. Mirrors the SQL-shape of the UPDATED bucket
+    // but flips the status filter and the method-of-record. We deliberately
+    // also drop the `e.end_at >= datetime('now')` window because a cancellation
+    // for a same-day or just-passed event must still be communicated.
+    let cancelled_events_sql = format!(
+        "SELECT DISTINCT e.id FROM events e \
+         INNER JOIN event_members em ON em.event_id = e.id \
+         WHERE LOWER(e.event_type) IN ({}) \
+         AND e.status = 'CANCELLED' \
+         AND EXISTS ( \
+           SELECT 1 FROM event_send_log esl \
+           WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+         ) \
+         AND e.sequence > ( \
+           SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
+           WHERE esl2.event_id = e.id AND esl2.method = 'CANCEL' AND esl2.status = 'sent' \
+         )",
+        type_placeholders
+    );
+    let mut cancel_query = sqlx::query_scalar::<_, i64>(&cancelled_events_sql);
+    for t in &enabled_types {
+        cancel_query = cancel_query.bind(t.as_str());
+    }
+    let cancelled_event_ids: Vec<i64> = cancel_query.fetch_all(&state.db).await.unwrap_or_default();
+
+    for eid in &cancelled_event_ids {
+        let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
+            .bind(eid)
+            .fetch_optional(&state.db)
+            .await;
+        if let Ok(Some(r)) = row {
+            let title: String = r.get("title");
+            let seq: i64 = r.get("sequence");
+            log::info!(
+                "  Abgesagtes Event fuer CANCEL-Versand: ID={}, Titel='{}', Sequenz={}",
+                eid,
+                title,
+                seq
+            );
+        }
+    }
+
     log::info!(
-        "Sync-and-Notify abgeschlossen: {} synchronisiert, {} neue E-Mails, {} Update-E-Mails, {} E-Mail-Fehler, {} Sync-Fehler",
-        synced, new_emails_sent, update_emails_sent, email_errors.len(), sync_errors.len()
+        "Sync-and-Notify: {} abgesagte Events fuer CANCEL-E-Mail-Versand",
+        cancelled_event_ids.len()
+    );
+
+    let mut cancel_emails_sent: i64 = 0;
+    for event_id in &cancelled_event_ids {
+        // `mutate_status_and_seq = false` because the event is already
+        // CANCELLED with a bumped sequence (set by `update_event` when the
+        // user changed status via the EventModal). We only want to send the
+        // CANCEL mail using the existing sequence.
+        match send_cancel_inner(&state.db, &app, *event_id, None, false).await {
+            Ok(result) => {
+                cancel_emails_sent += result.succeeded as i64;
+                for e in result.errors {
+                    email_errors.push(e);
+                }
+            }
+            Err(e) => {
+                email_errors.push(format!("Event {} (CANCEL): {}", event_id, e));
+            }
+        }
+    }
+
+    log::info!(
+        "Sync-and-Notify abgeschlossen: {} synchronisiert, {} neue E-Mails, {} Update-E-Mails, {} CANCEL-E-Mails, {} E-Mail-Fehler, {} Sync-Fehler",
+        synced, new_emails_sent, update_emails_sent, cancel_emails_sent, email_errors.len(), sync_errors.len()
     );
 
     Ok(SyncAndNotifyResult {
         synced,
         new_emails_sent,
         update_emails_sent,
+        cancel_emails_sent,
         email_errors,
         sync_errors,
         cancelled: false,

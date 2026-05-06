@@ -73,6 +73,7 @@ pub fn run() {
             commands::events::get_event_members,
             commands::events::get_event_members_batch,
             commands::events::delete_event,
+            commands::events::cancel_and_delete_event,
             commands::blockers::sync_all_feeds,
             commands::blockers::sync_single_member_feed,
             commands::blockers::cancel_sync,
