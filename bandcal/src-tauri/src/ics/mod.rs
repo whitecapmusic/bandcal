@@ -233,11 +233,14 @@ pub fn build_ics(
 
         // DTEND is exclusive: parse end date and add 1 day
         let end_date_str = &dtend[..10];
-        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d")
-            .unwrap_or_else(|e| {
-                log::error!("build_ics: NaiveDate parse failed for '{}': {}", end_date_str, e);
-                NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
-            });
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").unwrap_or_else(|e| {
+            log::error!(
+                "build_ics: NaiveDate parse failed for '{}': {}",
+                end_date_str,
+                e
+            );
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+        });
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
 
@@ -277,7 +280,8 @@ pub fn build_ics(
     // ORGANIZER — CN quoted per RFC 5545, folded if > 75 octets
     let organizer_line = format!(
         "ORGANIZER;CN=\"{}\":mailto:{}",
-        strip_crlf(organizer_name), strip_crlf(organizer_email)
+        strip_crlf(organizer_name),
+        strip_crlf(organizer_email)
     );
     ics.push_str(&fold_line(&organizer_line));
 
@@ -293,7 +297,9 @@ pub fn build_ics(
         };
         let attendee_line = format!(
             "ATTENDEE;ROLE={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"{}\":mailto:{}",
-            ics_role, strip_crlf(&att.name), strip_crlf(&att.email)
+            ics_role,
+            strip_crlf(&att.name),
+            strip_crlf(&att.email)
         );
         ics.push_str(&fold_line(&attendee_line));
     }
@@ -643,7 +649,8 @@ mod tests {
     fn test_long_attendee_folded() {
         // Create an attendee with a very long name + email to exceed 75 octets
         let long_name = "Maximilian Alexander von Hohenzollern-Sigmaringen";
-        let long_email = "maximilian.alexander.von.hohenzollern-sigmaringen@very-long-domain-name-example.de";
+        let long_email =
+            "maximilian.alexander.von.hohenzollern-sigmaringen@very-long-domain-name-example.de";
         let attendees = vec![AttendeeInfo {
             email: long_email.to_string(),
             name: long_name.to_string(),

@@ -152,7 +152,8 @@ pub async fn discover(
 
     log::info!(
         "CalDAV Discovery erfolgreich: principal={}, home={}",
-        principal_path, calendar_home_url
+        principal_path,
+        calendar_home_url
     );
 
     Ok(DiscoveryResult {
@@ -237,7 +238,8 @@ pub async fn fetch_events(
             None => {
                 log::warn!(
                     "iCloud-Eintrag uebersprungen (kein VEVENT parsebar): href={}, data_len={}",
-                    href, ics_data.len()
+                    href,
+                    ics_data.len()
                 );
                 continue;
             }
@@ -246,7 +248,8 @@ pub async fn fetch_events(
 
     log::info!(
         "iCloud Events: {} von {} XML-Eintraegen erfolgreich geparst",
-        events.len(), raw_count
+        events.len(),
+        raw_count
     );
     log::info!("iCloud Events abgerufen: {} Eintraege", events.len());
 
@@ -461,7 +464,10 @@ pub async fn caldav_put(
             return Ok(new_etag);
         }
         log::error!("CalDAV PUT-Fehler nach Retry: {}", retry_status);
-        Err(format!("CalDAV PUT-Fehler nach Retry {}: Kalender-Eintrag konnte nicht geschrieben werden", retry_status))
+        Err(format!(
+            "CalDAV PUT-Fehler nach Retry {}: Kalender-Eintrag konnte nicht geschrieben werden",
+            retry_status
+        ))
     } else if status.as_u16() == 401 {
         Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
     } else {

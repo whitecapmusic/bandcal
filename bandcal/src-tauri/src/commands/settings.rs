@@ -745,10 +745,7 @@ pub async fn change_db_path(
     )
     .map_err(|e| AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e)))?;
 
-    log::info!(
-        "Datenbank-Speicherort geändert: {}",
-        new_db_path.display()
-    );
+    log::info!("Datenbank-Speicherort geändert: {}", new_db_path.display());
 
     // Restart
     app_handle.restart();
@@ -758,10 +755,7 @@ pub async fn change_db_path(
 /// Writes config with db_path: None and restarts.
 /// Does NOT copy the DB back -- the default location still has the original.
 #[tauri::command]
-pub async fn reset_db_path(
-    app_handle: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<()> {
+pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
     use tauri::Manager;
 
     state.db.close().await;

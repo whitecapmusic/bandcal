@@ -467,8 +467,11 @@ pub async fn sync_caldav_inner(
                     let href: Option<String> = row.try_get("caldav_href").ok();
                     let etag: Option<String> = row.try_get("caldav_etag").ok();
 
-                    if let (Some(href_val), Some((calendar_url, username, password)), Some(client)) =
-                        (href.as_ref(), caldav_creds.as_ref(), caldav_client.as_ref())
+                    if let (
+                        Some(href_val),
+                        Some((calendar_url, username, password)),
+                        Some(client),
+                    ) = (href.as_ref(), caldav_creds.as_ref(), caldav_client.as_ref())
                     {
                         if !href_val.is_empty() {
                             match caldav::client::resolve_url(calendar_url, href_val) {

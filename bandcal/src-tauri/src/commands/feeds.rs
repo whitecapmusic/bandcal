@@ -196,7 +196,11 @@ pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Res
         // Re-sync each remaining feed sequentially to restore their blockers
         for feed in &remaining_feeds {
             match super::blockers::sync_member_feed_inner(&state.db, feed).await {
-                Ok(count) => log::info!("Re-sync Feed {}: {} Blocker wiederhergestellt", feed.url, count),
+                Ok(count) => log::info!(
+                    "Re-sync Feed {}: {} Blocker wiederhergestellt",
+                    feed.url,
+                    count
+                ),
                 Err(e) => log::warn!("Re-sync Feed {} fehlgeschlagen: {}", feed.url, e),
             }
         }

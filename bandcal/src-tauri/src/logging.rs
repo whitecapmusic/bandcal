@@ -53,8 +53,13 @@ pub fn init_logging() -> Result<(), String> {
     rotate_if_needed(&log_path);
 
     // Open log file in append mode
-    let log_file = fern::log_file(&log_path)
-        .map_err(|e| format!("Log-Datei konnte nicht geoeffnet werden: {} (Pfad: {})", e, log_path.display()))?;
+    let log_file = fern::log_file(&log_path).map_err(|e| {
+        format!(
+            "Log-Datei konnte nicht geoeffnet werden: {} (Pfad: {})",
+            e,
+            log_path.display()
+        )
+    })?;
 
     let mut dispatch = fern::Dispatch::new()
         .format(|out, message, record| {
@@ -82,10 +87,7 @@ pub fn init_logging() -> Result<(), String> {
         .apply()
         .map_err(|e| format!("Logging konnte nicht initialisiert werden: {}", e))?;
 
-    log::info!(
-        "BandCal gestartet -- Log-Datei: {}",
-        log_path.display()
-    );
+    log::info!("BandCal gestartet -- Log-Datei: {}", log_path.display());
 
     Ok(())
 }

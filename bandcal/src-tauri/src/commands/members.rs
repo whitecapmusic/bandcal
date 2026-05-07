@@ -1,5 +1,8 @@
-use crate::{db::AppState, error::{AppError, Result}};
 use crate::commands::settings::is_valid_email;
+use crate::{
+    db::AppState,
+    error::{AppError, Result},
+};
 use tauri::State;
 
 /// Mirrors the `members` table schema.

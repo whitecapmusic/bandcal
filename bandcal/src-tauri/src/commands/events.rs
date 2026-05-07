@@ -355,12 +355,11 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
 /// is only invoked from the public `delete_event` path.
 async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     // 1. Check if this event was forwarded from an iCloud event
-    let forward_row = sqlx::query(
-        "SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await?;
+    let forward_row =
+        sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
 
     if let Some(fwd) = forward_row {
         let icloud_event_id: i64 = fwd.get("icloud_event_id");
@@ -474,7 +473,10 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
                         // Push-href ist normalerweise schon absolut, aber
                         // resolve_url ist no-op fuer absolute URLs und
                         // schuetzt vor zukuenftigen Path-only-Faellen.
-                        let absolute_url = match caldav::client::resolve_url(&calendar_url, href_val) {
+                        let absolute_url = match caldav::client::resolve_url(
+                            &calendar_url,
+                            href_val,
+                        ) {
                             Ok(u) => u,
                             Err(e) => {
                                 log::warn!(
@@ -589,9 +591,8 @@ pub async fn cancel_and_delete_event(
         .bind(id)
         .fetch_optional(&state.db)
         .await?;
-    let row = row.ok_or_else(|| {
-        crate::error::AppError::Other(format!("Termin {} existiert nicht", id))
-    })?;
+    let row =
+        row.ok_or_else(|| crate::error::AppError::Other(format!("Termin {} existiert nicht", id)))?;
     let current_status: String = row.get("status");
     if current_status == "CANCELLED" {
         return Err(crate::error::AppError::Other(
@@ -638,9 +639,8 @@ pub async fn cancel_and_delete_event(
                         // typically path-only (e.g. "/12345/cal/HOME/abc.ics");
                         // reqwest::Client::delete fails with "builder error"
                         // (RelativeUrlWithoutBase) if a path-only string is passed.
-                        let absolute_url =
-                            caldav::client::resolve_url(&calendar_url, href_val)
-                                .map_err(crate::error::AppError::Other)?;
+                        let absolute_url = caldav::client::resolve_url(&calendar_url, href_val)
+                            .map_err(crate::error::AppError::Other)?;
                         let client = caldav::client::build_caldav_client()
                             .map_err(crate::error::AppError::Other)?;
                         caldav::client::caldav_delete(
@@ -677,12 +677,11 @@ pub async fn cancel_and_delete_event(
 
     // Step 5: If this event was forwarded from an iCloud event, CalDAV-DELETE
     // the iCloud source (hard error) and mark the forward link as suppressed.
-    let forward_row = sqlx::query(
-        "SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?",
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
+    let forward_row =
+        sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
 
     if let Some(fwd) = forward_row {
         let icloud_event_id: i64 = fwd.get("icloud_event_id");
@@ -704,9 +703,8 @@ pub async fn cancel_and_delete_event(
                             // (CalDAV-REPORT-XML) und ist Path-only. Vor reqwest
                             // muss er zu absoluter URL gemacht werden, sonst:
                             // "CalDAV DELETE fehlgeschlagen: builder error".
-                            let absolute_url =
-                                caldav::client::resolve_url(&calendar_url, href_val)
-                                    .map_err(crate::error::AppError::Other)?;
+                            let absolute_url = caldav::client::resolve_url(&calendar_url, href_val)
+                                .map_err(crate::error::AppError::Other)?;
                             let client = caldav::client::build_caldav_client()
                                 .map_err(crate::error::AppError::Other)?;
                             caldav::client::caldav_delete(
@@ -723,10 +721,7 @@ pub async fn cancel_and_delete_event(
                                     e
                                 ))
                             })?;
-                            log::info!(
-                                "iCloud-Quell-Event geloescht via CalDAV: {}",
-                                absolute_url
-                            );
+                            log::info!("iCloud-Quell-Event geloescht via CalDAV: {}", absolute_url);
                         }
                         None => {
                             log::info!(
@@ -797,15 +792,13 @@ mod tests {
 
     /// Helper: Insert a minimal member + event + event_members link for testing.
     async fn insert_link(pool: &sqlx::SqlitePool, event_id: i64, member_id: i64) {
-        sqlx::query(
-            "INSERT OR IGNORE INTO members (id, name, email, active) VALUES (?, ?, ?, 1)",
-        )
-        .bind(member_id)
-        .bind(format!("M{}", member_id))
-        .bind(format!("m{}@test.local", member_id))
-        .execute(pool)
-        .await
-        .expect("insert member");
+        sqlx::query("INSERT OR IGNORE INTO members (id, name, email, active) VALUES (?, ?, ?, 1)")
+            .bind(member_id)
+            .bind(format!("M{}", member_id))
+            .bind(format!("m{}@test.local", member_id))
+            .execute(pool)
+            .await
+            .expect("insert member");
         sqlx::query(
             "INSERT OR IGNORE INTO events (id, uid, title, start_at, end_at) \
              VALUES (?, ?, 'T', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z')",
@@ -873,13 +866,24 @@ mod tests {
             }
 
             // Set-comparison (order not guaranteed by HashMap):
-            let m1: std::collections::HashSet<i64> =
-                map.get(&1).cloned().unwrap_or_default().into_iter().collect();
-            let m2: std::collections::HashSet<i64> =
-                map.get(&2).cloned().unwrap_or_default().into_iter().collect();
+            let m1: std::collections::HashSet<i64> = map
+                .get(&1)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let m2: std::collections::HashSet<i64> = map
+                .get(&2)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             assert_eq!(m1, [1i64, 2].iter().copied().collect());
             assert_eq!(m2, [2i64, 3].iter().copied().collect());
-            assert!(!map.contains_key(&3), "event 3 has no members -> key absent");
+            assert!(
+                !map.contains_key(&3),
+                "event 3 has no members -> key absent"
+            );
         });
     }
 

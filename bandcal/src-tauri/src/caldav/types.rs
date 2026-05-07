@@ -49,4 +49,3 @@ pub struct DiscoveryResult {
     /// (e.g., `https://p34-caldav.icloud.com:443/12345/calendars/`)
     pub calendar_home_url: String,
 }
-

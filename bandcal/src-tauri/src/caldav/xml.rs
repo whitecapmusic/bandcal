@@ -308,7 +308,9 @@ pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
                 if local == "response" && in_response {
                     log::debug!(
                         "CalDAV XML Response: href={}, etag_len={}, data_len={}",
-                        current_href, current_etag.len(), current_data.len()
+                        current_href,
+                        current_etag.len(),
+                        current_data.len()
                     );
                     if !current_href.is_empty() && !current_data.is_empty() {
                         events.push((
