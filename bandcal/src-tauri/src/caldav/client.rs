@@ -444,18 +444,24 @@ fn host_of(url: &str) -> Option<String> {
 
 /// Compute the registrable domain (last two dot-labels) of a host.
 ///
+/// Output is lowercased: hostnames are case-insensitive (RFC 4343), so this
+/// normalizes both sides of the domain equality check in `validate_discovered_url`
+/// and prevents a mixed-case user-entered anchor (e.g. "DAV.EXAMPLE.ORG") from
+/// failing to match the lowercase host the server returns.
+///
 ///   "caldav.icloud.com"     -> "icloud.com"
 ///   "p34-caldav.icloud.com" -> "icloud.com"
+///   "DAV.EXAMPLE.ORG"       -> "example.org"
 ///   "localhost"             -> "localhost"  (fewer than 2 labels: return as-is)
 fn registrable_domain(host: &str) -> String {
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 {
-        host.to_string()
+        host.to_lowercase()
     } else {
         format!(
             "{}.{}",
-            labels[labels.len() - 2],
-            labels[labels.len() - 1]
+            labels[labels.len() - 2].to_lowercase(),
+            labels[labels.len() - 1].to_lowercase()
         )
     }
 }
@@ -578,6 +584,22 @@ mod tests {
         assert!(validate_discovered_url(
             "https://caldav.icloud.com",
             "https://icloud.com.attacker.net/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_is_case_insensitive_for_host() {
+        // Hostnames are case-insensitive (RFC 4343): an uppercase/mixed-case host
+        // must still match its anchor, but an uppercase attacker domain is rejected.
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://CALDAV.ICLOUD.COM/12345/calendars/"
+        )
+        .is_ok());
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://EVIL.EXAMPLE/"
         )
         .is_err());
     }
