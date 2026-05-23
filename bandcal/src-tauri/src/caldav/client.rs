@@ -85,7 +85,10 @@ pub async fn caldav_request(
         .map_err(|e| format!("Antwort konnte nicht gelesen werden: {}", e))?;
 
     log::info!("CalDAV Antwort: {} ({} Bytes)", status, text.len());
-    log::debug!("CalDAV Antwort-Body:\n{}", &text[..text.len().min(2000)]);
+    log::debug!(
+        "CalDAV Antwort-Body:\n{}",
+        text.chars().take(2000).collect::<String>()
+    );
 
     if status.as_u16() == 207 || status.is_success() {
         Ok(text)
@@ -93,7 +96,11 @@ pub async fn caldav_request(
         log::error!("CalDAV 401 -- App-Passwort ungueltig");
         Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
-        log::error!("CalDAV-Fehler {}: {}", status, &text[..text.len().min(500)]);
+        log::error!(
+            "CalDAV-Fehler {}: {}",
+            status,
+            text.chars().take(500).collect::<String>()
+        );
         Err(format!("CalDAV-Fehler {}: {}", status, text))
     }
 }
@@ -268,7 +275,7 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
     log::debug!(
         "parse_ics_event: input ({} bytes): {}",
         ics_data.len(),
-        &ics_data[..ics_data.len().min(200)]
+        ics_data.chars().take(200).collect::<String>()
     );
 
     let calendar: Calendar = match ics_data.parse() {
@@ -277,7 +284,7 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
             log::warn!(
                 "ICS-Parse fehlgeschlagen: {} -- Daten: {}",
                 e,
-                &ics_data[..ics_data.len().min(300)]
+                ics_data.chars().take(300).collect::<String>()
             );
             return None;
         }
