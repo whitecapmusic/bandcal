@@ -239,16 +239,21 @@ export function BlockerModal(props: BlockerModalProps) {
 
             {/* Recurrence (create mode only) */}
             {!form.isEdit && (
-              <BlockerRecurrenceSection
-                recurrencePattern={form.recurrencePattern}
-                onRecurrencePatternChange={form.setRecurrencePattern}
-                recurrenceEndType={form.recurrenceEndType}
-                onRecurrenceEndTypeChange={form.setRecurrenceEndType}
-                recurrenceCount={form.recurrenceCount}
-                onRecurrenceCountChange={form.setRecurrenceCount}
-                recurrenceEndDate={form.recurrenceEndDate}
-                onRecurrenceEndDateChange={form.setRecurrenceEndDate}
-              />
+              <>
+                <BlockerRecurrenceSection
+                  recurrencePattern={form.recurrencePattern}
+                  onRecurrencePatternChange={form.setRecurrencePattern}
+                  recurrenceEndType={form.recurrenceEndType}
+                  onRecurrenceEndTypeChange={form.setRecurrenceEndType}
+                  recurrenceCount={form.recurrenceCount}
+                  onRecurrenceCountChange={form.setRecurrenceCount}
+                  recurrenceEndDate={form.recurrenceEndDate}
+                  onRecurrenceEndDateChange={form.setRecurrenceEndDate}
+                />
+                {form.recurrenceError && (
+                  <p className="text-xs text-destructive">{form.recurrenceError}</p>
+                )}
+              </>
             )}
 
             {/* Save error */}
