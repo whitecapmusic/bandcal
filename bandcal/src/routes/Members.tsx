@@ -137,8 +137,10 @@ export default function Members() {
     }
   }
 
-  async function handleSaved() {
-    await loadMembers();
+  function handleSaved() {
+    // Intentionally a no-op: MemberModal.handleSave always calls onOpenChange(false)
+    // after onSaved(), so handleModalOpenChange drives the single authoritative reload.
+    // Reloading here too would cause TWO loadMembers round-trips per save (FE-H10a).
   }
 
   return (
