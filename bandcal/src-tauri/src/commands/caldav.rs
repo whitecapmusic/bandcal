@@ -2148,10 +2148,19 @@ pub async fn sync_and_notify(
 
     // Step 1: Run full sync flow (same as triggerSync in frontend)
     let sync_result = sync_caldav_inner(&state.db, &state.sync_cancel).await?;
+    // Read Copy fields into locals BEFORE consuming sync_result.errors (avoids partial-move).
     let synced = sync_result.synced as i64;
+    let sync_cancelled = sync_result.cancelled;
+    // M11: seed sync_errors from the non-fatal per-event errors collected by
+    // sync_caldav_inner, so partial CalDAV failures surface in the toast.
+    let mut sync_errors: Vec<String> = sync_result
+        .errors
+        .into_iter()
+        .map(|e| format!("Sync: {}", e))
+        .collect();
 
     // D-14 (Phase 14): short-circuit on cancel from sync_caldav_inner
-    if sync_result.cancelled {
+    if sync_cancelled {
         log::info!("Sync-and-Notify abgebrochen nach sync_caldav_inner");
         return Ok(SyncAndNotifyResult {
             synced,
@@ -2159,7 +2168,7 @@ pub async fn sync_and_notify(
             update_emails_sent: 0,
             cancel_emails_sent: 0,
             email_errors: vec![],
-            sync_errors: vec![],
+            sync_errors,
             cancelled: true,
         });
     }
@@ -2174,9 +2183,6 @@ pub async fn sync_and_notify(
         }
         Err(e) => log::warn!("Sync-and-Notify: Apply-Changes-Fehler: {}", e),
     }
-
-    // Collect non-fatal sync errors
-    let mut sync_errors: Vec<String> = Vec::new();
 
     // Push events to iCloud (non-fatal) + cancel propagation
     match push_events_to_caldav_inner(&state.db, &state.sync_cancel).await {
