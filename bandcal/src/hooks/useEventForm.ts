@@ -83,6 +83,13 @@ export interface UseEventFormReturn {
   cancelDialogOpen: boolean;
   setCancelDialogOpen: (v: boolean) => void;
   sendStatus: EventSendStatus | null;
+  /**
+   * Drives the delete-confirmation dialog wording. True means the dialog shows
+   * the "absagen und löschen" variant. Fail-safe: when the open-effect status
+   * fetch has not yet resolved (or failed), this is `true` so the dialog never
+   * tells the user "Löschen" while a CANCEL is actually about to fire.
+   */
+  deleteIsCancelAndDelete: boolean;
 
   // Conflicts
   conflicts: ConflictInfo[];
@@ -135,6 +142,10 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // Send status for button label (edit mode only)
   const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
+  // True once the open-effect status fetch has resolved SUCCESSFULLY.
+  // Stays false while the fetch is in flight AND on fetch failure, so that
+  // "unknown" status reads fail-safe (possibly-sent) for dialog wording.
+  const [sendStatusLoaded, setSendStatusLoaded] = useState(false);
 
   // iCloud event ID for forward tracking
   const [icloudEventId, setIcloudEventId] = useState<number | null>(null);
@@ -330,16 +341,27 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       setTitleError(null);
       setSaveError(null);
       setSendStatus(null);
+      setSendStatusLoaded(false);
 
-      // Load send status in edit mode to determine button label
+      // Load send status in edit mode to determine button label + dialog wording.
+      // On failure we deliberately leave sendStatusLoaded=false so "unknown"
+      // stays fail-safe (treated as possibly-sent) downstream — and we surface
+      // the error via console.warn rather than swallowing it silently.
       if (event) {
         api
           .getEventSendStatus(event.id)
           .then((s) => {
-            if (!ignore) setSendStatus(s);
+            if (!ignore) {
+              setSendStatus(s);
+              setSendStatusLoaded(true);
+            }
           })
-          .catch(() => {
-            /* non-critical -- button falls back to default label */
+          .catch((err) => {
+            if (!ignore) {
+              console.warn('[useEventForm] getEventSendStatus failed', err);
+              // Intentionally do NOT set sendStatusLoaded(true): unknown must
+              // remain fail-safe (possibly-sent) for dialog wording.
+            }
           });
       }
     }
@@ -359,10 +381,27 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     // METHOD:CANCEL mail and the iCloud-forwarded source gets cleanly
     // suppressed (no auto-import re-trigger).
     //
-    // sendStatus is already loaded by the modal's init effect and
-    // `last_sent_at != null` is exactly the "REQUEST has gone out"
-    // signal we need.
-    const hasBeenSent = !!sendStatus?.last_sent_at;
+    // FE-H01 fix: the open-effect `sendStatus` state can be stale — it is
+    // null while the fire-and-forget fetch is still in flight, and stays
+    // null after a swallowed fetch error. Trusting it would let an already-
+    // sent event be HARD-deleted with no CANCEL mail. So we re-fetch the
+    // status AUTHORITATIVELY at delete time; the open-effect `sendStatus`
+    // state is now only used for dialog labelling, not for this decision.
+    //
+    // Fail-safe: if the delete-time fetch throws, treat the event as
+    // possibly-sent (hasBeenSent=true) → cancel-and-delete. Unknown status
+    // must never collapse to a silent hard delete.
+    let hasBeenSent: boolean;
+    try {
+      const fresh = await api.getEventSendStatus(event.id);
+      hasBeenSent = !!fresh.last_sent_at;
+    } catch (err) {
+      console.warn(
+        '[useEventForm] getEventSendStatus failed at delete time, defaulting to cancel-and-delete',
+        err,
+      );
+      hasBeenSent = true; // defensive: unknown = possibly-sent → cancel-and-delete
+    }
     try {
       if (hasBeenSent) {
         await api.cancelAndDeleteEvent(event.id);
@@ -404,6 +443,12 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const conflicts: ConflictInfo[] = useConflicts(conflictStartAt, conflictEndAt, recipientIds);
 
   const accentColor = eventType ? EVENT_TYPE_COLORS[eventType] : 'hsl(var(--primary))';
+
+  // Dialog wording must match the fail-safe ACTION in handleDelete:
+  //   - resolved + sent      → true  ("Absagen und löschen")
+  //   - resolved + not sent  → false ("Löschen")
+  //   - not yet loaded/failed → true  (fail-safe: handleDelete will cancel-and-delete)
+  const deleteIsCancelAndDelete = sendStatusLoaded ? !!sendStatus?.last_sent_at : true;
 
   return {
     isEdit,
@@ -448,6 +493,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     cancelDialogOpen,
     setCancelDialogOpen,
     sendStatus,
+    deleteIsCancelAndDelete,
 
     conflicts,
 
