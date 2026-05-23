@@ -397,6 +397,177 @@ pub fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Discovery URL Validation (H02: SSRF / credential-exfil hardening, CWE-918/522/319)
+// ---------------------------------------------------------------------------
+
+/// Extract the host (authority without userinfo/port) from an absolute URL.
+///
+/// Returns `None` for relative paths or URLs without a parseable authority.
+///   "https://caldav.icloud.com/foo"        -> Some("caldav.icloud.com")
+///   "https://p34-caldav.icloud.com:443/x"  -> Some("p34-caldav.icloud.com")
+///   "http://attacker/"                      -> Some("attacker")
+///   "/relative/path"                        -> None
+fn host_of(url: &str) -> Option<String> {
+    // Split on '/' the same way resolve_url does: ["scheme:", "", "host[:port]", "rest..."]
+    let parts: Vec<&str> = url.splitn(4, '/').collect();
+    if parts.len() < 3 || !parts[0].ends_with(':') || !parts[1].is_empty() {
+        return None;
+    }
+    let authority = parts[2];
+    if authority.is_empty() {
+        return None;
+    }
+    // Strip an optional ":port" suffix.
+    let host = authority.split(':').next().unwrap_or(authority);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// Compute the registrable domain (last two dot-labels) of a host.
+///
+///   "caldav.icloud.com"     -> "icloud.com"
+///   "p34-caldav.icloud.com" -> "icloud.com"
+///   "localhost"             -> "localhost"  (fewer than 2 labels: return as-is)
+fn registrable_domain(host: &str) -> String {
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        host.to_string()
+    } else {
+        format!(
+            "{}.{}",
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        )
+    }
+}
+
+/// Validate that a server-discovered absolute URL is safe to send credentials to.
+///
+/// Binds `candidate` to the scheme (HTTPS) and registrable domain of `anchor`
+/// (the user-entered, trusted caldav_url). Rejects:
+/// - non-HTTPS candidates (CWE-319 cleartext credential exposure / http downgrade)
+/// - candidates whose host is missing/unparseable
+/// - candidates outside the anchor's registrable domain (SSRF / suffix-confusion)
+///
+/// Accepts the legitimate iCloud partition-host case where the discovery host
+/// (caldav.icloud.com) differs from the calendar-home host (pNN-caldav.icloud.com)
+/// but shares the `icloud.com` registrable domain.
+fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> {
+    if !candidate.starts_with("https://") {
+        return Err(format!(
+            "Unsicheres Discovery-Ziel (kein HTTPS): {}",
+            candidate
+        ));
+    }
+
+    let candidate_host = host_of(candidate)
+        .ok_or_else(|| format!("Discovery-Ziel hat keinen gueltigen Host: {}", candidate))?;
+    let anchor_host = host_of(anchor)
+        .ok_or_else(|| format!("Konfigurierte CalDAV-URL hat keinen gueltigen Host: {}", anchor))?;
+
+    if registrable_domain(&candidate_host) != registrable_domain(&anchor_host) {
+        return Err(format!(
+            "Discovery-Ziel liegt ausserhalb der konfigurierten Domain: {}",
+            candidate
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_of_extracts_plain_host() {
+        assert_eq!(
+            host_of("https://caldav.icloud.com/foo"),
+            Some("caldav.icloud.com".to_string())
+        );
+    }
+
+    #[test]
+    fn host_of_strips_port() {
+        assert_eq!(
+            host_of("https://p34-caldav.icloud.com:443/12345/calendars/"),
+            Some("p34-caldav.icloud.com".to_string())
+        );
+    }
+
+    #[test]
+    fn host_of_handles_http_scheme() {
+        assert_eq!(host_of("http://attacker/"), Some("attacker".to_string()));
+    }
+
+    #[test]
+    fn host_of_rejects_relative() {
+        assert_eq!(host_of("/relative/path"), None);
+    }
+
+    #[test]
+    fn registrable_domain_reduces_to_two_labels() {
+        assert_eq!(registrable_domain("caldav.icloud.com"), "icloud.com");
+        assert_eq!(registrable_domain("p34-caldav.icloud.com"), "icloud.com");
+    }
+
+    #[test]
+    fn registrable_domain_single_label_unchanged() {
+        assert_eq!(registrable_domain("localhost"), "localhost");
+    }
+
+    #[test]
+    fn validate_accepts_legit_icloud_partition_host() {
+        // caldav.icloud.com (anchor) → pNN-caldav.icloud.com:443 (home) must PASS.
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://p34-caldav.icloud.com:443/12345/calendars/"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn validate_accepts_same_host_self_hosted() {
+        assert!(validate_discovered_url(
+            "https://dav.example.org",
+            "https://dav.example.org/cal/"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_attacker_off_domain() {
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://evil.example/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_rejects_http_downgrade() {
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "http://caldav.icloud.com/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_rejects_suffix_confusion() {
+        // icloud.com.attacker.net registrable domain is attacker.net, not icloud.com.
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://icloud.com.attacker.net/"
+        )
+        .is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CalDAV PUT (create/update resource)
 // ---------------------------------------------------------------------------
 
