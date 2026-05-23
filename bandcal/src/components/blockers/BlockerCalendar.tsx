@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useMemo } from 'react';
 import {
   startOfMonth,
   endOfMonth,
@@ -10,8 +10,6 @@ import {
   isSameDay,
   startOfDay,
   endOfDay,
-  addMonths,
-  subMonths,
   format,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
@@ -25,6 +23,10 @@ interface BlockerCalendarProps {
   bandEvents: BandEvent[];
   memberColorMap: Record<number, string>;
   visibleMembers: Set<number>;
+  currentMonth: Date;
+  onPrevMonth: () => void;
+  onNextMonth: () => void;
+  onToday: () => void;
   onBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
   onDayClick: (date: Date) => void;
   className?: string;
@@ -90,14 +92,16 @@ export function BlockerCalendar({
   bandEvents,
   memberColorMap,
   visibleMembers,
+  currentMonth,
+  onPrevMonth,
+  onNextMonth,
+  onToday,
   onBlockerClick,
   onDayClick,
   className,
 }: BlockerCalendarProps) {
-  const [currentDate, setCurrentDate] = useState<Date>(new Date());
-
-  const monthStart = startOfMonth(currentDate);
-  const monthEnd = endOfMonth(currentDate);
+  const monthStart = startOfMonth(currentMonth);
+  const monthEnd = endOfMonth(currentMonth);
   const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
   const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
   const allDays = eachDayOfInterval({ start: calStart, end: calEnd });
@@ -107,20 +111,8 @@ export function BlockerCalendar({
   const blockersForDay = useMemo(
     () => buildBlockersForRange(blockers, visibleMembers, allDays),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [blockers, visibleMembers, currentDate],
+    [blockers, visibleMembers, currentMonth],
   );
-
-  function handlePrevMonth() {
-    setCurrentDate((prev) => subMonths(prev, 1));
-  }
-
-  function handleNextMonth() {
-    setCurrentDate((prev) => addMonths(prev, 1));
-  }
-
-  function handleToday() {
-    setCurrentDate(new Date());
-  }
 
   return (
     <div className={cn('flex flex-col h-full', className)}>
@@ -128,7 +120,7 @@ export function BlockerCalendar({
       <div className="flex items-center justify-between px-1 pb-2 shrink-0">
         <button
           type="button"
-          onClick={handlePrevMonth}
+          onClick={onPrevMonth}
           className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
           aria-label="Vorheriger Monat"
         >
@@ -137,11 +129,11 @@ export function BlockerCalendar({
 
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold capitalize">
-            {format(currentDate, 'MMMM yyyy', { locale: de })}
+            {format(currentMonth, 'MMMM yyyy', { locale: de })}
           </span>
           <button
             type="button"
-            onClick={handleToday}
+            onClick={onToday}
             className="px-2 py-0.5 text-xs rounded border border-border hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
           >
             Heute
@@ -150,7 +142,7 @@ export function BlockerCalendar({
 
         <button
           type="button"
-          onClick={handleNextMonth}
+          onClick={onNextMonth}
           className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
           aria-label="Nächster Monat"
         >
@@ -175,7 +167,7 @@ export function BlockerCalendar({
         {weeks.map((week) => (
           <div key={week[0].toISOString()} className="grid grid-cols-7">
             {week.map((day) => {
-              const isCurrentMonth = isSameMonth(day, currentDate);
+              const isCurrentMonth = isSameMonth(day, currentMonth);
               const isTodayDay = isToday(day);
               const dayKey = format(day, 'yyyy-MM-dd');
               const dayBlockers = blockersForDay.get(dayKey) ?? [];
