@@ -90,6 +90,10 @@ export default function Sperrtermine() {
                   bandEvents={page.bandEvents}
                   memberColorMap={page.memberColorMap}
                   visibleMembers={page.visibleMembers}
+                  currentMonth={page.currentMonth}
+                  onPrevMonth={page.handlePrevMonth}
+                  onNextMonth={page.handleNextMonth}
+                  onToday={page.handleToday}
                   onBlockerClick={page.handleBlockerClick}
                   onDayClick={page.handleCalendarDayClick}
                   className="h-full"
@@ -120,7 +124,7 @@ export default function Sperrtermine() {
               onMemberFilterChange={page.setMemberFilter}
               includePast={page.includePast}
               onIncludePastChange={page.setIncludePast}
-              onBlockerClick={page.handleBlockerClick}
+              onEdit={page.handlePopupEdit}
               onDeleted={() => void page.loadData()}
             />
           </ResizablePanel>
