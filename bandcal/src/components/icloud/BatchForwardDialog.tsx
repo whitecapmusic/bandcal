@@ -201,7 +201,9 @@ export function BatchForwardDialog({
       });
     }
 
-    onForwarded();
+    if (succeeded > 0) {
+      onForwarded();
+    }
   }
 
   function handleClose() {
