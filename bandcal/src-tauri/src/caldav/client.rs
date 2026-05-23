@@ -143,6 +143,11 @@ pub async fn discover(
     // Step 2: Construct principal URL (resolve relative href against caldav_url host)
     let principal_url = resolve_url(caldav_url, &principal_path)?;
 
+    // H02: bind the principal URL to the user-entered domain BEFORE the second
+    // credentialed PROPFIND, so a malicious current-user-principal href cannot
+    // redirect credentials off-domain.
+    validate_discovered_url(caldav_url, &principal_url)?;
+
     // Step 3: Get calendar-home-set from principal
     let resp = caldav_request(
         client,
@@ -156,6 +161,13 @@ pub async fn discover(
     .await?;
 
     let calendar_home_url = xml::parse_calendar_home(&resp)?;
+
+    // The parsed calendar-home may be relative OR absolute. Normalize it against
+    // the already-validated principal origin (no-op for absolute hrefs), then bind
+    // it to the user-entered domain before it is logged, returned, and stored in
+    // settings.caldav_server_url for all subsequent credentialed requests (H02).
+    let calendar_home_url = resolve_url(&principal_url, &calendar_home_url)?;
+    validate_discovered_url(caldav_url, &calendar_home_url)?;
 
     log::info!(
         "CalDAV Discovery erfolgreich: principal={}, home={}",
@@ -376,7 +388,11 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
 /// If `path` is already a full URL (starts with `http`), return it as-is.
 /// Otherwise, extract the scheme + host from `base_url` and prepend it.
 pub fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
-    if path.starts_with("http://") || path.starts_with("https://") {
+    if path.starts_with("http://") {
+        // Defense-in-depth (H02 / CWE-319): never send credentials over cleartext.
+        return Err(format!("Unsichere CalDAV-URL (kein HTTPS): {}", path));
+    }
+    if path.starts_with("https://") {
         return Ok(path.to_string());
     }
 
