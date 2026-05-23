@@ -821,15 +821,9 @@ pub async fn test_caldav_connection(
 ) -> Result<Vec<CalendarInfoResponse>> {
     log::info!("CalDAV Verbindungstest gestartet");
 
-    // Save URL/username/password to settings immediately
-    sqlx::query(
-        "UPDATE settings SET caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
-    )
-    .bind(&caldav_url)
-    .bind(&username)
-    .bind(&password)
-    .execute(&state.db)
-    .await?;
+    // NOTE: credentials are persisted only AFTER a successful test (see below).
+    // discover()/list_calendars() use the in-memory params directly, so the test
+    // runs fully without touching the settings table.
 
     // Create CalDAV client
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
@@ -853,6 +847,16 @@ pub async fn test_caldav_connection(
         caldav::client::list_calendars(&client, &discovery.calendar_home_url, &username, &password)
             .await
             .map_err(AppError::Other)?;
+
+    // Test succeeded: NOW persist credentials so a failed test never leaves bad creds behind.
+    sqlx::query(
+        "UPDATE settings SET caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
+    )
+    .bind(&caldav_url)
+    .bind(&username)
+    .bind(&password)
+    .execute(&state.db)
+    .await?;
 
     // Update test metadata
     let now = format_utc_canonical(chrono::Utc::now());
