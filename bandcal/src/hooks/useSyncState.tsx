@@ -55,6 +55,10 @@ function formatSyncResult(result: SyncResult): { message: string; description?: 
 
 export function SyncProvider({ children }: { children: React.ReactNode }) {
   const [isSyncing, setIsSyncing] = useState(false);
+  // FE-H03: synchronous concurrency guard. `isSyncing` state is async/batched,
+  // so a rapid double-click can let two calls both observe isSyncing === false.
+  // The ref is read+written synchronously, so the second call returns early.
+  const isSyncingRef = useRef(false);
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(() => {
     try {
       return localStorage.getItem(LS_KEY);
@@ -79,7 +83,8 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   }
 
   const triggerSync = useCallback(async (): Promise<void> => {
-    if (isSyncing) return;
+    if (isSyncingRef.current) return;
+    isSyncingRef.current = true;
     setIsSyncing(true);
     setCaldavSyncError(null);
     toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
@@ -195,11 +200,13 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
       setIsSyncing(false);
+      isSyncingRef.current = false;
     }
-  }, [isSyncing]);
+  }, []);
 
   const triggerSyncAndNotify = useCallback(async (): Promise<void> => {
-    if (isSyncing) return;
+    if (isSyncingRef.current) return;
+    isSyncingRef.current = true;
     setIsSyncing(true);
     setCaldavSyncError(null);
     toast.loading('Synchronisierung und E-Mail-Versand...', { id: 'sync' });
@@ -257,12 +264,14 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
       setIsSyncing(false);
+      isSyncingRef.current = false;
     }
-  }, [isSyncing]);
+  }, []);
 
   const triggerMemberSync = useCallback(
     async (memberId: number): Promise<void> => {
-      if (isSyncing) return;
+      if (isSyncingRef.current) return;
+      isSyncingRef.current = true;
       setIsSyncing(true);
       toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
       try {
@@ -288,9 +297,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         toast.error(msg, { id: 'sync', duration: Infinity });
       } finally {
         setIsSyncing(false);
+        isSyncingRef.current = false;
       }
     },
-    [isSyncing],
+    [],
   );
 
   const cancel = useCallback((): void => {
