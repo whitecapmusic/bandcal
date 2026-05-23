@@ -730,6 +730,21 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         // Generate a new UID for the BandCal event
         let uid = uuid::Uuid::new_v4().to_string();
 
+        // Open a per-event transaction so the row is all-or-nothing:
+        // event INSERT + member assignments + forward anchor commit together.
+        // A failed begin() must not abort the whole import.
+        let mut tx = match db.begin().await {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!(
+                    "Auto-Import: Transaktion fuer '{}' konnte nicht gestartet werden: {}",
+                    title,
+                    e
+                );
+                continue;
+            }
+        };
+
         // Create BandCal event (Gig, TENTATIVE, preserve all_day from iCloud)
         let insert_result = sqlx::query(
             "INSERT INTO events (title, location, description, start_at, end_at, \
@@ -743,7 +758,7 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         .bind(&end_at)
         .bind(all_day)
         .bind(&uid)
-        .execute(db)
+        .execute(&mut *tx)
         .await;
 
         let new_event_id = match insert_result {
@@ -754,25 +769,33 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
                     title,
                     e
                 );
+                let _ = tx.rollback().await;
                 continue;
             }
         };
 
-        // Assign all active members
+        // Assign all active members. Any failure rolls back the whole row.
+        let mut member_ok = true;
         for member_id in &member_ids {
             if let Err(e) = sqlx::query(
                 "INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, ?)",
             )
             .bind(new_event_id)
             .bind(member_id)
-            .execute(db)
+            .execute(&mut *tx)
             .await
             {
                 log::warn!("Auto-Import: Mitglied-Zuweisung fehlgeschlagen: {}", e);
+                member_ok = false;
+                break;
             }
         }
+        if !member_ok {
+            let _ = tx.rollback().await;
+            continue;
+        }
 
-        // Create forward tracking snapshot
+        // Create forward tracking snapshot (the only dedup anchor).
         if let Err(e) = sqlx::query(
             "INSERT INTO icloud_event_forwards \
              (icloud_event_id, bandcal_event_id, source_etag, source_title, \
@@ -791,10 +814,18 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         .bind(&end_at)
         .bind(&location)
         .bind(&description)
-        .execute(db)
+        .execute(&mut *tx)
         .await
         {
             log::warn!("Auto-Import: Forward-Tracking fuer '{}' fehlgeschlagen: {}", title, e);
+            let _ = tx.rollback().await;
+            continue;
+        }
+
+        // Commit the whole row; only count fully-durable imports.
+        if let Err(e) = tx.commit().await {
+            log::warn!("Auto-Import: Commit fuer '{}' fehlgeschlagen: {}", title, e);
+            continue;
         }
 
         count += 1;
