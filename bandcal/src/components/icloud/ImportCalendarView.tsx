@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   startOfMonth,
   endOfMonth,
@@ -107,6 +107,10 @@ export function ImportCalendarView({
   const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
 
+  // Mount guard: prevents setState-after-unmount and stale overlay writes
+  // from a superseded in-flight load on fast back-and-forth navigation.
+  const isMountedRef = useRef(true);
+
   const loadOverlayData = useCallback(async () => {
     try {
       const [evts, blkrs, mbrs] = await Promise.all([
@@ -114,6 +118,7 @@ export function ImportCalendarView({
         api.listBlockers(undefined, true),
         api.listMembers(),
       ]);
+      if (!isMountedRef.current) return;
       setBandEvents(evts);
       setBlockers(blkrs);
       setMembers(mbrs);
@@ -123,7 +128,11 @@ export function ImportCalendarView({
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     void loadOverlayData();
+    return () => {
+      isMountedRef.current = false;
+    };
   }, [loadOverlayData]);
 
   // Build member name map for blocker labels
