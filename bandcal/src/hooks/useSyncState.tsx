@@ -212,7 +212,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     toast.loading('Synchronisierung und E-Mail-Versand...', { id: 'sync' });
     try {
       // First sync member feeds (same as triggerSync)
-      await api.syncAllFeeds();
+      const feedResult: SyncResult = await api.syncAllFeeds();
 
       // Then run combined CalDAV sync + email notifications
       const result: SyncAndNotifyResult = await api.syncAndNotify();
@@ -254,6 +254,16 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       if (result.syncErrors.length > 0) {
         toast.warning('CalDAV-Sync teilweise fehlgeschlagen', {
           description: result.syncErrors.join('\n'),
+          duration: 10000,
+        });
+      }
+
+      // FE-H02: surface failed member feeds (previously the syncAllFeeds result
+      // was discarded). Mirror the triggerSync reporting via formatSyncResult.
+      if (feedResult.failed.length > 0) {
+        const { description } = formatSyncResult(feedResult);
+        toast.warning('Feed-Sync teilweise fehlgeschlagen', {
+          description,
           duration: 10000,
         });
       }
