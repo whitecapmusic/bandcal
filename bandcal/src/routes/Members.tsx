@@ -29,7 +29,7 @@ export default function Members() {
   // Detail panel state
   const [selectedMember, setSelectedMember] = useState<Member | null>(null);
 
-  const loadMembers = useCallback(async () => {
+  const loadMembers = useCallback(async (): Promise<Member[]> => {
     try {
       const list = await api.listMembers();
       setMembers(list);
@@ -47,8 +47,14 @@ export default function Members() {
         }),
       );
       setFeedsByMember(feedsMap);
+      // Return the fresh list so callers can derive authoritative state from it.
+      return list;
     } catch (err) {
       showApiError(err, 'Mitglieder konnten nicht geladen werden');
+      // Callers always receive an array. Return [] on failure (not the current
+      // `members` state) to keep loadMembers' identity stable — otherwise it would
+      // re-trigger the useEffect that depends on it.
+      return [];
     }
   }, []);
 
@@ -95,10 +101,11 @@ export default function Members() {
   async function handleToggleActive(member: Member) {
     try {
       await api.toggleMemberActive(member.id, member.active === 0);
-      await loadMembers();
-      // Update selected member if it's the same one
+      const updatedList = await loadMembers();
+      // Update selected member if it's the same one — derive from the freshly
+      // loaded list (authoritative server state) rather than a stale closure value.
       if (selectedMember?.id === member.id) {
-        setSelectedMember((prev) => (prev ? { ...prev, active: prev.active === 1 ? 0 : 1 } : null));
+        setSelectedMember(updatedList.find((m) => m.id === member.id) ?? null);
       }
     } catch (err) {
       showApiError(err, 'Mitglied konnte nicht aktualisiert werden');
