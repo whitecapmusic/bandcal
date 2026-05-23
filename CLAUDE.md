@@ -34,7 +34,7 @@ npm run tauri build
 cd src-tauri && cargo check
 ```
 
-No test framework is configured. Validation is manual.
+Tests: Vitest on the frontend (`cd bandcal && npm run test`, config in `bandcal/vitest.config.ts` — covers hooks/lib) and Rust unit tests on the backend (`cd bandcal/src-tauri && cargo test`). Coverage is partial; remaining validation is manual.
 
 ## Architecture
 
