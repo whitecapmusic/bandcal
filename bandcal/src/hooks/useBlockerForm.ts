@@ -56,6 +56,8 @@ export interface UseBlockerFormReturn {
   setTitleError: (e: string | null) => void;
   memberError: string | null;
   setMemberError: (e: string | null) => void;
+  recurrenceError: string | null;
+  setRecurrenceError: (e: string | null) => void;
 
   // Save flow (from useModalForm)
   saving: boolean;
@@ -118,6 +120,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
   // Validation
   const [titleError, setTitleError] = useState<string | null>(null);
   const [memberError, setMemberError] = useState<string | null>(null);
+  const [recurrenceError, setRecurrenceError] = useState<string | null>(null);
 
   // Save flow via useModalForm
   const { saving, saveError, setSaveError, handleSubmit } = useModalForm({
@@ -155,6 +158,17 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
 
         if (recurrencePattern) {
           recPattern = recurrencePattern;
+          // [FE-H04] "Bis Datum" without a date silently fell back to a Count series.
+          // [FE-H05] A count below the valid minimum (2) reached the backend unclamped.
+          // Guard both before building recEnd. Bounds mirror the HTML min on the count input.
+          if (recurrenceEndType === 'date' && !recurrenceEndDate) {
+            setRecurrenceError('Bitte ein Enddatum für die Serie wählen');
+            throw new Error('Bitte ein Enddatum für die Serie wählen');
+          }
+          if (recurrenceEndType !== 'date' && recurrenceCount < 2) {
+            setRecurrenceError('Mindestens 2 Wiederholungen');
+            throw new Error('Mindestens 2 Wiederholungen');
+          }
           if (recurrenceEndType === 'date' && recurrenceEndDate) {
             recEnd = { Date: format(recurrenceEndDate, 'yyyy-MM-dd') };
           } else {
@@ -237,6 +251,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
       }
       setTitleError(null);
       setMemberError(null);
+      setRecurrenceError(null);
       setSaveError(null);
     }
   }, [open, editBlocker, initialDate, prefilledMemberId, setSaveError]);
@@ -295,6 +310,8 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
     setTitleError,
     memberError,
     setMemberError,
+    recurrenceError,
+    setRecurrenceError,
 
     saving,
     saveError,

@@ -70,7 +70,9 @@ export function BlockerRecurrenceSection({
                 min={2}
                 max={52}
                 value={recurrenceCount}
-                onChange={(e) => onRecurrenceCountChange(Number(e.target.value))}
+                onChange={(e) =>
+                  onRecurrenceCountChange(Math.max(2, Math.min(52, Number(e.target.value) || 2)))
+                }
                 aria-label="Anzahl Wiederholungen"
                 className="w-20 h-8 rounded-md border border-input bg-transparent px-2 text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px]"
               />
