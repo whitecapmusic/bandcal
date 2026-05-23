@@ -19,7 +19,7 @@ interface BlockerListProps {
   onMemberFilterChange: (memberId: number | null) => void;
   includePast: boolean;
   onIncludePastChange: (value: boolean) => void;
-  onBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
+  onEdit: (blocker: Blocker) => void;
   onDeleted?: () => void;
 }
 
@@ -66,7 +66,7 @@ export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(funct
     onMemberFilterChange,
     includePast,
     onIncludePastChange,
-    onBlockerClick,
+    onEdit,
     onDeleted,
   },
   ref,
@@ -93,21 +93,6 @@ export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(funct
 
   function getMemberName(memberId: number): string {
     return members.find((m) => m.id === memberId)?.name ?? 'Unbekannt';
-  }
-
-  function handleEdit(blocker: Blocker) {
-    // Surface to parent via the popup click pattern (click the blocker = open detail popup → edit)
-    // Here we directly trigger parent edit by calling onBlockerClick with a synthetic element
-    // Actually, parent wires edit through BlockerDetailPopup → onEdit
-    // For list row edit, we need a direct path. We'll use a dummy element approach:
-    const dummy = document.createElement('span');
-    dummy.style.position = 'fixed';
-    dummy.style.top = '50%';
-    dummy.style.left = '50%';
-    document.body.appendChild(dummy);
-    onBlockerClick(blocker, dummy);
-    // Remove after short delay (popup will position itself)
-    setTimeout(() => document.body.removeChild(dummy), 100);
   }
 
   function handleDeleteRequest(blocker: Blocker) {
@@ -194,7 +179,7 @@ export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(funct
                   blocker={blocker}
                   memberName={getMemberName(blocker.member_id)}
                   memberColor={memberColorMap[blocker.member_id] ?? '#6B7280'}
-                  onEdit={handleEdit}
+                  onEdit={onEdit}
                   onDelete={handleDeleteRequest}
                 />
               ))}
