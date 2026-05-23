@@ -562,10 +562,13 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
 ///   3. Send METHOD:CANCEL mails to every member who received a REQUEST.
 ///      Reuses `send_cancel_inner(.., mutate_status_and_seq=false)` because
 ///      step 2 already flipped status and bumped sequence.
-///   4. CalDAV-DELETE the pushed copy of this event (hard error, NOT warn-only).
-///   5. CalDAV-DELETE the iCloud source event if this is a forwarded one.
-///      (hard error, NOT warn-only — silent failure here was the root cause
-///      of the auto-import re-trigger loop.)
+///   4. CalDAV-DELETE the pushed copy of this event (best-effort,
+///      warn-and-continue — a transient remote DELETE failure must NOT abort
+///      the local cancellation).
+///   5. CalDAV-DELETE the iCloud source event if this is a forwarded one
+///      (best-effort, warn-and-continue). The actual re-import protection is
+///      NOT the remote DELETE but the local suppression marker in step 6, so a
+///      failed remote DELETE here is logged and skipped — never propagated.
 ///   6. Mark `icloud_event_forwards.suppressed_at = now()` so that
 ///      `auto_import_icloud_events` will not re-import the deleted UID.
 ///   7. Leave the BandCal event row in place with status = CANCELLED.
@@ -574,9 +577,12 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
 ///      `icloud_event_forwards` link that the suppression check depends on.
 ///      The frontend already filters / styles CANCELLED events distinctively.
 ///
-/// Errors thrown after step 3 (mails already gone out) leave the event in a
-/// CANCELLED state but propagate upward so the user sees the failure in the
-/// toast and can retry the CalDAV-DELETE manually.
+/// Remote CalDAV-DELETE failures in steps 4 and 5 are logged (`log::warn!`)
+/// and the function continues: the local state always ends consistently
+/// (event = CANCELLED, `icloud_event_forwards.suppressed_at` set). Re-import as
+/// a new TENTATIVE gig is prevented by the suppression marker, not by the
+/// remote DELETE — so a transient remote-DELETE blip can no longer skip the
+/// suppression guard (root cause of the H03 re-import bug).
 #[tauri::command]
 pub async fn cancel_and_delete_event(
     state: State<'_, AppState>,
@@ -619,7 +625,8 @@ pub async fn cancel_and_delete_event(
         send_result.failed
     );
 
-    // Step 4: CalDAV-DELETE the pushed copy of this event (hard error).
+    // Step 4: CalDAV-DELETE the pushed copy of this event (best-effort,
+    // warn-and-continue — mirrors `delete_event_hard_inner`).
     let push_row = sqlx::query(
         "SELECT caldav_href, caldav_etag FROM caldav_push_log \
          WHERE item_type = 'event' AND item_id = ?",
@@ -633,36 +640,64 @@ pub async fn cancel_and_delete_event(
         let etag: Option<String> = push.get("caldav_etag");
         if let Some(ref href_val) = href {
             if !href_val.is_empty() {
-                match super::caldav::read_caldav_push_settings(&state.db, "event").await? {
-                    Some((calendar_url, username, password)) => {
+                match super::caldav::read_caldav_push_settings(&state.db, "event").await {
+                    Ok(Some((calendar_url, username, password))) => {
                         // Resolve href into absolute URL. CalDAV-XML hrefs are
                         // typically path-only (e.g. "/12345/cal/HOME/abc.ics");
                         // reqwest::Client::delete fails with "builder error"
                         // (RelativeUrlWithoutBase) if a path-only string is passed.
-                        let absolute_url = caldav::client::resolve_url(&calendar_url, href_val)
-                            .map_err(crate::error::AppError::Other)?;
-                        let client = caldav::client::build_caldav_client()
-                            .map_err(crate::error::AppError::Other)?;
-                        caldav::client::caldav_delete(
-                            &client,
-                            &absolute_url,
-                            &username,
-                            &password,
-                            etag.as_deref(),
-                        )
-                        .await
-                        .map_err(|e| {
-                            crate::error::AppError::Other(format!(
-                                "CalDAV-Loeschung der gepushten Event-Kopie fehlgeschlagen: {}",
-                                e
-                            ))
-                        })?;
-                        log::info!("Gepushtes Event von iCloud geloescht: {}", absolute_url);
+                        match caldav::client::resolve_url(&calendar_url, href_val) {
+                            Ok(absolute_url) => match caldav::client::build_caldav_client() {
+                                Ok(client) => {
+                                    match caldav::client::caldav_delete(
+                                        &client,
+                                        &absolute_url,
+                                        &username,
+                                        &password,
+                                        etag.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            log::info!(
+                                                "Gepushtes Event von iCloud geloescht: {}",
+                                                absolute_url
+                                            );
+                                        }
+                                        Err(e) => {
+                                            log::warn!(
+                                                "CalDAV-Loeschung der gepushten Event-Kopie fehlgeschlagen: {} -- lokale Absage wird fortgesetzt",
+                                                e
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "CalDAV HTTP-Client konnte nicht erstellt werden: {} -- lokale Absage wird fortgesetzt",
+                                        e
+                                    );
+                                }
+                            },
+                            Err(e) => {
+                                log::warn!(
+                                    "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- lokale Absage wird fortgesetzt",
+                                    href_val,
+                                    e
+                                );
+                            }
+                        }
                     }
-                    None => {
+                    Ok(None) => {
                         log::info!(
                             "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer gepushtes Event {}",
                             id
+                        );
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "CalDAV-Einstellungen konnten nicht gelesen werden: {} -- lokale Absage wird fortgesetzt",
+                            e
                         );
                     }
                 }
@@ -676,7 +711,10 @@ pub async fn cancel_and_delete_event(
     }
 
     // Step 5: If this event was forwarded from an iCloud event, CalDAV-DELETE
-    // the iCloud source (hard error) and mark the forward link as suppressed.
+    // the iCloud source (best-effort, warn-and-continue) and mark the forward
+    // link as suppressed. The suppression marker (step 6) is the real
+    // re-import protection and MUST always be reached, even if the remote
+    // DELETE below fails.
     let forward_row =
         sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
             .bind(id)
@@ -697,36 +735,64 @@ pub async fn cancel_and_delete_event(
 
             if let Some(ref href_val) = href {
                 if !href_val.is_empty() {
-                    match super::caldav::read_caldav_push_settings(&state.db, "event").await? {
-                        Some((calendar_url, username, password)) => {
+                    match super::caldav::read_caldav_push_settings(&state.db, "event").await {
+                        Ok(Some((calendar_url, username, password))) => {
                             // iCloud-Quell-href stammt aus parse_calendar_events
                             // (CalDAV-REPORT-XML) und ist Path-only. Vor reqwest
                             // muss er zu absoluter URL gemacht werden, sonst:
                             // "CalDAV DELETE fehlgeschlagen: builder error".
-                            let absolute_url = caldav::client::resolve_url(&calendar_url, href_val)
-                                .map_err(crate::error::AppError::Other)?;
-                            let client = caldav::client::build_caldav_client()
-                                .map_err(crate::error::AppError::Other)?;
-                            caldav::client::caldav_delete(
-                                &client,
-                                &absolute_url,
-                                &username,
-                                &password,
-                                etag.as_deref(),
-                            )
-                            .await
-                            .map_err(|e| {
-                                crate::error::AppError::Other(format!(
-                                    "CalDAV-Loeschung der iCloud-Quelle fehlgeschlagen: {}",
-                                    e
-                                ))
-                            })?;
-                            log::info!("iCloud-Quell-Event geloescht via CalDAV: {}", absolute_url);
+                            match caldav::client::resolve_url(&calendar_url, href_val) {
+                                Ok(absolute_url) => match caldav::client::build_caldav_client() {
+                                    Ok(client) => {
+                                        match caldav::client::caldav_delete(
+                                            &client,
+                                            &absolute_url,
+                                            &username,
+                                            &password,
+                                            etag.as_deref(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(()) => {
+                                                log::info!(
+                                                    "iCloud-Quell-Event geloescht via CalDAV: {}",
+                                                    absolute_url
+                                                );
+                                            }
+                                            Err(e) => {
+                                                log::warn!(
+                                                    "CalDAV-Loeschung der iCloud-Quelle fehlgeschlagen: {} -- lokale Absage wird fortgesetzt",
+                                                    e
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "CalDAV HTTP-Client konnte nicht erstellt werden: {} -- lokale Absage wird fortgesetzt",
+                                            e
+                                        );
+                                    }
+                                },
+                                Err(e) => {
+                                    log::warn!(
+                                        "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- lokale Absage wird fortgesetzt",
+                                        href_val,
+                                        e
+                                    );
+                                }
+                            }
                         }
-                        None => {
+                        Ok(None) => {
                             log::info!(
                                 "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer iCloud-Event {}",
                                 icloud_event_id
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "CalDAV-Einstellungen konnten nicht gelesen werden: {} -- lokale Absage wird fortgesetzt",
+                                e
                             );
                         }
                     }
