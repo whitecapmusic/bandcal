@@ -7,6 +7,7 @@ use crate::{
     error::{AppError, Result},
 };
 use sqlx::Row;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::State;
@@ -2007,6 +2008,30 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
+    // Batch member-name lookup (M13: avoid N+1; M05: `?` surfaces DB errors instead of
+    // silently pushing a participant-less event).
+    let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
+    let mut members_by_event: HashMap<i64, Vec<String>> = HashMap::new();
+    if !event_ids.is_empty() {
+        let placeholders = vec!["?"; event_ids.len()].join(",");
+        let sql = format!(
+            "SELECT em.event_id, m.name FROM event_members em \
+             JOIN members m ON m.id = em.member_id \
+             WHERE em.event_id IN ({})",
+            placeholders
+        );
+        let mut q = sqlx::query(&sql);
+        for id in &event_ids {
+            q = q.bind(id);
+        }
+        let rows = q.fetch_all(&state.db).await?;
+        for row in rows {
+            let event_id = row.get::<i64, _>("event_id");
+            let name = row.get::<String, _>("name");
+            members_by_event.entry(event_id).or_default().push(name);
+        }
+    }
+
     for event in &events {
         // D-13 (Phase 14): cancel check per event
         if cancel.load(Ordering::SeqCst) {
@@ -2022,20 +2047,10 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
                 cancelled: true,
             });
         }
-        // Query member names for this event
-        let member_rows = sqlx::query(
-            "SELECT m.name FROM event_members em JOIN members m ON m.id = em.member_id \
-             WHERE em.event_id = ?",
-        )
-        .bind(event.id)
-        .fetch_all(&state.db)
-        .await
-        .unwrap_or_default();
-
-        let member_names: Vec<String> = member_rows
-            .iter()
-            .map(|r| r.get::<String, _>("name"))
-            .collect();
+        // Pure lookup from the pre-loop batch. `.unwrap_or_default()` is legitimate here:
+        // an event with no members has no map entry — this is not a DB error.
+        let member_names: Vec<String> =
+            members_by_event.get(&event.id).cloned().unwrap_or_default();
 
         match caldav::push::push_single_event(
             &client,
@@ -2501,6 +2516,30 @@ async fn push_events_to_caldav_inner(
     let mut pushed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
+    // Batch member-name lookup (M13: avoid N+1; M05: `?` surfaces DB errors instead of
+    // silently pushing a participant-less event).
+    let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
+    let mut members_by_event: HashMap<i64, Vec<String>> = HashMap::new();
+    if !event_ids.is_empty() {
+        let placeholders = vec!["?"; event_ids.len()].join(",");
+        let sql = format!(
+            "SELECT em.event_id, m.name FROM event_members em \
+             JOIN members m ON m.id = em.member_id \
+             WHERE em.event_id IN ({})",
+            placeholders
+        );
+        let mut q = sqlx::query(&sql);
+        for id in &event_ids {
+            q = q.bind(id);
+        }
+        let rows = q.fetch_all(db).await?;
+        for row in rows {
+            let event_id = row.get::<i64, _>("event_id");
+            let name = row.get::<String, _>("name");
+            members_by_event.entry(event_id).or_default().push(name);
+        }
+    }
+
     for event in &events {
         // D-13 (Phase 14): cancel check per event
         if cancel.load(Ordering::SeqCst) {
@@ -2516,19 +2555,10 @@ async fn push_events_to_caldav_inner(
                 cancelled: true,
             });
         }
-        let member_rows = sqlx::query(
-            "SELECT m.name FROM event_members em JOIN members m ON m.id = em.member_id \
-             WHERE em.event_id = ?",
-        )
-        .bind(event.id)
-        .fetch_all(db)
-        .await
-        .unwrap_or_default();
-
-        let member_names: Vec<String> = member_rows
-            .iter()
-            .map(|r| r.get::<String, _>("name"))
-            .collect();
+        // Pure lookup from the pre-loop batch. `.unwrap_or_default()` is legitimate here:
+        // an event with no members has no map entry — this is not a DB error.
+        let member_names: Vec<String> =
+            members_by_event.get(&event.id).cloned().unwrap_or_default();
 
         match caldav::push::push_single_event(
             &client,
