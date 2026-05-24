@@ -618,7 +618,7 @@ pub async fn cancel_and_delete_event(
 
     // Step 3: Send CANCEL mails. `mutate_status_and_seq = false` because step 2
     // already flipped status and bumped sequence.
-    let send_result = send_cancel_inner(&state.db, &app, id, reason, false).await?;
+    let send_result = send_cancel_inner(&state.db, &app, id, reason, false, None).await?;
     log::info!(
         "Cancel-and-delete: {} CANCEL-Mails versendet, {} fehlgeschlagen",
         send_result.succeeded,

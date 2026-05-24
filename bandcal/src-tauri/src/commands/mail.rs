@@ -778,6 +778,52 @@ pub async fn get_send_statuses_batch(
     Ok(result)
 }
 
+/// Build an `AsyncSmtpTransport` from settings WITHOUT testing the connection.
+///
+/// Reused by `send_invitation_inner`, `send_cancel_inner` and `sync_and_notify`
+/// so the encryption-match + credential wiring lives in exactly one place. The
+/// caller is responsible for `test_connection()` (the SMTP gate) — see M12.
+pub(crate) fn build_mailer(
+    settings: &crate::commands::settings::Settings,
+) -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::{AsyncSmtpTransport, Tokio1Executor};
+
+    let creds = Credentials::new(settings.smtp_user.clone(), settings.smtp_password.clone());
+    let host = settings.smtp_host.trim().to_string();
+    let port = settings.smtp_port as u16;
+
+    let mailer = match settings.smtp_encryption.as_str() {
+        "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
+        "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)?
+            .port(port)
+            .credentials(creds)
+            .build(),
+        _ => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
+            .port(port)
+            .credentials(creds)
+            .build(),
+    };
+    Ok(mailer)
+}
+
+/// Load settings from the DB, enforce the SMTP-host guard, and build the mailer.
+/// Used by `sync_and_notify` to build ONE shared transport for all 3 mail loops.
+pub(crate) async fn build_mailer_from_db(
+    db: &sqlx::SqlitePool,
+) -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>> {
+    let settings = crate::commands::settings::get_settings_inner(db).await?;
+    if settings.smtp_host.trim().is_empty() {
+        return Err(AppError::Other(
+            "SMTP-Host ist nicht konfiguriert".to_string(),
+        ));
+    }
+    build_mailer(&settings)
+}
+
 /// Send event invitations (METHOD:REQUEST) to all non-Manager active members.
 ///
 /// For each recipient:
@@ -794,7 +840,7 @@ pub async fn send_event_invitation(
     app: tauri::AppHandle,
     event_id: i64,
 ) -> Result<SendResult> {
-    send_invitation_inner(&state.db, &app, event_id).await
+    send_invitation_inner(&state.db, &app, event_id, None).await
 }
 
 /// Inner implementation of send_event_invitation, callable without Tauri State wrapper.
@@ -803,11 +849,11 @@ pub(crate) async fn send_invitation_inner(
     db: &sqlx::SqlitePool,
     app: &tauri::AppHandle,
     event_id: i64,
+    shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
 ) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::{build_ics, AttendeeInfo};
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+    use lettre::AsyncTransport;
     use sqlx::Row;
     use tauri::Emitter;
 
@@ -912,35 +958,30 @@ pub(crate) async fn send_invitation_inner(
     let prior_count: i64 = prior_send.get("cnt");
     let is_update = prior_count > 0;
 
-    // Build SMTP transport
-    let creds = Credentials::new(settings.smtp_user.clone(), settings.smtp_password.clone());
-    let host = settings.smtp_host.trim().to_string();
-    let port = settings.smtp_port as u16;
-
-    let mailer: AsyncSmtpTransport<Tokio1Executor> = match settings.smtp_encryption.as_str() {
-        "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
-            .port(port)
-            .credentials(creds)
-            .build(),
-        "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)?
-            .port(port)
-            .credentials(creds)
-            .build(),
-        _ => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
-            .port(port)
-            .credentials(creds)
-            .build(),
+    // Build SMTP transport (or reuse the shared one from sync_and_notify).
+    // M12: when `shared_mailer` is Some, the caller already built + tested it ONCE,
+    // so we skip the per-event handshake. When None, we build + test here.
+    //
+    // `owned_mailer` MUST be declared before the match so it outlives the borrow
+    // returned in the `None` arm.
+    let owned_mailer;
+    let mailer: &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = match shared_mailer {
+        Some(m) => m,
+        None => {
+            owned_mailer = build_mailer(&settings)?;
+            // D-02 (Phase 14): Verified — no events-table writes occur before this gate.
+            // send_invitation_inner only SELECTs from events; status/sequence/updated_at
+            // are owned by update_event and never mutated here. Any future addition MUST
+            // stay below this line.
+            // D-03: single SMTP gate. For the None path the test runs here; for the Some
+            // path it already ran once in the caller (sync_and_notify).
+            owned_mailer.test_connection().await.map_err(|e| {
+                log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+                AppError::Smtp(e)
+            })?;
+            &owned_mailer
+        }
     };
-
-    // D-02 (Phase 14): Verified — no events-table writes occur before this gate.
-    // send_invitation_inner (the body of the send_event_invitation/"update" command)
-    // only SELECTs from events; status/sequence/updated_at are owned by update_event
-    // and never mutated here. Any future addition MUST stay below this line.
-    // Test SMTP connection before sending to avoid N identical errors.
-    mailer.test_connection().await.map_err(|e| {
-        log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
-        AppError::Smtp(e)
-    })?;
 
     let total = members.len() + removed_members.len();
     log::info!(
@@ -1300,7 +1341,7 @@ pub async fn send_event_cancel(
     event_id: i64,
     cancel_reason: Option<String>,
 ) -> Result<SendResult> {
-    send_cancel_inner(&state.db, &app, event_id, cancel_reason, true).await
+    send_cancel_inner(&state.db, &app, event_id, cancel_reason, true, None).await
 }
 
 /// Inner implementation of send_event_cancel, callable without Tauri State wrapper.
@@ -1320,11 +1361,11 @@ pub(crate) async fn send_cancel_inner(
     event_id: i64,
     cancel_reason: Option<String>,
     mutate_status_and_seq: bool,
+    shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
 ) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::{build_ics, AttendeeInfo};
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
+    use lettre::AsyncTransport;
     use sqlx::Row;
     use tauri::Emitter;
 
@@ -1399,31 +1440,22 @@ pub(crate) async fn send_cancel_inner(
     .fetch_all(db)
     .await?;
 
-    // Build SMTP transport
-    let creds = Credentials::new(settings.smtp_user.clone(), settings.smtp_password.clone());
-    let host = settings.smtp_host.trim().to_string();
-    let port = settings.smtp_port as u16;
-
-    let mailer: AsyncSmtpTransport<Tokio1Executor> = match settings.smtp_encryption.as_str() {
-        "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
-            .port(port)
-            .credentials(creds)
-            .build(),
-        "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)?
-            .port(port)
-            .credentials(creds)
-            .build(),
-        _ => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
-            .port(port)
-            .credentials(creds)
-            .build(),
+    // Build SMTP transport (or reuse the shared one from sync_and_notify) — M12.
+    // `owned_mailer` MUST be declared before the match so it outlives the borrow.
+    let owned_mailer;
+    let mailer: &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = match shared_mailer {
+        Some(m) => m,
+        None => {
+            owned_mailer = build_mailer(&settings)?;
+            // SMTP gate before any DB mutation, mirroring the public command's contract.
+            // (Some path: gate already ran once in sync_and_notify.)
+            owned_mailer.test_connection().await.map_err(|e| {
+                log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+                AppError::Smtp(e)
+            })?;
+            &owned_mailer
+        }
     };
-
-    // SMTP gate before any DB mutation, mirroring the public command's contract.
-    mailer.test_connection().await.map_err(|e| {
-        log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
-        AppError::Smtp(e)
-    })?;
 
     if mutate_status_and_seq {
         // Public command path: flip status + bump sequence after SMTP gate.
