@@ -133,10 +133,11 @@ pub(crate) async fn sync_member_feed_inner(
         ));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Feed-Inhalt konnte nicht gelesen werden: {}", e))?;
+    let body = crate::caldav::client::read_body_capped(
+        response,
+        crate::caldav::client::MAX_HTTP_BODY_BYTES,
+    )
+    .await?;
 
     // Parse ICS
     let calendar: Calendar = body

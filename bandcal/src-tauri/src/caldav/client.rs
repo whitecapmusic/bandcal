@@ -45,6 +45,39 @@ fn auth_header(username: &str, password: &str) -> String {
 // Core CalDAV Request
 // ---------------------------------------------------------------------------
 
+/// Max akzeptierte HTTP-Response-Größe (Schutz vor Memory-DoS, CWE-400/770).
+/// 25 MB ist großzügig für ICS-/CalDAV-Payloads (typisch < 1 MB).
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 25 * 1024 * 1024; // 25 MB
+
+/// Liest den Response-Body in Chunks und bricht ab, sobald MAX_HTTP_BODY_BYTES
+/// überschritten wird. Verhindert, dass ein bösartiger Server unbegrenzt streamt
+/// und den Speicher erschöpft (CWE-400/770).
+///
+/// Hinweis: Anders als `response.text()` (charset-bewusst) wird hier per
+/// `String::from_utf8_lossy` dekodiert — für UTF-8-XML/ICS-Payloads korrekt;
+/// ungültige Bytes werden durch U+FFFD ersetzt.
+pub(crate) async fn read_body_capped(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut response = response;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Antwort konnte nicht gelesen werden: {}", e))?
+    {
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(format!(
+                "Antwort überschreitet das Größenlimit von {} MB",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 /// Send a CalDAV request with the given method, URL, auth, body, and Depth header.
 ///
 /// Handles:
@@ -79,10 +112,7 @@ pub async fn caldav_request(
         })?;
 
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|e| format!("Antwort konnte nicht gelesen werden: {}", e))?;
+    let text = read_body_capped(response, MAX_HTTP_BODY_BYTES).await?;
 
     log::info!("CalDAV Antwort: {} ({} Bytes)", status, text.len());
     log::debug!(
@@ -687,8 +717,7 @@ pub async fn caldav_put(
     } else if status.as_u16() == 401 {
         Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
-        let text = response
-            .text()
+        let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
             .unwrap_or_else(|_| "Keine Details".to_string());
         Err(format!("CalDAV PUT-Fehler {}: {}", status, text))
@@ -757,8 +786,7 @@ pub async fn caldav_delete(
     } else if status.as_u16() == 401 {
         Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
-        let text = response
-            .text()
+        let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
             .unwrap_or_else(|_| "Keine Details".to_string());
         Err(format!("CalDAV DELETE-Fehler {}: {}", status, text))

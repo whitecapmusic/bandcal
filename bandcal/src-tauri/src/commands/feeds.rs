@@ -63,10 +63,12 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
         )));
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| AppError::Other(format!("Feed-Inhalt konnte nicht gelesen werden: {}", e)))?;
+    let body = crate::caldav::client::read_body_capped(
+        response,
+        crate::caldav::client::MAX_HTTP_BODY_BYTES,
+    )
+    .await
+    .map_err(AppError::Other)?;
 
     // Parse the ICS body
     let calendar: Calendar = body
