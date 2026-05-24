@@ -530,111 +530,6 @@ fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> 
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_of_extracts_plain_host() {
-        assert_eq!(
-            host_of("https://caldav.icloud.com/foo"),
-            Some("caldav.icloud.com".to_string())
-        );
-    }
-
-    #[test]
-    fn host_of_strips_port() {
-        assert_eq!(
-            host_of("https://p34-caldav.icloud.com:443/12345/calendars/"),
-            Some("p34-caldav.icloud.com".to_string())
-        );
-    }
-
-    #[test]
-    fn host_of_handles_http_scheme() {
-        assert_eq!(host_of("http://attacker/"), Some("attacker".to_string()));
-    }
-
-    #[test]
-    fn host_of_rejects_relative() {
-        assert_eq!(host_of("/relative/path"), None);
-    }
-
-    #[test]
-    fn registrable_domain_reduces_to_two_labels() {
-        assert_eq!(registrable_domain("caldav.icloud.com"), "icloud.com");
-        assert_eq!(registrable_domain("p34-caldav.icloud.com"), "icloud.com");
-    }
-
-    #[test]
-    fn registrable_domain_single_label_unchanged() {
-        assert_eq!(registrable_domain("localhost"), "localhost");
-    }
-
-    #[test]
-    fn validate_accepts_legit_icloud_partition_host() {
-        // caldav.icloud.com (anchor) → pNN-caldav.icloud.com:443 (home) must PASS.
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "https://p34-caldav.icloud.com:443/12345/calendars/"
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn validate_accepts_same_host_self_hosted() {
-        assert!(validate_discovered_url(
-            "https://dav.example.org",
-            "https://dav.example.org/cal/"
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn validate_rejects_attacker_off_domain() {
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "https://evil.example/"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn validate_rejects_http_downgrade() {
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "http://caldav.icloud.com/"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn validate_rejects_suffix_confusion() {
-        // icloud.com.attacker.net registrable domain is attacker.net, not icloud.com.
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "https://icloud.com.attacker.net/"
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn validate_is_case_insensitive_for_host() {
-        // Hostnames are case-insensitive (RFC 4343): an uppercase/mixed-case host
-        // must still match its anchor, but an uppercase attacker domain is rejected.
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "https://CALDAV.ICLOUD.COM/12345/calendars/"
-        )
-        .is_ok());
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "https://EVIL.EXAMPLE/"
-        )
-        .is_err());
-    }
-}
-
 // ---------------------------------------------------------------------------
 // CalDAV PUT (create/update resource)
 // ---------------------------------------------------------------------------
@@ -806,4 +701,109 @@ pub fn build_caldav_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTP-Client-Fehler: {}", e))?;
     log::debug!("CalDAV HTTP-Client erstellt");
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_of_extracts_plain_host() {
+        assert_eq!(
+            host_of("https://caldav.icloud.com/foo"),
+            Some("caldav.icloud.com".to_string())
+        );
+    }
+
+    #[test]
+    fn host_of_strips_port() {
+        assert_eq!(
+            host_of("https://p34-caldav.icloud.com:443/12345/calendars/"),
+            Some("p34-caldav.icloud.com".to_string())
+        );
+    }
+
+    #[test]
+    fn host_of_handles_http_scheme() {
+        assert_eq!(host_of("http://attacker/"), Some("attacker".to_string()));
+    }
+
+    #[test]
+    fn host_of_rejects_relative() {
+        assert_eq!(host_of("/relative/path"), None);
+    }
+
+    #[test]
+    fn registrable_domain_reduces_to_two_labels() {
+        assert_eq!(registrable_domain("caldav.icloud.com"), "icloud.com");
+        assert_eq!(registrable_domain("p34-caldav.icloud.com"), "icloud.com");
+    }
+
+    #[test]
+    fn registrable_domain_single_label_unchanged() {
+        assert_eq!(registrable_domain("localhost"), "localhost");
+    }
+
+    #[test]
+    fn validate_accepts_legit_icloud_partition_host() {
+        // caldav.icloud.com (anchor) → pNN-caldav.icloud.com:443 (home) must PASS.
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://p34-caldav.icloud.com:443/12345/calendars/"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn validate_accepts_same_host_self_hosted() {
+        assert!(validate_discovered_url(
+            "https://dav.example.org",
+            "https://dav.example.org/cal/"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_attacker_off_domain() {
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://evil.example/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_rejects_http_downgrade() {
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "http://caldav.icloud.com/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_rejects_suffix_confusion() {
+        // icloud.com.attacker.net registrable domain is attacker.net, not icloud.com.
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://icloud.com.attacker.net/"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn validate_is_case_insensitive_for_host() {
+        // Hostnames are case-insensitive (RFC 4343): an uppercase/mixed-case host
+        // must still match its anchor, but an uppercase attacker domain is rejected.
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://CALDAV.ICLOUD.COM/12345/calendars/"
+        )
+        .is_ok());
+        assert!(validate_discovered_url(
+            "https://caldav.icloud.com",
+            "https://EVIL.EXAMPLE/"
+        )
+        .is_err());
+    }
 }

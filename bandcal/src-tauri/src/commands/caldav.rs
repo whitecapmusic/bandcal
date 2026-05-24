@@ -933,6 +933,10 @@ pub async fn select_caldav_calendar(
         calendar_path
     );
 
+    // M02/M06: Cancel-Flag unter dem Sync-Lock resetten, bevor der initiale Sync laeuft —
+    // heilt das "stale true vom abgebrochenen Sync"-Problem.
+    let _guard = state.begin_cancellable().await;
+
     // Check if a different calendar was previously connected
     let prev =
         sqlx::query("SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1")
@@ -1049,8 +1053,8 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
 /// Sync CalDAV events from the connected calendar.
 #[tauri::command]
 pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavResponse> {
-    // D-11 (Phase 14): reset cancel flag at start of top-level sync
-    state.sync_cancel.store(false, Ordering::SeqCst);
+    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
+    let _guard = state.begin_cancellable().await;
     sync_caldav_inner(&state.db, &state.sync_cancel).await
 }
 
@@ -1749,8 +1753,8 @@ pub async fn read_caldav_push_settings(
 /// Orphan segments no longer needed are HTTP DELETEd from iCloud.
 #[tauri::command]
 pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
-    // D-11 (Phase 14): reset cancel flag at start of top-level push
-    state.sync_cancel.store(false, Ordering::SeqCst);
+    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
+    let _guard = state.begin_cancellable().await;
     let cancel = &state.sync_cancel;
 
     let settings = read_caldav_push_settings(&state.db, "blocker").await?;
@@ -1966,8 +1970,8 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 /// Also cleans up push_log entries for deleted/cancelled events.
 #[tauri::command]
 pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
-    // D-11 (Phase 14): reset cancel flag at start of top-level push
-    state.sync_cancel.store(false, Ordering::SeqCst);
+    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
+    let _guard = state.begin_cancellable().await;
     let cancel = &state.sync_cancel;
 
     let settings = read_caldav_push_settings(&state.db, "event").await?;
@@ -2158,8 +2162,8 @@ pub async fn sync_and_notify(
 ) -> Result<SyncAndNotifyResult> {
     log::info!("Sync-and-Notify gestartet");
 
-    // D-11 (Phase 14): reset cancel flag at start of top-level sync
-    state.sync_cancel.store(false, Ordering::SeqCst);
+    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
+    let _guard = state.begin_cancellable().await;
 
     // Step 1: Run full sync flow (same as triggerSync in frontend)
     let sync_result = sync_caldav_inner(&state.db, &state.sync_cancel).await?;

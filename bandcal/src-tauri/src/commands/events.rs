@@ -836,7 +836,6 @@ pub async fn cancel_and_delete_event(
 /// Currently no Tauri command needs to call this directly because the
 /// frontend already loads `EventSendStatus` (with `last_sent_at` + `method`),
 /// which is sufficient to make the routing decision client-side.
-
 #[cfg(test)]
 mod tests {
     use super::*;

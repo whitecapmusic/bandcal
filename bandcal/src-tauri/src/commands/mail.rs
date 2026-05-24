@@ -1350,11 +1350,11 @@ pub async fn send_event_cancel(
 ///
 /// `mutate_status_and_seq`:
 /// - `true`  -> sets event status to CANCELLED and bumps sequence (used by the
-///              CancelDialog flow where the event has not yet been flipped).
+///   CancelDialog flow where the event has not yet been flipped).
 /// - `false` -> assumes the caller already flipped status to CANCELLED and bumped
-///              the sequence (used by `sync_and_notify` after `update_event` has
-///              already done both). The function still loads the (current)
-///              sequence from the DB so the ICS carries the right value.
+///   the sequence (used by `sync_and_notify` after `update_event` has
+///   already done both). The function still loads the (current)
+///   sequence from the DB so the ICS carries the right value.
 pub(crate) async fn send_cancel_inner(
     db: &sqlx::SqlitePool,
     app: &tauri::AppHandle,

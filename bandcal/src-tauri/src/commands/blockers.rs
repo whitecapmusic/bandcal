@@ -323,8 +323,8 @@ pub async fn sync_all_feeds(
 ) -> Result<SyncResult> {
     log::info!("Feed-Sync gestartet");
 
-    // Reset cancellation flag
-    state.sync_cancel.store(false, Ordering::SeqCst);
+    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
+    let _guard = state.begin_cancellable().await;
 
     use sqlx::Row;
 
