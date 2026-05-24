@@ -1,7 +1,7 @@
 use sqlx::{sqlite::SqliteConnectOptions, Pool, Sqlite, SqlitePool};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{App, Manager};
 
@@ -14,6 +14,29 @@ pub struct AppState {
     /// Cancellation flag for the background feed-sync loop.
     /// Set to `true` by `cancel_sync` command; reset to `false` at sync start.
     pub sync_cancel: Arc<AtomicBool>,
+    /// Serialisiert alle stornierbaren Sync-/Push-Operationen, damit nebenläufige
+    /// Commands sich nicht gegenseitig das Cancel-Flag zurücksetzen (M06).
+    /// Wird für die gesamte Dauer einer Operation gehalten.
+    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AppState {
+    /// Startet eine stornierbare Sync-/Push-Operation.
+    ///
+    /// Holt zuerst den exklusiven Sync-Lock (serialisiert gegen jede andere
+    /// stornierbare Operation), DANN wird das Cancel-Flag gelöscht. Gibt einen
+    /// Guard zurück, der für die gesamte Operation gehalten werden muss; beim
+    /// Droppen wird der Lock freigegeben.
+    ///
+    /// Reihenfolge ist wichtig: Der Reset passiert *nach* dem Holen des Locks,
+    /// sodass eine vorherige Operation vollständig beendet ist, bevor wir das Flag
+    /// löschen — und `cancel_sync` (das nur das Flag setzt, aber nie den Lock holt)
+    /// bleibt jederzeit reaktionsfähig.
+    pub async fn begin_cancellable(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        let guard = self.sync_lock.clone().lock_owned().await;
+        self.sync_cancel.store(false, Ordering::SeqCst);
+        guard
+    }
 }
 
 /// Initialize the SQLite database for the application.

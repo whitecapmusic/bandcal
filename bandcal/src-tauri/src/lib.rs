@@ -30,6 +30,7 @@ pub fn run() {
                 db,
                 db_path,
                 sync_cancel: Arc::new(AtomicBool::new(false)),
+                sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             });
 
             log::info!("Tauri-Setup abgeschlossen, Datenbank initialisiert");
