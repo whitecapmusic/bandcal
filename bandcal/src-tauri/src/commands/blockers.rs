@@ -597,13 +597,13 @@ pub async fn create_blocker(
 
             // Build datetime strings preserving time portion from input if present
             let start_str = if all_day {
-                format!("{} 00:00:00", current_start)
+                format!("{}T00:00:00.000Z", current_start)
             } else {
                 // Replace the date part while keeping the time portion
                 format!("{}{}", current_start, &start_at[10..])
             };
             let end_str = if all_day {
-                format!("{} 23:59:59", current_end)
+                format!("{}T23:59:59.000Z", current_end)
             } else {
                 format!("{}{}", current_end, &end_at[10..])
             };
