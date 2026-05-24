@@ -346,17 +346,12 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
         }
     }
 
-    // DESCRIPTION: include event description + participant list + manager notes
+    // DESCRIPTION: include event description + participant list
     let participants = escape_text(&format!("Teilnehmer: {}", member_names.join(", ")));
-    let mut desc = match &event.description {
+    let desc = match &event.description {
         Some(d) if !d.is_empty() => format!("{}\\n\\n{}", escape_text(d), participants),
         _ => participants,
     };
-    if let Some(ref mn) = event.manager_notes {
-        if !mn.is_empty() {
-            desc.push_str(&format!("\\n\\nManager-Notizen:\\n{}", escape_text(mn)));
-        }
-    }
     ics.push_str(&fold_line(&format!("DESCRIPTION:{}", desc)));
 
     // STATUS: map BandCal status to RFC 5545
