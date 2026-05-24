@@ -1013,7 +1013,7 @@ pub(crate) async fn send_invitation_inner(
             &settings.organizer_name,
             &settings.organizer_email,
             &attendees,
-        );
+        )?;
 
         let subject = build_subject("CANCEL", &event_type, &event_title, false);
         let plain = build_plain_text(
@@ -1164,7 +1164,7 @@ pub(crate) async fn send_invitation_inner(
             &settings.organizer_name,
             &settings.organizer_email,
             &attendees,
-        );
+        )?;
 
         let subject = build_subject("REQUEST", &event_type, &event_title, is_update);
         let plain = build_plain_text(
@@ -1501,7 +1501,7 @@ pub(crate) async fn send_cancel_inner(
             &settings.organizer_name,
             &settings.organizer_email,
             &attendees,
-        );
+        )?;
 
         let subject = build_subject("CANCEL", &event_type, &event_title, false);
         let plain = build_plain_text(

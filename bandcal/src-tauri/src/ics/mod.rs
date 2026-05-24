@@ -203,7 +203,7 @@ pub fn build_ics(
     organizer_name: &str,
     organizer_email: &str,
     attendees: &[AttendeeInfo],
-) -> String {
+) -> crate::error::Result<String> {
     let dtstamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
 
     let mut ics = String::new();
@@ -233,14 +233,12 @@ pub fn build_ics(
 
         // DTEND is exclusive: parse end date and add 1 day
         let end_date_str = &dtend[..10];
-        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").unwrap_or_else(|e| {
-            log::error!(
-                "build_ics: NaiveDate parse failed for '{}': {}",
-                end_date_str,
-                e
-            );
-            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
-        });
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").map_err(|e| {
+            crate::error::AppError::Other(format!(
+                "build_ics: ungültiges End-Datum '{}': {}",
+                end_date_str, e
+            ))
+        })?;
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
 
@@ -307,7 +305,7 @@ pub fn build_ics(
     ics.push_str("END:VEVENT\r\n");
     ics.push_str("END:VCALENDAR\r\n");
 
-    ics
+    Ok(ics)
 }
 
 // ---------------------------------------------------------------------------
@@ -354,6 +352,7 @@ mod tests {
             "max@band.de",
             &make_attendees(),
         )
+        .unwrap()
     }
 
     #[test]
@@ -423,7 +422,8 @@ mod tests {
             "Max Mustermann",
             "max@band.de",
             &[],
-        );
+        )
+        .unwrap();
         assert!(ics.contains("METHOD:CANCEL\r\n"), "METHOD must be CANCEL");
         assert!(
             ics.contains("STATUS:CANCELLED\r\n"),
@@ -574,7 +574,8 @@ mod tests {
             "Max",
             "max@band.de",
             &[],
-        );
+        )
+        .unwrap();
         assert!(ics.contains("SEQUENCE:5\r\n"), "SEQUENCE must be 5");
     }
 
@@ -594,7 +595,8 @@ mod tests {
             "Max",
             "max@band.de",
             &[],
-        );
+        )
+        .unwrap();
         assert!(
             ics.contains("STATUS:TENTATIVE\r\n"),
             "STATUS must be TENTATIVE"
@@ -632,7 +634,8 @@ mod tests {
             "Mueller, Hans",
             "hans@test.de",
             &attendees,
-        );
+        )
+        .unwrap();
         assert_crlf(&ics);
         assert!(
             ics.contains("CN=\"Mueller, Hans\""),
@@ -670,7 +673,8 @@ mod tests {
             long_name,
             long_email,
             &attendees,
-        );
+        )
+        .unwrap();
         assert_crlf(&ics);
 
         // Both ORGANIZER and ATTENDEE lines should be folded (contain CRLF+SPACE continuation)
@@ -760,7 +764,8 @@ mod tests {
             "Max Mustermann",
             "max@band.de",
             &malicious_attendees,
-        );
+        )
+        .unwrap();
 
         // 1. RFC 5545 CRLF compliance — assert_crlf must not panic.
         assert_crlf(&ics);
