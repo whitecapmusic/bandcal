@@ -212,8 +212,12 @@ pub(crate) async fn sync_member_feed_inner(
                 }
             };
 
-            // Get title (SUMMARY)
-            let title = crate::caldav::push::derive_initials(&feed.member_name);
+            // Titel aus ICS-SUMMARY; Fallback auf Mitglieds-Initialen wenn SUMMARY fehlt/leer
+            let title = event
+                .get_summary()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| crate::caldav::push::derive_initials(&feed.member_name));
 
             // Defense-in-depth: normalize datetimes before DB write
             let start_utc = normalize_datetime_to_canonical(&start_utc);
