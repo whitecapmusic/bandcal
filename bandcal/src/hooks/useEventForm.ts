@@ -190,6 +190,12 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       }
 
       if (isEdit && event) {
+        // H-12: CANCELLED is final — never push edits to a cancelled event.
+        // The Save button is disabled for CANCELLED events; this is the guard
+        // behind it (defense in depth, also guards programmatic/race paths).
+        if (event.status === 'CANCELLED') {
+          throw new Error('Abgesagte Termine können nicht mehr bearbeitet werden');
+        }
         await api.updateEvent(
           event.id,
           title.trim(),

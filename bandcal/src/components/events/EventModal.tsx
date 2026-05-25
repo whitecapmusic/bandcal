@@ -291,8 +291,13 @@ export function EventModal(props: EventModalProps) {
                   <button
                     type="button"
                     onClick={() => form.setDeleteConfirmOpen(true)}
-                    disabled={form.saving}
-                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                    disabled={form.saving || form.event?.status === 'CANCELLED'}
+                    title={
+                      form.event?.status === 'CANCELLED'
+                        ? 'Abgesagte Termine bleiben als Nachweis erhalten und können nicht gelöscht werden'
+                        : undefined
+                    }
+                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     Termin löschen
                   </button>
@@ -311,8 +316,13 @@ export function EventModal(props: EventModalProps) {
                 <button
                   type="button"
                   onClick={form.handleSave}
-                  disabled={form.saving}
-                  className="px-4 py-2 rounded-md text-white text-sm font-medium transition-colors disabled:opacity-50"
+                  disabled={form.saving || (form.isEdit && form.event?.status === 'CANCELLED')}
+                  title={
+                    form.isEdit && form.event?.status === 'CANCELLED'
+                      ? 'Abgesagte Termine sind endgültig und können nicht mehr bearbeitet werden'
+                      : undefined
+                  }
+                  className="px-4 py-2 rounded-md text-white text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{ backgroundColor: form.accentColor }}
                 >
                   {form.saving ? 'Speichern...' : 'Speichern'}

@@ -135,6 +135,26 @@ describe('useEventForm', () => {
         expect(result.current.recipientIds).toEqual([1, 2]);
       });
     });
+
+    it('H-12: should refuse to save edits to a CANCELLED event', async () => {
+      // Arrange — a cancelled event in edit mode (Save button is disabled in
+      // the UI; this verifies the defense-in-depth guard behind it).
+      const cancelledEvent = { ...mockEvent, status: 'CANCELLED' as const };
+      const params = makeParams({ event: cancelledEvent, eventMemberIds: [] });
+
+      // Act
+      const { result } = renderHook(() => useEventForm(params));
+      await waitFor(() => {
+        expect(result.current.title).toBe('Bandprobe');
+      });
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      // Assert — the guard throws before any updateEvent call and surfaces
+      // a German error; CANCELLED is final.
+      expect(result.current.saveError).toContain('Abgesagte Termine');
+    });
   });
 
   describe('prefill mode', () => {
