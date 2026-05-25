@@ -542,21 +542,30 @@ pub async fn sync_caldav_inner(
             // 2) Status auf CANCELLED + sequence++ -> Mail-Loop (:2191)
             //    picked das automatisch auf und sendet CANCEL an alle
             //    Mitglieder mit prior REQUEST (Join auf event_send_log).
-            if let Err(e) = sqlx::query(
+            //    H-1: `AND status != 'CANCELLED'` guard. Ohne ihn wird ein bereits
+            //    abgesagtes Event bei JEDEM Sync erneut gebumpt (die iCloud-Quelle
+            //    bleibt ja dauerhaft weg, also wird es jedes Mal re-selektiert) ->
+            //    der Mail-Loop erkennt die hoehere Sequenz und verschickt endlos
+            //    erneut CANCEL-Mails. Mit dem Guard ist die Re-Selektion ein No-op.
+            let cancel_result = match sqlx::query(
                 "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'CANCELLED'",
             )
             .bind(ev_id)
             .execute(db)
             .await
             {
-                log::warn!(
-                    "Zombie cascade: UPDATE events CANCELLED fuer Event {} fehlgeschlagen: {}",
-                    ev_id,
-                    e
-                );
-                continue;
-            }
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!(
+                        "Zombie cascade: UPDATE events CANCELLED fuer Event {} fehlgeschlagen: {}",
+                        ev_id,
+                        e
+                    );
+                    continue;
+                }
+            };
+            let newly_cancelled = cancel_result.rows_affected() > 0;
 
             // 3) Re-Import-Schutz: Auto-Import-Filter (:544-548) skippt
             //    suppressed Forwards. Tragender Mechanismus.
@@ -594,7 +603,14 @@ pub async fn sync_caldav_inner(
                 }
             }
 
-            cancelled_count += 1;
+            // H-1: only count (and let the Mail-Loop fire) when this sync actually
+            // flipped the event. An already-CANCELLED re-selection is a no-op above
+            // (rows_affected == 0) — counting it would re-arm the CANCEL-mail loop.
+            // Steps 3+4 above still run unconditionally (idempotent suppression +
+            // push-log delete retry).
+            if newly_cancelled {
+                cancelled_count += 1;
+            }
         }
         if cancelled_count > 0 {
             log::info!(
