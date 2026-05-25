@@ -169,12 +169,17 @@ export function BatchForwardDialog({
         // Track the forward
         await api.forwardIcloudEvent(ev.id, newEventId);
 
-        // Send invitation if checkbox is checked
+        // Send invitation if checkbox is checked. A send failure does not undo
+        // the (already committed) forward, so it is recorded as an error detail
+        // without incrementing `failed`.
         if (sendImmediately) {
           try {
             await api.sendEventInvitation(newEventId);
-          } catch {
-            errors.push(`Versand fuer "${ev.title}" fehlgeschlagen`);
+          } catch (err) {
+            // M-7: surface the concrete reason instead of a generic message.
+            errors.push(
+              `Versand fuer "${ev.title}" fehlgeschlagen: ${typeof err === 'string' ? err : 'Fehler'}`,
+            );
           }
         }
 
@@ -189,10 +194,14 @@ export function BatchForwardDialog({
 
     setForwarding(false);
 
-    if (failed === 0) {
+    if (failed === 0 && errors.length === 0) {
       toast.success(`${succeeded} Termine weitergeleitet`, { duration: 4000 });
     } else if (succeeded > 0) {
-      toast.warning(`${succeeded} von ${succeeded + failed} Termine weitergeleitet`, {
+      // At least one event was forwarded, but some forwards or invitation sends
+      // failed. Surface the first concrete error so it is not silently lost
+      // (M-7): a send-only failure leaves `failed === 0` but populates `errors`.
+      const detail = errors[0] ? ` — ${errors[0]}` : '';
+      toast.warning(`${succeeded} von ${succeeded + failed} Termine weitergeleitet${detail}`, {
         duration: Infinity,
       });
     } else {
