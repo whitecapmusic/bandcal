@@ -540,6 +540,36 @@ pub async fn cancel_sync(state: State<'_, AppState>) -> Result<()> {
     Ok(())
 }
 
+/// Parse and validate a recurrence end condition against the series start.
+///
+/// H-10: fail-closed. A corrupt `RecurrenceEnd::Date` string previously fell
+/// back to the current iteration date (`.unwrap_or(current_start)`) inside the
+/// expansion loop, so the `current_start > end_d` break never fired and the
+/// loop ran to the 365-instance hard cap — silently creating up to 365
+/// blockers. Parsing once, up front, with `?` turns a bad end date into a clear
+/// error; we also reject an end date that precedes the start. Returns
+/// `Some(date)` for the `Date` variant, `None` for `Count`.
+fn resolve_recurrence_end_date(
+    end: &RecurrenceEnd,
+    start_date: chrono::NaiveDate,
+) -> Result<Option<chrono::NaiveDate>> {
+    match end {
+        RecurrenceEnd::Date(d) => {
+            let end_d = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map_err(|e| {
+                AppError::Other(format!("Ungültiges Recurrence-Enddatum '{}': {}", d, e))
+            })?;
+            if end_d < start_date {
+                return Err(AppError::Other(format!(
+                    "Recurrence-Enddatum '{}' liegt vor dem Startdatum '{}'",
+                    d, start_date
+                )));
+            }
+            Ok(Some(end_d))
+        }
+        RecurrenceEnd::Count(_) => Ok(None),
+    }
+}
+
 /// Create one or more manual blockers (multi-member, optional recurrence expansion).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -592,6 +622,9 @@ pub async fn create_blocker(
         let duration = (end_date - start_date).num_days();
 
         let recurrence_end = recurrence_end.unwrap_or(RecurrenceEnd::Count(52)); // safety cap
+        // H-10: resolve & validate the recurrence end date ONCE, fail-closed
+        // (see resolve_recurrence_end_date). Copy value reused in the loop below.
+        let recurrence_end_date = resolve_recurrence_end_date(&recurrence_end, start_date)?;
 
         let mut instances = Vec::new();
         let mut current_start = start_date;
@@ -636,10 +669,13 @@ pub async fn create_blocker(
 
             // Check end condition
             match &recurrence_end {
-                RecurrenceEnd::Date(d) => {
-                    let end_d = NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap_or(current_start);
-                    if current_start > end_d {
-                        break;
+                RecurrenceEnd::Date(_) => {
+                    // H-10: use the date parsed once before the loop (fail-closed);
+                    // no per-iteration parse, no silent fallback to current_start.
+                    if let Some(end_d) = recurrence_end_date {
+                        if current_start > end_d {
+                            break;
+                        }
                     }
                 }
                 RecurrenceEnd::Count(n) => {
@@ -893,6 +929,55 @@ mod tests {
             normalize_feed_url("http://example.com/cal.ics"),
             "http://example.com/cal.ics"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // H-10: resolve_recurrence_end_date must be fail-closed — a corrupt end
+    // date errors instead of silently letting the expansion loop run to the
+    // 365-instance hard cap.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn recurrence_end_date_valid_after_start() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let r = resolve_recurrence_end_date(&RecurrenceEnd::Date("2026-12-31".to_string()), start)
+            .expect("valid end date");
+        assert_eq!(r, Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()));
+    }
+
+    #[test]
+    fn recurrence_end_count_is_none() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let r = resolve_recurrence_end_date(&RecurrenceEnd::Count(5), start).expect("count ok");
+        assert_eq!(r, None);
+    }
+
+    #[test]
+    fn recurrence_end_date_garbage_errors_not_silent() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let err = resolve_recurrence_end_date(
+            &RecurrenceEnd::Date("not-a-date".to_string()),
+            start,
+        )
+        .expect_err("garbage end date must error (fail-closed, not 365 blockers)");
+        match err {
+            AppError::Other(m) => assert!(m.contains("Recurrence-Enddatum"), "got: {}", m),
+            other => panic!("unexpected error variant: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn recurrence_end_date_before_start_errors() {
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let err = resolve_recurrence_end_date(
+            &RecurrenceEnd::Date("2026-01-01".to_string()),
+            start,
+        )
+        .expect_err("end before start must error");
+        match err {
+            AppError::Other(m) => assert!(m.contains("vor dem Startdatum"), "got: {}", m),
+            other => panic!("unexpected error variant: {:?}", other),
+        }
     }
 
     // ---------------------------------------------------------------------
