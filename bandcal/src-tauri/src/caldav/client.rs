@@ -371,13 +371,19 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
                             start_at.clone()
                         }
                     } else {
-                        // Timed without DTEND: start + 1 hour
+                        // Timed without DTEND: start + 1 hour.
+                        // H-11: format the canonical `.000Z` form, not
+                        // `.to_rfc3339()` (which emits `+00:00`). The non-canonical
+                        // suffix broke lexical range comparisons against the
+                        // `.000Z` literals used in sync_caldav_inner / list_icloud_events.
                         use chrono::{DateTime, FixedOffset};
                         let s: DateTime<FixedOffset> = DateTime::parse_from_rfc3339(&start_at)
                             .unwrap_or_else(|_| {
                                 DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()
                             });
-                        (s + chrono::Duration::hours(1)).to_rfc3339()
+                        crate::dateutil::format_utc_canonical(
+                            (s + chrono::Duration::hours(1)).to_utc(),
+                        )
                     }
                 }
             };
@@ -719,6 +725,44 @@ pub fn build_caldav_client() -> Result<reqwest::Client, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// H-11: a timed VEVENT with no DTEND must default to start + 1h in the
+    /// canonical `.000Z` form, NOT `.to_rfc3339()`'s `+00:00` (which broke lex
+    /// range comparisons against the `.000Z` literals used elsewhere).
+    #[test]
+    fn parse_ics_timed_no_dtend_emits_canonical_utc() {
+        let ics = "BEGIN:VCALENDAR\r\n\
+                   VERSION:2.0\r\n\
+                   PRODID:-//test//test//EN\r\n\
+                   BEGIN:VEVENT\r\n\
+                   UID:no-dtend-1\r\n\
+                   DTSTART:20260601T190000Z\r\n\
+                   SUMMARY:Kein Ende\r\n\
+                   END:VEVENT\r\n\
+                   END:VCALENDAR\r\n";
+        let ev = parse_ics_event(ics).expect("VEVENT must parse");
+        assert!(!ev.all_day, "timed event");
+        assert!(
+            ev.end_at.ends_with(".000Z"),
+            "end_at must be canonical .000Z, got {}",
+            ev.end_at
+        );
+        assert!(
+            !ev.end_at.contains('+'),
+            "end_at must not carry a numeric offset like +00:00, got {}",
+            ev.end_at
+        );
+        // Default end is exactly start + 1 hour.
+        let start = chrono::DateTime::parse_from_rfc3339(&ev.start_at).expect("start parses");
+        let end = chrono::DateTime::parse_from_rfc3339(&ev.end_at).expect("end parses");
+        assert_eq!(
+            end - start,
+            chrono::Duration::hours(1),
+            "default end must be start + 1h (start={}, end={})",
+            ev.start_at,
+            ev.end_at
+        );
+    }
 
     #[test]
     fn host_of_extracts_plain_host() {
