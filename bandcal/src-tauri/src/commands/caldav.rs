@@ -1868,6 +1868,12 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
         }
     }
 
+    // H-8: surface member-name → initials collisions before they collapse into
+    // shared segments (one member would be unrepresented in the pushed ICS).
+    let push_member_names: Vec<String> =
+        rows.iter().map(|row| row.get::<String, _>("member_name")).collect();
+    caldav::push::detect_initials_collisions(&push_member_names);
+
     // Build input tuples for segment computation
     let blocker_inputs: Vec<(String, String, String, bool)> = rows
         .iter()
@@ -2803,6 +2809,12 @@ async fn push_blockers_to_caldav_inner(
             Err(e) => errors.push(format!("Cleanup alter Blocker {}: {}", item_id, e)),
         }
     }
+
+    // H-8: surface member-name → initials collisions before they collapse into
+    // shared segments (one member would be unrepresented in the pushed ICS).
+    let push_member_names: Vec<String> =
+        rows.iter().map(|row| row.get::<String, _>("member_name")).collect();
+    caldav::push::detect_initials_collisions(&push_member_names);
 
     // Build input tuples for segment computation
     let blocker_inputs: Vec<(String, String, String, bool)> = rows

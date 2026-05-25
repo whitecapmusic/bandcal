@@ -46,6 +46,50 @@ pub fn derive_initials(name: &str) -> String {
     }
 }
 
+/// Detect (and `log::warn!`) member-name → initials collisions.
+///
+/// H-8: two distinct member names that derive the same 2-letter initials
+/// (e.g. "Rolf Lehmann" and "Ralf Lange" → "RL") collapse into a single
+/// `Segment` (`compute_segments` dedups by initials string), so one member is
+/// silently unrepresented in the pushed blocker summary. We can't widen the
+/// 2-letter scheme without breaking the pull-side initials→member round-trip,
+/// so — mirroring the pull-side collision check in `sync_caldav_blockers_inner`
+/// — we surface the ambiguity in the log. Changing the segment hash to include
+/// member IDs is deliberately avoided: it would orphan already-pushed segments.
+///
+/// Returns the colliding groups as `(initials, sorted distinct names)` so the
+/// caller and tests can inspect them. Distinct names only — the same member
+/// appearing on several blockers is not a collision.
+pub fn detect_initials_collisions(member_names: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for name in member_names {
+        let initials = derive_initials(name);
+        let entry = map.entry(initials).or_default();
+        if !entry.contains(name) {
+            entry.push(name.clone());
+        }
+    }
+    let collisions: Vec<(String, Vec<String>)> = map
+        .into_iter()
+        .filter(|(_, names)| names.len() > 1)
+        .map(|(initials, mut names)| {
+            names.sort();
+            (initials, names)
+        })
+        .collect();
+    for (initials, names) in &collisions {
+        log::warn!(
+            "CalDAV Blocker-Push: Kuerzel-Kollision '{}' betrifft {} Mitglieder: {:?} \
+             — im gepushten ICS-Segment erscheinen sie zusammengefasst",
+            initials,
+            names.len(),
+            names
+        );
+    }
+    collisions
+}
+
 /// Compute a stable hash ID for a segment based on its boundaries and initials.
 pub fn compute_segment_hash(start: &str, end: &str, initials: &[String]) -> i64 {
     let mut hasher = DefaultHasher::new();
@@ -595,5 +639,47 @@ mod tests {
             true,
         );
         assert!(result.is_err(), "bad end date must error, got Ok");
+    }
+
+    /// H-8: two distinct member names that derive the same initials are reported
+    /// as one collision group (sorted distinct names); non-colliding names are
+    /// not. "Rolf Lehmann" and "Ralf Lange" both derive "RL".
+    #[test]
+    fn detect_initials_collisions_finds_shared_initials() {
+        let names = vec![
+            "Rolf Lehmann".to_string(),
+            "Ralf Lange".to_string(),
+            "Flo Keller".to_string(), // "FK" — no collision
+        ];
+        let collisions = detect_initials_collisions(&names);
+        assert_eq!(
+            collisions.len(),
+            1,
+            "exactly one colliding group expected: {:?}",
+            collisions
+        );
+        assert_eq!(collisions[0].0, "RL");
+        assert_eq!(
+            collisions[0].1,
+            vec!["Ralf Lange".to_string(), "Rolf Lehmann".to_string()],
+            "distinct names, sorted"
+        );
+    }
+
+    /// H-8: the same member appearing on several blockers is NOT a collision.
+    #[test]
+    fn detect_initials_collisions_ignores_repeated_same_member() {
+        let names = vec!["Rolf Lehmann".to_string(), "Rolf Lehmann".to_string()];
+        assert!(
+            detect_initials_collisions(&names).is_empty(),
+            "same name repeated is not a collision"
+        );
+    }
+
+    /// H-8: no false positives when all initials are distinct.
+    #[test]
+    fn detect_initials_collisions_none_when_distinct() {
+        let names = vec!["Anna Berg".to_string(), "Carl Dorn".to_string()];
+        assert!(detect_initials_collisions(&names).is_empty());
     }
 }
