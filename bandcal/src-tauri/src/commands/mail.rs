@@ -464,6 +464,12 @@ fn build_mime_email(
 ) -> std::result::Result<lettre::Message, AppError> {
     use lettre::message::{header::ContentType, Attachment, Message, MultiPart, SinglePart};
 
+    // Strip CR/LF from user-controlled display names to prevent SMTP header
+    // injection via event titles / member names (K-4). The Mailbox parser also
+    // rejects CRLF, but sanitizing first avoids a spurious parse error.
+    let from_name = crate::ics::strip_crlf(from_name);
+    let to_name = crate::ics::strip_crlf(to_name);
+
     let from_mailbox: lettre::message::Mailbox = if from_name.trim().is_empty() {
         from.parse()?
     } else {
@@ -489,7 +495,9 @@ fn build_mime_email(
     let email = Message::builder()
         .from(from_mailbox)
         .to(to_mailbox)
-        .subject(subject)
+        // Strip CR/LF from the subject (built from the user-controlled event
+        // title) to close the SMTP Subject-header-injection vector (K-4).
+        .subject(crate::ics::strip_crlf(subject))
         .multipart(
             MultiPart::mixed()
                 // FIRST child: multipart/alternative (Outlook iMIP requirement)
@@ -1706,6 +1714,57 @@ pub(crate) async fn send_cancel_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- K-4: SMTP header injection guard ---
+
+    #[test]
+    fn test_build_mime_email_strips_subject_header_injection() {
+        let email = build_mime_email(
+            "organizer@example.com",
+            "Veranstalter",
+            "member@example.com",
+            "Mitglied",
+            "Probe\r\nBcc: attacker@example.com",
+            "plain",
+            "<p>html</p>",
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            "REQUEST",
+        )
+        .expect("email builds with sanitized subject");
+
+        let formatted = String::from_utf8(email.formatted()).expect("utf8");
+        // No injected standalone Bcc header line may survive.
+        assert!(
+            !formatted.contains("\r\nBcc:"),
+            "CRLF in subject must not inject a header line"
+        );
+    }
+
+    #[test]
+    fn test_build_mime_email_strips_display_name_crlf() {
+        // A CRLF without a colon still parses after stripping; this proves
+        // strip_crlf runs on the display name. (A colon-bearing payload is
+        // rejected by the Mailbox parser outright, which is also safe —
+        // fail-closed, no email is built.)
+        let email = build_mime_email(
+            "organizer@example.com",
+            "Anna\r\nReally",
+            "member@example.com",
+            "Mitglied",
+            "Betreff",
+            "plain",
+            "<p>html</p>",
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            "REQUEST",
+        )
+        .expect("email builds with sanitized from-name");
+
+        let formatted = String::from_utf8(email.formatted()).expect("utf8");
+        assert!(
+            !formatted.contains("Anna\r\nReally"),
+            "CRLF in display name must be stripped before it reaches the header"
+        );
+    }
 
     // --- format_german_datetime ---
 
