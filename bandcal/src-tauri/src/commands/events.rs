@@ -327,14 +327,16 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     log::info!("Event geloescht (hard-delete): {}", id);
 
     // Guard: refuse hard-delete if a REQUEST mail has ever been sent.
+    // H-2: propagate DB errors with `?` (fail-closed). A swallowed error here
+    // (formerly `.unwrap_or(0)`) would be read as "0 mails sent" and let an
+    // audited event be hard-deleted — the exact opposite of the guard's intent.
     let request_sent_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM event_send_log \
          WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
     )
     .bind(id)
     .fetch_one(&state.db)
-    .await
-    .unwrap_or(0);
+    .await?;
 
     if request_sent_count > 0 {
         return Err(crate::error::AppError::Other(
@@ -1032,6 +1034,39 @@ mod tests {
             assert_eq!(
                 request_sent_count, 0,
                 "fresh event with no sends -> guard must NOT block"
+            );
+        });
+    }
+
+    /// H-2: the guard query must be fail-closed. If the underlying query errors
+    /// (here simulated by a pool with no schema — `event_send_log` missing), the
+    /// old `.unwrap_or(0)` would coerce the error to "0 mails sent" and let an
+    /// audited event be hard-deleted. With `?` the error propagates. This test
+    /// proves the query itself surfaces an error rather than yielding 0, which
+    /// is exactly what `delete_event`'s `?` now relies on.
+    #[test]
+    fn delete_event_guard_query_errors_propagate_not_zero() {
+        block_on(async {
+            // Bare in-memory pool WITHOUT migrations -> no `event_send_log` table.
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .expect("in-memory sqlite");
+
+            let result: std::result::Result<i64, sqlx::Error> = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM event_send_log \
+                 WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
+            )
+            .bind(42i64)
+            .fetch_one(&pool)
+            .await;
+
+            assert!(
+                result.is_err(),
+                "guard query against missing table must error (fail-closed), \
+                 not silently yield a count — `?` propagates this so the \
+                 hard-delete is refused on DB failure"
             );
         });
     }
