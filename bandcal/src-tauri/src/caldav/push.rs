@@ -141,13 +141,17 @@ pub fn compute_segments(blockers: &[(String, String, String, bool)]) -> Vec<Segm
 }
 
 /// Build a VCALENDAR ICS string for a merged blocker segment.
+///
+/// H-9: returns `Err` on an unparseable all-day end date instead of silently
+/// substituting a placeholder date — a wrong date must never be pushed to
+/// iCloud as if it were correct.
 pub fn build_segment_ics(
     segment_uid: &str,
     summary: &str,
     start_at: &str,
     end_at: &str,
     all_day: bool,
-) -> String {
+) -> Result<String, String> {
     let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
 
     let mut ics = String::new();
@@ -169,14 +173,12 @@ pub fn build_segment_ics(
         let dtstart = start_date_str.replace('-', "");
 
         let end_date_str = &end_at[..10];
-        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").unwrap_or_else(|e| {
-            log::error!(
-                "build_segment_ics: NaiveDate parse failed for '{}': {}",
-                end_date_str,
-                e
-            );
-            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
-        });
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").map_err(|e| {
+            format!(
+                "build_segment_ics: ungültiges Enddatum '{}': {}",
+                end_date_str, e
+            )
+        })?;
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend = dtend_date.format("%Y%m%d").to_string();
 
@@ -203,7 +205,7 @@ pub fn build_segment_ics(
     ics.push_str("END:VEVENT\r\n");
     ics.push_str("END:VCALENDAR\r\n");
 
-    ics
+    Ok(ics)
 }
 
 /// Push a single merged segment to CalDAV.
@@ -243,7 +245,7 @@ pub async fn push_single_segment(
     .map_err(|e| format!("DB-Fehler: {}", e))?
     .and_then(|row| row.get("caldav_etag"));
 
-    let ics_body = build_segment_ics(segment_uid, summary, start_at, end_at, all_day);
+    let ics_body = build_segment_ics(segment_uid, summary, start_at, end_at, all_day)?;
 
     let new_etag = client::caldav_put(
         http_client,
@@ -282,7 +284,10 @@ pub async fn push_single_segment(
 ///
 /// Includes event type in SUMMARY, member names in DESCRIPTION,
 /// and maps BandCal status to RFC 5545 status.
-pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
+///
+/// H-9: returns `Err` on an unparseable all-day end date instead of silently
+/// substituting a placeholder date that would land on iCloud unnoticed.
+pub fn build_event_ics(event: &Event, member_names: &[String]) -> Result<String, String> {
     let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let is_all_day = event.all_day == 1;
 
@@ -310,14 +315,12 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
         let dtstart_date = start_date_str.replace('-', "");
 
         let end_date_str = &event.end_at[..10];
-        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").unwrap_or_else(|e| {
-            log::error!(
-                "build_event_ics: NaiveDate parse failed for '{}': {}",
-                end_date_str,
-                e
-            );
-            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
-        });
+        let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").map_err(|e| {
+            format!(
+                "build_event_ics: ungültiges Enddatum '{}' für Event {} (uid={}): {}",
+                end_date_str, event.id, event.uid, e
+            )
+        })?;
         let dtend_date = end_date + TimeDelta::days(1);
         let dtend_formatted = dtend_date.format("%Y%m%d").to_string();
 
@@ -369,7 +372,7 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> String {
     ics.push_str("END:VEVENT\r\n");
     ics.push_str("END:VCALENDAR\r\n");
 
-    ics
+    Ok(ics)
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +418,7 @@ pub async fn push_single_event(
     .and_then(|row| row.get("caldav_etag"));
 
     // Generate ICS
-    let ics_body = build_event_ics(event, member_names);
+    let ics_body = build_event_ics(event, member_names)?;
 
     // PUT to CalDAV
     let new_etag = client::caldav_put(
@@ -508,4 +511,89 @@ pub async fn delete_pushed_item(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::events::Event;
+
+    fn all_day_event(start_at: &str, end_at: &str) -> Event {
+        Event {
+            id: 1,
+            uid: "test-uid".to_string(),
+            title: "Test".to_string(),
+            start_at: start_at.to_string(),
+            end_at: end_at.to_string(),
+            location: None,
+            description: None,
+            manager_notes: None,
+            all_day: 1,
+            event_type: "Gig".to_string(),
+            status: "CONFIRMED".to_string(),
+            sequence: 0,
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+        }
+    }
+
+    /// H-9: a valid all-day event yields DTEND = end_date + 1 day (RFC 5545
+    /// exclusive end), and never the old `2026-01-01` placeholder.
+    #[test]
+    fn build_event_ics_valid_all_day_has_exclusive_dtend() {
+        let ev = all_day_event("2026-06-01T00:00:00.000Z", "2026-06-03T00:00:00.000Z");
+        let ics = build_event_ics(&ev, &[]).expect("valid date must build");
+        assert!(ics.contains("DTSTART;VALUE=DATE:20260601"), "ics: {}", ics);
+        // 2026-06-03 + 1 day exclusive end = 2026-06-04
+        assert!(ics.contains("DTEND;VALUE=DATE:20260604"), "ics: {}", ics);
+        assert!(
+            !ics.contains("20260101"),
+            "old placeholder date must never appear: {}",
+            ics
+        );
+    }
+
+    /// H-9: an unparseable all-day end date returns Err (push skipped + error
+    /// surfaced) instead of silently substituting a placeholder date.
+    #[test]
+    fn build_event_ics_bad_all_day_end_date_errors() {
+        let ev = all_day_event("2026-06-01T00:00:00.000Z", "2026-13-99T00:00:00.000Z");
+        let result = build_event_ics(&ev, &[]);
+        assert!(result.is_err(), "bad end date must error, got Ok");
+        let msg = result.unwrap_err();
+        assert!(
+            msg.contains("2026-13-99"),
+            "error must name the offending date: {}",
+            msg
+        );
+    }
+
+    /// H-9: same fail-closed contract for blocker segments — valid date builds,
+    /// exclusive DTEND.
+    #[test]
+    fn build_segment_ics_valid_all_day_ok() {
+        let ics = build_segment_ics(
+            "seg-uid",
+            "RL",
+            "2026-06-01T00:00:00.000Z",
+            "2026-06-01T00:00:00.000Z",
+            true,
+        )
+        .expect("valid date must build");
+        // single all-day blocker: end 2026-06-01 + 1 day = 2026-06-02
+        assert!(ics.contains("DTEND;VALUE=DATE:20260602"), "ics: {}", ics);
+    }
+
+    /// H-9: unparseable segment end date returns Err.
+    #[test]
+    fn build_segment_ics_bad_all_day_end_date_errors() {
+        let result = build_segment_ics(
+            "seg-uid",
+            "RL",
+            "2026-06-01T00:00:00.000Z",
+            "2026-13-99T00:00:00.000Z",
+            true,
+        );
+        assert!(result.is_err(), "bad end date must error, got Ok");
+    }
 }
