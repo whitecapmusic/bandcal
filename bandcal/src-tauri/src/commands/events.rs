@@ -162,12 +162,19 @@ pub async fn update_event(
 ) -> Result<()> {
     log::info!("Event aktualisiert: {}", id);
 
+    // M-5: read the old row and recipients INSIDE the transaction so the diff
+    // (and the SEQUENCE bump it drives) is computed against the same snapshot
+    // that the UPDATE writes. Reading on &state.db before begin() left a TOCTOU
+    // window where a concurrent writer (e.g. a CalDAV sync) could change the row
+    // between read and write, yielding a stale diff / wrong sequence increment.
+    let mut tx = state.db.begin().await?;
+
     let existing = sqlx::query(
         "SELECT title, start_at, end_at, location, description, all_day, status \
          FROM events WHERE id = ?",
     )
     .bind(id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
     let old_title: String = existing.get("title");
     let old_start_at: String = existing.get("start_at");
@@ -181,7 +188,7 @@ pub async fn update_event(
     let mut old_recipients: Vec<i64> =
         sqlx::query_scalar("SELECT member_id FROM event_members WHERE event_id = ?")
             .bind(id)
-            .fetch_all(&state.db)
+            .fetch_all(&mut *tx)
             .await?;
     old_recipients.sort();
 
@@ -201,8 +208,6 @@ pub async fn update_event(
         || old_all_day != new_all_day_int
         || old_status != status
         || old_recipients != new_recipients;
-
-    let mut tx = state.db.begin().await?;
 
     sqlx::query(
         "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, description = ?, \
@@ -250,24 +255,47 @@ pub async fn update_event_status(
     id: i64,
     status: String,
 ) -> Result<()> {
+    update_event_status_inner(&state.db, id, status).await
+}
+
+/// Inner impl callable without Tauri `State` (for tests).
+///
+/// M-8: read + validate + write in one transaction so the status transition is
+/// checked against the same snapshot it overwrites, and assert the UPDATE
+/// actually hit a row (`rows_affected`) instead of silently succeeding on none.
+async fn update_event_status_inner(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    status: String,
+) -> Result<()> {
     log::info!("Event-Status geaendert: {} -> {}", id, status);
+
+    let mut tx = db.begin().await?;
 
     let row = sqlx::query("SELECT status, event_type FROM events WHERE id = ?")
         .bind(id)
-        .fetch_one(&state.db)
+        .fetch_one(&mut *tx)
         .await?;
     let current_status: String = row.get("status");
     let event_type: String = row.get("event_type");
     validate_event_status(&status, &event_type, Some(&current_status))?;
 
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
          WHERE id = ?",
     )
     .bind(&status)
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(crate::error::AppError::Other(
+            "Termin nicht gefunden".to_string(),
+        ));
+    }
+
+    tx.commit().await?;
 
     Ok(())
 }
@@ -1116,6 +1144,80 @@ mod tests {
                 rows.is_empty(),
                 "suppressed iCloud event must NOT be returned by auto-import query"
             );
+        });
+    }
+
+    /// Helper: insert one event with explicit type/status/sequence for status tests.
+    async fn insert_event_full(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        event_type: &str,
+        status: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
+             VALUES (?, ?, 'T', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', ?, ?, 0)",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .bind(event_type)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("insert event");
+    }
+
+    /// M-8: the happy path commits the new status and bumps SEQUENCE by exactly 1.
+    #[test]
+    fn update_event_status_inner_commits_and_bumps_sequence() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event_full(&pool, 1, "Probe", "TENTATIVE").await;
+
+            update_event_status_inner(&pool, 1, "CONFIRMED".to_string())
+                .await
+                .expect("valid transition must succeed");
+
+            let row = sqlx::query("SELECT status, sequence FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("event exists");
+            let status: String = row.get("status");
+            let sequence: i64 = row.get("sequence");
+            assert_eq!(status, "CONFIRMED");
+            assert_eq!(sequence, 1, "SEQUENCE must increment by exactly 1");
+        });
+    }
+
+    /// M-8: a transition out of CANCELLED is rejected (validate_event_status runs
+    /// inside the tx) and the row is left untouched (tx rolled back).
+    #[test]
+    fn update_event_status_inner_rejects_cancelled_and_rolls_back() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event_full(&pool, 2, "Gig", "CANCELLED").await;
+
+            let result = update_event_status_inner(&pool, 2, "CONFIRMED".to_string()).await;
+            assert!(result.is_err(), "CANCELLED is final -> must error");
+
+            let row = sqlx::query("SELECT status, sequence FROM events WHERE id = 2")
+                .fetch_one(&pool)
+                .await
+                .expect("event still exists");
+            let status: String = row.get("status");
+            let sequence: i64 = row.get("sequence");
+            assert_eq!(status, "CANCELLED", "status must be unchanged after rollback");
+            assert_eq!(sequence, 0, "SEQUENCE must not have been bumped");
+        });
+    }
+
+    /// M-8: a non-existent id surfaces an error rather than silently succeeding.
+    #[test]
+    fn update_event_status_inner_nonexistent_id_errors() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let result = update_event_status_inner(&pool, 12345, "CONFIRMED".to_string()).await;
+            assert!(result.is_err(), "missing event id must error");
         });
     }
 }
