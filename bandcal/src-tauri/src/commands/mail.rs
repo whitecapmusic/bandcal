@@ -849,6 +849,10 @@ pub(crate) fn build_mailer(
     let host = settings.smtp_host.trim().to_string();
     let port = settings.smtp_port as u16;
 
+    // H-6: only an EXPLICIT "NONE" may use the unencrypted transport (with a
+    // loud warning). Any other unknown value (legacy/typo like "ssl", "None",
+    // "", or a value smuggled in via an imported DB) must be rejected — never
+    // silently fall back to plaintext, which would leak credentials + body.
     let mailer = match settings.smtp_encryption.as_str() {
         "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
             .port(port)
@@ -858,10 +862,21 @@ pub(crate) fn build_mailer(
             .port(port)
             .credentials(creds)
             .build(),
-        _ => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
-            .port(port)
-            .credentials(creds)
-            .build(),
+        "NONE" => {
+            log::warn!(
+                "SMTP-Verschlüsselung NONE — Zugangsdaten und E-Mail-Inhalt werden im Klartext übertragen"
+            );
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
+                .port(port)
+                .credentials(creds)
+                .build()
+        }
+        other => {
+            return Err(AppError::Other(format!(
+                "Unbekannte SMTP-Verschlüsselung: '{}'. Erlaubt: SSL, STARTTLS, NONE",
+                other
+            )));
+        }
     };
     Ok(mailer)
 }
@@ -1714,6 +1729,62 @@ pub(crate) async fn send_cancel_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- H-6: SMTP encryption must never silently fall back to plaintext ---
+
+    /// Build a Settings with the given smtp_encryption; all other fields default.
+    fn settings_with_encryption(enc: &str) -> crate::commands::settings::Settings {
+        crate::commands::settings::Settings {
+            id: 1,
+            theme: "light".to_string(),
+            timezone: "Europe/Berlin".to_string(),
+            organizer_name: String::new(),
+            organizer_email: String::new(),
+            smtp_host: "smtp.example.com".to_string(),
+            smtp_port: 587,
+            smtp_user: "user".to_string(),
+            smtp_password: "pw".to_string(),
+            smtp_encryption: enc.to_string(),
+            smtp_last_test_at: None,
+            smtp_last_test_ok: 0,
+            sidebar_collapsed: 0,
+            band_name: String::new(),
+            caldav_url: String::new(),
+            caldav_username: String::new(),
+            caldav_password: String::new(),
+            caldav_calendar_path: String::new(),
+            caldav_calendar_name: String::new(),
+            caldav_server_url: String::new(),
+            caldav_principal_path: String::new(),
+            caldav_last_test_at: None,
+            caldav_last_test_ok: 0,
+            caldav_connected: 0,
+            caldav_blocker_calendar_path: String::new(),
+            caldav_blocker_calendar_name: String::new(),
+            band_logo: String::new(),
+            enabled_event_types: String::new(),
+            auto_send_mail_on_sync: 0,
+        }
+    }
+
+    #[test]
+    fn build_mailer_rejects_unknown_encryption() {
+        // H-6: legacy/typo/imported values must NOT silently produce a plaintext
+        // transport — they must error BEFORE any transport is built.
+        // (We can't assert the SSL/STARTTLS/NONE success path here: lettre's
+        // transport `.build()` needs the process crypto provider / tokio runtime
+        // that the app installs at startup but the unit-test harness does not —
+        // building one aborts the test process. The success path is covered by
+        // the live SMTP-test command instead.)
+        for bad in ["ssl", "None", "", "tls", "garbage"] {
+            let r = build_mailer(&settings_with_encryption(bad));
+            assert!(
+                r.is_err(),
+                "encryption {:?} must be rejected, not silent plaintext",
+                bad
+            );
+        }
+    }
 
     // --- K-4: SMTP header injection guard ---
 

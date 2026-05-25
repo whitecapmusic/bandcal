@@ -431,7 +431,10 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
     let port = settings.smtp_port as u16;
     let encryption = settings.smtp_encryption.as_str();
 
-    // Build mailer based on encryption type (see RESEARCH.md Pattern 6)
+    // Build mailer based on encryption type (see RESEARCH.md Pattern 6).
+    // H-6: only an explicit "NONE" may use the unencrypted transport (with a
+    // warning); any unknown value is rejected rather than silently sending the
+    // test mail (and credentials) in the clear.
     let mailer = match encryption {
         "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(host)?
             .port(port)
@@ -441,12 +444,20 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
             .port(port)
             .credentials(creds)
             .build(),
-        _ => {
-            // NONE — unencrypted, for local dev/testing only
+        "NONE" => {
+            log::warn!(
+                "SMTP-Test ohne Verschlüsselung (NONE) — Zugangsdaten werden im Klartext übertragen"
+            );
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
                 .port(port)
                 .credentials(creds)
                 .build()
+        }
+        other => {
+            return Err(AppError::Other(format!(
+                "Unbekannte SMTP-Verschlüsselung: '{}'. Erlaubt: SSL, STARTTLS, NONE",
+                other
+            )));
         }
     };
 
