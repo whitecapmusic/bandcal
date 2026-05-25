@@ -2330,7 +2330,19 @@ pub async fn sync_and_notify(
     for t in &enabled_types {
         new_query = new_query.bind(t.as_str());
     }
-    let new_event_ids: Vec<i64> = new_query.fetch_all(&state.db).await.unwrap_or_default();
+    // H-3: a DB error here must not be silently read as "no new events"
+    // (formerly `.unwrap_or_default()` → empty vec → user sees "0 Mails"
+    // although invitations were due). Surface it in `sync_errors` (M11 pattern)
+    // and degrade to empty; the next sync retries since these events still have
+    // no successful REQUEST send.
+    let new_event_ids: Vec<i64> = match new_query.fetch_all(&state.db).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            log::warn!("Sync-and-Notify: Abfrage neuer Events fehlgeschlagen: {}", e);
+            sync_errors.push(format!("E-Mail-Erkennung (neue Events): {}", e));
+            Vec::new()
+        }
+    };
 
     // Find UPDATED events: events with enabled type, assigned members, NOT CANCELLED,
     // where sequence > max sequence_sent in successful sends
@@ -2354,7 +2366,18 @@ pub async fn sync_and_notify(
     for t in &enabled_types {
         upd_query = upd_query.bind(t.as_str());
     }
-    let updated_event_ids: Vec<i64> = upd_query.fetch_all(&state.db).await.unwrap_or_default();
+    // H-3: surface DB errors instead of silently dropping update notifications.
+    let updated_event_ids: Vec<i64> = match upd_query.fetch_all(&state.db).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            log::warn!(
+                "Sync-and-Notify: Abfrage aktualisierter Events fehlgeschlagen: {}",
+                e
+            );
+            sync_errors.push(format!("E-Mail-Erkennung (aktualisierte Events): {}", e));
+            Vec::new()
+        }
+    };
 
     for eid in &new_event_ids {
         let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
@@ -2479,7 +2502,19 @@ pub async fn sync_and_notify(
     for t in &enabled_types {
         cancel_query = cancel_query.bind(t.as_str());
     }
-    let cancelled_event_ids: Vec<i64> = cancel_query.fetch_all(&state.db).await.unwrap_or_default();
+    // H-3: a DB error here would silently suppress overdue CANCEL mails — surface
+    // it (CANCEL is the most safety-critical of the three buckets).
+    let cancelled_event_ids: Vec<i64> = match cancel_query.fetch_all(&state.db).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            log::warn!(
+                "Sync-and-Notify: Abfrage abgesagter Events fehlgeschlagen: {}",
+                e
+            );
+            sync_errors.push(format!("E-Mail-Erkennung (abgesagte Events): {}", e));
+            Vec::new()
+        }
+    };
 
     for eid in &cancelled_event_ids {
         let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
