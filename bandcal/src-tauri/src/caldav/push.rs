@@ -108,7 +108,37 @@ pub fn compute_segment_hash(start: &str, end: &str, initials: &[String]) -> i64 
 /// Separates all-day and timed blockers. For each group, splits at boundary
 /// points, finds overlapping members per sub-interval, then merges adjacent
 /// sub-intervals with identical member sets.
+///
+/// **BUG-04 invariant:** boundaries are ordered with `boundaries.sort()` and
+/// overlap is tested with `b.0 <= seg_start && b.1 >= seg_end` — i.e. the
+/// datetime strings are compared *lexicographically*. Lexicographic order only
+/// equals chronological order while every timestamp is in the canonical
+/// fixed-width form produced by `dateutil::format_utc_canonical`
+/// (`YYYY-MM-DDTHH:MM:SS.000Z`). Every write path into `blockers.start_at/end_at`
+/// normalizes via `normalize_datetime_to_canonical`, so this holds today; the
+/// debug-only assertion below catches a future write path that forgets to
+/// normalize (e.g. a stray `+00:00` suffix) before it can silently corrupt
+/// segment merging. Release builds are unaffected.
 pub fn compute_segments(blockers: &[(String, String, String, bool)]) -> Vec<Segment> {
+    // Debug-only canonical-form guard (see invariant in the doc comment above).
+    // `normalize_datetime_to_canonical` is idempotent on already-canonical input,
+    // so any inequality means a non-canonical string slipped through.
+    #[cfg(debug_assertions)]
+    for b in blockers {
+        debug_assert_eq!(
+            crate::dateutil::normalize_datetime_to_canonical(&b.0),
+            b.0,
+            "compute_segments: non-canonical start_at '{}' breaks lexicographic ordering",
+            b.0
+        );
+        debug_assert_eq!(
+            crate::dateutil::normalize_datetime_to_canonical(&b.1),
+            b.1,
+            "compute_segments: non-canonical end_at '{}' breaks lexicographic ordering",
+            b.1
+        );
+    }
+
     let mut result = Vec::new();
 
     // Separate into all_day and timed groups
@@ -681,5 +711,47 @@ mod tests {
     fn detect_initials_collisions_none_when_distinct() {
         let names = vec!["Anna Berg".to_string(), "Carl Dorn".to_string()];
         assert!(detect_initials_collisions(&names).is_empty());
+    }
+
+    /// BUG-04: behavior baseline — two adjacent timed blockers for the same
+    /// member (canonical timestamps) merge into a single contiguous segment.
+    #[test]
+    fn compute_segments_merges_adjacent_same_initials() {
+        let blockers = vec![
+            (
+                "2026-06-01T10:00:00.000Z".to_string(),
+                "2026-06-01T11:00:00.000Z".to_string(),
+                "RL".to_string(),
+                false,
+            ),
+            (
+                "2026-06-01T11:00:00.000Z".to_string(),
+                "2026-06-01T12:00:00.000Z".to_string(),
+                "RL".to_string(),
+                false,
+            ),
+        ];
+        let segments = compute_segments(&blockers);
+        assert_eq!(segments.len(), 1, "adjacent same-member blockers must merge");
+        assert_eq!(segments[0].start, "2026-06-01T10:00:00.000Z");
+        assert_eq!(segments[0].end, "2026-06-01T12:00:00.000Z");
+        assert_eq!(segments[0].initials, vec!["RL".to_string()]);
+    }
+
+    /// BUG-04: the debug-only canonical-form guard fires when a non-canonical
+    /// timestamp (`+00:00` instead of `.000Z`) reaches `compute_segments`,
+    /// surfacing a future write-path drift instead of silently mis-ordering.
+    /// Only meaningful with debug assertions enabled (the default for `cargo test`).
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "non-canonical")]
+    fn compute_segments_rejects_non_canonical_datetime_in_debug() {
+        let blockers = vec![(
+            "2026-06-01T10:00:00+00:00".to_string(), // non-canonical offset suffix
+            "2026-06-01T11:00:00.000Z".to_string(),
+            "RL".to_string(),
+            false,
+        )];
+        let _ = compute_segments(&blockers);
     }
 }
