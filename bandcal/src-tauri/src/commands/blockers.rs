@@ -89,7 +89,9 @@ fn normalize_feed_url(url: &str) -> String {
 // Delegates to shared dateutil module (also used by CalDAV sync)
 // ---------------------------------------------------------------------------
 
-use crate::dateutil::{date_perhaps_time_to_utc, normalize_datetime_to_canonical};
+use crate::dateutil::{
+    date_perhaps_time_to_utc, format_utc_canonical, normalize_datetime_to_canonical,
+};
 
 // ---------------------------------------------------------------------------
 // Internal: sync one member's feed
@@ -200,15 +202,27 @@ pub(crate) async fn sync_member_feed_inner(
                         }
                     } else {
                         // Timed: end = start + 1 hour
-                        use chrono::{DateTime, FixedOffset};
-                        let s: DateTime<FixedOffset> = DateTime::parse_from_rfc3339(&start_utc)
-                            .unwrap_or_else(|_| {
-                                DateTime::parse_from_rfc3339("1970-01-01T00:00:00+00:00").unwrap()
-                            });
-                        (s + chrono::Duration::hours(1))
-                            .to_utc()
-                            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                            .to_string()
+                        use chrono::DateTime;
+                        // M-6: on an unparseable DTSTART, skip this event with a
+                        // warning instead of fabricating a 1970 end. The old
+                        // 1970-01-01 fallback produced a blocker whose end was
+                        // decades before its (future) start — a corrupt row that
+                        // had already passed the >7-days-past cutoff on start_utc.
+                        match DateTime::parse_from_rfc3339(&start_utc) {
+                            Ok(s) => (s + chrono::Duration::hours(1))
+                                .to_utc()
+                                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                                .to_string(),
+                            Err(e) => {
+                                log::warn!(
+                                    "Feed-Blocker uebersprungen: ungueltiges DTSTART '{}' (UID {}): {}",
+                                    start_utc,
+                                    uid,
+                                    e
+                                );
+                                continue;
+                            }
+                        }
                     }
                 }
             };
@@ -571,6 +585,128 @@ fn resolve_recurrence_end_date(
 }
 
 /// Create one or more manual blockers (multi-member, optional recurrence expansion).
+/// Expand a (possibly recurring) blocker definition into concrete
+/// `(start_at, end_at)` canonical-string instances.
+///
+/// Pure (no DB / Tauri `State`) so it is unit-testable. `start_at`/`end_at` must
+/// already be canonical (callers normalize first) and at least 10 chars (date
+/// part). M-3: timed instances are rebuilt from a once-parsed wall-clock time
+/// via `format_utc_canonical` rather than slicing `&start_at[10..]`, so a
+/// non-canonical input fails closed instead of silently persisting a
+/// non-canonical row.
+fn expand_blocker_instances(
+    start_at: &str,
+    end_at: &str,
+    all_day: bool,
+    recurrence_pattern: Option<RecurrencePattern>,
+    recurrence_end: Option<RecurrenceEnd>,
+) -> Result<Vec<(String, String)>> {
+    use chrono::{NaiveDate, NaiveDateTime};
+
+    let Some(pattern) = recurrence_pattern else {
+        // Single occurrence
+        return Ok(vec![(start_at.to_string(), end_at.to_string())]);
+    };
+
+    // Parse start and end as dates for recurrence expansion
+    let start_date = NaiveDate::parse_from_str(&start_at[..10], "%Y-%m-%d")
+        .map_err(|e| AppError::Other(format!("Ungültiges Startdatum: {}", e)))?;
+    let end_date = NaiveDate::parse_from_str(&end_at[..10], "%Y-%m-%d")
+        .map_err(|e| AppError::Other(format!("Ungültiges Enddatum: {}", e)))?;
+
+    let duration = (end_date - start_date).num_days();
+
+    // M-3: derive the wall-clock time-of-day ONCE (fail-closed) so each
+    // recurrence instance is rebuilt as a canonical NaiveDateTime string via
+    // format_utc_canonical, instead of string-slicing &start_at[10..]. The slice
+    // carried whatever separator the (best-effort) normalization left behind — a
+    // non-canonical " HH:MM:SS" could reach the INSERT unchanged. Times are
+    // unused for all-day blockers (fixed 00:00:00 / 23:59:59).
+    let times: Option<(chrono::NaiveTime, chrono::NaiveTime)> = if all_day {
+        None
+    } else {
+        let st = NaiveDateTime::parse_from_str(start_at, "%Y-%m-%dT%H:%M:%S%.fZ")
+            .map_err(|e| AppError::Other(format!("Ungültige Startzeit '{}': {}", start_at, e)))?
+            .time();
+        let et = NaiveDateTime::parse_from_str(end_at, "%Y-%m-%dT%H:%M:%S%.fZ")
+            .map_err(|e| AppError::Other(format!("Ungültige Endzeit '{}': {}", end_at, e)))?
+            .time();
+        Some((st, et))
+    };
+
+    let recurrence_end = recurrence_end.unwrap_or(RecurrenceEnd::Count(52)); // safety cap
+    // H-10: resolve & validate the recurrence end date ONCE, fail-closed
+    // (see resolve_recurrence_end_date). Copy value reused in the loop below.
+    let recurrence_end_date = resolve_recurrence_end_date(&recurrence_end, start_date)?;
+
+    let mut instances = Vec::new();
+    let mut current_start = start_date;
+    let mut count = 0usize;
+
+    loop {
+        let current_end = current_start + chrono::Duration::days(duration);
+
+        // Build canonical datetime strings, carrying the time-of-day from the
+        // input for timed blockers (M-3) and fixed bounds for all-day ones.
+        let (start_str, end_str) = match times {
+            None => (
+                format!("{}T00:00:00.000Z", current_start),
+                format!("{}T23:59:59.000Z", current_end),
+            ),
+            Some((st, et)) => (
+                format_utc_canonical(NaiveDateTime::new(current_start, st).and_utc()),
+                format_utc_canonical(NaiveDateTime::new(current_end, et).and_utc()),
+            ),
+        };
+
+        instances.push((start_str, end_str));
+        count += 1;
+
+        // Advance date
+        match &pattern {
+            RecurrencePattern::Weekly => {
+                current_start += chrono::Duration::weeks(1);
+            }
+            RecurrencePattern::Monthly => {
+                // Add one month (handle month-end clamping via chrono)
+                let m = current_start.month();
+                let y = current_start.year();
+                let (new_y, new_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+                let day = current_start.day();
+                // Clamp to last day of new month
+                let last_day = days_in_month(new_y, new_m)?;
+                current_start = NaiveDate::from_ymd_opt(new_y, new_m, day.min(last_day))
+                    .unwrap_or(current_start + chrono::Duration::days(30));
+            }
+        }
+
+        // Check end condition
+        match &recurrence_end {
+            RecurrenceEnd::Date(_) => {
+                // H-10: use the date parsed once before the loop (fail-closed);
+                // no per-iteration parse, no silent fallback to current_start.
+                if let Some(end_d) = recurrence_end_date {
+                    if current_start > end_d {
+                        break;
+                    }
+                }
+            }
+            RecurrenceEnd::Count(n) => {
+                if count >= *n {
+                    break;
+                }
+            }
+        }
+
+        // Hard safety cap to avoid infinite loops
+        if count >= 365 {
+            break;
+        }
+    }
+
+    Ok(instances)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_blocker(
@@ -585,8 +721,6 @@ pub async fn create_blocker(
     recurrence_pattern: Option<RecurrencePattern>,
     recurrence_end: Option<RecurrenceEnd>,
 ) -> Result<i64> {
-    use chrono::NaiveDate;
-
     log::info!(
         "Blocker erstellt: '{}' fuer {} Mitglieder",
         title,
@@ -611,91 +745,9 @@ pub async fn create_blocker(
 
     let mut total_inserted: i64 = 0;
 
-    // Determine date instances to create
-    let instances: Vec<(String, String)> = if let Some(pattern) = recurrence_pattern {
-        // Parse start and end as dates for recurrence expansion
-        let start_date = NaiveDate::parse_from_str(&start_at[..10], "%Y-%m-%d")
-            .map_err(|e| AppError::Other(format!("Ungültiges Startdatum: {}", e)))?;
-        let end_date = NaiveDate::parse_from_str(&end_at[..10], "%Y-%m-%d")
-            .map_err(|e| AppError::Other(format!("Ungültiges Enddatum: {}", e)))?;
-
-        let duration = (end_date - start_date).num_days();
-
-        let recurrence_end = recurrence_end.unwrap_or(RecurrenceEnd::Count(52)); // safety cap
-        // H-10: resolve & validate the recurrence end date ONCE, fail-closed
-        // (see resolve_recurrence_end_date). Copy value reused in the loop below.
-        let recurrence_end_date = resolve_recurrence_end_date(&recurrence_end, start_date)?;
-
-        let mut instances = Vec::new();
-        let mut current_start = start_date;
-        let mut count = 0usize;
-
-        loop {
-            let current_end = current_start + chrono::Duration::days(duration);
-
-            // Build datetime strings preserving time portion from input if present
-            let start_str = if all_day {
-                format!("{}T00:00:00.000Z", current_start)
-            } else {
-                // Replace the date part while keeping the time portion
-                format!("{}{}", current_start, &start_at[10..])
-            };
-            let end_str = if all_day {
-                format!("{}T23:59:59.000Z", current_end)
-            } else {
-                format!("{}{}", current_end, &end_at[10..])
-            };
-
-            instances.push((start_str, end_str));
-            count += 1;
-
-            // Advance date
-            match &pattern {
-                RecurrencePattern::Weekly => {
-                    current_start += chrono::Duration::weeks(1);
-                }
-                RecurrencePattern::Monthly => {
-                    // Add one month (handle month-end clamping via chrono)
-                    let m = current_start.month();
-                    let y = current_start.year();
-                    let (new_y, new_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                    let day = current_start.day();
-                    // Clamp to last day of new month
-                    let last_day = days_in_month(new_y, new_m)?;
-                    current_start = NaiveDate::from_ymd_opt(new_y, new_m, day.min(last_day))
-                        .unwrap_or(current_start + chrono::Duration::days(30));
-                }
-            }
-
-            // Check end condition
-            match &recurrence_end {
-                RecurrenceEnd::Date(_) => {
-                    // H-10: use the date parsed once before the loop (fail-closed);
-                    // no per-iteration parse, no silent fallback to current_start.
-                    if let Some(end_d) = recurrence_end_date {
-                        if current_start > end_d {
-                            break;
-                        }
-                    }
-                }
-                RecurrenceEnd::Count(n) => {
-                    if count >= *n {
-                        break;
-                    }
-                }
-            }
-
-            // Hard safety cap to avoid infinite loops
-            if count >= 365 {
-                break;
-            }
-        }
-
-        instances
-    } else {
-        // Single occurrence
-        vec![(start_at.clone(), end_at.clone())]
-    };
+    // Determine date instances to create (pure expansion — see expand_blocker_instances)
+    let instances: Vec<(String, String)> =
+        expand_blocker_instances(&start_at, &end_at, all_day, recurrence_pattern, recurrence_end)?;
 
     // Generate a shared recurrence_group_id if there is more than one instance
     let recurrence_group_id: Option<String> = if instances.len() > 1 {
@@ -1023,6 +1075,89 @@ mod tests {
             msg.contains("Ungültiges Datum"),
             "error message should be German: {}",
             msg
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // M-3: expand_blocker_instances rebuilds each timed recurrence instance
+    // as a canonical .000Z string via format_utc_canonical, instead of
+    // slicing &start_at[10..]. Non-canonical input fails closed.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn expand_no_recurrence_passes_through() {
+        let r = expand_blocker_instances(
+            "2026-03-01T19:00:00.000Z",
+            "2026-03-01T21:00:00.000Z",
+            false,
+            None,
+            None,
+        )
+        .expect("single occurrence");
+        assert_eq!(
+            r,
+            vec![(
+                "2026-03-01T19:00:00.000Z".to_string(),
+                "2026-03-01T21:00:00.000Z".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn expand_weekly_timed_instances_are_canonical() {
+        let r = expand_blocker_instances(
+            "2026-03-01T19:00:00.000Z",
+            "2026-03-01T21:00:00.000Z",
+            false,
+            Some(RecurrencePattern::Weekly),
+            Some(RecurrenceEnd::Count(3)),
+        )
+        .expect("weekly expansion");
+        assert_eq!(r.len(), 3);
+        // Time-of-day preserved, date advances by 7 days, all canonical .000Z.
+        assert_eq!(r[0].0, "2026-03-01T19:00:00.000Z");
+        assert_eq!(r[1].0, "2026-03-08T19:00:00.000Z");
+        assert_eq!(r[2].0, "2026-03-15T19:00:00.000Z");
+        assert_eq!(r[2].1, "2026-03-15T21:00:00.000Z");
+        for (s, e) in &r {
+            assert!(s.ends_with(".000Z") && !s.contains('+'), "canonical start: {}", s);
+            assert!(e.ends_with(".000Z") && !e.contains('+'), "canonical end: {}", e);
+        }
+    }
+
+    #[test]
+    fn expand_allday_weekly_uses_fixed_bounds() {
+        let r = expand_blocker_instances(
+            "2026-03-01T00:00:00.000Z",
+            "2026-03-01T23:59:59.000Z",
+            true,
+            Some(RecurrencePattern::Weekly),
+            Some(RecurrenceEnd::Count(2)),
+        )
+        .expect("all-day weekly");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].0, "2026-03-01T00:00:00.000Z");
+        assert_eq!(r[0].1, "2026-03-01T23:59:59.000Z");
+        assert_eq!(r[1].0, "2026-03-08T00:00:00.000Z");
+        assert_eq!(r[1].1, "2026-03-08T23:59:59.000Z");
+    }
+
+    #[test]
+    fn expand_timed_non_canonical_input_fails_closed() {
+        // A space-separated input (what a failed normalization could pass
+        // through) has no 'T' separator -> the once-parse rejects it instead
+        // of slicing a non-canonical " HH:MM:SS" suffix into the DB (M-3).
+        let r = expand_blocker_instances(
+            "2026-03-01 19:00:00",
+            "2026-03-01 21:00:00",
+            false,
+            Some(RecurrencePattern::Weekly),
+            Some(RecurrenceEnd::Count(3)),
+        );
+        assert!(
+            r.is_err(),
+            "non-canonical timed input must fail closed, got {:?}",
+            r
         );
     }
 }
