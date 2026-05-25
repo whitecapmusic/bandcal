@@ -438,13 +438,25 @@ pub async fn sync_all_feeds(
     }
 
     // Clean up orphaned feed blockers (from feeds that were deleted while app was closed)
-    sqlx::query(
+    if let Err(e) = sqlx::query(
         "DELETE FROM blockers WHERE source = 'feed' \
          AND member_id NOT IN (SELECT DISTINCT member_id FROM member_feeds)",
     )
     .execute(&state.db)
     .await
-    .ok();
+    {
+        // M-10: do not swallow the cleanup failure with `.ok()`. Surface it in
+        // the result so the user is warned that orphaned feed blockers may
+        // linger, without discarding the per-feed sync progress collected above.
+        log::error!(
+            "Orphan-Cleanup verwaister Feed-Blocker fehlgeschlagen: {}",
+            e
+        );
+        failed.push(SyncError {
+            member_name: "Aufräumen verwaister Sperrtermine".to_string(),
+            error: e.to_string(),
+        });
+    }
 
     log::info!(
         "Feed-Sync abgeschlossen: {} Feeds erfolgreich, {} fehlgeschlagen",
