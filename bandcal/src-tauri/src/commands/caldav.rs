@@ -134,13 +134,22 @@ pub async fn sync_caldav_inner(
     {
         Ok(evts) => evts,
         Err(e) => {
-            // On 401 error: mark connection as faulty
-            if e.contains("401") || e.contains("ungueltig") || e.contains("Passwort") {
-                let _ = sqlx::query("UPDATE settings SET caldav_last_test_ok = 0 WHERE id = 1")
-                    .execute(db)
-                    .await;
+            // M-11: typed auth detection instead of a fragile substring match.
+            if e.is_unauthorized() {
+                // M-9: surface a marker-write failure (log) instead of swallowing
+                // it with `let _ =`; the auth error itself is still returned below.
+                if let Err(db_err) =
+                    sqlx::query("UPDATE settings SET caldav_last_test_ok = 0 WHERE id = 1")
+                        .execute(db)
+                        .await
+                {
+                    log::error!(
+                        "caldav_last_test_ok-Marker konnte nicht gesetzt werden: {}",
+                        db_err
+                    );
+                }
             }
-            return Err(AppError::Other(e));
+            return Err(AppError::Other(e.to_string()));
         }
     };
 
@@ -1115,13 +1124,22 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     {
         Ok(evts) => evts,
         Err(e) => {
-            // On 401 error: mark connection as faulty (same pattern as sync_caldav_inner)
-            if e.contains("401") || e.contains("ungueltig") || e.contains("Passwort") {
-                let _ = sqlx::query("UPDATE settings SET caldav_last_test_ok = 0 WHERE id = 1")
-                    .execute(db)
-                    .await;
+            // M-11: typed auth detection instead of a fragile substring match
+            // (same pattern as sync_caldav_inner).
+            if e.is_unauthorized() {
+                // M-9: surface a marker-write failure (log) instead of swallowing it.
+                if let Err(db_err) =
+                    sqlx::query("UPDATE settings SET caldav_last_test_ok = 0 WHERE id = 1")
+                        .execute(db)
+                        .await
+                {
+                    log::error!(
+                        "caldav_last_test_ok-Marker konnte nicht gesetzt werden: {}",
+                        db_err
+                    );
+                }
             }
-            return Err(AppError::Other(e));
+            return Err(AppError::Other(e.to_string()));
         }
     };
 

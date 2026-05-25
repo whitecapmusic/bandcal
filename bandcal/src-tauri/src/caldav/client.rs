@@ -78,12 +78,54 @@ pub(crate) async fn read_body_capped(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Typed CalDAV request error (M-11).
+///
+/// Lets callers distinguish an authentication failure (HTTP 401 — invalid /
+/// expired app-specific password) from any other failure WITHOUT matching on a
+/// localized German error string (`e.contains("401")` etc., which silently
+/// breaks the moment the message text changes). `Display`/`From<CaldavError>`
+/// keep the existing `Result<_, String>` callers working unchanged.
+#[derive(Debug)]
+pub enum CaldavError {
+    /// HTTP 401 — app-specific password invalid or expired.
+    Unauthorized,
+    /// Any other failure (network, non-2xx status, size limit, parse, …).
+    Other(String),
+}
+
+impl CaldavError {
+    /// True iff this is an authentication failure (HTTP 401).
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, CaldavError::Unauthorized)
+    }
+}
+
+impl std::fmt::Display for CaldavError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CaldavError::Unauthorized => {
+                write!(f, "App-Passwort ungueltig -- bitte in Einstellungen aktualisieren")
+            }
+            CaldavError::Other(s) => write!(f, "{}", s),
+        }
+    }
+}
+
+impl std::error::Error for CaldavError {}
+
+impl From<CaldavError> for String {
+    fn from(e: CaldavError) -> String {
+        e.to_string()
+    }
+}
+
 /// Send a CalDAV request with the given method, URL, auth, body, and Depth header.
 ///
 /// Handles:
 /// - 207 Multi-Status as success (per CalDAV spec)
-/// - 401 → German error message (per locked decision)
-/// - Other status codes → formatted error
+/// - 401 → typed `CaldavError::Unauthorized` (per locked decision; German text
+///   preserved via `Display`)
+/// - Other status codes → `CaldavError::Other` with a formatted message
 pub async fn caldav_request(
     client: &reqwest::Client,
     method: &Method,
@@ -92,7 +134,7 @@ pub async fn caldav_request(
     password: &str,
     body: &str,
     depth: &str,
-) -> Result<String, String> {
+) -> Result<String, CaldavError> {
     log::info!("CalDAV {} {} (Depth: {})", method, url, depth);
     log::debug!("CalDAV Request-Body:\n{}", body);
 
@@ -108,11 +150,13 @@ pub async fn caldav_request(
         .await
         .map_err(|e| {
             log::error!("CalDAV-Anfrage fehlgeschlagen: {}", e);
-            format!("CalDAV-Anfrage fehlgeschlagen: {}", e)
+            CaldavError::Other(format!("CalDAV-Anfrage fehlgeschlagen: {}", e))
         })?;
 
     let status = response.status();
-    let text = read_body_capped(response, MAX_HTTP_BODY_BYTES).await?;
+    let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
+        .await
+        .map_err(CaldavError::Other)?;
 
     log::info!("CalDAV Antwort: {} ({} Bytes)", status, text.len());
     log::debug!(
@@ -124,14 +168,14 @@ pub async fn caldav_request(
         Ok(text)
     } else if status.as_u16() == 401 {
         log::error!("CalDAV 401 -- App-Passwort ungueltig");
-        Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
+        Err(CaldavError::Unauthorized)
     } else {
         log::error!(
             "CalDAV-Fehler {}: {}",
             status,
             text.chars().take(500).collect::<String>()
         );
-        Err(format!("CalDAV-Fehler {}: {}", status, text))
+        Err(CaldavError::Other(format!("CalDAV-Fehler {}: {}", status, text)))
     }
 }
 
@@ -271,7 +315,7 @@ pub async fn fetch_events(
     password: &str,
     start_utc: &str,
     end_utc: &str,
-) -> Result<Vec<ICloudEvent>, String> {
+) -> Result<Vec<ICloudEvent>, CaldavError> {
     let query_body = xml::build_calendar_query(start_utc, end_utc);
 
     let resp = caldav_request(
@@ -285,7 +329,7 @@ pub async fn fetch_events(
     )
     .await?;
 
-    let raw_events = xml::parse_calendar_events(&resp)?;
+    let raw_events = xml::parse_calendar_events(&resp).map_err(CaldavError::Other)?;
     let raw_count = raw_events.len();
     let mut events = Vec::new();
 
@@ -725,6 +769,21 @@ pub fn build_caldav_client() -> Result<reqwest::Client, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M-11: the typed CalDAV error distinguishes auth failures structurally,
+    /// while `Display`/`From` preserve the German text for `Result<_, String>`
+    /// callers (discover/list_calendars) that propagate via `?`.
+    #[test]
+    fn caldav_error_is_unauthorized_and_display() {
+        assert!(CaldavError::Unauthorized.is_unauthorized());
+        assert!(!CaldavError::Other("boom".to_string()).is_unauthorized());
+
+        let auth_msg: String = CaldavError::Unauthorized.into();
+        assert!(auth_msg.contains("App-Passwort ungueltig"));
+
+        let other_msg: String = CaldavError::Other("CalDAV-Fehler 500: x".to_string()).into();
+        assert_eq!(other_msg, "CalDAV-Fehler 500: x");
+    }
 
     /// H-11: a timed VEVENT with no DTEND must default to start + 1h in the
     /// canonical `.000Z` form, NOT `.to_rfc3339()`'s `+00:00` (which broke lex
