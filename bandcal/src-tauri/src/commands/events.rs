@@ -811,14 +811,17 @@ pub async fn cancel_and_delete_event(
         .execute(&state.db)
         .await?;
 
-        // Drop the cached iCloud event row so the next pull cleanly re-discovers
-        // (or doesn't) the source. The forward link survives with the
-        // suppression marker and will block re-import via the suppression
-        // filter.
-        sqlx::query("DELETE FROM icloud_events WHERE id = ?")
-            .bind(icloud_event_id)
-            .execute(&state.db)
-            .await?;
+        // K-2: Do NOT delete the icloud_events row here. `icloud_event_forwards
+        // .icloud_event_id` has ON DELETE CASCADE on `icloud_events(id)`, so
+        // deleting the cached row would cascade away the forward link AND the
+        // `suppressed_at` marker we just set — defeating the suppression and
+        // letting the next sync re-import the UID as a brand-new TENTATIVE event.
+        // Keeping the row preserves a stable id: the next sync's
+        // `INSERT ... ON CONFLICT(uid) DO UPDATE` refreshes it in place, the
+        // forward link stays valid, and the suppression filter keeps blocking
+        // re-import. If iCloud no longer has the source, the range zombie-cleanup
+        // in sync_caldav_inner removes the row later — by which point the source
+        // is gone and cannot be re-imported anyway.
     }
 
     // Step 7: Intentionally do NOT hard-delete the events row.
