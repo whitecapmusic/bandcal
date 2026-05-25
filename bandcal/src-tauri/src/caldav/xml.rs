@@ -260,14 +260,29 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
 ///
 /// Returns a list of `(href, etag, calendar_data)` tuples.
 /// `calendar_data` contains the full VCALENDAR/VEVENT ICS text.
-pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
+///
+/// Per RFC 4918 each `<response>` can carry several `<propstat>` blocks, each
+/// with its own `<status>` (e.g. a `200 OK` block holding the data and a
+/// separate `404 Not Found` block for props the server lacks). `getetag` and
+/// `calendar-data` are therefore only honoured from a 2xx propstat — values in
+/// a non-2xx block are ignored (M-1). A hard XML parse error is propagated as
+/// `Err` so the caller can surface "CalDAV-XML kaputt" instead of silently
+/// seeing an empty calendar (M-2).
+pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>, String> {
     let mut reader = Reader::from_str(xml);
     let mut events = Vec::new();
 
     let mut in_response = false;
+    let mut in_propstat = false;
+    // Response-scoped: href is a direct child of <response>; etag/data are the
+    // values committed from the 2xx propstat block(s).
     let mut current_href = String::new();
     let mut current_etag = String::new();
     let mut current_data = String::new();
+    // Per-propstat buffers, committed to current_* only on a 2xx <status>.
+    let mut propstat_etag = String::new();
+    let mut propstat_data = String::new();
+    let mut propstat_status = String::new();
     let mut current_tag = String::new();
 
     loop {
@@ -275,11 +290,20 @@ pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
             Ok(Event::Start(e)) => {
                 let local = local_name(&e);
                 current_tag = local.clone();
-                if local == "response" {
-                    in_response = true;
-                    current_href.clear();
-                    current_etag.clear();
-                    current_data.clear();
+                match local.as_str() {
+                    "response" => {
+                        in_response = true;
+                        current_href.clear();
+                        current_etag.clear();
+                        current_data.clear();
+                    }
+                    "propstat" => {
+                        in_propstat = true;
+                        propstat_etag.clear();
+                        propstat_data.clear();
+                        propstat_status.clear();
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Text(e)) if in_response => {
@@ -287,8 +311,9 @@ pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
                     let text_str = text.to_string();
                     match current_tag.as_str() {
                         "href" => current_href.push_str(text_str.trim()),
-                        "getetag" => current_etag.push_str(text_str.trim()),
-                        "calendar-data" => current_data.push_str(&text_str),
+                        "getetag" if in_propstat => propstat_etag.push_str(text_str.trim()),
+                        "calendar-data" if in_propstat => propstat_data.push_str(&text_str),
+                        "status" if in_propstat => propstat_status.push_str(text_str.trim()),
                         _ => {}
                     }
                 }
@@ -297,46 +322,60 @@ pub fn parse_calendar_events(xml: &str) -> Vec<(String, String, String)> {
                 let text = String::from_utf8_lossy(e.into_inner().as_ref()).to_string();
                 match current_tag.as_str() {
                     "href" => current_href.push_str(text.trim()),
-                    "getetag" => current_etag.push_str(text.trim()),
-                    "calendar-data" => current_data.push_str(&text),
+                    "getetag" if in_propstat => propstat_etag.push_str(text.trim()),
+                    "calendar-data" if in_propstat => propstat_data.push_str(&text),
                     _ => {}
                 }
             }
             Ok(Event::End(e)) => {
                 current_tag.clear();
                 let local = local_name_end(&e);
-                if local == "response" && in_response {
-                    log::debug!(
-                        "CalDAV XML Response: href={}, etag_len={}, data_len={}",
-                        current_href,
-                        current_etag.len(),
-                        current_data.len()
-                    );
-                    if !current_href.is_empty() && !current_data.is_empty() {
-                        events.push((
-                            current_href.clone(),
-                            current_etag.clone(),
-                            current_data.clone(),
-                        ));
-                    } else if !current_href.is_empty() {
-                        log::warn!(
-                            "CalDAV XML: href={} hat leere calendar-data (uebersprungen)",
-                            current_href
-                        );
+                match local.as_str() {
+                    "propstat" if in_propstat => {
+                        // Commit prop values only from a successful propstat. An
+                        // empty status is treated as OK to stay robust against
+                        // servers that omit it (standard responses always set it).
+                        let ok = propstat_status.is_empty() || propstat_status.contains("200");
+                        if ok {
+                            current_etag.push_str(&propstat_etag);
+                            current_data.push_str(&propstat_data);
+                        }
+                        in_propstat = false;
                     }
-                    in_response = false;
+                    "response" if in_response => {
+                        log::debug!(
+                            "CalDAV XML Response: href={}, etag_len={}, data_len={}",
+                            current_href,
+                            current_etag.len(),
+                            current_data.len()
+                        );
+                        if !current_href.is_empty() && !current_data.is_empty() {
+                            events.push((
+                                current_href.clone(),
+                                current_etag.clone(),
+                                current_data.clone(),
+                            ));
+                        } else if !current_href.is_empty() {
+                            log::warn!(
+                                "CalDAV XML: href={} hat leere calendar-data (uebersprungen)",
+                                current_href
+                            );
+                        }
+                        in_response = false;
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Eof) => break,
             Err(e) => {
                 log::error!("XML parse error in calendar events: {:?}", e);
-                break;
+                return Err(format!("CalDAV-XML konnte nicht geparst werden: {}", e));
             }
             _ => {}
         }
     }
 
-    events
+    Ok(events)
 }
 
 // ---------------------------------------------------------------------------
@@ -351,4 +390,105 @@ fn local_name<'a>(e: &'a quick_xml::events::BytesStart<'a>) -> String {
 /// Extract the local name from an end element, stripping any namespace prefix.
 fn local_name_end<'a>(e: &'a quick_xml::events::BytesEnd<'a>) -> String {
     String::from_utf8_lossy(e.local_name().as_ref()).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_calendar_events_extracts_ok_propstat() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/cal/event1.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-1"</d:getetag>
+        <c:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:abc
+END:VEVENT
+END:VCALENDAR</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let events = parse_calendar_events(xml).expect("valid XML must parse");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "/cal/event1.ics");
+        assert_eq!(events[0].1, "\"etag-1\"");
+        assert!(events[0].2.contains("BEGIN:VEVENT"));
+    }
+
+    /// M-1: prop values inside a non-2xx propstat block must be ignored.
+    #[test]
+    fn parse_calendar_events_ignores_non_2xx_propstat() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/cal/gone.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"junk"</d:getetag>
+        <c:calendar-data>SHOULD-BE-IGNORED</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let events = parse_calendar_events(xml).expect("well-formed XML must parse");
+        assert!(
+            events.is_empty(),
+            "data from a 404 propstat must not be committed, got {:?}",
+            events
+        );
+    }
+
+    /// M-1: a response with both a 200 (data) and a 404 (missing prop) block
+    /// keeps the 200 data and ignores the 404 block.
+    #[test]
+    fn parse_calendar_events_mixed_propstats_keeps_ok_data() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response>
+    <d:href>/cal/event2.ics</d:href>
+    <d:propstat>
+      <d:prop>
+        <d:getetag>"etag-2"</d:getetag>
+        <c:calendar-data>BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:two
+END:VEVENT
+END:VCALENDAR</c:calendar-data>
+      </d:prop>
+      <d:status>HTTP/1.1 200 OK</d:status>
+    </d:propstat>
+    <d:propstat>
+      <d:prop>
+        <d:displayname/>
+      </d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let events = parse_calendar_events(xml).expect("well-formed XML must parse");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, "\"etag-2\"");
+        assert!(events[0].2.contains("UID:two"));
+    }
+
+    /// M-2: a hard XML parse error is propagated, not silently truncated.
+    #[test]
+    fn parse_calendar_events_errors_on_malformed_xml() {
+        // Mismatched end tag -> quick_xml (check_end_names default) returns Err.
+        let xml = "<d:multistatus><d:response></d:nope>";
+        let result = parse_calendar_events(xml);
+        assert!(
+            result.is_err(),
+            "malformed XML must return Err, got {:?}",
+            result
+        );
+    }
 }

@@ -285,7 +285,7 @@ pub async fn fetch_events(
     )
     .await?;
 
-    let raw_events = xml::parse_calendar_events(&resp);
+    let raw_events = xml::parse_calendar_events(&resp)?;
     let raw_count = raw_events.len();
     let mut events = Vec::new();
 
