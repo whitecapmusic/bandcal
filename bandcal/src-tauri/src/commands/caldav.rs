@@ -1611,24 +1611,30 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
             && (source_title != current_title || source_description != current_description);
 
         if !changed_fields.is_empty() {
-            // Content changed -> update BandCal event + increment sequence
-            if is_bandcal_owned {
+            // Content changed -> update BandCal event + increment sequence.
+            // K-3: guard with `status != 'CANCELLED'`. A cancelled event is final
+            // and must not be resurrected — nor have its sequence bumped, which
+            // would make sync_and_notify fire another round of CANCEL mails — by
+            // a later iCloud edit. The snapshot is refreshed unconditionally below
+            // so a cancelled (or applied) event does not re-detect the same diff
+            // on every subsequent sync.
+            let update_result = if is_bandcal_owned {
                 sqlx::query(
                     "UPDATE events SET start_at = ?, end_at = ?, location = ?, \
                      sequence = sequence + 1, updated_at = datetime('now') \
-                     WHERE id = ?",
+                     WHERE id = ? AND status != 'CANCELLED'",
                 )
                 .bind(&current_start)
                 .bind(&current_end)
                 .bind(&current_location)
                 .bind(bandcal_event_id)
                 .execute(db)
-                .await?;
+                .await?
             } else {
                 sqlx::query(
                     "UPDATE events SET title = ?, start_at = ?, end_at = ?, location = ?, \
                      description = ?, sequence = sequence + 1, updated_at = datetime('now') \
-                     WHERE id = ?",
+                     WHERE id = ? AND status != 'CANCELLED'",
                 )
                 .bind(&current_title)
                 .bind(&current_start)
@@ -1637,10 +1643,12 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
                 .bind(&current_description)
                 .bind(bandcal_event_id)
                 .execute(db)
-                .await?;
-            }
+                .await?
+            };
 
-            // Update snapshot in icloud_event_forwards
+            // Refresh the snapshot unconditionally so the same diff is not
+            // re-detected next sync, regardless of whether the UPDATE applied
+            // (it is a no-op for a CANCELLED target).
             sqlx::query(
                 "UPDATE icloud_event_forwards SET source_etag = ?, source_title = ?, \
                  source_start_at = ?, source_end_at = ?, source_location = ?, \
@@ -1658,12 +1666,19 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
             .execute(db)
             .await?;
 
-            log::info!(
-                "iCloud-Aenderungen auf BandCal Event {} uebernommen: {}",
-                bandcal_event_id,
-                changed_fields.join(", ")
-            );
-            modified_count += 1;
+            if update_result.rows_affected() > 0 {
+                log::info!(
+                    "iCloud-Aenderungen auf BandCal Event {} uebernommen: {}",
+                    bandcal_event_id,
+                    changed_fields.join(", ")
+                );
+                modified_count += 1;
+            } else {
+                log::info!(
+                    "iCloud-Aenderung fuer Event {} ignoriert (CANCELLED ist final); Snapshot aktualisiert",
+                    bandcal_event_id
+                );
+            }
         } else if snapshot_drift_only {
             // BandCal-owned title/description drift only — refresh full snapshot, no events change
             sqlx::query(
@@ -2852,6 +2867,10 @@ async fn push_blockers_to_caldav_inner(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::Row;
+
     /// Verifies the BandCal-owned UID predicate truth table. This predicate is
     /// used at three sites (caldav.rs upsert filter, apply_icloud_changes_inner,
     /// forward_icloud_event guard) and must remain consistent.
@@ -2872,5 +2891,306 @@ mod tests {
                 uid
             );
         }
+    }
+
+    // ----- DB-backed regression tests for the cancel-flow / iCloud cluster -----
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    async fn setup_pool() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    async fn insert_event(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        status: &str,
+        title: &str,
+        start: &str,
+        end: &str,
+        seq: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, status, sequence) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .bind(title)
+        .bind(start)
+        .bind(end)
+        .bind(status)
+        .bind(seq)
+        .execute(pool)
+        .await
+        .expect("insert event");
+    }
+
+    async fn insert_icloud(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        uid: &str,
+        title: &str,
+        start: &str,
+        end: &str,
+        etag: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO icloud_events (id, uid, etag, title, start_at, end_at, all_day) \
+             VALUES (?, ?, ?, ?, ?, ?, 0)",
+        )
+        .bind(id)
+        .bind(uid)
+        .bind(etag)
+        .bind(title)
+        .bind(start)
+        .bind(end)
+        .execute(pool)
+        .await
+        .expect("insert icloud_event");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_forward(
+        pool: &sqlx::SqlitePool,
+        ic_id: i64,
+        bc_id: i64,
+        s_title: &str,
+        s_start: &str,
+        s_end: &str,
+        s_etag: &str,
+        suppressed: bool,
+    ) {
+        sqlx::query(
+            "INSERT INTO icloud_event_forwards \
+             (icloud_event_id, bandcal_event_id, source_etag, source_title, \
+              source_start_at, source_end_at, suppressed_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(ic_id)
+        .bind(bc_id)
+        .bind(s_etag)
+        .bind(s_title)
+        .bind(s_start)
+        .bind(s_end)
+        .bind(if suppressed {
+            Some("2026-05-25T00:00:00.000Z")
+        } else {
+            None
+        })
+        .execute(pool)
+        .await
+        .expect("insert forward");
+    }
+
+    /// K-3: an iCloud edit to an already-CANCELLED forwarded event must NOT
+    /// resurrect it or bump its sequence (which would re-fire CANCEL mails);
+    /// the snapshot is still refreshed so the diff is not re-detected forever.
+    #[test]
+    fn k3_cancelled_event_not_overwritten_but_snapshot_refreshed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(
+                &pool,
+                1,
+                "CANCELLED",
+                "Original",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                5,
+            )
+            .await;
+            insert_icloud(
+                &pool,
+                1,
+                "ic-1",
+                "Changed",
+                "2026-06-01T12:00:00.000Z",
+                "2026-06-01T13:00:00.000Z",
+                "etag-2",
+            )
+            .await;
+            insert_forward(
+                &pool,
+                1,
+                1,
+                "Original",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-1",
+                false,
+            )
+            .await;
+
+            let (modified, cancelled) = apply_icloud_changes_inner(&pool).await.expect("apply");
+            assert_eq!(modified, 0, "CANCELLED event must not count as modified");
+            assert_eq!(cancelled, 0);
+
+            let row =
+                sqlx::query("SELECT status, title, start_at, sequence FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("fetch event");
+            assert_eq!(row.get::<String, _>("status"), "CANCELLED");
+            assert_eq!(row.get::<String, _>("title"), "Original");
+            assert_eq!(row.get::<String, _>("start_at"), "2026-06-01T10:00:00.000Z");
+            assert_eq!(
+                row.get::<i64, _>("sequence"),
+                5,
+                "sequence must NOT be bumped (no re-cancel-mail)"
+            );
+
+            let snap = sqlx::query(
+                "SELECT source_title, source_start_at FROM icloud_event_forwards WHERE icloud_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("fetch snapshot");
+            assert_eq!(snap.get::<String, _>("source_title"), "Changed");
+            assert_eq!(
+                snap.get::<String, _>("source_start_at"),
+                "2026-06-01T12:00:00.000Z",
+                "snapshot refreshed so the diff is not re-detected next sync"
+            );
+        });
+    }
+
+    /// Control: a non-cancelled forwarded event IS updated by an iCloud edit.
+    #[test]
+    fn k3_active_event_is_updated() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(
+                &pool,
+                1,
+                "TENTATIVE",
+                "Original",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                5,
+            )
+            .await;
+            insert_icloud(
+                &pool,
+                1,
+                "ic-1",
+                "Changed",
+                "2026-06-01T12:00:00.000Z",
+                "2026-06-01T13:00:00.000Z",
+                "etag-2",
+            )
+            .await;
+            insert_forward(
+                &pool,
+                1,
+                1,
+                "Original",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-1",
+                false,
+            )
+            .await;
+
+            let (modified, _cancelled) = apply_icloud_changes_inner(&pool).await.expect("apply");
+            assert_eq!(modified, 1, "non-cancelled event must be updated");
+
+            let row = sqlx::query("SELECT title, start_at, sequence FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch event");
+            assert_eq!(row.get::<String, _>("title"), "Changed");
+            assert_eq!(row.get::<String, _>("start_at"), "2026-06-01T12:00:00.000Z");
+            assert_eq!(
+                row.get::<i64, _>("sequence"),
+                6,
+                "sequence bumped on a real update"
+            );
+        });
+    }
+
+    /// K-2: the kept iCloud row + its suppressed forward link must block
+    /// re-import (the cancel-and-delete fix keeps the row alive instead of
+    /// deleting it and cascading away the suppression marker).
+    #[test]
+    fn k2_suppressed_forward_not_reimported() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(
+                &pool,
+                1,
+                "CANCELLED",
+                "Gig",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                1,
+            )
+            .await;
+            insert_icloud(
+                &pool,
+                1,
+                "ic-1",
+                "Gig",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-1",
+            )
+            .await;
+            insert_forward(
+                &pool,
+                1,
+                1,
+                "Gig",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-1",
+                true,
+            )
+            .await;
+
+            let imported = auto_import_icloud_events(&pool).await.expect("auto import");
+            assert_eq!(
+                imported, 0,
+                "suppressed+forwarded iCloud row must not be re-imported"
+            );
+
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+                .fetch_one(&pool)
+                .await
+                .expect("count events");
+            assert_eq!(count, 1, "no new BandCal event created");
+        });
+    }
+
+    /// Control: a fresh, unforwarded iCloud row is imported normally.
+    #[test]
+    fn k2_unforwarded_row_is_imported() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_icloud(
+                &pool,
+                1,
+                "ic-1",
+                "Neu",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-1",
+            )
+            .await;
+
+            let imported = auto_import_icloud_events(&pool).await.expect("auto import");
+            assert_eq!(imported, 1, "plain unforwarded iCloud row should import");
+        });
     }
 }
