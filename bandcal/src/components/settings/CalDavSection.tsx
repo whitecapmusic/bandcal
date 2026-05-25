@@ -17,21 +17,23 @@ interface CalDavSectionProps {
 export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   const isConnected = settings.caldav_connected === 1;
 
-  // Local state for input fields (not-connected mode)
+  // Local state for input fields (not-connected mode).
+  // M-15: the plaintext password is no longer sent with settings; start empty
+  // and rely on settings.caldav_password_set (eye-click / handleTest reveal it).
   const [caldavUrl, setCaldavUrl] = useState(settings.caldav_url || 'https://caldav.icloud.com');
   const [username, setUsername] = useState(settings.caldav_username);
-  const [password, setPassword] = useState(settings.caldav_password);
+  const [password, setPassword] = useState('');
 
   // [FE-BUG-01 / D-03] Re-sync local input state when settings prop refreshes —
   // only when not connected, so an active connect/test flow doesn't lose user input
-  // mid-edit. Connected view doesn't use these states for display.
+  // mid-edit. Connected view doesn't use these states for display. The password is
+  // intentionally NOT synced here (M-15: not present in the payload).
   useEffect(() => {
     if (!isConnected) {
       setCaldavUrl(settings.caldav_url || 'https://caldav.icloud.com');
       setUsername(settings.caldav_username);
-      setPassword(settings.caldav_password);
     }
-  }, [settings.caldav_url, settings.caldav_username, settings.caldav_password, isConnected]);
+  }, [settings.caldav_url, settings.caldav_username, isConnected]);
 
   // Test state
   const [isTesting, setIsTesting] = useState(false);
@@ -69,13 +71,23 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   // ---- Not connected: test + connect flow ----
 
   async function handleTest() {
-    if (!caldavUrl.trim() || !username.trim() || !password.trim()) return;
+    // M-15: if the user didn't type a new password but one is stored, fetch the
+    // stored secret on demand rather than requiring a re-type.
+    let pw = password;
+    if (!pw.trim() && settings.caldav_password_set) {
+      try {
+        pw = await api.revealPassword('caldav_password');
+      } catch {
+        // fall through to the empty-field guard below
+      }
+    }
+    if (!caldavUrl.trim() || !username.trim() || !pw.trim()) return;
     setIsTesting(true);
     setCalendars(null);
     setSelectedCalendar(null);
 
     try {
-      const result = await api.testCaldavConnection(caldavUrl, username, password);
+      const result = await api.testCaldavConnection(caldavUrl, username, pw);
       // Filter to only calendars that support VEVENT
       const veventCalendars = result.filter((c) => c.supportsVevent);
       setCalendars(veventCalendars);
@@ -146,10 +158,13 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setSelectedCalendar(null);
 
     try {
+      // M-15: fetch the stored CalDAV password on demand instead of reading it
+      // from the (now password-free) settings payload.
+      const caldavPassword = await api.revealPassword('caldav_password');
       const result = await api.testCaldavConnection(
         settings.caldav_url,
         settings.caldav_username,
-        settings.caldav_password,
+        caldavPassword,
       );
       const veventCalendars = result.filter((c) => c.supportsVevent);
       setCalendars(veventCalendars);
@@ -169,10 +184,12 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setSelectedBlockerCalendar(null);
 
     try {
+      // M-15: fetch the stored CalDAV password on demand (not in settings payload).
+      const caldavPassword = await api.revealPassword('caldav_password');
       const result = await api.testCaldavConnection(
         settings.caldav_url,
         settings.caldav_username,
-        settings.caldav_password,
+        caldavPassword,
       );
       setCalendars(result); // all calendars -- VEVENT filter removed for blocker picker
     } catch (err) {
@@ -254,7 +271,12 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     }
   }
 
-  const canTest = caldavUrl.trim() !== '' && username.trim() !== '' && password.trim() !== '';
+  // M-15: a stored password (caldav_password_set) counts — handleTest reveals it
+  // on demand, so the user need not re-type it just to test/connect.
+  const canTest =
+    caldavUrl.trim() !== '' &&
+    username.trim() !== '' &&
+    (password.trim() !== '' || settings.caldav_password_set);
 
   const hasEventCalendar = settings.caldav_calendar_name !== '';
   const hasBlockerCalendar = settings.caldav_blocker_calendar_name !== '';
@@ -533,6 +555,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               type="password"
               placeholder="xxxx-xxxx-xxxx-xxxx"
               onValueChange={setPassword}
+              revealKey="caldav_password"
+              isSet={settings.caldav_password_set}
             />
             <button
               type="button"

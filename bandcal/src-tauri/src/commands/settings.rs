@@ -117,6 +117,82 @@ pub struct Settings {
     pub auto_send_mail_on_sync: i64,
 }
 
+/// Renderer-facing settings DTO (M-15).
+///
+/// Mirrors `Settings` but NEVER carries the plaintext SMTP / CalDAV passwords to
+/// the frontend. Instead it exposes `smtp_password_set` / `caldav_password_set`
+/// booleans so the UI can show "a password is stored" without ever holding the
+/// secret. The actual value is fetched on demand via `reveal_password` (eye-click).
+/// Field names stay snake_case (no rename) to match the existing TS `Settings`.
+#[derive(Debug, serde::Serialize)]
+pub struct SettingsPublic {
+    pub id: i64,
+    pub theme: String,
+    pub timezone: String,
+    pub organizer_name: String,
+    pub organizer_email: String,
+    pub smtp_host: String,
+    pub smtp_port: i64,
+    pub smtp_user: String,
+    pub smtp_password_set: bool,
+    pub smtp_encryption: String,
+    pub smtp_last_test_at: Option<String>,
+    pub smtp_last_test_ok: i64,
+    pub sidebar_collapsed: i64,
+    pub band_name: String,
+    pub caldav_url: String,
+    pub caldav_username: String,
+    pub caldav_password_set: bool,
+    pub caldav_calendar_path: String,
+    pub caldav_calendar_name: String,
+    pub caldav_server_url: String,
+    pub caldav_principal_path: String,
+    pub caldav_last_test_at: Option<String>,
+    pub caldav_last_test_ok: i64,
+    pub caldav_connected: i64,
+    pub caldav_blocker_calendar_path: String,
+    pub caldav_blocker_calendar_name: String,
+    pub band_logo: String,
+    pub enabled_event_types: String,
+    pub auto_send_mail_on_sync: i64,
+}
+
+impl From<Settings> for SettingsPublic {
+    fn from(s: Settings) -> Self {
+        SettingsPublic {
+            smtp_password_set: !s.smtp_password.is_empty(),
+            caldav_password_set: !s.caldav_password.is_empty(),
+            id: s.id,
+            theme: s.theme,
+            timezone: s.timezone,
+            organizer_name: s.organizer_name,
+            organizer_email: s.organizer_email,
+            smtp_host: s.smtp_host,
+            smtp_port: s.smtp_port,
+            smtp_user: s.smtp_user,
+            smtp_encryption: s.smtp_encryption,
+            smtp_last_test_at: s.smtp_last_test_at,
+            smtp_last_test_ok: s.smtp_last_test_ok,
+            sidebar_collapsed: s.sidebar_collapsed,
+            band_name: s.band_name,
+            caldav_url: s.caldav_url,
+            caldav_username: s.caldav_username,
+            caldav_calendar_path: s.caldav_calendar_path,
+            caldav_calendar_name: s.caldav_calendar_name,
+            caldav_server_url: s.caldav_server_url,
+            caldav_principal_path: s.caldav_principal_path,
+            caldav_last_test_at: s.caldav_last_test_at,
+            caldav_last_test_ok: s.caldav_last_test_ok,
+            caldav_connected: s.caldav_connected,
+            caldav_blocker_calendar_path: s.caldav_blocker_calendar_path,
+            caldav_blocker_calendar_name: s.caldav_blocker_calendar_name,
+            band_logo: s.band_logo,
+            enabled_event_types: s.enabled_event_types,
+            auto_send_mail_on_sync: s.auto_send_mail_on_sync,
+        }
+    }
+}
+
 /// Internal helper: fetch settings without needing a Tauri State wrapper.
 /// Used by `send_test_email` and `mail` commands to read SMTP credentials before sending.
 pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
@@ -137,13 +213,38 @@ pub async fn get_settings_inner(db: &sqlx::SqlitePool) -> Result<Settings> {
     Ok(settings)
 }
 
-/// Fetch the singleton settings row (id = 1).
+/// Fetch the singleton settings row (id = 1) for the renderer.
 ///
-/// Returns the full settings struct. The row is guaranteed to exist because
-/// the migration inserts it with `INSERT OR IGNORE INTO settings (id) VALUES (1)`.
+/// M-15: returns a sanitized `SettingsPublic` — the plaintext SMTP / CalDAV
+/// passwords are replaced by `*_password_set` booleans and never cross IPC here.
+/// Use `reveal_password` to obtain a single secret on explicit user request. The
+/// row is guaranteed to exist (migration seeds `INSERT OR IGNORE … VALUES (1)`).
 #[tauri::command]
-pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings> {
-    get_settings_inner(&state.db).await
+pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsPublic> {
+    Ok(get_settings_inner(&state.db).await?.into())
+}
+
+/// Reveal a single stored secret on demand (M-15 eye-click).
+///
+/// Kept separate from `get_settings` so the plaintext only crosses IPC when the
+/// user explicitly asks to see it, rather than on every settings load.
+#[tauri::command]
+pub async fn reveal_password(state: State<'_, AppState>, field: String) -> Result<String> {
+    let settings = get_settings_inner(&state.db).await?;
+    select_password_field(&settings, &field)
+}
+
+/// Allow-list mapping from a password field name to its stored secret (M-15).
+/// Pure so the allow-list can be unit-tested without a Tauri `State`.
+fn select_password_field(settings: &Settings, field: &str) -> Result<String> {
+    match field {
+        "smtp_password" => Ok(settings.smtp_password.clone()),
+        "caldav_password" => Ok(settings.caldav_password.clone()),
+        other => Err(AppError::Other(format!(
+            "Unbekanntes Passwort-Feld: '{}'",
+            other
+        ))),
+    }
 }
 
 /// Check whether a string looks like a valid email address.
@@ -1013,6 +1114,81 @@ mod tests {
                 r.is_err(),
                 "path with ?-params must not be interpreted as a URI (no in-memory bypass)"
             );
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // M-15: passwords are never serialized to the renderer; a dedicated
+    // allow-listed reveal command returns a single secret on demand.
+    // ---------------------------------------------------------------------
+
+    async fn mem_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    #[test]
+    fn reveal_password_allow_list_only() {
+        block_on(async {
+            let pool = mem_pool().await;
+            sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
+                .bind("smtp-secret")
+                .bind("caldav-secret")
+                .execute(&pool)
+                .await
+                .expect("set passwords");
+            let settings = get_settings_inner(&pool).await.expect("settings");
+
+            assert_eq!(
+                select_password_field(&settings, "smtp_password").unwrap(),
+                "smtp-secret"
+            );
+            assert_eq!(
+                select_password_field(&settings, "caldav_password").unwrap(),
+                "caldav-secret"
+            );
+            // Any other field name (even a real settings column) is rejected.
+            assert!(select_password_field(&settings, "organizer_email").is_err());
+            assert!(select_password_field(&settings, "bogus").is_err());
+        });
+    }
+
+    #[test]
+    fn settings_public_never_serializes_plaintext_passwords() {
+        block_on(async {
+            let pool = mem_pool().await;
+            sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = '' WHERE id = 1")
+                .bind("smtp-secret")
+                .execute(&pool)
+                .await
+                .expect("set smtp password");
+
+            let public: SettingsPublic =
+                get_settings_inner(&pool).await.expect("settings").into();
+            assert!(public.smtp_password_set, "non-empty smtp password -> set");
+            assert!(!public.caldav_password_set, "empty caldav password -> not set");
+
+            let json = serde_json::to_string(&public).expect("serialize");
+            assert!(
+                !json.contains("smtp-secret"),
+                "plaintext secret must never be serialized: {}",
+                json
+            );
+            assert!(
+                !json.contains("\"smtp_password\"") && !json.contains("\"caldav_password\""),
+                "no plaintext password keys may be present: {}",
+                json
+            );
+            assert!(json.contains("\"smtp_password_set\":true"));
+            assert!(json.contains("\"caldav_password_set\":false"));
         });
     }
 }

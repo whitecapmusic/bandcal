@@ -34,9 +34,11 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   const [smtpHost, setSmtpHost] = useState(settings.smtp_host);
   const [smtpPort, setSmtpPort] = useState(String(settings.smtp_port));
   const [smtpEncryption, setSmtpEncryption] = useState(settings.smtp_encryption);
-  // Track user/password to determine if test button should be enabled
+  // Track user/password to determine if test button should be enabled.
+  // M-15: the plaintext password is no longer sent with settings; start empty
+  // and rely on settings.smtp_password_set to know a secret is already stored.
   const [smtpUserLocal, setSmtpUserLocal] = useState(settings.smtp_user);
-  const [smtpPasswordLocal, setSmtpPasswordLocal] = useState(settings.smtp_password);
+  const [smtpPasswordLocal, setSmtpPasswordLocal] = useState('');
 
   const [selectedPreset, setSelectedPreset] = useState('Benutzerdefiniert');
   const [recipientEmail, setRecipientEmail] = useState(settings.organizer_email);
@@ -54,7 +56,9 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     smtpHost.trim() !== '' &&
     smtpPort.trim() !== '' &&
     smtpUserLocal.trim() !== '' &&
-    smtpPasswordLocal.trim() !== '' &&
+    // M-15: a stored password (smtp_password_set) counts — send_test_email reads
+    // the secret from the DB, so the user need not re-type it just to test.
+    (settings.smtp_password_set || smtpPasswordLocal.trim() !== '') &&
     recipientEmail.trim() !== '';
 
   // Format last test date
@@ -252,7 +256,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             onValueChange={setSmtpUserLocal}
           />
 
-          {/* SMTP Password */}
+          {/* SMTP Password (M-15: plaintext fetched on demand via eye-click) */}
           <SettingsField
             label="Passwort"
             settingsKey="smtp_password"
@@ -260,6 +264,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             type="password"
             placeholder="App-Passwort oder SMTP-Passwort"
             onValueChange={setSmtpPasswordLocal}
+            revealKey="smtp_password"
+            isSet={settings.smtp_password_set}
           />
 
           {/* App-Passwort Hinweis */}

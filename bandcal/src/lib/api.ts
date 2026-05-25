@@ -10,7 +10,8 @@ export interface Settings {
   smtp_host: string;
   smtp_port: number;
   smtp_user: string;
-  smtp_password: string;
+  /** M-15: whether an SMTP password is stored (plaintext is never sent; use revealPassword). */
+  smtp_password_set: boolean;
   smtp_encryption: string;
   smtp_last_test_at: string | null;
   smtp_last_test_ok: number;
@@ -18,7 +19,8 @@ export interface Settings {
   // CalDAV / iCloud fields
   caldav_url: string;
   caldav_username: string;
-  caldav_password: string;
+  /** M-15: whether a CalDAV password is stored (plaintext is never sent; use revealPassword). */
+  caldav_password_set: boolean;
   caldav_calendar_path: string;
   caldav_calendar_name: string;
   caldav_server_url: string;
@@ -298,6 +300,8 @@ export interface SyncAndNotifyResult {
 
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
+  /** M-15: fetch a single stored secret on demand (eye-click), e.g. 'smtp_password'. */
+  revealPassword: (field: string) => invoke<string>('reveal_password', { field }),
   updateSetting: (key: string, value: string) => invoke('update_setting', { key, value }),
   sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),

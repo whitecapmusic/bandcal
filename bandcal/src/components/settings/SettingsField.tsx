@@ -13,6 +13,15 @@ interface SettingsFieldProps {
   description?: string;
   /** Called whenever the local input value changes (on every keystroke) */
   onValueChange?: (value: string) => void;
+  /**
+   * M-15: for password fields whose plaintext is no longer sent with the
+   * settings payload. When `revealKey` is set and `isSet` is true, the eye
+   * toggle fetches the stored secret on demand via `api.revealPassword(revealKey)`
+   * instead of just unmasking an empty field.
+   */
+  revealKey?: string;
+  /** Whether a secret is already stored (drives the "••••••••" placeholder hint). */
+  isSet?: boolean;
 }
 
 export function SettingsField({
@@ -23,22 +32,26 @@ export function SettingsField({
   placeholder,
   description,
   onValueChange,
+  revealKey,
+  isSet = false,
 }: SettingsFieldProps) {
   const [localValue, setLocalValue] = useState(value);
   const [showPassword, setShowPassword] = useState(false);
+  const [revealed, setRevealed] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSavedRef = useRef(value);
 
   // Sync with prop changes (e.g. when settings reload from DB or preset fills in value)
-  // useEffect only fires when the `value` prop actually changes — not on every render
+  // useEffect only fires when the `value` prop actually changes — not on every render.
+  // While a secret is revealed (M-15), skip the reset so it isn't clobbered.
   useEffect(() => {
-    if (document.activeElement?.id !== `field-${settingsKey}`) {
+    if (document.activeElement?.id !== `field-${settingsKey}` && !revealed) {
       setLocalValue(value);
       lastSavedRef.current = value;
     }
-  }, [value, settingsKey]);
+  }, [value, settingsKey, revealed]);
 
   function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
     const newVal = e.target.value;
@@ -61,7 +74,33 @@ export function SettingsField({
     }
   }
 
+  async function handleToggleShow() {
+    // M-15: reveal the stored secret on demand the first time the eye is opened
+    // on an untouched, already-set password field — the plaintext only crosses
+    // IPC here, on explicit user action.
+    if (!showPassword && revealKey && isSet && !revealed && localValue === '') {
+      setError(null);
+      try {
+        const secret = await api.revealPassword(revealKey);
+        setLocalValue(secret);
+        setRevealed(true);
+        // Revealing is not an edit — keep blur from re-saving the same value.
+        // Deliberately NOT propagated via onValueChange: that would change the
+        // `value` prop and fight the sync effect. Consumers that need the secret
+        // for an action (e.g. a connection test) fetch it via revealPassword too.
+        lastSavedRef.current = secret;
+      } catch (err) {
+        setError(typeof err === 'string' ? err : 'Passwort konnte nicht angezeigt werden');
+        return;
+      }
+    }
+    setShowPassword((v) => !v);
+  }
+
   const inputType = type === 'password' ? (showPassword ? 'text' : 'password') : type;
+  // Hint that a secret is stored even though its plaintext is not loaded (M-15).
+  const effectivePlaceholder =
+    type === 'password' && isSet && localValue === '' ? '••••••••' : placeholder;
 
   return (
     <div className="space-y-1.5">
@@ -73,7 +112,7 @@ export function SettingsField({
           id={`field-${settingsKey}`}
           type={inputType}
           value={localValue}
-          placeholder={placeholder}
+          placeholder={effectivePlaceholder}
           onChange={handleChange}
           onBlur={handleBlur}
           className={[
@@ -88,7 +127,7 @@ export function SettingsField({
           <button
             type="button"
             tabIndex={-1}
-            onClick={() => setShowPassword((v) => !v)}
+            onClick={handleToggleShow}
             className="absolute right-8 text-muted-foreground hover:text-foreground transition-colors"
             aria-label={showPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
           >

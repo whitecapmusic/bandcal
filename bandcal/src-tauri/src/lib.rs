@@ -55,6 +55,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::settings::get_settings,
+            commands::settings::reveal_password,
             commands::settings::update_setting,
             commands::settings::send_test_email,
             commands::members::list_members,
