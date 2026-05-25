@@ -1396,6 +1396,15 @@ pub async fn forward_icloud_event(
     icloud_event_id: i64,
     bandcal_event_id: i64,
 ) -> Result<()> {
+    forward_icloud_event_inner(&state.db, icloud_event_id, bandcal_event_id).await
+}
+
+/// Inner impl callable without Tauri `State` (for tests).
+async fn forward_icloud_event_inner(
+    db: &sqlx::SqlitePool,
+    icloud_event_id: i64,
+    bandcal_event_id: i64,
+) -> Result<()> {
     log::info!(
         "iCloud Event {} -> BandCal Event {}",
         icloud_event_id,
@@ -1407,7 +1416,7 @@ pub async fn forward_icloud_event(
         "SELECT etag, uid, title, start_at, end_at, location, description FROM icloud_events WHERE id = ?"
     )
     .bind(icloud_event_id)
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await?;
 
     let row = row.ok_or_else(|| {
@@ -1424,6 +1433,32 @@ pub async fn forward_icloud_event(
             "iCloud-Event {} ist ein BandCal-eigenes Event ({}); Forwarding nicht zulaessig",
             icloud_event_id, uid
         )));
+    }
+
+    // M-14: never link an iCloud source onto a CANCELLED BandCal event. CANCELLED
+    // is final; forwarding onto it would attach a live source to a tombstoned
+    // event, and a later iCloud edit could resurrect / re-fire it via the change
+    // flow. Also reject a non-existent target (the forwards FK would fail anyway,
+    // but a clear German error is friendlier than an opaque constraint violation).
+    let target_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM events WHERE id = ?")
+            .bind(bandcal_event_id)
+            .fetch_optional(db)
+            .await?;
+    match target_status.as_deref() {
+        None => {
+            return Err(AppError::Other(format!(
+                "BandCal-Event {} nicht gefunden",
+                bandcal_event_id
+            )));
+        }
+        Some("CANCELLED") => {
+            return Err(AppError::Other(format!(
+                "BandCal-Event {} ist abgesagt; iCloud-Event kann nicht damit verknuepft werden",
+                bandcal_event_id
+            )));
+        }
+        Some(_) => {}
     }
 
     let etag: Option<String> = row.get("etag");
@@ -1451,7 +1486,7 @@ pub async fn forward_icloud_event(
     .bind(&end_at)
     .bind(&location)
     .bind(&description)
-    .execute(&state.db)
+    .execute(db)
     .await?;
 
     Ok(())
@@ -3272,6 +3307,114 @@ mod tests {
 
             let imported = auto_import_icloud_events(&pool).await.expect("auto import");
             assert_eq!(imported, 1, "plain unforwarded iCloud row should import");
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // M-14: forward_icloud_event must not link an iCloud source onto a
+    // CANCELLED (or non-existent) BandCal event.
+    // ---------------------------------------------------------------------
+
+    async fn count_forwards(pool: &sqlx::SqlitePool, ic_id: i64, bc_id: i64) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM icloud_event_forwards \
+             WHERE icloud_event_id = ? AND bandcal_event_id = ?",
+        )
+        .bind(ic_id)
+        .bind(bc_id)
+        .fetch_one(pool)
+        .await
+        .expect("count forwards")
+    }
+
+    #[test]
+    fn m14_forward_rejects_cancelled_target() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(
+                &pool,
+                1,
+                "CANCELLED",
+                "Abgesagt",
+                "2026-06-01T19:00:00.000Z",
+                "2026-06-01T21:00:00.000Z",
+                1,
+            )
+            .await;
+            insert_icloud(
+                &pool,
+                10,
+                "ext-uid-1",
+                "Quelle",
+                "2026-06-01T19:00:00.000Z",
+                "2026-06-01T21:00:00.000Z",
+                "etag-1",
+            )
+            .await;
+
+            let result = forward_icloud_event_inner(&pool, 10, 1).await;
+            assert!(result.is_err(), "linking onto CANCELLED must error");
+            assert_eq!(
+                count_forwards(&pool, 10, 1).await,
+                0,
+                "no forward row may be created for a CANCELLED target"
+            );
+        });
+    }
+
+    #[test]
+    fn m14_forward_links_active_target() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(
+                &pool,
+                2,
+                "TENTATIVE",
+                "Aktiv",
+                "2026-06-01T19:00:00.000Z",
+                "2026-06-01T21:00:00.000Z",
+                0,
+            )
+            .await;
+            insert_icloud(
+                &pool,
+                11,
+                "ext-uid-2",
+                "Quelle",
+                "2026-06-01T19:00:00.000Z",
+                "2026-06-01T21:00:00.000Z",
+                "etag-2",
+            )
+            .await;
+
+            forward_icloud_event_inner(&pool, 11, 2)
+                .await
+                .expect("linking onto an active event must succeed");
+            assert_eq!(
+                count_forwards(&pool, 11, 2).await,
+                1,
+                "forward row must be created for an active target"
+            );
+        });
+    }
+
+    #[test]
+    fn m14_forward_rejects_missing_target() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_icloud(
+                &pool,
+                12,
+                "ext-uid-3",
+                "Quelle",
+                "2026-06-01T19:00:00.000Z",
+                "2026-06-01T21:00:00.000Z",
+                "etag-3",
+            )
+            .await;
+
+            let result = forward_icloud_event_inner(&pool, 12, 9999).await;
+            assert!(result.is_err(), "linking onto a missing event must error");
         });
     }
 }
