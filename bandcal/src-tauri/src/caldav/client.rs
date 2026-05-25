@@ -156,6 +156,19 @@ pub async fn discover(
 ) -> Result<DiscoveryResult, String> {
     log::info!("CalDAV Discovery gestartet fuer {}", caldav_url);
 
+    // H-5: never send Basic-Auth credentials over a non-HTTPS URL. The first
+    // PROPFIND below carries the iCloud app-specific password; a typo'd or
+    // attacker-supplied `http://` (or otherwise non-HTTPS) caldav_url would leak
+    // it in cleartext / off the intended host. The discovered principal/home
+    // URLs are bound separately by validate_discovered_url; this guards the
+    // user-entered anchor itself, BEFORE any credentialed request.
+    if !caldav_url.starts_with("https://") {
+        return Err(format!(
+            "Unsichere CalDAV-URL (nur HTTPS erlaubt): {}",
+            caldav_url
+        ));
+    }
+
     // Step 1: Get current-user-principal
     let resp = caldav_request(
         client,
@@ -731,6 +744,23 @@ mod tests {
     #[test]
     fn host_of_rejects_relative() {
         assert_eq!(host_of("/relative/path"), None);
+    }
+
+    #[test]
+    fn discover_rejects_non_https_url() {
+        // H-5: discover() must refuse to send Basic-Auth credentials over a
+        // non-HTTPS URL, returning Err BEFORE any network request is made.
+        let client = reqwest::Client::new();
+        for bad in ["http://attacker.example/", "ftp://x/", "caldav.icloud.com"] {
+            let result =
+                tauri::async_runtime::block_on(discover(&client, bad, "user", "app-pw"));
+            assert!(result.is_err(), "non-https url {:?} must be rejected", bad);
+            assert!(
+                result.unwrap_err().contains("HTTPS"),
+                "error should mention HTTPS for {:?}",
+                bad
+            );
+        }
     }
 
     #[test]

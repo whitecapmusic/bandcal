@@ -234,6 +234,23 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
                 .await?;
         }
 
+        // H-5: caldav_url receives Basic-Auth credentials during discovery, so it
+        // must be HTTPS. Reject a non-HTTPS value at save time (defense-in-depth;
+        // discover() also guards before the first credentialed request). Empty is
+        // allowed so the field can be cleared.
+        "caldav_url" => {
+            if !value.is_empty() && !value.starts_with("https://") {
+                return Err(AppError::Other(format!(
+                    "Unsichere CalDAV-URL (nur HTTPS erlaubt): {}",
+                    value
+                )));
+            }
+            sqlx::query("UPDATE settings SET caldav_url = ? WHERE id = 1")
+                .bind(&value)
+                .execute(&state.db)
+                .await?;
+        }
+
         // Unvalidated text fields — value is stored as-is
         "timezone"
         | "organizer_name"
@@ -241,7 +258,6 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
         | "band_logo"
         | "smtp_user"
         | "smtp_password"
-        | "caldav_url"
         | "caldav_username"
         | "caldav_password"
         | "caldav_calendar_path"
