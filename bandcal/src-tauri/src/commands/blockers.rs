@@ -112,11 +112,11 @@ pub(crate) async fn sync_member_feed_inner(
     // Normalize webcal:// → https://
     let normalized_url = normalize_feed_url(&feed.url);
 
-    // Build reqwest client (same pattern as validate_feed)
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("HTTP-Client-Fehler: {}", e))?;
+    // SSRF guard (K-6): only public HTTPS hosts — reject loopback/metadata/intranet.
+    crate::net_safety::validate_public_feed_url(&normalized_url).await?;
+
+    // Build a redirect-aware, SSRF-guarded client.
+    let client = crate::net_safety::build_guarded_client()?;
 
     // Fetch the feed
     let response = client

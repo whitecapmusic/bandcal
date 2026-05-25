@@ -42,11 +42,13 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
 
     log::info!("Feed-Validierung: {}", normalized);
 
-    // Build reqwest client with timeout
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| AppError::Other(format!("HTTP-Client-Fehler: {}", e)))?;
+    // SSRF guard (K-6): only public HTTPS hosts — reject loopback/metadata/intranet.
+    crate::net_safety::validate_public_feed_url(&normalized)
+        .await
+        .map_err(AppError::Other)?;
+
+    // Build a redirect-aware, SSRF-guarded client.
+    let client = crate::net_safety::build_guarded_client().map_err(AppError::Other)?;
 
     // Fetch the feed URL
     let response = client

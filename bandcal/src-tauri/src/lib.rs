@@ -6,6 +6,7 @@ mod db;
 mod error;
 pub mod ics;
 mod logging;
+mod net_safety;
 
 use db::{setup_db, AppState};
 use std::sync::atomic::AtomicBool;
