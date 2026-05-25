@@ -74,12 +74,24 @@ fn format_german_datetime(db_datetime: &str) -> String {
     // Strip trailing Z (and milliseconds) to obtain a plain naive datetime.
     let base = db_datetime.trim_end_matches(['Z', 'z']);
 
-    let naive = NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S%.f")
+    let naive = match NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(base, "%Y-%m-%dT%H:%M:%S"))
-        .unwrap_or_else(|_| {
-            NaiveDateTime::parse_from_str("2000-01-01T00:00:00", "%Y-%m-%dT%H:%M:%S")
-                .expect("fallback")
-        });
+    {
+        Ok(dt) => dt,
+        Err(e) => {
+            // M-4: never silently format an unparseable date as the misleading
+            // "1. Januar 2000, 00:00 Uhr". Log it and surface a clear sentinel so
+            // the recipient sees that something is wrong rather than a plausible
+            // but wrong date. (DB datetimes are canonical .000Z and should always
+            // parse; this guards corruption / future schema drift.)
+            log::error!(
+                "Ungueltiges Datum fuer Mail-Formatierung: '{}': {}",
+                db_datetime,
+                e
+            );
+            return "Datum ungültig".to_string();
+        }
+    };
 
     let weekday = match naive.weekday() {
         chrono::Weekday::Mon => "Montag",
@@ -1861,6 +1873,19 @@ mod tests {
     fn test_format_german_datetime_december() {
         let result = format_german_datetime("2026-12-25T20:30:00.000Z");
         assert_eq!(result, "Freitag, 25. Dezember 2026, 20:30 Uhr");
+    }
+
+    /// M-4: an unparseable datetime must NOT format as "1. Januar 2000" — it
+    /// returns a clear sentinel (and logs an error) instead of a plausible
+    /// wrong date.
+    #[test]
+    fn test_format_german_datetime_invalid_returns_sentinel() {
+        let result = format_german_datetime("not-a-date");
+        assert_eq!(result, "Datum ungültig");
+        assert!(
+            !result.contains("2000"),
+            "must not fall back to the misleading year 2000"
+        );
     }
 
     // --- build_subject ---
