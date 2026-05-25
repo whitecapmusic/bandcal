@@ -615,6 +615,68 @@ pub async fn export_database(
     Ok(dest.to_string_lossy().to_string())
 }
 
+/// Validate that `source` is a genuine BandCal database compatible with this
+/// build, WITHOUT trusting the path as a URI.
+///
+/// H-7: (a) reject symbolic links — never follow a link to an arbitrary file;
+/// (b) open read-only via `SqliteConnectOptions::new().filename(...)` instead of
+/// `from_str(format!("sqlite:{}", path))`, so a path containing `?`/`#` is
+/// treated literally and cannot inject URI query/fragment parameters; (c)
+/// fingerprint the schema against `_sqlx_migrations` — the imported DB must be
+/// at the same migration version as the running DB (`expected_version`), to
+/// refuse foreign / incompatible-schema databases.
+async fn validate_import_source(source: &std::path::Path, expected_version: i64) -> Result<()> {
+    // (a) Reject symlinks.
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|e| AppError::Other(format!("Datei nicht lesbar: {}", e)))?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::Other(
+            "Symbolische Links sind als Import-Quelle nicht erlaubt".to_string(),
+        ));
+    }
+
+    // (b) Open read-only via filename() — no `sqlite:` URI parsing.
+    let check_opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(source)
+        .read_only(true);
+    let check_pool = sqlx::SqlitePool::connect_with(check_opts)
+        .await
+        .map_err(|_| AppError::Other("Ungültige Datenbank-Datei".to_string()))?;
+
+    // Must contain a BandCal settings table.
+    let settings_ok = sqlx::query("SELECT id FROM settings LIMIT 1")
+        .fetch_optional(&check_pool)
+        .await
+        .is_ok();
+    if !settings_ok {
+        check_pool.close().await;
+        return Err(AppError::Other(
+            "Ungültige Datenbank-Datei -- keine BandCal-Datenbank".to_string(),
+        ));
+    }
+
+    // (c) Schema fingerprint: the migration version must match this build.
+    let imported_version: Option<i64> =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&check_pool)
+            .await
+            .map_err(|_| {
+                AppError::Other(
+                    "Ungültige Datenbank-Datei -- kein BandCal-Schema (_sqlx_migrations fehlt)"
+                        .to_string(),
+                )
+            })?;
+    check_pool.close().await;
+
+    match imported_version {
+        Some(v) if v == expected_version => Ok(()),
+        other => Err(AppError::Other(format!(
+            "Inkompatibles Datenbank-Schema (erwartet Migrations-Version {}, gefunden {:?}) -- Import abgebrochen",
+            expected_version, other
+        ))),
+    }
+}
+
 /// Import a SQLite database backup from a user-chosen file, replacing the current database.
 ///
 /// Validates the import file is a valid BandCal database, backs up the current DB
@@ -625,7 +687,6 @@ pub async fn import_database(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<()> {
-    use std::str::FromStr;
     use tauri::Manager;
     use tauri_plugin_dialog::DialogExt;
 
@@ -655,28 +716,20 @@ pub async fn import_database(
         return Err(AppError::Other("Datei nicht gefunden".to_string()));
     }
 
-    // Validate: open import file as a separate SQLite connection, check settings table
-    let check_opts = sqlx::sqlite::SqliteConnectOptions::from_str(&format!(
-        "sqlite:{}",
-        source.to_str().unwrap_or_default()
-    ))
-    .map_err(|_| AppError::Other("Ungültige Datenbank-Datei".to_string()))?
-    .read_only(true);
+    // H-7: read the running DB's migration version BEFORE closing it, so we can
+    // fingerprint the imported DB against the schema this build expects.
+    let expected_version: i64 = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(version) FROM _sqlx_migrations",
+    )
+    .fetch_one(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(0);
 
-    let check_pool = sqlx::SqlitePool::connect_with(check_opts)
-        .await
-        .map_err(|_| AppError::Other("Ungültige Datenbank-Datei".to_string()))?;
-
-    let check_result = sqlx::query("SELECT id FROM settings LIMIT 1")
-        .fetch_optional(&check_pool)
-        .await;
-    check_pool.close().await;
-
-    if check_result.is_err() {
-        return Err(AppError::Other(
-            "Ungültige Datenbank-Datei -- keine BandCal-Datenbank".to_string(),
-        ));
-    }
+    // H-7: validate without trusting the path as a URI, reject symlinks, and
+    // fingerprint the schema against _sqlx_migrations.
+    validate_import_source(&source, expected_version).await?;
 
     // Close current DB pool (releases WAL locks on Windows)
     state.db.close().await;
@@ -874,5 +927,92 @@ mod tests {
     #[test]
     fn test_invalid_email_leading_cr() {
         assert!(!is_valid_email("\rfoo@x.de"));
+    }
+
+    // --- H-7: import-source validation (URI-safe open + schema fingerprint) ---
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    /// Create a temp file path under the OS temp dir (not created yet).
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "bandcal_test_{}_{}.sqlite",
+            tag,
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    /// Build a real migrated BandCal DB at `path`; return its migration version.
+    async fn make_migrated_db(path: &std::path::Path) -> i64 {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(opts)
+            .await
+            .expect("create temp db");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        let v: Option<i64> =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+                .fetch_one(&pool)
+                .await
+                .expect("version");
+        pool.close().await;
+        v.expect("at least one migration")
+    }
+
+    #[test]
+    fn validate_import_accepts_matching_bandcal_db() {
+        block_on(async {
+            let path = temp_db_path("import_ok");
+            let v = make_migrated_db(&path).await;
+            let r = validate_import_source(&path, v).await;
+            let _ = std::fs::remove_file(&path);
+            assert!(r.is_ok(), "a real BandCal DB at the expected version must validate: {:?}", r.err());
+        });
+    }
+
+    #[test]
+    fn validate_import_rejects_schema_version_mismatch() {
+        block_on(async {
+            let path = temp_db_path("import_mismatch");
+            let v = make_migrated_db(&path).await;
+            // H-7: a DB at a different migration version must be refused.
+            let r = validate_import_source(&path, v + 100).await;
+            let _ = std::fs::remove_file(&path);
+            assert!(r.is_err(), "version mismatch must be rejected");
+        });
+    }
+
+    #[test]
+    fn validate_import_rejects_non_database_file() {
+        block_on(async {
+            let path = temp_db_path("import_garbage");
+            std::fs::write(&path, b"this is not a sqlite database").expect("write garbage");
+            let r = validate_import_source(&path, 1).await;
+            let _ = std::fs::remove_file(&path);
+            assert!(r.is_err(), "a non-BandCal/non-sqlite file must be rejected");
+        });
+    }
+
+    #[test]
+    fn validate_import_rejects_path_with_uri_chars_literally() {
+        block_on(async {
+            // H-7: a `?`-bearing path must be treated as a literal filename, not
+            // a `sqlite:` URI with query params. On Windows `?` is illegal in
+            // filenames, so we assert the URI is not parsed: the (nonexistent)
+            // literal file is rejected with an error rather than silently
+            // opening some other DB via injected URI parameters.
+            let path = std::env::temp_dir().join("bandcal_test_q_param.sqlite?mode=memory&cache=shared");
+            let r = validate_import_source(&path, 1).await;
+            assert!(
+                r.is_err(),
+                "path with ?-params must not be interpreted as a URI (no in-memory bypass)"
+            );
+        });
     }
 }
