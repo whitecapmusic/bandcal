@@ -557,11 +557,12 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
 ///
 /// Sequence (intentional ordering — fail-fast before any destructive step):
 ///   1. Verify the event exists and is not already CANCELLED.
-///   2. Flip status to CANCELLED + bump sequence (so the ICS that goes out
-///      reflects the cancellation correctly per RFC 5545 §3.8.7.4).
-///   3. Send METHOD:CANCEL mails to every member who received a REQUEST.
-///      Reuses `send_cancel_inner(.., mutate_status_and_seq=false)` because
-///      step 2 already flipped status and bumped sequence.
+///   2+3. Send METHOD:CANCEL mails via `send_cancel_inner(.., mutate_status_and_seq=true)`.
+///      That helper runs the SMTP connection gate (`test_connection`) BEFORE it
+///      flips status to CANCELLED + bumps sequence (RFC 5545 §3.8.7.4). So an
+///      SMTP failure aborts with the event still in its original, retryable
+///      status (K-1) — never leaving an unrecoverable half-cancelled event
+///      (CANCELLED is final, so a premature flip could never be retried).
 ///   4. CalDAV-DELETE the pushed copy of this event (best-effort,
 ///      warn-and-continue — a transient remote DELETE failure must NOT abort
 ///      the local cancellation).
@@ -606,19 +607,14 @@ pub async fn cancel_and_delete_event(
         ));
     }
 
-    // Step 2: Flip status + bump sequence (so the ICS in the cancel mail
-    // carries the correct, incremented SEQUENCE).
-    sqlx::query(
-        "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-         updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(id)
-    .execute(&state.db)
-    .await?;
-
-    // Step 3: Send CANCEL mails. `mutate_status_and_seq = false` because step 2
-    // already flipped status and bumped sequence.
-    let send_result = send_cancel_inner(&state.db, &app, id, reason, false, None).await?;
+    // Step 2+3: Send CANCEL mails with `mutate_status_and_seq = true`.
+    // K-1: send_cancel_inner runs the SMTP connection gate (test_connection)
+    // BEFORE it flips status to CANCELLED and bumps sequence. An SMTP failure
+    // therefore aborts here (`?`) with the event still in its original status —
+    // fully retryable — instead of leaving an unrecoverable half-cancelled event.
+    // (Previously this function flipped status first and then sent, so a transient
+    // SMTP outage produced a CANCELLED event with no mail out and steps 4-7 skipped.)
+    let send_result = send_cancel_inner(&state.db, &app, id, reason, true, None).await?;
     log::info!(
         "Cancel-and-delete: {} CANCEL-Mails versendet, {} fehlgeschlagen",
         send_result.succeeded,
