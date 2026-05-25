@@ -137,6 +137,54 @@ fn build_subject(method: &str, event_type: &str, title: &str, is_update: bool) -
     }
 }
 
+/// Insert one `event_send_log` row, retrying once on a transient SQLite lock.
+///
+/// The durable send-record is what the duplicate-mail guard relies on: if the
+/// row is missing, the next sync re-sends the same mail. So a lost INSERT must
+/// never be silently swallowed — callers treat an `Err` here as a per-recipient
+/// failure even though the SMTP send already happened (K-7).
+async fn insert_send_log(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+    member_id: i64,
+    sequence_sent: i64,
+    method: &str,
+    status: &str,
+    error: Option<&str>,
+) -> std::result::Result<(), String> {
+    let mut attempt: u32 = 0;
+    loop {
+        let res = sqlx::query(
+            "INSERT INTO event_send_log \
+             (event_id, member_id, sequence_sent, method, status, error) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(sequence_sent)
+        .bind(method)
+        .bind(status)
+        .bind(error)
+        .execute(db)
+        .await;
+
+        match res {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                let lower = msg.to_lowercase();
+                let transient = lower.contains("locked") || lower.contains("busy");
+                if transient && attempt == 0 {
+                    attempt += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    continue;
+                }
+                return Err(msg);
+            }
+        }
+    }
+}
+
 /// Build the plain-text email body in German.
 #[allow(clippy::too_many_arguments)]
 fn build_plain_text(
@@ -1120,32 +1168,36 @@ pub(crate) async fn send_invitation_inner(
             }
         };
 
-        sqlx::query(
-            "INSERT INTO event_send_log \
-             (event_id, member_id, sequence_sent, method, status, error) \
-             VALUES (?, ?, ?, 'CANCEL', ?, ?)",
+        let log_result = insert_send_log(
+            db,
+            event_id,
+            member_id,
+            event_seq,
+            "CANCEL",
+            log_status,
+            log_error.as_deref(),
         )
-        .bind(event_id)
-        .bind(member_id)
-        .bind(event_seq)
-        .bind(log_status)
-        .bind(log_error.as_deref())
-        .execute(db)
-        .await
-        .map_err(|e| {
-            log::error!(
-                "Send-Log INSERT (CANCEL removed-member) fehlgeschlagen fuer member_id={}: {}",
-                member_id,
-                e
-            )
-        })
-        .ok();
+        .await;
 
-        if send_result.is_ok() {
-            succeeded += 1;
-        } else {
-            failed += 1;
-            if let Err(e) = send_result {
+        match (&send_result, &log_result) {
+            (Ok(_), Ok(_)) => succeeded += 1,
+            (Ok(_), Err(log_err)) => {
+                // Mail went out but the durable record could not be persisted.
+                // Counting this as success would let the next sync re-send (K-7),
+                // so surface it as a failure with an explicit warning.
+                log::error!(
+                    "Send-Log INSERT (CANCEL removed-member) fehlgeschlagen fuer member_id={} (Mail war erfolgreich): {}",
+                    member_id,
+                    log_err
+                );
+                failed += 1;
+                errors.push(format!(
+                    "{}: Mail gesendet, aber Versand-Protokoll konnte nicht gespeichert werden ({}). Bei erneutem Senden droht eine Doppel-Mail.",
+                    member_name, log_err
+                ));
+            }
+            (Err(e), _) => {
+                failed += 1;
                 errors.push(format!("{}: {}", member_name, e));
             }
         }
@@ -1270,33 +1322,37 @@ pub(crate) async fn send_invitation_inner(
         // Send log INSERT: single statement, inherently atomic in SQLite.
         // Intentionally NOT wrapped in a multi-statement transaction because
         // the SMTP send above is an irreversible external side effect (INTG-04).
-        sqlx::query(
-            "INSERT INTO event_send_log \
-             (event_id, member_id, sequence_sent, method, status, error) \
-             VALUES (?, ?, ?, 'REQUEST', ?, ?)",
+        let log_result = insert_send_log(
+            db,
+            event_id,
+            member_id,
+            event_seq,
+            "REQUEST",
+            log_status,
+            log_error.as_deref(),
         )
-        .bind(event_id)
-        .bind(member_id)
-        .bind(event_seq)
-        .bind(log_status)
-        .bind(log_error.as_deref())
-        .execute(db)
-        .await
-        .map_err(|e| {
-            log::error!(
-                "Send-Log INSERT fehlgeschlagen fuer member_id={}: {}",
-                member_id,
-                e
-            )
-        })
-        .ok();
+        .await;
 
         // Update counters
-        if send_result.is_ok() {
-            succeeded += 1;
-        } else {
-            failed += 1;
-            if let Err(e) = send_result {
+        match (&send_result, &log_result) {
+            (Ok(_), Ok(_)) => succeeded += 1,
+            (Ok(_), Err(log_err)) => {
+                // Mail went out but the durable record could not be persisted.
+                // Counting this as success would let the next sync re-send (K-7),
+                // so surface it as a failure with an explicit warning.
+                log::error!(
+                    "Send-Log INSERT fehlgeschlagen fuer member_id={} (Mail war erfolgreich): {}",
+                    member_id,
+                    log_err
+                );
+                failed += 1;
+                errors.push(format!(
+                    "{}: Mail gesendet, aber Versand-Protokoll konnte nicht gespeichert werden ({}). Bei erneutem Senden droht eine Doppel-Mail.",
+                    member_name, log_err
+                ));
+            }
+            (Err(e), _) => {
+                failed += 1;
                 errors.push(format!("{}: {}", member_name, e));
             }
         }
@@ -1595,32 +1651,36 @@ pub(crate) async fn send_cancel_inner(
             }
         };
 
-        sqlx::query(
-            "INSERT INTO event_send_log \
-             (event_id, member_id, sequence_sent, method, status, error) \
-             VALUES (?, ?, ?, 'CANCEL', ?, ?)",
+        let log_result = insert_send_log(
+            db,
+            event_id,
+            member_id,
+            event_seq,
+            "CANCEL",
+            log_status,
+            log_error.as_deref(),
         )
-        .bind(event_id)
-        .bind(member_id)
-        .bind(event_seq)
-        .bind(log_status)
-        .bind(log_error.as_deref())
-        .execute(db)
-        .await
-        .map_err(|e| {
-            log::error!(
-                "Send-Log INSERT fehlgeschlagen fuer member_id={}: {}",
-                member_id,
-                e
-            )
-        })
-        .ok();
+        .await;
 
-        if send_result.is_ok() {
-            succeeded += 1;
-        } else {
-            failed += 1;
-            if let Err(e) = send_result {
+        match (&send_result, &log_result) {
+            (Ok(_), Ok(_)) => succeeded += 1,
+            (Ok(_), Err(log_err)) => {
+                // Mail went out but the durable record could not be persisted.
+                // Counting this as success would let the next sync re-send (K-7),
+                // so surface it as a failure with an explicit warning.
+                log::error!(
+                    "Send-Log INSERT (CANCEL) fehlgeschlagen fuer member_id={} (Mail war erfolgreich): {}",
+                    member_id,
+                    log_err
+                );
+                failed += 1;
+                errors.push(format!(
+                    "{}: Mail gesendet, aber Versand-Protokoll konnte nicht gespeichert werden ({}). Bei erneutem Senden droht eine Doppel-Mail.",
+                    member_name, log_err
+                ));
+            }
+            (Err(e), _) => {
+                failed += 1;
                 errors.push(format!("{}: {}", member_name, e));
             }
         }
