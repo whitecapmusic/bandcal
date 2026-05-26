@@ -500,53 +500,59 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
             if !href_val.is_empty() {
                 match super::caldav::read_caldav_push_settings(db, "event").await {
                     Ok(Some((calendar_url, username, password))) => {
-                        // Push-href ist normalerweise schon absolut, aber
-                        // resolve_url ist no-op fuer absolute URLs und
-                        // schuetzt vor zukuenftigen Path-only-Faellen.
-                        let absolute_url = match caldav::client::resolve_url(
+                        // L07/H02: Push-href ist normalerweise schon absolut, aber
+                        // resolve_url ist no-op fuer absolute URLs und schuetzt vor
+                        // zukuenftigen Path-only-Faellen. Bei Err keinen Fallback
+                        // auf den rohen href -- ein in push_log persistierter
+                        // unsafe Href (z.B. http://) wuerde sonst die credentialed
+                        // DELETE-Site umgehen. Remote-DELETE wird skipped, lokales
+                        // Cleanup laeuft unten weiter.
+                        let absolute_url: Option<String> = match caldav::client::resolve_url(
                             &calendar_url,
                             href_val,
                         ) {
-                            Ok(u) => u,
+                            Ok(u) => Some(u),
                             Err(e) => {
-                                log::warn!(
-                                    "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- lokales Loeschen wird fortgesetzt",
+                                log::error!(
+                                    "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- Remote-DELETE uebersprungen (L07/H02), lokales Loeschen wird fortgesetzt",
                                     href_val,
                                     e
                                 );
-                                href_val.to_string()
+                                None
                             }
                         };
-                        match caldav::client::build_caldav_client() {
-                            Ok(client) => {
-                                match caldav::client::caldav_delete(
-                                    &client,
-                                    &absolute_url,
-                                    &username,
-                                    &password,
-                                    etag.as_deref(),
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        log::info!(
-                                            "Gepushtes Event von iCloud geloescht: {}",
-                                            absolute_url
-                                        );
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "CalDAV DELETE fuer gepushtes Event fehlgeschlagen: {} -- lokales Loeschen wird fortgesetzt",
-                                            e
-                                        );
+                        if let Some(absolute_url) = absolute_url {
+                            match caldav::client::build_caldav_client() {
+                                Ok(client) => {
+                                    match caldav::client::caldav_delete(
+                                        &client,
+                                        &absolute_url,
+                                        &username,
+                                        &password,
+                                        etag.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            log::info!(
+                                                "Gepushtes Event von iCloud geloescht: {}",
+                                                absolute_url
+                                            );
+                                        }
+                                        Err(e) => {
+                                            log::warn!(
+                                                "CalDAV DELETE fuer gepushtes Event fehlgeschlagen: {} -- lokales Loeschen wird fortgesetzt",
+                                                e
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "CalDAV HTTP-Client Fehler: {} -- lokales Loeschen wird fortgesetzt",
-                                    e
-                                );
+                                Err(e) => {
+                                    log::warn!(
+                                        "CalDAV HTTP-Client Fehler: {} -- lokales Loeschen wird fortgesetzt",
+                                        e
+                                    );
+                                }
                             }
                         }
                     }
