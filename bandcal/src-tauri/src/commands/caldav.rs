@@ -879,25 +879,22 @@ pub async fn test_caldav_connection(
         .await
         .map_err(AppError::Other)?;
 
-    // Save discovery results
-    sqlx::query(
-        "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ? WHERE id = 1",
-    )
-    .bind(&discovery.calendar_home_url)
-    .bind(&discovery.principal_path)
-    .execute(&state.db)
-    .await?;
-
     // List calendars
     let calendars =
         caldav::client::list_calendars(&client, &discovery.calendar_home_url, &username, &password)
             .await
             .map_err(AppError::Other)?;
 
-    // Test succeeded: NOW persist credentials so a failed test never leaves bad creds behind.
+    // Test succeeded: NOW persist discovery metadata AND credentials atomically so
+    // a failed test never leaves a half-written settings row behind (L09 — discovery
+    // metadata was previously persisted before list_calendars(), which violated the
+    // M04 all-or-nothing contract on the credential triple).
     sqlx::query(
-        "UPDATE settings SET caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
+        "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ?, \
+         caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
     )
+    .bind(&discovery.calendar_home_url)
+    .bind(&discovery.principal_path)
     .bind(&caldav_url)
     .bind(&username)
     .bind(&password)
