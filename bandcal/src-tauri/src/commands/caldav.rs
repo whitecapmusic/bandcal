@@ -2239,6 +2239,43 @@ pub struct SyncAndNotifyResult {
     pub cancelled: bool,
 }
 
+/// Log title+sequence for each event ID in one batched query, gated on
+/// `log::log_enabled!(Info)` so disabled-logging callers pay nothing.
+/// Replaces three N+1 per-event SELECT loops in `sync_and_notify` (L04).
+async fn log_events_for_send(
+    db: &sqlx::SqlitePool,
+    event_ids: &[i64],
+    label: &str,
+) {
+    if !log::log_enabled!(log::Level::Info) || event_ids.is_empty() {
+        return;
+    }
+    let placeholders = std::iter::repeat_n("?", event_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT id, title, sequence FROM events WHERE id IN ({})",
+        placeholders
+    );
+    let mut q = sqlx::query(&sql);
+    for eid in event_ids {
+        q = q.bind(eid);
+    }
+    match q.fetch_all(db).await {
+        Ok(rows) => {
+            for r in rows {
+                let id: i64 = r.get("id");
+                let title: String = r.get("title");
+                let seq: i64 = r.get("sequence");
+                log::info!("  {}: ID={}, Titel='{}', Sequenz={}", label, id, title, seq);
+            }
+        }
+        Err(e) => {
+            log::warn!("Logging-Query fuer {} fehlgeschlagen: {}", label, e);
+        }
+    }
+}
+
 /// Combined sync-and-notify: run full CalDAV sync, then auto-send ICS emails
 /// for new/changed events matching the enabled event types.
 #[tauri::command]
@@ -2434,39 +2471,13 @@ pub async fn sync_and_notify(
         }
     };
 
-    for eid in &new_event_ids {
-        let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
-            .bind(eid)
-            .fetch_optional(&state.db)
-            .await;
-        if let Ok(Some(r)) = row {
-            let title: String = r.get("title");
-            let seq: i64 = r.get("sequence");
-            log::info!(
-                "  Neues Event fuer Versand: ID={}, Titel='{}', Sequenz={}",
-                eid,
-                title,
-                seq
-            );
-        }
-    }
-
-    for eid in &updated_event_ids {
-        let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
-            .bind(eid)
-            .fetch_optional(&state.db)
-            .await;
-        if let Ok(Some(r)) = row {
-            let title: String = r.get("title");
-            let seq: i64 = r.get("sequence");
-            log::info!(
-                "  Aktualisiertes Event fuer Versand: ID={}, Titel='{}', Sequenz={}",
-                eid,
-                title,
-                seq
-            );
-        }
-    }
+    log_events_for_send(&state.db, &new_event_ids, "Neues Event fuer Versand").await;
+    log_events_for_send(
+        &state.db,
+        &updated_event_ids,
+        "Aktualisiertes Event fuer Versand",
+    )
+    .await;
 
     log::info!(
         "Sync-and-Notify: {} neue Events, {} aktualisierte Events fuer E-Mail-Versand",
@@ -2571,22 +2582,12 @@ pub async fn sync_and_notify(
         }
     };
 
-    for eid in &cancelled_event_ids {
-        let row = sqlx::query("SELECT title, sequence FROM events WHERE id = ?")
-            .bind(eid)
-            .fetch_optional(&state.db)
-            .await;
-        if let Ok(Some(r)) = row {
-            let title: String = r.get("title");
-            let seq: i64 = r.get("sequence");
-            log::info!(
-                "  Abgesagtes Event fuer CANCEL-Versand: ID={}, Titel='{}', Sequenz={}",
-                eid,
-                title,
-                seq
-            );
-        }
-    }
+    log_events_for_send(
+        &state.db,
+        &cancelled_event_ids,
+        "Abgesagtes Event fuer CANCEL-Versand",
+    )
+    .await;
 
     log::info!(
         "Sync-and-Notify: {} abgesagte Events fuer CANCEL-E-Mail-Versand",
