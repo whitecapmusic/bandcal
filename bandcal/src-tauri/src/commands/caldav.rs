@@ -286,6 +286,9 @@ pub async fn sync_caldav_inner(
     // --- Zombie cleanup: remove icloud_events within sync window that were NOT in the REPORT ---
     let mut zombie_deleted = 0usize;
     let fetched_uids: Vec<&str> = events.iter().map(|e| e.uid.as_str()).collect();
+    // L03: O(1)-Lookup-Set fuer den Remote-Deletion-Loop unten; vermeidet
+    // O(P*F) Linearscan ueber fetched_uids pro pushed-event.
+    let fetched_uid_set: std::collections::HashSet<&str> = fetched_uids.iter().copied().collect();
 
     // D-13 (Phase 14): cancel check before zombie-cleanup block
     if cancel.load(Ordering::SeqCst) {
@@ -335,7 +338,7 @@ pub async fn sync_caldav_inner(
                             cancelled: true,
                         });
                     }
-                    if !fetched_uids.contains(&caldav_uid.as_str()) {
+                    if !fetched_uid_set.contains(caldav_uid.as_str()) {
                         // Event was pushed but no longer on iCloud -> cancel locally
                         if let Err(e) = sqlx::query(
                             "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, updated_at = datetime('now') WHERE id = ?"
