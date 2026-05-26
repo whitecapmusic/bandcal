@@ -514,6 +514,7 @@ pub fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
 ///   "https://caldav.icloud.com/foo"        -> Some("caldav.icloud.com")
 ///   "https://p34-caldav.icloud.com:443/x"  -> Some("p34-caldav.icloud.com")
 ///   "http://attacker/"                      -> Some("attacker")
+///   "https://[::1]:8443/dav"                -> Some("::1")
 ///   "/relative/path"                        -> None
 fn host_of(url: &str) -> Option<String> {
     // Split on '/' the same way resolve_url does: ["scheme:", "", "host[:port]", "rest..."]
@@ -525,7 +526,17 @@ fn host_of(url: &str) -> Option<String> {
     if authority.is_empty() {
         return None;
     }
-    // Strip an optional ":port" suffix.
+    // L08: IPv6 literal authority is "[ipv6]" or "[ipv6]:port".
+    // Bracket-strip the IPv6 host so registrable_domain sees a comparable literal.
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.is_empty() {
+            return None;
+        }
+        return Some(host.to_string());
+    }
+    // Regular host: strip an optional ":port" suffix.
     let host = authority.split(':').next().unwrap_or(authority);
     if host.is_empty() {
         None
@@ -546,6 +557,12 @@ fn host_of(url: &str) -> Option<String> {
 ///   "DAV.EXAMPLE.ORG"       -> "example.org"
 ///   "localhost"             -> "localhost"  (fewer than 2 labels: return as-is)
 fn registrable_domain(host: &str) -> String {
+    // L08: IP literals (IPv4 and IPv6) compare as whole tokens, never label-split.
+    // Without this guard, "192.168.0.1" would reduce to "0.1" and "::1" / IPv4-mapped
+    // IPv6 forms would compare in weird ways.
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_lowercase();
+    }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 {
         host.to_lowercase()
@@ -846,6 +863,39 @@ mod tests {
     #[test]
     fn host_of_rejects_relative() {
         assert_eq!(host_of("/relative/path"), None);
+    }
+
+    #[test]
+    fn host_of_ipv6_strips_brackets_and_port() {
+        // L08: IPv6 literal authority is "[ipv6]" or "[ipv6]:port".
+        assert_eq!(host_of("https://[::1]/dav"), Some("::1".to_string()));
+        assert_eq!(
+            host_of("https://[2001:db8::1]:8443/dav"),
+            Some("2001:db8::1".to_string())
+        );
+        // Empty brackets must not produce a phantom host.
+        assert_eq!(host_of("https://[]/x"), None);
+    }
+
+    #[test]
+    fn registrable_domain_treats_ip_literals_as_whole() {
+        // L08: IPv4 + IPv6 literals must not be label-split.
+        assert_eq!(registrable_domain("192.168.0.1"), "192.168.0.1");
+        assert_eq!(registrable_domain("::1"), "::1");
+        assert_eq!(registrable_domain("2001:DB8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn validate_discovered_url_accepts_matching_ipv6_anchor() {
+        // L08: self-hosted IPv6 CalDAV: same IPv6 literal on both sides must PASS.
+        assert!(validate_discovered_url("https://[2001:db8::1]/", "https://[2001:db8::1]/dav").is_ok());
+    }
+
+    #[test]
+    fn validate_discovered_url_rejects_different_ipv6_anchor() {
+        // L08: different IPv6 literals must be rejected (defense against SSRF).
+        let err = validate_discovered_url("https://[2001:db8::1]/", "https://[2001:db8::2]/dav");
+        assert!(err.is_err());
     }
 
     #[test]
