@@ -246,7 +246,7 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                eprintln!("XML parse error in calendar list: {:?}", e);
+                log::error!("XML parse error in calendar list: {:?}", e);
                 break;
             }
             _ => {}
