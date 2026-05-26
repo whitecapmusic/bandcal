@@ -357,7 +357,6 @@ pub async fn fetch_events(
         events.len(),
         raw_count
     );
-    log::info!("iCloud Events abgerufen: {} Eintraege", events.len());
 
     Ok(events)
 }
