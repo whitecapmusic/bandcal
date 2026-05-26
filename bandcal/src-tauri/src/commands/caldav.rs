@@ -721,7 +721,7 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     // This blocks re-import of UIDs the user just cancel-and-deleted, even
     // if iCloud momentarily re-surfaces them between propagation and cleanup.
     let rows = sqlx::query(
-        "SELECT id, uid, etag, title, start_at, end_at, location, description, all_day \
+        "SELECT id, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
          WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards) \
          AND id NOT IN ( \
