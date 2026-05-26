@@ -373,12 +373,10 @@ pub async fn sync_caldav_inner(
             Err(e) => errors.push(format!("Remote-Loeschung-Erkennung-Fehler: {}", e)),
         }
 
-        // Build dynamic IN clause: "?,?,?" with one placeholder per UID
-        let uid_placeholders: String = fetched_uids
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
+        // Pass live UIDs as a single JSON-array bind and use SQLite's json_each()
+        // to drive NOT IN — avoids SQLITE_MAX_VARIABLE_NUMBER (default 999 in
+        // older builds) when the REPORT contains many events (L01).
+        let uids_json = serde_json::to_string(&fetched_uids).unwrap_or_else(|_| "[]".to_string());
 
         // Step 0: iPhone-Delete-Cascade (siehe debug session iphone-delete-hard-deletes)
         //
@@ -402,18 +400,14 @@ pub async fn sync_caldav_inner(
         //   4. caldav_push_log nur loeschen NACH erfolgreichem CalDAV-DELETE
         //      (oder bei 404 "schon weg") - bei Fehler vorher behalten
         //   5. event_members + event_send_log BLEIBEN -> Mail-Loop braucht sie
-        let find_forwarded_sql = format!(
-            "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief \
+        let find_forwarded_sql = "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief \
              INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id \
-             WHERE ie.start_at >= ? AND ie.start_at <= ? AND ie.uid NOT IN ({})",
-            uid_placeholders
-        );
-        let mut find_fwd_query = sqlx::query_scalar::<_, i64>(&find_forwarded_sql)
+             WHERE ie.start_at >= ? AND ie.start_at <= ? \
+             AND ie.uid NOT IN (SELECT value FROM json_each(?))";
+        let find_fwd_query = sqlx::query_scalar::<_, i64>(find_forwarded_sql)
             .bind(&start_rfc)
-            .bind(&end_rfc);
-        for uid in &fetched_uids {
-            find_fwd_query = find_fwd_query.bind(*uid);
-        }
+            .bind(&end_rfc)
+            .bind(&uids_json);
         let forwarded_event_ids: Vec<i64> = match find_fwd_query.fetch_all(db).await {
             Ok(ids) => ids,
             Err(e) => {
@@ -629,28 +623,24 @@ pub async fn sync_caldav_inner(
         }
 
         // Step A: Delete orphaned icloud_event_forwards for zombie events
-        let forwards_sql = format!(
-            "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
-             SELECT id FROM icloud_events WHERE start_at >= ? AND start_at <= ? AND uid NOT IN ({}))",
-            uid_placeholders
-        );
-        let mut forwards_query = sqlx::query(&forwards_sql).bind(&start_rfc).bind(&end_rfc);
-        for uid in &fetched_uids {
-            forwards_query = forwards_query.bind(*uid);
-        }
+        let forwards_sql = "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
+             SELECT id FROM icloud_events WHERE start_at >= ? AND start_at <= ? \
+             AND uid NOT IN (SELECT value FROM json_each(?)))";
+        let forwards_query = sqlx::query(forwards_sql)
+            .bind(&start_rfc)
+            .bind(&end_rfc)
+            .bind(&uids_json);
         if let Err(e) = forwards_query.execute(db).await {
             errors.push(format!("Zombie-Forwards-Cleanup-Fehler: {}", e));
         }
 
         // Step B: Delete the zombie icloud_events themselves
-        let events_sql = format!(
-            "DELETE FROM icloud_events WHERE start_at >= ? AND start_at <= ? AND uid NOT IN ({})",
-            uid_placeholders
-        );
-        let mut events_query = sqlx::query(&events_sql).bind(&start_rfc).bind(&end_rfc);
-        for uid in &fetched_uids {
-            events_query = events_query.bind(*uid);
-        }
+        let events_sql = "DELETE FROM icloud_events WHERE start_at >= ? AND start_at <= ? \
+             AND uid NOT IN (SELECT value FROM json_each(?))";
+        let events_query = sqlx::query(events_sql)
+            .bind(&start_rfc)
+            .bind(&end_rfc)
+            .bind(&uids_json);
         match events_query.execute(db).await {
             Ok(r) => zombie_deleted = r.rows_affected() as usize,
             Err(e) => errors.push(format!("Zombie-Cleanup-Fehler: {}", e)),
@@ -1277,21 +1267,13 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     if fetched_uids.is_empty() {
         log::warn!("CalDAV Blocker-Sync: Keine Events im REPORT - ueberspringe Cleanup");
     } else {
-        // Build dynamic IN clause
-        let uid_placeholders: String = fetched_uids
-            .iter()
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(",");
-        let delete_sql = format!(
-            "DELETE FROM blockers WHERE source = 'caldav' AND feed_uid NOT IN ({}) \
-             AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment'))",
-            uid_placeholders
-        );
-        let mut delete_query = sqlx::query(&delete_sql);
-        for uid in &fetched_uids {
-            delete_query = delete_query.bind(*uid);
-        }
+        // Bind live UIDs as one JSON-array via json_each (L01: avoids
+        // SQLITE_MAX_VARIABLE_NUMBER on large blocker REPORTs).
+        let uids_json = serde_json::to_string(&fetched_uids).unwrap_or_else(|_| "[]".to_string());
+        let delete_sql = "DELETE FROM blockers WHERE source = 'caldav' \
+             AND feed_uid NOT IN (SELECT value FROM json_each(?)) \
+             AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment'))";
+        let delete_query = sqlx::query(delete_sql).bind(&uids_json);
         match delete_query.execute(db).await {
             Ok(r) => deleted = r.rows_affected() as usize,
             Err(e) => errors.push(format!("Blocker-Cleanup-Fehler: {}", e)),
@@ -3412,6 +3394,59 @@ mod tests {
 
             let result = forward_icloud_event_inner(&pool, 12, 9999).await;
             assert!(result.is_err(), "linking onto a missing event must error");
+        });
+    }
+
+    /// Smoke test for L01: the zombie-cleanup path now binds live UIDs as a
+    /// single JSON-array via SQLite's `json_each()` instead of expanding to
+    /// `NOT IN (?, ?, ...)`. This confirms json1 is available in the bundled
+    /// SQLite and that the round-trip via serde_json -> bind -> json_each
+    /// returns the expected complement.
+    #[test]
+    fn json_each_not_in_round_trip() {
+        block_on(async {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .expect("in-memory sqlite");
+            sqlx::query("CREATE TABLE t(uid TEXT NOT NULL)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            for u in ["a", "b", "c", "d"] {
+                sqlx::query("INSERT INTO t(uid) VALUES (?)")
+                    .bind(u)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let live = vec!["b", "d"];
+            let uids_json = serde_json::to_string(&live).unwrap();
+            let mut rows: Vec<String> = sqlx::query_scalar(
+                "SELECT uid FROM t WHERE uid NOT IN (SELECT value FROM json_each(?)) ORDER BY uid",
+            )
+            .bind(&uids_json)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            rows.sort();
+            assert_eq!(rows, vec!["a".to_string(), "c".to_string()]);
+
+            // Empty-array edge case: NOT IN (SELECT value FROM json_each('[]'))
+            // must include all rows (NOT IN on empty set is always true).
+            let empty_json = "[]";
+            let all: Vec<String> = sqlx::query_scalar(
+                "SELECT uid FROM t WHERE uid NOT IN (SELECT value FROM json_each(?)) ORDER BY uid",
+            )
+            .bind(empty_json)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                all,
+                vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()]
+            );
         });
     }
 }
