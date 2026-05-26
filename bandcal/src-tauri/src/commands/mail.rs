@@ -923,7 +923,7 @@ pub async fn send_event_invitation(
     app: tauri::AppHandle,
     event_id: i64,
 ) -> Result<SendResult> {
-    send_invitation_inner(&state.db, &app, event_id, None).await
+    send_invitation_inner(&state.db, &app, event_id, None, None).await
 }
 
 /// Inner implementation of send_event_invitation, callable without Tauri State wrapper.
@@ -933,6 +933,7 @@ pub(crate) async fn send_invitation_inner(
     app: &tauri::AppHandle,
     event_id: i64,
     shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+    shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::{build_ics, AttendeeInfo};
@@ -940,7 +941,17 @@ pub(crate) async fn send_invitation_inner(
     use sqlx::Row;
     use tauri::Emitter;
 
-    let settings = get_settings_inner(db).await?;
+    // L10: optional shared Settings (sync_and_notify loads once and threads them in,
+    // avoiding K Singleton-Reads). None -> per-call load preserves the single-call
+    // contract for direct callers.
+    let owned_settings;
+    let settings: &crate::commands::settings::Settings = match shared_settings {
+        Some(s) => s,
+        None => {
+            owned_settings = get_settings_inner(db).await?;
+            &owned_settings
+        }
+    };
 
     // Validate SMTP config
     if settings.smtp_host.trim().is_empty() {
@@ -1051,7 +1062,7 @@ pub(crate) async fn send_invitation_inner(
     let mailer: &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = match shared_mailer {
         Some(m) => m,
         None => {
-            owned_mailer = build_mailer(&settings)?;
+            owned_mailer = build_mailer(settings)?;
             // D-02 (Phase 14): Verified — no events-table writes occur before this gate.
             // send_invitation_inner only SELECTs from events; status/sequence/updated_at
             // are owned by update_event and never mutated here. Any future addition MUST
@@ -1432,7 +1443,7 @@ pub async fn send_event_cancel(
     event_id: i64,
     cancel_reason: Option<String>,
 ) -> Result<SendResult> {
-    send_cancel_inner(&state.db, &app, event_id, cancel_reason, true, None).await
+    send_cancel_inner(&state.db, &app, event_id, cancel_reason, true, None, None).await
 }
 
 /// Inner implementation of send_event_cancel, callable without Tauri State wrapper.
@@ -1453,6 +1464,7 @@ pub(crate) async fn send_cancel_inner(
     cancel_reason: Option<String>,
     mutate_status_and_seq: bool,
     shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+    shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::{build_ics, AttendeeInfo};
@@ -1466,7 +1478,15 @@ pub(crate) async fn send_cancel_inner(
         mutate_status_and_seq
     );
 
-    let settings = get_settings_inner(db).await?;
+    // L10: optional shared Settings — see send_invitation_inner for rationale.
+    let owned_settings;
+    let settings: &crate::commands::settings::Settings = match shared_settings {
+        Some(s) => s,
+        None => {
+            owned_settings = get_settings_inner(db).await?;
+            &owned_settings
+        }
+    };
 
     if settings.smtp_host.trim().is_empty() {
         return Err(AppError::Other(
@@ -1537,7 +1557,7 @@ pub(crate) async fn send_cancel_inner(
     let mailer: &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = match shared_mailer {
         Some(m) => m,
         None => {
-            owned_mailer = build_mailer(&settings)?;
+            owned_mailer = build_mailer(settings)?;
             // SMTP gate before any DB mutation, mirroring the public command's contract.
             // (Some path: gate already ran once in sync_and_notify.)
             owned_mailer.test_connection().await.map_err(|e| {

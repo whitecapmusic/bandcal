@@ -2498,7 +2498,7 @@ pub async fn sync_and_notify(
 
     // Send emails for NEW events
     for event_id in &new_event_ids {
-        match send_invitation_inner(&state.db, &app, *event_id, shared_mailer.as_ref()).await {
+        match send_invitation_inner(&state.db, &app, *event_id, shared_mailer.as_ref(), Some(&settings)).await {
             Ok(result) => {
                 new_emails_sent += result.succeeded as i64;
                 for e in result.errors {
@@ -2513,7 +2513,7 @@ pub async fn sync_and_notify(
 
     // Send emails for UPDATED events
     for event_id in &updated_event_ids {
-        match send_invitation_inner(&state.db, &app, *event_id, shared_mailer.as_ref()).await {
+        match send_invitation_inner(&state.db, &app, *event_id, shared_mailer.as_ref(), Some(&settings)).await {
             Ok(result) => {
                 update_emails_sent += result.succeeded as i64;
                 for e in result.errors {
@@ -2582,7 +2582,7 @@ pub async fn sync_and_notify(
         // CANCELLED with a bumped sequence (set by `update_event` when the
         // user changed status via the EventModal). We only want to send the
         // CANCEL mail using the existing sequence.
-        match send_cancel_inner(&state.db, &app, *event_id, None, false, shared_mailer.as_ref()).await {
+        match send_cancel_inner(&state.db, &app, *event_id, None, false, shared_mailer.as_ref(), Some(&settings)).await {
             Ok(result) => {
                 cancel_emails_sent += result.succeeded as i64;
                 for e in result.errors {

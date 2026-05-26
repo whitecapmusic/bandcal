@@ -644,7 +644,7 @@ pub async fn cancel_and_delete_event(
     // fully retryable — instead of leaving an unrecoverable half-cancelled event.
     // (Previously this function flipped status first and then sent, so a transient
     // SMTP outage produced a CANCELLED event with no mail out and steps 4-7 skipped.)
-    let send_result = send_cancel_inner(&state.db, &app, id, reason, true, None).await?;
+    let send_result = send_cancel_inner(&state.db, &app, id, reason, true, None, None).await?;
     log::info!(
         "Cancel-and-delete: {} CANCEL-Mails versendet, {} fehlgeschlagen",
         send_result.succeeded,
