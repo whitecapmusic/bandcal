@@ -715,19 +715,15 @@ pub async fn sync_caldav_inner(
 /// Only imports events that have no entry in icloud_event_forwards yet.
 /// Assigns all active members and creates forward tracking snapshots.
 async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
-    // Find iCloud events not yet forwarded to BandCal
-    // Suppression filter (post-19 bug delete-event-no-cancel-mails):
-    // Exclude UIDs whose forward link is marked suppressed_at IS NOT NULL.
-    // This blocks re-import of UIDs the user just cancel-and-deleted, even
-    // if iCloud momentarily re-surfaces them between propagation and cleanup.
+    // Find iCloud events not yet forwarded to BandCal.
+    // The NOT IN against icloud_event_forwards also covers the cancel-and-delete
+    // suppression case: a suppressed forward link (suppressed_at IS NOT NULL)
+    // still has a row in icloud_event_forwards, so the broader filter already
+    // blocks re-import while iCloud propagates the deletion.
     let rows = sqlx::query(
         "SELECT id, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
-         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards) \
-         AND id NOT IN ( \
-           SELECT icloud_event_id FROM icloud_event_forwards \
-           WHERE suppressed_at IS NOT NULL \
-         )",
+         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)",
     )
     .fetch_all(db)
     .await?;
