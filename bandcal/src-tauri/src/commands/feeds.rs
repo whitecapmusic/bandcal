@@ -247,12 +247,25 @@ pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Res
 }
 
 /// Update the filter_mode of a feed ('all_day' | 'all').
+///
+/// L02: validate against the whitelist before writing. sync_member_feed_inner
+/// branches on `== "all_day"`; an unknown value would silently downgrade the
+/// filter to "no-op" on the next sync. update_setting's SEC-05 whitelist does
+/// not cover this column, so this command owns the gate.
 #[tauri::command]
 pub async fn update_member_feed_filter(
     state: State<'_, AppState>,
     feed_id: i64,
     filter_mode: String,
 ) -> Result<()> {
+    const ALLOWED: &[&str] = &["all", "all_day"];
+    if !ALLOWED.contains(&filter_mode.as_str()) {
+        return Err(AppError::Other(format!(
+            "Ungueltiger filter_mode: {:?} (erlaubt: {:?})",
+            filter_mode, ALLOWED
+        )));
+    }
+
     sqlx::query("UPDATE member_feeds SET filter_mode = ? WHERE id = ?")
         .bind(&filter_mode)
         .bind(feed_id)
