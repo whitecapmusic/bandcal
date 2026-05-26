@@ -61,6 +61,7 @@ pub fn init_logging() -> Result<(), String> {
         )
     })?;
 
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
     let mut dispatch = fern::Dispatch::new()
         .format(|out, message, record| {
             out.finish(format_args!(
