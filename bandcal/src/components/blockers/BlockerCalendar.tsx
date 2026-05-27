@@ -10,6 +10,7 @@ import {
   isSameDay,
   startOfDay,
   endOfDay,
+  addDays,
   format,
 } from 'date-fns';
 import { de } from 'date-fns/locale';
@@ -72,21 +73,6 @@ function buildBlockersForRange(
   return map;
 }
 
-/** Get band events touching a day */
-function getBandEventsForDay(bandEvents: BandEvent[], day: Date): BandEvent[] {
-  const dayStart = startOfDay(day);
-  const dayEnd = endOfDay(day);
-  return bandEvents.filter((e) => {
-    try {
-      const start = parseLocalISO(e.start_at);
-      const end = parseLocalISO(e.end_at);
-      return start <= dayEnd && end >= dayStart;
-    } catch {
-      return false;
-    }
-  });
-}
-
 export function BlockerCalendar({
   blockers,
   bandEvents,
@@ -100,19 +86,41 @@ export function BlockerCalendar({
   onDayClick,
   className,
 }: BlockerCalendarProps) {
-  const monthStart = startOfMonth(currentMonth);
-  const monthEnd = endOfMonth(currentMonth);
-  const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
-  const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
-  const allDays = eachDayOfInterval({ start: calStart, end: calEnd });
-  const weeks = chunkArray(allDays, 7);
+  const { allDays, weeks } = useMemo(() => {
+    const monthStart = startOfMonth(currentMonth);
+    const monthEnd = endOfMonth(currentMonth);
+    const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
+    const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
+    const days = eachDayOfInterval({ start: calStart, end: calEnd });
+    return { allDays: days, weeks: chunkArray(days, 7) };
+  }, [currentMonth]);
 
   // Pre-group blockers by day (memoized so it only recomputes when blockers/visibility changes)
   const blockersForDay = useMemo(
     () => buildBlockersForRange(blockers, visibleMembers, allDays),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [blockers, visibleMembers, currentMonth],
+    [blockers, visibleMembers, allDays],
   );
+
+  // Pre-group band events by yyyy-MM-dd so the per-cell render does not run
+  // an O(n) filter over the full event list 42x per render (~6 weeks * 7 days).
+  const bandEventsByDay = useMemo(() => {
+    const map = new Map<string, BandEvent[]>();
+    for (const e of bandEvents) {
+      try {
+        const start = startOfDay(parseLocalISO(e.start_at));
+        const end = startOfDay(parseLocalISO(e.end_at));
+        for (let d = start; d <= end; d = addDays(d, 1)) {
+          const key = format(d, 'yyyy-MM-dd');
+          const list = map.get(key);
+          if (list) list.push(e);
+          else map.set(key, [e]);
+        }
+      } catch {
+        // skip kaputte ISO-Strings
+      }
+    }
+    return map;
+  }, [bandEvents]);
 
   return (
     <div className={cn('flex flex-col h-full', className)}>
@@ -171,7 +179,7 @@ export function BlockerCalendar({
               const isTodayDay = isToday(day);
               const dayKey = format(day, 'yyyy-MM-dd');
               const dayBlockers = blockersForDay.get(dayKey) ?? [];
-              const dayBandEvents = getBandEventsForDay(bandEvents, day);
+              const dayBandEvents = bandEventsByDay.get(dayKey) ?? [];
 
               return (
                 <div

@@ -144,13 +144,16 @@ export function ImportCalendarView({
     return map;
   }, [members]);
 
-  // Calendar grid setup
-  const monthStart = startOfMonth(currentDate);
-  const monthEnd = endOfMonth(currentDate);
-  const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
-  const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
-  const allDays = eachDayOfInterval({ start: calStart, end: calEnd });
-  const weeks = chunkArray(allDays, 7);
+  // Calendar grid setup — memoized so 6+ date-fns calls + the chunk pass
+  // do not rerun on every parent re-render (events/blockers updates).
+  const weeks = useMemo(() => {
+    const monthStart = startOfMonth(currentDate);
+    const monthEnd = endOfMonth(currentDate);
+    const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
+    const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
+    const allDays = eachDayOfInterval({ start: calStart, end: calEnd });
+    return chunkArray(allDays, 7);
+  }, [currentDate]);
 
   const periodLabel = format(currentDate, 'MMMM yyyy', { locale: de });
 

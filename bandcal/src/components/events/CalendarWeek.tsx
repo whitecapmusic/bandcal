@@ -1,4 +1,4 @@
-import { useEffect, useRef, useMemo } from 'react';
+import { useEffect, useRef, useMemo, useState } from 'react';
 import {
   startOfWeek,
   startOfDay,
@@ -134,16 +134,34 @@ export function CalendarWeek({
   blockers,
   members,
 }: CalendarWeekProps) {
-  // Build member name map for blocker labels
-  const memberNameMap = new Map<number, string>();
-  if (members) {
-    for (const m of members) {
-      memberNameMap.set(m.id, m.name);
-    }
-  }
   const scrollRef = useRef<HTMLDivElement>(null);
-  const weekDays = getWeekDays(currentDate);
-  const isCurrentWeek = weekDays.some((d) => isToday(d));
+  const weekDays = useMemo(() => getWeekDays(currentDate), [currentDate]);
+  const isCurrentWeek = useMemo(() => weekDays.some((d) => isToday(d)), [weekDays]);
+
+  // memberNameMap memoized so blocker-label resolution does not rebuild
+  // the entire member->name map on every parent re-render.
+  const memberNameMap = useMemo(() => {
+    const m = new Map<number, string>();
+    if (members) for (const member of members) m.set(member.id, member.name);
+    return m;
+  }, [members]);
+
+  // currentTimeTop ticks once a minute so the red "Jetzt"-line stays accurate
+  // for a long-open calendar (previously frozen at mount time).
+  const [currentTimeTop, setCurrentTimeTop] = useState<number | null>(() =>
+    isCurrentWeek ? getCurrentTimeTop() : null,
+  );
+  useEffect(() => {
+    if (!isCurrentWeek) {
+      setCurrentTimeTop(null);
+      return;
+    }
+    setCurrentTimeTop(getCurrentTimeTop());
+    const id = window.setInterval(() => {
+      setCurrentTimeTop(getCurrentTimeTop());
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [isCurrentWeek]);
 
   // Auto-scroll to business hours / current time on mount
   useEffect(() => {
@@ -163,9 +181,11 @@ export function CalendarWeek({
   }
 
   const totalHeight = HOURS.length * HOUR_HEIGHT;
-  const currentTimeTop = isCurrentWeek ? getCurrentTimeTop() : null;
 
-  const { eventsByDay, blockersByDay } = useMemo(() => {
+  // Single memoized pass: bucket events+blockers by day, AND run layoutEvents
+  // per day so we don't re-do parseLocalISO ~4x per event per render in the
+  // JSX loop (~560 calls at 7x20 events).
+  const { blockersByDay, positionedByDay } = useMemo(() => {
     const eMap = new Map<string, BandEvent[]>();
     for (const e of events) {
       try {
@@ -196,8 +216,14 @@ export function CalendarWeek({
         // skip kaputte ISO-Strings
       }
     }
-    return { eventsByDay: eMap, blockersByDay: bMap };
-  }, [events, blockers]);
+    const pMap = new Map<string, PositionedEvent[]>();
+    for (const day of weekDays) {
+      const dayKey = format(day, 'yyyy-MM-dd');
+      const dayEvents = eMap.get(dayKey) ?? [];
+      pMap.set(dayKey, layoutEvents(dayEvents, day));
+    }
+    return { blockersByDay: bMap, positionedByDay: pMap };
+  }, [events, blockers, weekDays]);
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -259,8 +285,7 @@ export function CalendarWeek({
           {/* Day columns */}
           {weekDays.map((day) => {
             const dayKey = format(day, 'yyyy-MM-dd');
-            const dayEvents = eventsByDay.get(dayKey) ?? [];
-            const positioned = layoutEvents(dayEvents, day);
+            const positioned = positionedByDay.get(dayKey) ?? [];
             const dayBlockerList = blockersByDay.get(dayKey) ?? [];
 
             // Unique blocker member names for this day
