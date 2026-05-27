@@ -1,5 +1,5 @@
 import { useState, forwardRef, type KeyboardEvent } from 'react';
-import { Pencil, UserX, UserCheck, CircleDot, X } from 'lucide-react';
+import { Pencil, UserX, UserCheck, CircleDot, Trash2 } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { RoleBadge } from './RoleBadge';
 import { type Member, type MemberFeed } from '@/lib/api';
@@ -126,10 +126,10 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
                 setConfirmOpen(true);
               }}
               aria-label={`${member.name} löschen`}
-              className="p-1.5 rounded-md hover:bg-destructive/10 hover:text-destructive transition-colors text-muted-foreground"
+              className="ml-2 p-1.5 rounded-md hover:bg-destructive/10 hover:text-destructive transition-colors text-destructive"
               title="Löschen"
             >
-              <X size={14} />
+              <Trash2 size={14} />
             </button>
           </div>
         </td>
