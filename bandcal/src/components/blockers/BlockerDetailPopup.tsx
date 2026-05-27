@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Popover, AlertDialog } from 'radix-ui';
 import { X, Rss, PenLine, Lock } from 'lucide-react';
 import { format, isSameDay } from 'date-fns';
@@ -46,6 +46,33 @@ export function BlockerDetailPopup({
   if (blocker) blockerRef.current = blocker;
 
   const isOpen = blocker !== null && anchorEl !== null;
+
+  // Live anchor rect: re-read on scroll/resize while popup is open so the
+  // popover does not drift away from its origin during list scrolling.
+  const [anchorRect, setAnchorRect] = useState<{
+    top: number;
+    left: number;
+    width: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !anchorEl) {
+      setAnchorRect(null);
+      return;
+    }
+    function update() {
+      if (!anchorEl) return;
+      const rect = anchorEl.getBoundingClientRect();
+      setAnchorRect({ top: rect.bottom, left: rect.left, width: rect.width });
+    }
+    update();
+    window.addEventListener('scroll', update, { passive: true, capture: true });
+    window.addEventListener('resize', update);
+    return () => {
+      window.removeEventListener('scroll', update, { capture: true });
+      window.removeEventListener('resize', update);
+    };
+  }, [isOpen, anchorEl]);
 
   // Use current blocker for display, fall back to ref for stale callbacks
   const displayBlocker = blocker ?? blockerRef.current;
@@ -101,9 +128,9 @@ export function BlockerDetailPopup({
           <span
             style={{
               position: 'fixed',
-              top: anchorEl ? anchorEl.getBoundingClientRect().bottom : -9999,
-              left: anchorEl ? anchorEl.getBoundingClientRect().left : -9999,
-              width: anchorEl ? anchorEl.getBoundingClientRect().width : 0,
+              top: anchorRect?.top ?? -9999,
+              left: anchorRect?.left ?? -9999,
+              width: anchorRect?.width ?? 0,
               height: 0,
               pointerEvents: 'none',
             }}

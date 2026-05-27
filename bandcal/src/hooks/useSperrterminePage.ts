@@ -122,13 +122,22 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const listRef = useRef<BlockerListHandle>(null);
   const { triggerSync } = useSyncState();
 
+  // Generation counter for loadData race protection. Rapid filter changes
+  // would otherwise let the last-resolving call win — even if the user has
+  // since moved on. Bump on entry, ignore the result if it has been bumped
+  // again before we finished.
+  const loadGenRef = useRef(0);
+
   const loadData = useCallback(async () => {
+    const myGen = ++loadGenRef.current;
     try {
       const [blockerList, eventList, memberList] = await Promise.all([
         api.listBlockers(memberFilter ?? undefined, includePast),
         api.listEvents(),
         api.listMembers(),
       ]);
+
+      if (myGen !== loadGenRef.current) return; // stale result, discard
 
       // Build color map
       const colorMap: Record<number, string> = {};
@@ -142,18 +151,23 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       setMembers(memberList);
       setMemberColorMap(colorMap);
 
-      // Initialize visibleMembers with all active members (only on first load)
+      // Initialize visibleMembers with all active members (only on first load);
+      // otherwise intersect with current active IDs so deleted members do not
+      // linger in the visibility set.
+      const activeIds = new Set(activeMbrs.map((m) => m.id));
       setVisibleMembers((prev) => {
-        if (prev.size === 0) {
-          return new Set(activeMbrs.map((m) => m.id));
-        }
-        // Keep existing visibility state (don't override user's legend toggles)
-        return prev;
+        if (prev.size === 0) return new Set(activeIds);
+        const next = new Set<number>();
+        for (const id of prev) if (activeIds.has(id)) next.add(id);
+        return next;
       });
     } catch (err) {
+      if (myGen !== loadGenRef.current) return;
       showApiError(err, 'Sperrtermine konnten nicht geladen werden');
     } finally {
-      setLoading(false);
+      if (myGen === loadGenRef.current) {
+        setLoading(false);
+      }
     }
   }, [memberFilter, includePast]);
 
@@ -264,7 +278,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const activeMembers = useMemo(() => members.filter((m) => m.active === 1), [members]);
 
   const uniqueRoles = useMemo(
-    () => Array.from(new Set(members.map((m) => m.role))).sort(),
+    () => Array.from(new Set(members.map((m) => m.role).filter(Boolean))).sort(),
     [members],
   );
 
