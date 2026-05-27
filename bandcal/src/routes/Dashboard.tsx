@@ -102,11 +102,16 @@ export default function Dashboard() {
   const isDark = theme === 'dark';
 
   const isMounted = useRef(true);
+  const loadingRef = useRef(false);
 
   useEffect(() => {
     isMounted.current = true;
 
     async function loadDashboard() {
+      // Skip tick if previous load still in-flight (loadDashboard >30s would
+      // otherwise let two instances race-write conflictMap/upcomingEvents).
+      if (loadingRef.current) return;
+      loadingRef.current = true;
       try {
         // Fetch stats and events separately so one failure doesn't block the other
         let statsResult: DashboardStats | null = null;
@@ -169,8 +174,12 @@ export default function Dashboard() {
           cMap.set(c.eventId, existing);
         }
 
-        // All events that have at least one conflict
-        const conflictEvents = allEvents.filter((e) => (cMap.get(e.id)?.length ?? 0) > 0);
+        // All non-cancelled events that have at least one conflict (CANCELLED
+        // events keep their old conflict records but should not be surfaced
+        // here — they are no longer actionable).
+        const conflictEvents = allEvents.filter(
+          (e) => e.status !== 'CANCELLED' && (cMap.get(e.id)?.length ?? 0) > 0,
+        );
 
         setStats(statsResult);
         setUpcomingEvents(upcoming);
@@ -179,6 +188,7 @@ export default function Dashboard() {
       } catch (err) {
         showApiError(err, 'Dashboard konnte nicht geladen werden');
       } finally {
+        loadingRef.current = false;
         if (isMounted.current) {
           setLoading(false);
         }
