@@ -244,11 +244,20 @@ export function BlockerModal(props: BlockerModalProps) {
                   recurrencePattern={form.recurrencePattern}
                   onRecurrencePatternChange={form.setRecurrencePattern}
                   recurrenceEndType={form.recurrenceEndType}
-                  onRecurrenceEndTypeChange={form.setRecurrenceEndType}
+                  onRecurrenceEndTypeChange={(t) => {
+                    if (form.recurrenceError) form.setRecurrenceError(null);
+                    form.setRecurrenceEndType(t);
+                  }}
                   recurrenceCount={form.recurrenceCount}
-                  onRecurrenceCountChange={form.setRecurrenceCount}
+                  onRecurrenceCountChange={(n) => {
+                    if (form.recurrenceError) form.setRecurrenceError(null);
+                    form.setRecurrenceCount(n);
+                  }}
                   recurrenceEndDate={form.recurrenceEndDate}
-                  onRecurrenceEndDateChange={form.setRecurrenceEndDate}
+                  onRecurrenceEndDateChange={(d) => {
+                    if (form.recurrenceError) form.setRecurrenceError(null);
+                    form.setRecurrenceEndDate(d);
+                  }}
                 />
                 {form.recurrenceError && (
                   <p className="text-xs text-destructive">{form.recurrenceError}</p>

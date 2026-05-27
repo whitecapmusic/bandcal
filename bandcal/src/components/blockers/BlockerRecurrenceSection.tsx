@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { DatePickerPopover } from '@/components/events/DatePickerPopover';
 
 interface BlockerRecurrenceSectionProps {
@@ -21,6 +22,27 @@ export function BlockerRecurrenceSection({
   recurrenceEndDate,
   onRecurrenceEndDateChange,
 }: BlockerRecurrenceSectionProps) {
+  // Mid-typing-tolerant count input: keep a local string so the user can clear
+  // and retype larger numbers ("3" -> "" -> "12") without the clamp snapping
+  // to 2 on every keystroke. Clamp + commit upstream onBlur or when a valid
+  // in-range number is typed.
+  const [countStr, setCountStr] = useState<string>(String(recurrenceCount));
+  useEffect(() => {
+    setCountStr(String(recurrenceCount));
+  }, [recurrenceCount]);
+
+  function commitCount(raw: string) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 2 && n <= 52) {
+      const clamped = Math.floor(n);
+      onRecurrenceCountChange(clamped);
+      setCountStr(String(clamped));
+    } else {
+      // Reset display to the last committed value on invalid blur input.
+      setCountStr(String(recurrenceCount));
+    }
+  }
+
   return (
     <div className="space-y-3">
       <div className="space-y-1.5">
@@ -69,10 +91,19 @@ export function BlockerRecurrenceSection({
                 type="number"
                 min={2}
                 max={52}
-                value={recurrenceCount}
-                onChange={(e) =>
-                  onRecurrenceCountChange(Math.max(2, Math.min(52, Number(e.target.value) || 2)))
-                }
+                value={countStr}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setCountStr(next);
+                  // If the user typed a valid in-range integer, propagate
+                  // upstream immediately; otherwise wait for blur.
+                  if (next === '') return;
+                  const n = Number(next);
+                  if (Number.isFinite(n) && n >= 2 && n <= 52) {
+                    onRecurrenceCountChange(Math.floor(n));
+                  }
+                }}
+                onBlur={(e) => commitCount(e.target.value)}
                 aria-label="Anzahl Wiederholungen"
                 className="w-20 h-8 rounded-md border border-input bg-transparent px-2 text-sm focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px]"
               />
