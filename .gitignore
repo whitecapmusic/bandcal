@@ -21,6 +21,7 @@
 # Graphify analysis outputs
 /graphify-out/
 /bandcal/graphify-out/
+/.planning/graphs/
 
 # Ad-hoc working artefacts
 /terminics/
