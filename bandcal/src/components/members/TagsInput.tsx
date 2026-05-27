@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from 'react';
+import { useId, useState, useRef, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -23,14 +23,19 @@ interface TagsInputProps {
 export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
   const [inputVal, setInputVal] = useState('');
   const [open, setOpen] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
+  const optionIdPrefix = useId();
 
   function addTag(tag: string) {
     const trimmed = tag.trim();
     if (!trimmed || value.includes(trimmed)) return;
     onChange([...value, trimmed]);
     setInputVal('');
+    setOpen(false);
+    setActiveIdx(0);
     inputRef.current?.focus();
   }
 
@@ -38,20 +43,10 @@ export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
     onChange(value.filter((t) => t !== tag));
   }
 
-  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (e.key === 'Enter' || e.key === ',') {
-      e.preventDefault();
-      if (inputVal.trim()) addTag(inputVal);
-    } else if (e.key === 'Backspace' && inputVal === '' && value.length > 0) {
-      onChange(value.slice(0, -1));
-    } else if (e.key === 'Escape') {
-      setOpen(false);
-    }
-  }
-
   function handleInputChange(e: React.ChangeEvent<HTMLInputElement>) {
     setInputVal(e.target.value);
     setOpen(true);
+    setActiveIdx(0);
   }
 
   function handleInputFocus() {
@@ -80,7 +75,43 @@ export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
     !PRESET_TAGS.includes(inputVal.trim()) &&
     !value.includes(inputVal.trim());
 
-  const hasOptions = filteredSuggestions.length > 0 || showCustomOption;
+  type Option = { value: string; label: string };
+  const options: Option[] = [
+    ...filteredSuggestions.map((t) => ({ value: t, label: t })),
+    ...(showCustomOption
+      ? [{ value: inputVal.trim(), label: `“${inputVal}” hinzufügen` }]
+      : []),
+  ];
+  const hasOptions = options.length > 0;
+  const safeActiveIdx = hasOptions ? Math.min(activeIdx, options.length - 1) : 0;
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (open && hasOptions) {
+        addTag(options[safeActiveIdx].value);
+      } else if (inputVal.trim()) {
+        addTag(inputVal);
+      }
+    } else if (e.key === ',') {
+      e.preventDefault();
+      if (inputVal.trim()) addTag(inputVal);
+    } else if (e.key === 'ArrowDown') {
+      if (!hasOptions) return;
+      e.preventDefault();
+      setOpen(true);
+      setActiveIdx((idx) => (idx + 1) % options.length);
+    } else if (e.key === 'ArrowUp') {
+      if (!hasOptions) return;
+      e.preventDefault();
+      setOpen(true);
+      setActiveIdx((idx) => (idx - 1 + options.length) % options.length);
+    } else if (e.key === 'Backspace' && inputVal === '' && value.length > 0) {
+      onChange(value.slice(0, -1));
+    } else if (e.key === 'Escape') {
+      setOpen(false);
+    }
+  }
 
   return (
     <div ref={containerRef} className="relative">
@@ -118,6 +149,14 @@ export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
           onFocus={handleInputFocus}
           onKeyDown={handleKeyDown}
           aria-label={ariaLabel}
+          role="combobox"
+          aria-expanded={open && hasOptions}
+          aria-haspopup="listbox"
+          aria-controls={listboxId}
+          aria-autocomplete="list"
+          aria-activedescendant={
+            open && hasOptions ? `${optionIdPrefix}-${safeActiveIdx}` : undefined
+          }
           className="flex-1 min-w-24 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
           placeholder={value.length === 0 ? 'Tags hinzufügen...' : ''}
         />
@@ -130,33 +169,43 @@ export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
             'rounded-md border border-border bg-popover text-popover-foreground shadow-md',
           )}
         >
-          <div className="max-h-48 overflow-y-auto p-1">
-            {filteredSuggestions.map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  addTag(tag);
-                }}
-                className="w-full text-left text-sm px-2 py-1.5 rounded-sm hover:bg-accent hover:text-accent-foreground cursor-pointer"
-              >
-                {tag}
-              </button>
-            ))}
-            {showCustomOption && (
-              <button
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  addTag(inputVal);
-                }}
-                className="w-full text-left text-sm px-2 py-1.5 rounded-sm hover:bg-accent hover:text-accent-foreground cursor-pointer text-muted-foreground"
-              >
-                &ldquo;{inputVal}&rdquo; hinzufügen
-              </button>
-            )}
-          </div>
+          <ul
+            id={listboxId}
+            role="listbox"
+            aria-label={ariaLabel ?? 'Tags'}
+            className="max-h-48 overflow-y-auto p-1"
+          >
+            {options.map((opt, idx) => {
+              const isActive = idx === safeActiveIdx;
+              const isCustom = idx >= filteredSuggestions.length;
+              return (
+                <li
+                  key={`${isCustom ? 'custom' : 'preset'}-${opt.value}`}
+                  id={`${optionIdPrefix}-${idx}`}
+                  role="option"
+                  aria-selected={isActive}
+                >
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      addTag(opt.value);
+                    }}
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    className={cn(
+                      'w-full text-left text-sm px-2 py-1.5 rounded-sm cursor-pointer',
+                      isActive
+                        ? 'bg-accent text-accent-foreground'
+                        : 'hover:bg-accent hover:text-accent-foreground',
+                      isCustom && !isActive && 'text-muted-foreground',
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
       )}
     </div>

@@ -207,8 +207,13 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                     }}
                     placeholder="Vollständiger Name"
                     aria-invalid={!!errors.name}
+                    aria-describedby={errors.name ? 'modal-name-error' : undefined}
                   />
-                  {errors.name && <p className="text-xs text-destructive">{errors.name}</p>}
+                  {errors.name && (
+                    <p id="modal-name-error" className="text-xs text-destructive">
+                      {errors.name}
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">
@@ -233,8 +238,13 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                     }}
                     placeholder="name@beispiel.de"
                     aria-invalid={!!errors.email}
+                    aria-describedby={errors.email ? 'modal-email-error' : undefined}
                   />
-                  {errors.email && <p className="text-xs text-destructive">{errors.email}</p>}
+                  {errors.email && (
+                    <p id="modal-email-error" className="text-xs text-destructive">
+                      {errors.email}
+                    </p>
+                  )}
                 </div>
               </fieldset>
 
@@ -249,7 +259,12 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                   <span id="modal-role-label" className="text-sm font-medium">
                     Rolle <span className="text-destructive">*</span>
                   </span>
-                  <div role="group" aria-labelledby="modal-role-label" className="flex gap-2">
+                  <div
+                    role="group"
+                    aria-labelledby="modal-role-label"
+                    aria-describedby={errors.role ? 'modal-role-error' : undefined}
+                    className="flex gap-2"
+                  >
                     {ROLES.map((r) => (
                       <button
                         key={r}
@@ -274,7 +289,11 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                       </button>
                     ))}
                   </div>
-                  {errors.role && <p className="text-xs text-destructive">{errors.role}</p>}
+                  {errors.role && (
+                    <p id="modal-role-error" className="text-xs text-destructive">
+                      {errors.role}
+                    </p>
+                  )}
                 </div>
 
                 <div className="space-y-1.5">

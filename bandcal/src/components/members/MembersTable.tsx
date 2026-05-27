@@ -41,9 +41,12 @@ export function MembersTable({
   const [focusedRowIdx, setFocusedRowIdx] = useState(0);
   const rowRefs = useRef<(HTMLTableRowElement | null)[]>([]);
 
-  // Sync DOM focus to focused row index
+  // Sync DOM focus to focused row index (skip when target already has focus)
   useEffect(() => {
-    rowRefs.current[focusedRowIdx]?.focus();
+    const target = rowRefs.current[focusedRowIdx];
+    if (target && document.activeElement !== target) {
+      target.focus();
+    }
   }, [focusedRowIdx]);
 
   // Clamp focusedRowIdx wenn member-Liste schrumpft (z. B. nach Delete)
