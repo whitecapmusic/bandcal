@@ -98,6 +98,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     const currentRecipientCount = sendStatus?.recipients.length ?? recipientCount;
     setLiveStatus(`Versand startet, ${currentRecipientCount} Empfänger`);
 
+    let apiSucceeded = false;
     try {
       const result = await api.sendEventInvitation(event.id);
       const { succeeded, failed, errors } = result;
@@ -124,18 +125,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
         });
       }
 
-      // [send-status-refresh-chain / D-01] onSent() IMMER nach erfolgreichem
-      // Backend-Call aufrufen — auch bei succeeded === 0. Grund: das Backend
-      // kann Empfaenger via per-member Duplicate-Guard (mail.rs:1129-1149)
-      // ueberspringen, wenn bereits an der aktuellen Sequenz gesendet wurde.
-      // In diesem Fall ist succeeded=0, aber der Backend-Status koennte sich
-      // dennoch geaendert haben (z. B. neue Log-Eintraege durch parallele
-      // Aktionen). onSent() refresht sendStatusMap vom Wahrheits-Stand der DB
-      // — das ist orthogonal zu "Erfolg behaupten" (das macht der Toast oben).
-      // Vorheriges Gating auf succeeded>0 (FE-BUG-06) verhinderte Reconcile bei
-      // already-sent Skip-Pfad, sodass die Badge stale "Nicht gesendet" blieb.
-      onSent();
-      onOpenChange(false);
+      apiSucceeded = true;
     } catch (err) {
       setLiveStatus('Versand fehlgeschlagen');
       toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
@@ -147,6 +137,20 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
         unlistenRef.current();
         unlistenRef.current = null;
       }
+    }
+
+    // [send-status-refresh-chain / D-01] onSent() IMMER nach erfolgreichem
+    // Backend-Call aufrufen — auch bei succeeded === 0. Grund: das Backend
+    // kann Empfaenger via per-member Duplicate-Guard (mail.rs:1129-1149)
+    // ueberspringen, wenn bereits an der aktuellen Sequenz gesendet wurde.
+    // In diesem Fall ist succeeded=0, aber der Backend-Status koennte sich
+    // dennoch geaendert haben — onSent() refresht sendStatusMap.
+    //
+    // Callbacks AUSSERHALB des try/catch (FE-B02 / LOW-002): eine Exception
+    // im Caller-Handler darf nicht als Versand-Fehler gemeldet werden.
+    if (apiSucceeded) {
+      onSent();
+      onOpenChange(false);
     }
   }
 

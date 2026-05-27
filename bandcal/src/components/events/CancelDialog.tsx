@@ -87,11 +87,10 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
         });
       }
 
-      // [FE-BUG-06 / D-15] onCancelled() nur bei mindestens partiellem Erfolg —
-      // bei succeeded === 0 würde der Caller fälschlich UI als "erfolgreich" refreshen.
-      if (succeeded > 0) {
-        onCancelled();
-      }
+      // Backend hat den Termin bereits auf CANCELLED gesetzt, bevor Mails
+      // verschickt werden — UI muss reconcilen, auch wenn alle Mails fehlschlugen
+      // (sonst bleibt Liste/Badge stale).
+      onCancelled();
       onOpenChange(false);
     } catch (err) {
       setLiveStatus('Absage fehlgeschlagen');
@@ -163,7 +162,12 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
                   aria-valuemin={0}
                   aria-valuemax={progress.total > 0 ? progress.total : 1}
                   aria-valuenow={progress.current}
-                  aria-label="Abbruch-Fortschritt"
+                  aria-valuetext={
+                    progress.total > 0
+                      ? `${progress.current} von ${progress.total} Absagen versendet`
+                      : 'Absage wird vorbereitet'
+                  }
+                  aria-label="Absage-Fortschritt"
                   className="h-2 w-full rounded-full bg-muted overflow-hidden"
                 >
                   <div

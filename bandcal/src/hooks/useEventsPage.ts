@@ -301,13 +301,18 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   }
 
   async function handleStatusChange(id: number, status: EventStatus) {
+    // Capture the event from current state BEFORE the reload — if loadEvents()
+    // is preempted (race) or the event disappears from the filtered list, the
+    // cancel-prompt would otherwise be silently swallowed.
+    const eventBeforeReload = events.find((e) => e.id === id) ?? null;
     try {
       await api.updateEventStatus(id, status);
       const updatedEvents = await loadEvents();
 
       // Prompt to send cancel emails immediately when an event is marked cancelled
       if (status === 'CANCELLED') {
-        const cancelledEvent = updatedEvents.find((e) => e.id === id) ?? null;
+        const cancelledEvent =
+          updatedEvents.find((e) => e.id === id) ?? eventBeforeReload;
         if (cancelledEvent) {
           setCancelDialogEvent(cancelledEvent);
         }
