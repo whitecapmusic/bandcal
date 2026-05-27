@@ -73,7 +73,11 @@ export default function Header() {
       <div className="flex items-center gap-2">
         {/* Last sync label */}
         {lastSyncAt && (
-          <span className="text-xs text-muted-foreground">
+          <span
+            aria-live="polite"
+            aria-atomic="true"
+            className="text-xs text-muted-foreground"
+          >
             Letzter Sync:{' '}
             {formatDistanceToNow(new Date(lastSyncAt), { addSuffix: true, locale: de })}
           </span>
@@ -81,12 +85,22 @@ export default function Header() {
 
         {/* Sync button OR Cancel button */}
         {isSyncing ? (
-          <Button variant="outline" size="sm" onClick={cancel}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={cancel}
+            aria-label="Laufende Synchronisation abbrechen"
+          >
             <X size={14} className="mr-1" />
             Abbrechen
           </Button>
         ) : (
-          <Button variant="outline" size="sm" onClick={handleSyncClick}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleSyncClick}
+            aria-label="Alle Feeds synchronisieren"
+          >
             <RefreshCw size={14} className="mr-1" />
             Alle Feeds synchen
           </Button>

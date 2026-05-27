@@ -48,13 +48,18 @@ export default function SettingsPage() {
     <div className="page-enter flex h-full">
       {/* Vertical tab navigation */}
       <nav className="w-48 shrink-0 border-r border-border bg-card pt-2 pr-0">
-        <ul className="space-y-0.5 px-2">
+        <ul role="tablist" aria-orientation="vertical" className="space-y-0.5 px-2">
           {TABS.map((tab) => {
             const isActive = activeTab === tab.id;
             return (
-              <li key={tab.id}>
+              <li key={tab.id} role="presentation">
                 <button
                   type="button"
+                  role="tab"
+                  id={`settings-tab-${tab.id}`}
+                  aria-selected={isActive}
+                  aria-controls={`settings-panel-${tab.id}`}
+                  tabIndex={isActive ? 0 : -1}
                   onClick={() => setActiveTab(tab.id)}
                   className={[
                     'relative w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-sm font-medium transition-colors',
@@ -77,7 +82,13 @@ export default function SettingsPage() {
       </nav>
 
       {/* Tab content */}
-      <main className="flex-1 overflow-auto p-8">
+      <main
+        role="tabpanel"
+        id={`settings-panel-${activeTab}`}
+        aria-labelledby={`settings-tab-${activeTab}`}
+        tabIndex={0}
+        className="flex-1 overflow-auto p-8"
+      >
         {loading && <div className="text-muted-foreground text-sm">Lade Einstellungen...</div>}
         {error && <div className="text-red-400 text-sm">{error}</div>}
         {!loading && !error && settings && (

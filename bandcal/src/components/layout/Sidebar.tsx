@@ -83,6 +83,7 @@ export default function Sidebar() {
                 <NavLink
                   to={to}
                   end={end}
+                  aria-label={collapsed ? label : undefined}
                   className={({ isActive }) =>
                     cn(
                       'relative flex items-center gap-3 h-10 px-4 rounded-none text-sm font-medium',
