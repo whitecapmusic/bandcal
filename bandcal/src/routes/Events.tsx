@@ -11,6 +11,7 @@ import { EventModal } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
 import { EventDetailPopup } from '@/components/events/EventDetailPopup';
 import { CancelDialog } from '@/components/events/CancelDialog';
+import { SendDialog } from '@/components/events/SendDialog';
 import { ImportTab } from '@/components/icloud/ImportTab';
 import { BatchForwardDialog } from '@/components/icloud/BatchForwardDialog';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -212,7 +213,8 @@ export default function Events({ defaultView }: EventsProps) {
         anchorEl={page.popupAnchor}
         onClose={page.handlePopupClose}
         onEdit={page.handlePopupEdit}
-        onRefresh={page.loadEvents}
+        onRequestSend={page.handleRequestSend}
+        onRequestCancel={page.handleRequestCancel}
         refreshCounter={page.refreshCounter}
         conflicts={page.popupEvent ? (page.conflictMap.get(page.popupEvent.id) ?? []) : []}
       />
@@ -231,6 +233,22 @@ export default function Events({ defaultView }: EventsProps) {
         initialDate={page.modalInitialDate}
         prefill={page.modalPrefill}
       />
+
+      {/* Send dialog -- lifted from EventDetailPopup to avoid lifecycle race
+          with Radix Popover onFocusOutside (FEM02 / 260527-ve3) */}
+      {page.sendDialogEvent && (
+        <SendDialog
+          open={page.sendDialogEvent !== null}
+          onOpenChange={(open) => {
+            if (!open) page.handleSendDialogClose();
+          }}
+          event={page.sendDialogEvent}
+          onSent={() => {
+            page.handleSendDialogClose();
+            void page.loadEvents();
+          }}
+        />
+      )}
 
       {/* Cancel dialog -- auto-shown after status change to CANCELLED */}
       {page.cancelDialogEvent && (

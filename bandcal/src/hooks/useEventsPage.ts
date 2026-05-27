@@ -65,6 +65,9 @@ export interface UseEventsPageReturn {
   cancelDialogEvent: BandEvent | null;
   setCancelDialogEvent: (event: BandEvent | null) => void;
 
+  // Send dialog
+  sendDialogEvent: BandEvent | null;
+
   // Refresh
   refreshCounter: number;
 
@@ -81,6 +84,9 @@ export interface UseEventsPageReturn {
   handleCalendarEventClick: (event: BandEvent, el: HTMLElement) => void;
   handlePopupClose: () => void;
   handlePopupEdit: (event: BandEvent) => void;
+  handleRequestSend: (event: BandEvent) => void;
+  handleSendDialogClose: () => void;
+  handleRequestCancel: (event: BandEvent) => void;
   handleStatusChange: (id: number, status: EventStatus) => Promise<void>;
   toggleStatus: (status: EventStatus) => void;
   toggleType: (type: EventType) => void;
@@ -168,6 +174,10 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
 
   // Cancel dialog state -- shown automatically when status changes to CANCELLED
   const [cancelDialogEvent, setCancelDialogEvent] = useState<BandEvent | null>(null);
+
+  // Send dialog state -- lifted from EventDetailPopup to avoid Radix-Popover
+  // lifecycle race (FEM02 / Plan 260527-ve3).
+  const [sendDialogEvent, setSendDialogEvent] = useState<BandEvent | null>(null);
 
   // [FE-BUG-05 / D-12] Race-Counter für loadEvents — verhindert dass langsamere
   // ältere Calls die UI-State-Setter NACH einem schnelleren neueren Call aufrufen.
@@ -311,8 +321,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
 
       // Prompt to send cancel emails immediately when an event is marked cancelled
       if (status === 'CANCELLED') {
-        const cancelledEvent =
-          updatedEvents.find((e) => e.id === id) ?? eventBeforeReload;
+        const cancelledEvent = updatedEvents.find((e) => e.id === id) ?? eventBeforeReload;
         if (cancelledEvent) {
           setCancelDialogEvent(cancelledEvent);
         }
@@ -361,6 +370,28 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     setPopupEvent(null);
     setPopupAnchor(null);
     handleEdit(event);
+  }
+
+  // FEM02: Calendar-Popover triggers SendDialog via parent. Popup is closed
+  // BEFORE the dialog opens so the Radix Popover onFocusOutside cascade can't
+  // unmount the dialog (root cause of the lifecycle race).
+  function handleRequestSend(event: BandEvent) {
+    setPopupEvent(null);
+    setPopupAnchor(null);
+    setSendDialogEvent(event);
+  }
+
+  function handleSendDialogClose() {
+    setSendDialogEvent(null);
+  }
+
+  // FEM02: Calendar-Popover triggers CancelDialog via parent (same pattern as
+  // handleRequestSend). Converges on the same cancelDialogEvent state used by
+  // the status-auto-cancel path in handleStatusChange.
+  function handleRequestCancel(event: BandEvent) {
+    setPopupEvent(null);
+    setPopupAnchor(null);
+    setCancelDialogEvent(event);
   }
 
   // iCloud: forward single event to EventModal with pre-fill
@@ -422,6 +453,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     cancelDialogEvent,
     setCancelDialogEvent,
 
+    sendDialogEvent,
+
     refreshCounter,
 
     importTabRefreshRef,
@@ -435,6 +468,9 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     handleCalendarEventClick,
     handlePopupClose,
     handlePopupEdit,
+    handleRequestSend,
+    handleSendDialogClose,
+    handleRequestCancel,
     handleStatusChange,
     toggleStatus,
     toggleType,
