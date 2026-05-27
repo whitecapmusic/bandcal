@@ -109,13 +109,62 @@ pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: b
     Ok(())
 }
 
-/// Delete a member and all associated data (feeds, blockers, event_members, send log).
+/// Hard-deletes a member after rejecting the call if open REQUEST mails exist
+/// (CANCEL must be sent via the event-edit-modal removal path first).
 /// Uses manual deletion in a transaction because PRAGMA foreign_keys is not enabled.
 #[tauri::command]
 pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
-    let mut tx = state.db.begin().await?;
+    delete_member_inner(&state.db, id).await
+}
 
-    // Delete in dependency order: most dependent first
+/// Inner implementation for `delete_member` — testable via in-memory SQLite.
+///
+/// Per BEH01/BEH02 (.planning/todos/pending/59 + 60):
+/// - **BEH01 Guard:** Refuses the delete when the member still has rows in
+///   `event_send_log` with `method='REQUEST' AND status='sent'`. This preserves
+///   the audit trail required by `mail.rs` CANCEL-detection JOIN — the user must
+///   first remove the member from the affected events (which sends CANCEL mails
+///   automatically) before hard-deleting.
+/// - **BEH02 SEQUENCE bump:** Increments `events.sequence` (and refreshes
+///   `events.updated_at`) for every event the member is attached to, BEFORE the
+///   `event_members` rows are deleted. This satisfies RFC 5545 §3.8.7.4 — any
+///   future ICS export of those events advertises a higher SEQUENCE than any
+///   prior REQUEST/CANCEL mail, so calendar clients accept the update.
+///
+/// All steps run inside a single transaction — on any error the entire op rolls
+/// back (no partial state).
+async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
+    let mut tx = db.begin().await?;
+
+    // (a) Guard (BEH01): refuse if any open REQUEST send-log rows exist.
+    let open_requests: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM event_members em \
+         JOIN event_send_log esl \
+           ON esl.event_id = em.event_id AND esl.member_id = em.member_id \
+         WHERE em.member_id = ? AND esl.method = 'REQUEST' AND esl.status = 'sent'",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if open_requests > 0 {
+        // Early-return drops `tx` and rolls back implicitly (matches the
+        // convention used in `update_event_status_inner` in events.rs).
+        return Err(AppError::Other(
+            "Mitglied hat offene Einladungen. Bitte zuerst aus betroffenen Events entfernen (CANCEL-Mail wird automatisch verschickt) und dann loeschen.".to_string(),
+        ));
+    }
+
+    // (b) SEQUENCE bump (BEH02): MUST run BEFORE the `event_members` DELETE
+    // below — otherwise the subquery returns zero rows.
+    sqlx::query(
+        "UPDATE events SET sequence = sequence + 1, updated_at = datetime('now') \
+         WHERE id IN (SELECT DISTINCT event_id FROM event_members WHERE member_id = ?)",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+
+    // (c) Existing DELETEs in dependency order: most dependent first.
     sqlx::query("DELETE FROM event_send_log WHERE member_id = ?")
         .bind(id)
         .execute(&mut *tx)
