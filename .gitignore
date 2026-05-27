@@ -1,0 +1,31 @@
+# Review tooling scratch dirs
+.rl-review-tmp/
+.wcm-review-tmp/
+
+# Local Claude Code config (per-user, not shared)
+.claude/
+
+# IDE workspace settings
+.vscode/
+
+# SQLite working databases at repo root (dev runtime artefacts)
+/bandcal.sqlite
+/bandcal.sqlite-shm
+/bandcal.sqlite-wal
+/bandcal-backup.sqlite*
+
+# Logs
+/bandcal.log
+/logs/
+
+# Graphify analysis outputs
+/graphify-out/
+/bandcal/graphify-out/
+
+# Ad-hoc working artefacts
+/terminics/
+/04042026.txt
+/*.png
+
+# Accidental duplicate planning subtree (real one lives at repo root)
+/bandcal/.planning/
