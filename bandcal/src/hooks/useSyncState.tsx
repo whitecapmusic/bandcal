@@ -122,7 +122,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             const errStr =
               typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
             pushErrors.push(`Event-Push: ${errStr}`);
-            console.error('[BandCal] CalDAV event push error:', err);
+            console.error('[BandCal] CalDAV event push error:', errStr);
           }
 
           // Push blockers to iCloud
@@ -132,7 +132,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
             const errStr =
               typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
             pushErrors.push(`Blocker-Push: ${errStr}`);
-            console.error('[BandCal] CalDAV blocker push error:', err);
+            console.error('[BandCal] CalDAV blocker push error:', errStr);
           }
 
           // Pull blockers from iCloud blocker calendar
@@ -143,7 +143,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
               const errStr =
                 typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
               pushErrors.push(`Blocker-Pull: ${errStr}`);
-              console.error('[BandCal] CalDAV blocker pull error:', err);
+              console.error('[BandCal] CalDAV blocker pull error:', errStr);
             }
           }
 

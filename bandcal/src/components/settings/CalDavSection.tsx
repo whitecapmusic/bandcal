@@ -5,6 +5,17 @@ import { toast } from 'sonner';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type Settings, type CalendarInfo } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
+
+// MED-041: server-supplied calendar colors are rendered via inline backgroundColor.
+// Reject anything that isn't a strict 6-digit hex and fall back to a neutral grey
+// so a malformed/exotic value can never become arbitrary CSS.
+const HEX6_RE = /^#[0-9A-Fa-f]{6}$/;
+const COLOR_FALLBACK = '#6B7280';
+function safeCalendarColor(raw: string | null | undefined): string {
+  if (!raw) return COLOR_FALLBACK;
+  const candidate = raw.slice(0, 7);
+  return HEX6_RE.test(candidate) ? candidate : COLOR_FALLBACK;
+}
 import { SettingsField } from './SettingsField';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -332,7 +343,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                       {cal.color && (
                         <span
                           className="w-3 h-3 rounded-full shrink-0"
-                          style={{ backgroundColor: cal.color.slice(0, 7) }}
+                          style={{ backgroundColor: safeCalendarColor(cal.color) }}
                         />
                       )}
                       <span className="text-sm text-foreground">{cal.displayName}</span>
@@ -437,7 +448,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                       {cal.color && (
                         <span
                           className="w-3 h-3 rounded-full shrink-0"
-                          style={{ backgroundColor: cal.color.slice(0, 7) }}
+                          style={{ backgroundColor: safeCalendarColor(cal.color) }}
                         />
                       )}
                       <span className="text-sm text-foreground">{cal.displayName}</span>
@@ -623,7 +634,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                     {cal.color && (
                       <span
                         className="w-3 h-3 rounded-full shrink-0"
-                        style={{ backgroundColor: cal.color.slice(0, 7) }}
+                        style={{ backgroundColor: safeCalendarColor(cal.color) }}
                       />
                     )}
                     <span className="text-sm text-foreground">{cal.displayName}</span>
