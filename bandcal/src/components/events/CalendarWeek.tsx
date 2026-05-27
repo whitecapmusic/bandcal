@@ -202,7 +202,7 @@ export function CalendarWeek({
   return (
     <div className="flex flex-col flex-1 min-h-0">
       {/* Day header row */}
-      <div className="flex border-b border-border flex-shrink-0">
+      <div role="row" className="flex border-b border-border flex-shrink-0">
         {/* Time gutter */}
         <div className="w-16 flex-shrink-0" />
         {weekDays.map((day) => {
@@ -210,6 +210,8 @@ export function CalendarWeek({
           return (
             <div
               key={day.toISOString()}
+              role="columnheader"
+              aria-label={format(day, 'EEEE, d. MMMM yyyy', { locale: de })}
               className={cn('flex-1 py-2 text-center border-l border-border')}
             >
               <div

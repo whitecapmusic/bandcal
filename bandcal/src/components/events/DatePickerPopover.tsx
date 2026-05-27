@@ -3,6 +3,7 @@ import { Popover } from 'radix-ui';
 import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
 import {
   format,
+  addDays,
   addMonths,
   subMonths,
   startOfMonth,
@@ -32,12 +33,18 @@ export function DatePickerPopover({
 }: DatePickerPopoverProps) {
   const [open, setOpen] = useState(false);
   const [viewMonth, setViewMonth] = useState<Date>(value ?? new Date());
+  const [focusedDay, setFocusedDay] = useState<Date>(value ?? new Date());
 
   const monthStart = startOfMonth(viewMonth);
   const monthEnd = endOfMonth(viewMonth);
   const calStart = startOfWeek(monthStart, { weekStartsOn: 1 });
   const calEnd = endOfWeek(monthEnd, { weekStartsOn: 1 });
   const days = eachDayOfInterval({ start: calStart, end: calEnd });
+
+  const weeks: Date[][] = [];
+  for (let i = 0; i < days.length; i += 7) {
+    weeks.push(days.slice(i, i + 7));
+  }
 
   const weekdays = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
 
@@ -54,10 +61,43 @@ export function DatePickerPopover({
     setViewMonth((prev) => addMonths(prev, 1));
   }
 
-  // When popover opens, sync view to selected value
+  function handleGridKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    let next: Date | null = null;
+    switch (e.key) {
+      case 'ArrowLeft':
+        next = addDays(focusedDay, -1);
+        break;
+      case 'ArrowRight':
+        next = addDays(focusedDay, 1);
+        break;
+      case 'ArrowUp':
+        next = addDays(focusedDay, -7);
+        break;
+      case 'ArrowDown':
+        next = addDays(focusedDay, 7);
+        break;
+      case 'Home':
+        next = startOfWeek(focusedDay, { weekStartsOn: 1 });
+        break;
+      case 'End':
+        next = endOfWeek(focusedDay, { weekStartsOn: 1 });
+        break;
+    }
+    if (next) {
+      e.preventDefault();
+      setFocusedDay(next);
+      if (!isSameMonth(next, viewMonth)) {
+        setViewMonth(startOfMonth(next));
+      }
+    }
+  }
+
+  // When popover opens, sync view + focus to selected value
   function handleOpenChange(newOpen: boolean) {
-    if (newOpen && value) {
-      setViewMonth(value);
+    if (newOpen) {
+      const anchor = value ?? new Date();
+      setViewMonth(anchor);
+      setFocusedDay(anchor);
     }
     setOpen(newOpen);
   }
@@ -110,38 +150,56 @@ export function DatePickerPopover({
           </div>
 
           {/* Weekday header */}
-          <div className="grid grid-cols-7 mb-1">
+          <div role="row" className="grid grid-cols-7 mb-1">
             {weekdays.map((wd) => (
-              <div key={wd} className="text-center text-xs font-medium text-muted-foreground py-1">
+              <div
+                key={wd}
+                role="columnheader"
+                className="text-center text-xs font-medium text-muted-foreground py-1"
+              >
                 {wd}
               </div>
             ))}
           </div>
 
           {/* Day grid */}
-          <div className="grid grid-cols-7 gap-y-0.5">
-            {days.map((day) => {
-              const isCurrentMonth = isSameMonth(day, viewMonth);
-              const isSelected = value ? isSameDay(day, value) : false;
-              const isTodayDay = isToday(day);
+          <div
+            role="grid"
+            aria-label="Datum waehlen"
+            onKeyDown={handleGridKeyDown}
+            className="grid grid-cols-7 gap-y-0.5"
+          >
+            {weeks.map((week, weekIdx) => (
+              <div key={weekIdx} role="row" className="contents">
+                {week.map((day) => {
+                  const isCurrentMonth = isSameMonth(day, viewMonth);
+                  const isSelected = value ? isSameDay(day, value) : false;
+                  const isTodayDay = isToday(day);
+                  const isFocused = isSameDay(day, focusedDay);
 
-              return (
-                <button
-                  key={day.toISOString()}
-                  type="button"
-                  onClick={() => handleDayClick(day)}
-                  className={cn(
-                    'h-8 w-full text-xs rounded transition-colors',
-                    !isCurrentMonth && 'text-muted-foreground/30',
-                    isCurrentMonth && !isSelected && 'hover:bg-accent',
-                    isTodayDay && !isSelected && 'ring-1 ring-primary',
-                    isSelected && 'bg-primary text-primary-foreground',
-                  )}
-                >
-                  {format(day, 'd')}
-                </button>
-              );
-            })}
+                  return (
+                    <div key={day.toISOString()} role="gridcell" aria-selected={isSelected}>
+                      <button
+                        type="button"
+                        tabIndex={isFocused ? 0 : -1}
+                        aria-label={format(day, 'EEEE, d. MMMM yyyy', { locale: de })}
+                        onClick={() => handleDayClick(day)}
+                        onFocus={() => setFocusedDay(day)}
+                        className={cn(
+                          'h-8 w-full text-xs rounded transition-colors',
+                          !isCurrentMonth && 'text-muted-foreground/30',
+                          isCurrentMonth && !isSelected && 'hover:bg-accent',
+                          isTodayDay && !isSelected && 'ring-1 ring-primary',
+                          isSelected && 'bg-primary text-primary-foreground',
+                        )}
+                      >
+                        {format(day, 'd')}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
           </div>
         </Popover.Content>
       </Popover.Portal>

@@ -221,7 +221,11 @@ export function CalendarMonth({
                       onDayClick(day);
                     }
                   }}
-                  aria-label={format(day, 'd. MMMM yyyy', { locale: de })}
+                  aria-label={
+                    blockerMembers.length > 0
+                      ? `${format(day, 'd. MMMM yyyy', { locale: de })}, Sperrtermin: ${blockerMembers.join(', ')}`
+                      : format(day, 'd. MMMM yyyy', { locale: de })
+                  }
                   className={cn(
                     'border-b border-r border-border p-1 cursor-pointer',
                     'hover:bg-accent/20 transition-colors',
@@ -245,7 +249,7 @@ export function CalendarMonth({
 
                   {/* Blocker bars (red, semi-transparent) */}
                   {blockerMembers.length > 0 && (
-                    <div className="flex flex-col gap-px mb-0.5">
+                    <div aria-hidden="true" className="flex flex-col gap-px mb-0.5">
                       {blockerMembers.map((name) => (
                         <div
                           key={name}

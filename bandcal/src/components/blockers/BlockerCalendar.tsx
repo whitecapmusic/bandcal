@@ -178,6 +178,7 @@ export function BlockerCalendar({
                   key={day.toISOString()}
                   role="button"
                   tabIndex={0}
+                  aria-label={format(day, 'EEEE, d. MMMM yyyy', { locale: de })}
                   onClick={() => onDayClick(day)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
