@@ -5,6 +5,12 @@ interface SettingsContextValue {
   settings: Settings | null;
   loading: boolean;
   refreshSettings: () => Promise<void>;
+  /**
+   * Apply an optimistic patch to the local settings cache without a DB round-trip.
+   * Use after a successful `api.updateSetting(...)` to keep the context in sync
+   * with the DB without paying for another full re-fetch.
+   */
+  applyLocalSettingsPatch: (patch: Partial<Settings>) => void;
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
@@ -28,9 +34,13 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     void refreshSettings();
   }, [refreshSettings]);
 
+  const applyLocalSettingsPatch = useCallback((patch: Partial<Settings>) => {
+    setSettings((prev) => (prev ? { ...prev, ...patch } : prev));
+  }, []);
+
   const value = useMemo(
-    () => ({ settings, loading, refreshSettings }),
-    [settings, loading, refreshSettings],
+    () => ({ settings, loading, refreshSettings, applyLocalSettingsPatch }),
+    [settings, loading, refreshSettings, applyLocalSettingsPatch],
   );
 
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;

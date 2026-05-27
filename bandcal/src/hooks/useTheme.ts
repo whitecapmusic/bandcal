@@ -7,7 +7,7 @@ type Theme = 'dark' | 'light';
 
 export function useTheme() {
   const [theme, setTheme] = useState<Theme>('dark');
-  const { settings, refreshSettings } = useSettings();
+  const { settings, applyLocalSettingsPatch } = useSettings();
 
   useEffect(() => {
     if (!settings) return;
@@ -36,7 +36,7 @@ export function useTheme() {
     }
     api
       .updateSetting('theme', newTheme)
-      .then(() => void refreshSettings())
+      .then(() => applyLocalSettingsPatch({ theme: newTheme }))
       .catch((err) => showApiError(err, 'Theme konnte nicht gespeichert werden'));
   }
 

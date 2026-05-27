@@ -6,11 +6,12 @@ import {
   TriangleAlertIcon,
 } from 'lucide-react';
 import { Toaster as Sonner, type ToasterProps } from 'sonner';
+import { useSettings } from '@/hooks/useSettings';
 
 const Toaster = ({ ...props }: ToasterProps) => {
-  // Read theme from document class (set by useTheme custom hook)
-  const isDark = document.documentElement.classList.contains('dark');
-  const theme: ToasterProps['theme'] = isDark ? 'dark' : 'light';
+  // Derive theme reactively from SettingsContext (not a render-time DOM snapshot).
+  const { settings } = useSettings();
+  const theme: ToasterProps['theme'] = settings?.theme === 'light' ? 'light' : 'dark';
 
   return (
     <Sonner

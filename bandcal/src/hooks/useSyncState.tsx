@@ -96,9 +96,21 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       let eventPushResult: PushCaldavResult | null = null;
       let blockerPushResult: PushCaldavResult | null = null;
       let blockerPullResult: SyncCaldavResult | null = null;
+
+      // Load settings separately from the CalDAV try/catch — a settings load
+      // failure should not be labelled as 'iCloud-Sync fehlgeschlagen'.
+      let settings: Awaited<ReturnType<typeof api.getSettings>> | null = null;
       try {
-        const settings = await api.getSettings();
-        if (settings.caldav_connected) {
+        settings = await api.getSettings();
+      } catch (err) {
+        const errStr =
+          typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
+        console.error('[BandCal] Failed to load settings for sync:', errStr);
+        setCaldavSyncError(`Einstellungen konnten nicht geladen werden: ${errStr}`);
+      }
+
+      try {
+        if (settings?.caldav_connected) {
           const pushErrors: string[] = [];
           toast.loading('iCloud-Kalender wird synchronisiert...', { id: 'sync' });
           caldavResult = await api.syncCaldav();
@@ -156,7 +168,8 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       const wasCancelled =
         caldavResult?.cancelled === true ||
         eventPushResult?.cancelled === true ||
-        blockerPushResult?.cancelled === true;
+        blockerPushResult?.cancelled === true ||
+        blockerPullResult?.cancelled === true;
 
       if (wasCancelled) {
         console.info('[BandCal] CalDAV sync cancelled by user');
