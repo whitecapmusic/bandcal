@@ -2,11 +2,11 @@ import { useState, useRef, useEffect } from 'react';
 import { Check, Eye, EyeOff } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { api } from '@/lib/api';
+import { api, type SettingKey } from '@/lib/api';
 
 interface SettingsFieldProps {
   label: string;
-  settingsKey: string;
+  settingsKey: SettingKey;
   value: string;
   type?: 'text' | 'password' | 'number';
   placeholder?: string;

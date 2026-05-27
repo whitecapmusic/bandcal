@@ -1,5 +1,43 @@
 import { invoke } from '@tauri-apps/api/core';
 
+/**
+ * Allow-list of setting keys accepted by the Rust `update_setting` command.
+ * Mirrors the match-arms in `bandcal/src-tauri/src/commands/settings.rs::update_setting`
+ * so a typo in any caller fails at TypeScript-compile-time instead of as a
+ * silent runtime no-op.
+ *
+ * Includes `smtp_password` / `caldav_password` even though they are not part
+ * of the renderer-facing `Settings` payload (M-15): they are write-only from
+ * the UI's point of view but the backend still accepts updates for them.
+ */
+export type SettingKey =
+  | 'theme'
+  | 'timezone'
+  | 'organizer_name'
+  | 'organizer_email'
+  | 'band_name'
+  | 'band_logo'
+  | 'smtp_host'
+  | 'smtp_port'
+  | 'smtp_user'
+  | 'smtp_password'
+  | 'smtp_encryption'
+  | 'smtp_last_test_at'
+  | 'smtp_last_test_ok'
+  | 'sidebar_collapsed'
+  | 'caldav_url'
+  | 'caldav_username'
+  | 'caldav_password'
+  | 'caldav_calendar_path'
+  | 'caldav_calendar_name'
+  | 'caldav_server_url'
+  | 'caldav_principal_path'
+  | 'caldav_last_test_at'
+  | 'caldav_last_test_ok'
+  | 'caldav_connected'
+  | 'enabled_event_types'
+  | 'auto_send_mail_on_sync';
+
 export interface Settings {
   id: number;
   theme: string;
@@ -153,6 +191,11 @@ export function getStatusColor(status: EventStatus, isDark: boolean): string {
  *  - CANCELLED is final: returns empty array (no transitions out).
  *  - NEGOTIATING (Vertrag) only available for Gig and Sonstiges.
  *  - Current status is excluded (can't transition to self).
+ *
+ *  INFO-004 / L-2: backwards transitions are intentional. The manager can
+ *  walk a Gig from CONFIRMED back down to TENTATIVE if a booking falls
+ *  through but the slot stays open — only CANCELLED is a one-way trip.
+ *  Treat this as the team-validated state machine, not an oversight.
  */
 export function getAvailableStatuses(
   eventType: EventType,
@@ -232,6 +275,41 @@ export interface SendResult {
 }
 
 // ---------------------------------------------------------------------------
+// Conflict / Dashboard interfaces
+// ---------------------------------------------------------------------------
+
+export interface ConflictInfo {
+  memberId: number;
+  memberName: string;
+  blockerTitle: string;
+}
+
+export interface DashboardStats {
+  total: number;
+  options: number;
+  negotiating: number;
+  confirmed: number;
+  cancelled: number;
+}
+
+export interface ResetCounts {
+  members: number;
+  events: number;
+  blockers: number;
+  feeds: number;
+  icloudEvents: number;
+  icloudEventForwards: number;
+  eventSendLog: number;
+}
+
+export interface EventConflict {
+  eventId: number;
+  memberId: number;
+  memberName: string;
+  blockerTitle: string;
+}
+
+// ---------------------------------------------------------------------------
 // CalDAV / iCloud interfaces
 // ---------------------------------------------------------------------------
 
@@ -302,7 +380,8 @@ export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   /** M-15: fetch a single stored secret on demand (eye-click), e.g. 'smtp_password'. */
   revealPassword: (field: string) => invoke<string>('reveal_password', { field }),
-  updateSetting: (key: string, value: string) => invoke('update_setting', { key, value }),
+  updateSetting: (key: SettingKey, value: string) =>
+    invoke<void>('update_setting', { key, value }),
   sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
   factoryReset: () => invoke('factory_reset'),
@@ -504,41 +583,6 @@ export const api = {
   syncCaldavBlockers: (): Promise<SyncCaldavResult> => invoke('sync_caldav_blockers'),
   syncAndNotify: (): Promise<SyncAndNotifyResult> => invoke('sync_and_notify'),
 };
-
-// ---------------------------------------------------------------------------
-// Conflict / Dashboard interfaces
-// ---------------------------------------------------------------------------
-
-export interface ConflictInfo {
-  memberId: number;
-  memberName: string;
-  blockerTitle: string;
-}
-
-export interface DashboardStats {
-  total: number;
-  options: number;
-  negotiating: number;
-  confirmed: number;
-  cancelled: number;
-}
-
-export interface ResetCounts {
-  members: number;
-  events: number;
-  blockers: number;
-  feeds: number;
-  icloudEvents: number;
-  icloudEventForwards: number;
-  eventSendLog: number;
-}
-
-export interface EventConflict {
-  eventId: number;
-  memberId: number;
-  memberName: string;
-  blockerTitle: string;
-}
 
 // ---------------------------------------------------------------------------
 // Member color palette (Pattern 6 from RESEARCH.md)

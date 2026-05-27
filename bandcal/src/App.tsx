@@ -1,13 +1,23 @@
+import { lazy, Suspense } from 'react';
 import { createHashRouter, RouterProvider } from 'react-router';
 import { ErrorBoundary } from 'react-error-boundary';
 import AppShell from './components/layout/AppShell';
 import { ErrorFallback } from './components/layout/ErrorFallback';
-import { RouteCrasher } from './components/debug/RouteCrasher';
 import Dashboard from './routes/Dashboard';
 import Members from './routes/Members';
 import Events from './routes/Events';
 import Sperrtermine from './routes/Sperrtermine';
 import Settings from './routes/Settings';
+
+// LOW-025: keep the DEV-only RouteCrasher out of the production bundle.
+// `import.meta.env.DEV` is a constant Vite folds at build time, so the
+// `lazy(() => import(...))` branch is tree-shaken in `npm run build` and
+// the chunk for RouteCrasher is never emitted.
+const RouteCrasher = import.meta.env.DEV
+  ? lazy(() =>
+      import('./components/debug/RouteCrasher').then((m) => ({ default: m.RouteCrasher })),
+    )
+  : null;
 
 const router = createHashRouter([
   {
@@ -34,7 +44,12 @@ const router = createHashRouter([
 function DevCrashProbe() {
   if (!import.meta.env.DEV) return null;
   if (!window.location.hash.includes('debug=crash')) return null;
-  return <RouteCrasher />;
+  if (!RouteCrasher) return null;
+  return (
+    <Suspense fallback={null}>
+      <RouteCrasher />
+    </Suspense>
+  );
 }
 
 /**

@@ -49,7 +49,21 @@ export function parseTimeFromISO(isoString: string): string {
  *
  * Replaces the per-modal `combineDateAndTime` / `buildDateTimeISO` helpers.
  */
+const TIME_RE = /^(\d{2}):(\d{2})$/;
+
 export function buildLocalISO(date: Date, time: string): string {
+  // MED-037: refuse anything that isn't HH:mm so we don't quietly ship
+  // garbage like `2026-05-27T:00.000Z` or `2026-05-27Tfoo:00.000Z` to the
+  // backend (where parseLocalISO would then throw at read time).
+  const m = TIME_RE.exec(time);
+  if (!m) {
+    throw new Error(`Ungültige Uhrzeit: "${time}" (erwartet HH:mm)`);
+  }
+  const hh = Number(m[1]);
+  const mi = Number(m[2]);
+  if (hh > 23 || mi > 59) {
+    throw new Error(`Ungültige Uhrzeit: "${time}" (HH 0-23, mm 0-59)`);
+  }
   const yyyy = date.getFullYear();
   const mm = String(date.getMonth() + 1).padStart(2, '0');
   const dd = String(date.getDate()).padStart(2, '0');

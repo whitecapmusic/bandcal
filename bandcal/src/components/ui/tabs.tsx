@@ -1,5 +1,3 @@
-'use client';
-
 import * as React from 'react';
 import { cva, type VariantProps } from 'class-variance-authority';
 import { Tabs as TabsPrimitive } from 'radix-ui';
@@ -37,6 +35,13 @@ const tabsListVariants = cva(
   },
 );
 
+/**
+ * INFO-003: pass an `aria-label` (or `aria-labelledby`) on the consuming side
+ * so screen readers announce what tab set the user is navigating. Radix's
+ * `Tabs.List` is rendered with `role="tablist"`, and an unlabeled tablist is
+ * an a11y smell — this component does not provide a default label because
+ * the meaningful name always comes from the caller's context.
+ */
 function TabsList({
   className,
   variant = 'default',

@@ -73,6 +73,11 @@ export default function Members() {
       );
     }
     return [...list].sort((a, b) => {
+      // LOW-020: SortCol is constrained to string-valued Member fields
+      // ('name' | 'role' | 'instrument' | 'email'). If a future column is
+      // added here that isn't a string, the `localeCompare` calls below
+      // would silently coerce — keep this union tight or add a type guard
+      // before reaching this point.
       const va = a[sortCol] ?? '';
       const vb = b[sortCol] ?? '';
       return sortDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va);
