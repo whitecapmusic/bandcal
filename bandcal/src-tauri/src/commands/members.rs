@@ -189,3 +189,175 @@ async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     tx.commit().await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    /// Helper: build in-memory SqlitePool with all migrations applied.
+    async fn setup_pool() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    /// Run async helper using Tauri's async runtime (wraps tokio).
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    /// Helper: insert one member with id `mid`. Email must be UNIQUE per schema.
+    async fn insert_member(pool: &sqlx::SqlitePool, mid: i64) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO members (id, name, email, active) VALUES (?, ?, ?, 1)",
+        )
+        .bind(mid)
+        .bind(format!("M{}", mid))
+        .bind(format!("m{}@test.local", mid))
+        .execute(pool)
+        .await
+        .expect("insert member");
+    }
+
+    /// Helper: insert one event with id `eid`, default sequence = 0.
+    async fn insert_event(pool: &sqlx::SqlitePool, eid: i64) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO events (id, uid, title, start_at, end_at) \
+             VALUES (?, ?, 'T', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z')",
+        )
+        .bind(eid)
+        .bind(format!("uid-{}", eid))
+        .execute(pool)
+        .await
+        .expect("insert event");
+    }
+
+    /// Helper: link member to event in event_members junction table.
+    async fn link(pool: &sqlx::SqlitePool, eid: i64, mid: i64) {
+        sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
+            .bind(eid)
+            .bind(mid)
+            .execute(pool)
+            .await
+            .expect("insert event_members link");
+    }
+
+    /// Helper: insert a successful REQUEST send-log row for this (event, member).
+    async fn insert_sent_request(pool: &sqlx::SqlitePool, eid: i64, mid: i64) {
+        sqlx::query(
+            "INSERT INTO event_send_log (event_id, member_id, method, status) \
+             VALUES (?, ?, 'REQUEST', 'sent')",
+        )
+        .bind(eid)
+        .bind(mid)
+        .execute(pool)
+        .await
+        .expect("insert event_send_log");
+    }
+
+    /// Happy path: no send-log rows → delete succeeds, sequence bumped once,
+    /// member row is gone afterwards.
+    #[test]
+    fn delete_member_happy_path_bumps_sequence() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 100).await;
+            link(&pool, 100, 1).await;
+
+            delete_member_inner(&pool, 1).await.expect("delete ok");
+
+            let seq: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = 100")
+                .fetch_one(&pool)
+                .await
+                .expect("read sequence");
+            assert_eq!(seq, 1, "events.sequence must be bumped to 1");
+
+            let n_members: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count members");
+            assert_eq!(n_members, 0, "member row must be deleted");
+        });
+    }
+
+    /// Guard fires: REQUEST send-log row blocks the delete; member + send-log
+    /// preserved; sequence NOT bumped (rollback intact).
+    #[test]
+    fn delete_member_guard_blocks_when_open_request() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 100).await;
+            link(&pool, 100, 1).await;
+            insert_sent_request(&pool, 100, 1).await;
+
+            let err = delete_member_inner(&pool, 1)
+                .await
+                .expect_err("guard must refuse delete");
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("offene Einladungen"),
+                "german guard message expected, got: {msg}"
+            );
+
+            let n_members: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count members");
+            assert_eq!(n_members, 1, "member row must still exist after guard");
+
+            let n_log: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM event_send_log WHERE member_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count event_send_log");
+            assert_eq!(n_log, 1, "send-log row must still exist after guard");
+
+            let seq: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = 100")
+                .fetch_one(&pool)
+                .await
+                .expect("read sequence");
+            assert_eq!(seq, 0, "events.sequence must NOT be bumped on guard refuse");
+        });
+    }
+
+    /// Multi-event: member attached to 2 events → both get sequence bumped by 1.
+    #[test]
+    fn delete_member_bumps_sequence_for_all_attached_events() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 100).await;
+            insert_event(&pool, 200).await;
+            link(&pool, 100, 1).await;
+            link(&pool, 200, 1).await;
+
+            delete_member_inner(&pool, 1).await.expect("delete ok");
+
+            let seq_100: i64 =
+                sqlx::query_scalar("SELECT sequence FROM events WHERE id = 100")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read sequence 100");
+            let seq_200: i64 =
+                sqlx::query_scalar("SELECT sequence FROM events WHERE id = 200")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read sequence 200");
+            assert_eq!(seq_100, 1, "event 100 sequence must be 1");
+            assert_eq!(seq_200, 1, "event 200 sequence must be 1");
+        });
+    }
+}
