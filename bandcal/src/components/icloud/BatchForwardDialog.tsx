@@ -99,6 +99,10 @@ export function BatchForwardDialog({
       setForwarding(false);
       setProgress({ current: 0, total: 0 });
       setTeilnehmerOpen(false);
+      // Clear recipients synchronously so stale member count from a previous
+      // open does not flash in the UI while the async fetch is in flight.
+      setRecipientIds([]);
+      setMemberCount(0);
       // Initialize row states with null event type (user must select)
       const map = new Map<number, EventRowState>();
       for (const ev of events) {

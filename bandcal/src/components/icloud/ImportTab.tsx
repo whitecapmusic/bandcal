@@ -28,6 +28,10 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    // Clear selection on reload: events may have been forwarded externally,
+    // members removed, etc. Stale selectedIds + already-forwarded events
+    // could otherwise cause double-forwards (MED-023).
+    setSelectedIds(new Set());
     try {
       const settings = await api.getSettings();
       const isConnected = settings.caldav_connected === 1;
@@ -99,7 +103,13 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
   }
 
   function handleForwardBatch() {
-    const selectedEvents = events.filter((e) => selectedIds.has(e.id));
+    // Defense-in-depth: filter on forwardedEventId === null even though
+    // handleSelectAll already enforces this. A delayed reload (selectedIds
+    // can briefly include now-forwarded events) would otherwise create
+    // duplicate BandCal-Termine.
+    const selectedEvents = events.filter(
+      (e) => selectedIds.has(e.id) && e.forwardedEventId === null,
+    );
     if (selectedEvents.length > 0) {
       onForwardBatch(selectedEvents);
     }

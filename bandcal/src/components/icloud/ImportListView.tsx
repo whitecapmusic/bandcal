@@ -80,35 +80,16 @@ export function ImportListView({
           return (
             <div
               key={event.id}
-              role="button"
-              tabIndex={0}
               className={cn(
-                'flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors cursor-pointer',
+                'flex items-center gap-3 px-3 py-2.5 rounded-lg border transition-colors',
                 isForwarded
-                  ? 'bg-muted/40 border-border/50 opacity-60 cursor-default'
+                  ? 'bg-muted/40 border-border/50 opacity-60'
                   : isSelected
                     ? 'bg-primary/5 border-primary/30'
-                    : 'bg-card border-border hover:bg-accent/30',
+                    : 'bg-card border-border',
               )}
-              onClick={() => {
-                if (isForwarded) {
-                  toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
-                } else {
-                  onForwardSingle(event);
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  if (isForwarded) {
-                    toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
-                  } else {
-                    onForwardSingle(event);
-                  }
-                }
-              }}
             >
-              {/* Checkbox or forwarded badge */}
+              {/* Checkbox or forwarded badge (sibling, not nested inside the row button) */}
               <div className="flex-shrink-0">
                 {isForwarded ? (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 text-[10px] font-medium">
@@ -118,10 +99,7 @@ export function ImportListView({
                 ) : (
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleSelect(event.id);
-                    }}
+                    onClick={() => onToggleSelect(event.id)}
                     className={cn(
                       'w-5 h-5 rounded border-2 flex items-center justify-center transition-colors',
                       isSelected
@@ -135,8 +113,22 @@ export function ImportListView({
                 )}
               </div>
 
-              {/* Event details */}
-              <div className="flex-1 min-w-0">
+              {/* Event details — real button, sibling of checkbox (no ARIA nesting). */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (isForwarded) {
+                    toast.info('Dieser Termin wurde bereits weitergeleitet', { duration: 3000 });
+                  } else {
+                    onForwardSingle(event);
+                  }
+                }}
+                className={cn(
+                  'flex-1 min-w-0 text-left rounded-md transition-colors',
+                  !isForwarded && 'hover:bg-accent/30 cursor-pointer',
+                  isForwarded && 'cursor-default',
+                )}
+              >
                 <div className="flex items-center gap-2">
                   <span
                     className={cn('text-sm font-semibold truncate', isForwarded && 'line-through')}
@@ -168,7 +160,7 @@ export function ImportListView({
                     </span>
                   )}
                 </div>
-              </div>
+              </button>
             </div>
           );
         })}
