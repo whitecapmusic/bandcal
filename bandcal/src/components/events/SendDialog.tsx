@@ -198,6 +198,10 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
             {isUpdate ? 'Einladung erneut senden' : 'Einladung senden'}
           </AlertDialog.Title>
 
+          <AlertDialog.Description className="text-sm text-muted-foreground mt-2">
+            Versende E-Mail-Einladungen mit ICS-Anhang an die ausgewählten Mitglieder.
+          </AlertDialog.Description>
+
           {loading ? (
             <p className="text-sm text-muted-foreground mt-3">Lade...</p>
           ) : (
