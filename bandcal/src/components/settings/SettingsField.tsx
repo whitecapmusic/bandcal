@@ -42,16 +42,32 @@ export function SettingsField({
   const [error, setError] = useState<string | null>(null);
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSavedRef = useRef(value);
+  const fieldRef = useRef<HTMLDivElement>(null);
+
+  // Clean up pending "Gespeichert"-Indicator timer on unmount so the timer
+  // does not fire setState after the component is gone.
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Sync with prop changes (e.g. when settings reload from DB or preset fills in value)
   // useEffect only fires when the `value` prop actually changes — not on every render.
   // While a secret is revealed (M-15), skip the reset so it isn't clobbered.
+  // Use contains() instead of id-equality so the focus check also passes when
+  // the eye-toggle (a sibling button) has focus — without this, an in-place
+  // edit + tab to the eye would let an upstream reload clobber the input.
   useEffect(() => {
-    if (document.activeElement?.id !== `field-${settingsKey}` && !revealed) {
+    const focusInsideField = !!fieldRef.current?.contains(document.activeElement);
+    if (!focusInsideField && !revealed) {
       setLocalValue(value);
       lastSavedRef.current = value;
     }
-  }, [value, settingsKey, revealed]);
+  }, [value, revealed]);
 
   function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
     const newVal = e.target.value;
@@ -103,7 +119,7 @@ export function SettingsField({
     type === 'password' && isSet && localValue === '' ? '••••••••' : placeholder;
 
   return (
-    <div className="space-y-1.5">
+    <div ref={fieldRef} className="space-y-1.5">
       <Label htmlFor={`field-${settingsKey}`} className="text-sm font-medium text-foreground">
         {label}
       </Label>

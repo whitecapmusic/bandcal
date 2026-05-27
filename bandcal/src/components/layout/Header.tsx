@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useLocation } from 'react-router';
 import { Sun, Moon, RefreshCw, X } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
@@ -13,6 +13,7 @@ const routeTitles: Record<string, string> = {
   '/': 'Dashboard',
   '/members': 'Mitglieder',
   '/events': 'Termine',
+  '/calendar': 'Kalender',
   '/blockers': 'Sperrtermine',
   '/settings': 'Einstellungen',
 };
@@ -23,7 +24,6 @@ export default function Header() {
   const { isSyncing, lastSyncAt, triggerSync, triggerSyncAndNotify, cancel } = useSyncState();
   const [, setTick] = useState(0);
   const [showSyncConfirm, setShowSyncConfirm] = useState(false);
-  const [autoSendEnabled, setAutoSendEnabled] = useState(false);
 
   useEffect(() => {
     if (isSyncing || !lastSyncAt) return;
@@ -31,17 +31,16 @@ export default function Header() {
     return () => clearInterval(id);
   }, [isSyncing, lastSyncAt]);
 
-  // Check if auto-send should be offered (setting on + SMTP configured + CalDAV connected)
+  // Check if auto-send should be offered (setting on + SMTP configured + CalDAV connected).
+  // useMemo (not useState + useEffect): the prior pattern introduced one render
+  // frame where autoSendEnabled was stale relative to settings, so handleSyncClick
+  // could trigger the no-confirmation path right after auto-send was turned on.
   const { settings } = useSettings();
-
-  useEffect(() => {
-    if (!settings) {
-      setAutoSendEnabled(false);
-      return;
-    }
+  const autoSendEnabled = useMemo(() => {
+    if (!settings) return false;
     const smtpConfigured = settings.smtp_host.trim() !== '';
     const caldavConnected = settings.caldav_connected === 1;
-    setAutoSendEnabled(settings.auto_send_mail_on_sync === 1 && smtpConfigured && caldavConnected);
+    return settings.auto_send_mail_on_sync === 1 && smtpConfigured && caldavConnected;
   }, [settings]);
 
   function handleSyncClick() {

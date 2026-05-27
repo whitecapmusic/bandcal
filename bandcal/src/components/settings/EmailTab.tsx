@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Check, Info, Loader2 } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Settings, api } from '@/lib/api';
@@ -43,6 +43,21 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   const [selectedPreset, setSelectedPreset] = useState('Benutzerdefiniert');
   const [recipientEmail, setRecipientEmail] = useState(settings.organizer_email);
   const [testStatus, setTestStatus] = useState<TestStatus>({ phase: 'idle' });
+
+  // Track mount + active timer so the SMTP test phase transition does not
+  // setState on an unmounted component.
+  const isMountedRef = useRef(true);
+  const sendingTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (sendingTimerRef.current !== null) {
+        window.clearTimeout(sendingTimerRef.current);
+        sendingTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Update recipient if organizer email changes (and field is empty)
   useEffect(() => {
@@ -116,13 +131,22 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     setTestStatus({ phase: 'connecting' });
 
     // Show "connecting" for 1 second, then switch to "sending"
-    const sendingTimer = setTimeout(() => {
-      setTestStatus({ phase: 'sending' });
+    sendingTimerRef.current = window.setTimeout(() => {
+      sendingTimerRef.current = null;
+      if (isMountedRef.current) setTestStatus({ phase: 'sending' });
     }, 1000);
+
+    function clearSendingTimer() {
+      if (sendingTimerRef.current !== null) {
+        window.clearTimeout(sendingTimerRef.current);
+        sendingTimerRef.current = null;
+      }
+    }
 
     try {
       const result = await api.sendTestEmail(recipientEmail);
-      clearTimeout(sendingTimer);
+      clearSendingTimer();
+      if (!isMountedRef.current) return;
       setTestStatus({ phase: 'success', message: result });
 
       // Persist last test metadata
@@ -133,9 +157,10 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
       await api
         .updateSetting('smtp_last_test_ok', '1')
         .catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
-      refresh();
+      if (isMountedRef.current) refresh();
     } catch (err) {
-      clearTimeout(sendingTimer);
+      clearSendingTimer();
+      if (!isMountedRef.current) return;
       const raw = typeof err === 'string' ? err : String(err);
       // Make error human-friendly
       let friendly: string;

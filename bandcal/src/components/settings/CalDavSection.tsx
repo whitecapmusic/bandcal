@@ -35,8 +35,11 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     }
   }, [settings.caldav_url, settings.caldav_username, isConnected]);
 
-  // Test state
-  const [isTesting, setIsTesting] = useState(false);
+  // Test state — split per async flow so concurrent runs (event-cal test +
+  // blocker-cal load) cannot unlock one button while the other is still in
+  // flight.
+  const [isTestingEventCal, setIsTestingEventCal] = useState(false);
+  const [isTestingBlockerCal, setIsTestingBlockerCal] = useState(false);
   const [calendars, setCalendars] = useState<CalendarInfo[] | null>(null);
   const [selectedCalendar, setSelectedCalendar] = useState<string | null>(null);
   const [isConnecting, setIsConnecting] = useState(false);
@@ -82,7 +85,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       }
     }
     if (!caldavUrl.trim() || !username.trim() || !pw.trim()) return;
-    setIsTesting(true);
+    setIsTestingEventCal(true);
     setCalendars(null);
     setSelectedCalendar(null);
 
@@ -98,7 +101,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       const msg = typeof err === 'string' ? err : 'Verbindung fehlgeschlagen';
       toast.error(msg, { duration: Infinity });
     } finally {
-      setIsTesting(false);
+      setIsTestingEventCal(false);
     }
   }
 
@@ -153,7 +156,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   // ---- Connected: re-test to switch calendar ----
 
   async function handleRetest() {
-    setIsTesting(true);
+    setIsTestingEventCal(true);
     setCalendars(null);
     setSelectedCalendar(null);
 
@@ -172,14 +175,14 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';
       toast.error(msg, { duration: Infinity });
     } finally {
-      setIsTesting(false);
+      setIsTestingEventCal(false);
     }
   }
 
   // ---- Blocker calendar: load + select ----
 
   async function handleLoadBlockerCalendars() {
-    setIsTesting(true);
+    setIsTestingBlockerCal(true);
     setShowBlockerPicker(true);
     setSelectedBlockerCalendar(null);
 
@@ -197,7 +200,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       toast.error(msg, { duration: Infinity });
       setShowBlockerPicker(false);
     } finally {
-      setIsTesting(false);
+      setIsTestingBlockerCal(false);
     }
   }
 
@@ -353,8 +356,13 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               </div>
             ) : (
               <div className="flex gap-2">
-                <Button variant="outline" size="sm" onClick={handleRetest} disabled={isTesting}>
-                  {isTesting && !showBlockerPicker ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleRetest}
+                  disabled={isTestingEventCal || isTestingBlockerCal}
+                >
+                  {isTestingEventCal && !showBlockerPicker ? (
                     <span className="flex items-center gap-2">
                       <Loader2 size={14} className="animate-spin" />
                       Lade...
@@ -468,9 +476,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                   variant="outline"
                   size="sm"
                   onClick={handleLoadBlockerCalendars}
-                  disabled={isTesting}
+                  disabled={isTestingEventCal || isTestingBlockerCal}
                 >
-                  {isTesting && showBlockerPicker ? (
+                  {isTestingBlockerCal && showBlockerPicker ? (
                     <span className="flex items-center gap-2">
                       <Loader2 size={14} className="animate-spin" />
                       Lade...
@@ -571,10 +579,10 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
           {/* Test button */}
           <Button
             onClick={handleTest}
-            disabled={!canTest || isTesting}
+            disabled={!canTest || isTestingEventCal}
             className="w-full bg-primary text-primary-foreground hover:bg-primary/90 font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            {isTesting ? (
+            {isTestingEventCal ? (
               <span className="flex items-center gap-2">
                 <Loader2 size={15} className="animate-spin" />
                 Verbinde...
