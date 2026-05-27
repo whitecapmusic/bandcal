@@ -18,6 +18,7 @@ export function ErrorToast({ id, message, details }: ErrorToastProps) {
         <div className="flex-1 min-w-0">
           <p className="font-medium">{message}</p>
           <button
+            type="button"
             onClick={() => setExpanded(!expanded)}
             className="mt-1 flex items-center gap-1 text-xs text-red-300 hover:text-red-100 transition-colors"
           >
@@ -31,7 +32,9 @@ export function ErrorToast({ id, message, details }: ErrorToastProps) {
           )}
         </div>
         <button
+          type="button"
           onClick={() => toast.dismiss(id)}
+          aria-label="Fehler schliessen"
           className="shrink-0 text-red-400 hover:text-red-100 transition-colors"
         >
           <X className="size-4" />

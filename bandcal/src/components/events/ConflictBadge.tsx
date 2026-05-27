@@ -43,6 +43,11 @@ export function ConflictBadge({ conflicts, compact = false }: ConflictBadgeProps
     return `${count} blockiert`;
   })();
 
+  const wrapperLabel =
+    count === 1
+      ? `Konflikt: ${tooltipLines[0]}`
+      : `${count} Konflikte: ${tooltipLines.join('; ')}`;
+
   return (
     <TooltipProvider>
       <Tooltip>
@@ -50,8 +55,9 @@ export function ConflictBadge({ conflicts, compact = false }: ConflictBadgeProps
           <span
             className="inline-flex items-center gap-1 cursor-default select-none"
             style={{ color: '#EAB308' }}
+            aria-label={wrapperLabel}
           >
-            <TriangleAlert className={compact ? 'size-3.5' : 'size-4'} aria-label="Konflikt" />
+            <TriangleAlert className={compact ? 'size-3.5' : 'size-4'} aria-hidden="true" />
             {compact ? (
               <span className="text-xs font-medium">{count}</span>
             ) : (
@@ -61,8 +67,8 @@ export function ConflictBadge({ conflicts, compact = false }: ConflictBadgeProps
         </TooltipTrigger>
         <TooltipContent>
           <ul className="space-y-0.5">
-            {tooltipLines.map((line) => (
-              <li key={line}>{line}</li>
+            {tooltipLines.map((line, i) => (
+              <li key={i}>{line}</li>
             ))}
           </ul>
         </TooltipContent>

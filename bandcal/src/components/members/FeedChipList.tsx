@@ -176,6 +176,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
                   disabled={toggling === feed.id}
                   className="hover:opacity-70 transition-opacity"
                   title={feed.enabled ? 'Deaktivieren' : 'Aktivieren'}
+                  aria-label={`${feed.enabled ? 'Deaktivieren' : 'Aktivieren'}: ${feed.label || feed.url}`}
                 >
                   {toggling === feed.id ? (
                     <Loader2 size={12} className="animate-spin" />
@@ -207,6 +208,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
                   disabled={deleting === feed.id}
                   className="hover:opacity-70 transition-opacity ml-0.5"
                   title="Feed entfernen"
+                  aria-label={`Feed entfernen: ${feed.label || feed.url}`}
                 >
                   {deleting === feed.id ? (
                     <Loader2 size={12} className="animate-spin" />

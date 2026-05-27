@@ -37,6 +37,7 @@ export function BlockerListRow({
   const [expanded, setExpanded] = useState(false);
   const isManual = blocker.source === 'manual';
   const dateRange = formatDateRange(blocker.start_at, blocker.end_at);
+  const detailId = `blocker-detail-${blocker.id}`;
 
   return (
     <div
@@ -49,6 +50,8 @@ export function BlockerListRow({
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+        aria-controls={detailId}
         className="w-full flex items-center gap-2 px-3 py-2 text-left"
       >
         {/* Member color dot */}
@@ -91,7 +94,7 @@ export function BlockerListRow({
 
       {/* Expanded detail */}
       {expanded && (
-        <div className="px-3 pb-3 pt-1 space-y-2">
+        <div id={detailId} className="px-3 pb-3 pt-1 space-y-2">
           {/* Title (if truncated) */}
           {blocker.title.length > 30 && <p className="text-sm font-medium">{blocker.title}</p>}
 

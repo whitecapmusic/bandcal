@@ -229,20 +229,24 @@ export function BlockerDetailPopup({
                   Abbrechen
                 </button>
               </AlertDialog.Cancel>
-              <button
-                type="button"
-                onClick={handleDeleteSingle}
-                className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-              >
-                Nur diesen
-              </button>
-              <button
-                type="button"
-                onClick={handleDeleteAll}
-                className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-              >
-                Alle Wiederholungen
-              </button>
+              <AlertDialog.Action asChild>
+                <button
+                  type="button"
+                  onClick={handleDeleteSingle}
+                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                >
+                  Nur diesen
+                </button>
+              </AlertDialog.Action>
+              <AlertDialog.Action asChild>
+                <button
+                  type="button"
+                  onClick={handleDeleteAll}
+                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                >
+                  Alle Wiederholungen
+                </button>
+              </AlertDialog.Action>
             </div>
           </AlertDialog.Content>
         </AlertDialog.Portal>
