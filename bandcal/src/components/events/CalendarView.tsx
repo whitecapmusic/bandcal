@@ -136,12 +136,17 @@ export function CalendarView({
         <span className="text-sm font-semibold capitalize">{periodLabel}</span>
 
         {/* Right: View toggle segmented control */}
-        <div className="flex items-center gap-0.5 bg-muted rounded-md p-0.5">
+        <div
+          role="group"
+          aria-label="Kalenderansicht"
+          className="flex items-center gap-0.5 bg-muted rounded-md p-0.5"
+        >
           {VIEW_ORDER.map((mode) => (
             <button
               key={mode}
               type="button"
               onClick={() => setViewMode(mode)}
+              aria-pressed={viewMode === mode}
               className={cn(
                 'px-3 py-1 text-xs font-medium rounded-sm transition-colors',
                 viewMode === mode

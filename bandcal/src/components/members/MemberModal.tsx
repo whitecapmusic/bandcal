@@ -246,10 +246,10 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
 
                 {/* Role segmented control */}
                 <div className="space-y-1.5">
-                  <span className="text-sm font-medium">
+                  <span id="modal-role-label" className="text-sm font-medium">
                     Rolle <span className="text-destructive">*</span>
                   </span>
-                  <div className="flex gap-2">
+                  <div role="group" aria-labelledby="modal-role-label" className="flex gap-2">
                     {ROLES.map((r) => (
                       <button
                         key={r}
@@ -259,6 +259,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                           markDirty();
                           if (errors.role) setErrors((prev) => ({ ...prev, role: undefined }));
                         }}
+                        aria-pressed={role === r}
                         className={cn(
                           'flex-1 py-1.5 rounded-md border-2 text-sm font-medium transition-all',
                           role === r

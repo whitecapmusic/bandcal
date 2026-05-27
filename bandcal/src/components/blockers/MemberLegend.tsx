@@ -47,6 +47,7 @@ export function MemberLegend({
         type="button"
         onClick={handleToggleAll}
         disabled={allVisible}
+        aria-pressed={allVisible}
         className={cn(
           'px-2 py-0.5 rounded text-xs font-medium transition-colors',
           allVisible
@@ -60,6 +61,7 @@ export function MemberLegend({
         type="button"
         onClick={handleHideAll}
         disabled={noneVisible}
+        aria-pressed={noneVisible}
         className={cn(
           'px-2 py-0.5 rounded text-xs font-medium transition-colors',
           noneVisible
@@ -82,6 +84,7 @@ export function MemberLegend({
             key={member.id}
             type="button"
             onClick={() => onToggle(member.id)}
+            aria-pressed={isVisible}
             className={cn(
               'flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium',
               'transition-all duration-150 hover:bg-accent/50',

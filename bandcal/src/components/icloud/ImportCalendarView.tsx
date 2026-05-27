@@ -205,6 +205,7 @@ export function ImportCalendarView({
           <button
             type="button"
             onClick={() => setShowBandCal((prev) => !prev)}
+            aria-pressed={showBandCal}
             className={cn(
               'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors border',
               showBandCal
@@ -218,6 +219,7 @@ export function ImportCalendarView({
           <button
             type="button"
             onClick={() => setShowBlockers((prev) => !prev)}
+            aria-pressed={showBlockers}
             className={cn(
               'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors border',
               showBlockers
