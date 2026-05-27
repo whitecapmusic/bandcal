@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Popover } from 'radix-ui';
 import { MapPin, X, Send } from 'lucide-react';
 import { format } from 'date-fns';
@@ -41,25 +41,28 @@ export function EventDetailPopup({
   conflicts = [],
 }: EventDetailPopupProps) {
   const isOpen = event !== null;
-  const anchorRef = useRef<HTMLSpanElement | null>(null);
 
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const { theme } = useTheme();
   const isDark = theme === 'dark';
 
-  // Position the virtual anchor near the clicked element
+  // Cache anchor rect in state so we don't force layout on every render.
+  // (Previously getBoundingClientRect() ran 3x inline in the JSX style prop.)
+  const [anchorRect, setAnchorRect] = useState<{
+    top: number;
+    left: number;
+    width: number;
+  } | null>(null);
+
   useEffect(() => {
-    if (anchorEl && anchorRef.current) {
-      const rect = anchorEl.getBoundingClientRect();
-      anchorRef.current.style.position = 'fixed';
-      anchorRef.current.style.top = `${rect.bottom}px`;
-      anchorRef.current.style.left = `${rect.left}px`;
-      anchorRef.current.style.width = `${rect.width}px`;
-      anchorRef.current.style.height = '0px';
-      anchorRef.current.style.pointerEvents = 'none';
+    if (!anchorEl) {
+      setAnchorRect(null);
+      return;
     }
-  }, [anchorEl]);
+    const rect = anchorEl.getBoundingClientRect();
+    setAnchorRect({ top: rect.bottom, left: rect.left, width: rect.width });
+  }, [anchorEl, isOpen]);
 
   // Close send/cancel dialogs when popup closes
   useEffect(() => {
@@ -97,9 +100,6 @@ export function EventDetailPopup({
 
   return (
     <>
-      {/* Virtual anchor element — positioned where the event bar was clicked */}
-      <span ref={anchorRef} aria-hidden="true" />
-
       <Popover.Root
         open={isOpen}
         onOpenChange={(open) => {
@@ -110,9 +110,9 @@ export function EventDetailPopup({
           <span
             style={{
               position: 'fixed',
-              top: anchorEl ? anchorEl.getBoundingClientRect().bottom : 0,
-              left: anchorEl ? anchorEl.getBoundingClientRect().left : 0,
-              width: anchorEl ? anchorEl.getBoundingClientRect().width : 0,
+              top: anchorRect?.top ?? 0,
+              left: anchorRect?.left ?? 0,
+              width: anchorRect?.width ?? 0,
               height: 0,
               pointerEvents: 'none',
             }}
@@ -125,7 +125,6 @@ export function EventDetailPopup({
             sideOffset={6}
             align="start"
             avoidCollisions
-            onOpenAutoFocus={(e) => e.preventDefault()}
           >
             {/* Header: color dot + title + close */}
             <div className="flex items-start gap-2 mb-3">
