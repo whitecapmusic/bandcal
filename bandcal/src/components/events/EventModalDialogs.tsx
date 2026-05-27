@@ -9,6 +9,8 @@ interface EventModalDialogsProps {
   deleteConfirmOpen: boolean;
   onDeleteConfirmOpenChange: (open: boolean) => void;
   onDelete: () => Promise<void>;
+  /** In-flight guard for the destructive Confirm-Button. */
+  isDeleting?: boolean;
   /**
    * True if a REQUEST mail has already been sent for this event.
    * When true, the delete confirmation dialog uses the
@@ -31,6 +33,7 @@ export function EventModalDialogs({
   deleteConfirmOpen,
   onDeleteConfirmOpenChange,
   onDelete,
+  isDeleting = false,
   hasBeenSent = false,
   sendDialogOpen,
   onSendDialogOpenChange,
@@ -66,7 +69,8 @@ export function EventModalDialogs({
               <AlertDialog.Cancel asChild>
                 <button
                   type="button"
-                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+                  disabled={isDeleting}
+                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Abbrechen
                 </button>
@@ -75,9 +79,10 @@ export function EventModalDialogs({
                 <button
                   type="button"
                   onClick={onDelete}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  disabled={isDeleting}
+                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {confirmLabel}
+                  {isDeleting ? 'Wird gelöscht...' : confirmLabel}
                 </button>
               </AlertDialog.Action>
             </div>

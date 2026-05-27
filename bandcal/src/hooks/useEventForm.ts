@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { format, addDays } from 'date-fns';
 import {
   api,
@@ -78,6 +78,7 @@ export interface UseEventFormReturn {
   // Dialog states
   deleteConfirmOpen: boolean;
   setDeleteConfirmOpen: (v: boolean) => void;
+  isDeleting: boolean;
   sendDialogOpen: boolean;
   setSendDialogOpen: (v: boolean) => void;
   cancelDialogOpen: boolean;
@@ -135,6 +136,11 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // Delete confirmation dialog
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [isDeleting, setIsDeleting] = useState(false);
+  // Synchronous in-flight guard. setState is batched, so a rapid double-click
+  // can let two handleDelete() calls both observe isDeleting === false.
+  // The ref is read+written synchronously, so the second call returns early.
+  const deletingRef = useRef(false);
 
   // Send / cancel dialogs (edit mode only)
   const [sendDialogOpen, setSendDialogOpen] = useState(false);
@@ -381,6 +387,12 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   async function handleDelete(): Promise<void> {
     if (!event) return;
+    // Synchronous in-flight guard: a rapid double-click on the destructive
+    // Confirm button could otherwise fire handleDelete() twice and dispatch
+    // two CANCEL mails in the cancel-and-delete path.
+    if (deletingRef.current) return;
+    deletingRef.current = true;
+    setIsDeleting(true);
     // Bug post-19 (delete-event-no-cancel-mails): if a REQUEST mail has
     // ever been sent for this event, we must NOT hard-delete. Instead we
     // route through cancel_and_delete_event so the members receive a
@@ -431,6 +443,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           : 'Termin konnte nicht geloescht werden',
       );
     } finally {
+      deletingRef.current = false;
+      setIsDeleting(false);
       setDeleteConfirmOpen(false);
     }
   }
@@ -494,6 +508,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
     deleteConfirmOpen,
     setDeleteConfirmOpen,
+    isDeleting,
     sendDialogOpen,
     setSendDialogOpen,
     cancelDialogOpen,

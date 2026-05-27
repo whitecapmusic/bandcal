@@ -362,6 +362,7 @@ export function EventModal(props: EventModalProps) {
         deleteConfirmOpen={form.deleteConfirmOpen}
         onDeleteConfirmOpenChange={form.setDeleteConfirmOpen}
         onDelete={form.handleDelete}
+        isDeleting={form.isDeleting}
         hasBeenSent={form.deleteIsCancelAndDelete}
         sendDialogOpen={form.sendDialogOpen}
         onSendDialogOpenChange={form.setSendDialogOpen}
