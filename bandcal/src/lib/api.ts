@@ -380,8 +380,7 @@ export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   /** M-15: fetch a single stored secret on demand (eye-click), e.g. 'smtp_password'. */
   revealPassword: (field: string) => invoke<string>('reveal_password', { field }),
-  updateSetting: (key: SettingKey, value: string) =>
-    invoke<void>('update_setting', { key, value }),
+  updateSetting: (key: SettingKey, value: string) => invoke<void>('update_setting', { key, value }),
   sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
   factoryReset: () => invoke('factory_reset'),

@@ -151,9 +151,7 @@ export function MemberDetailPanel({ member, feeds, onClose, onEdit }: MemberDeta
                           Sync:{' '}
                           {(() => {
                             try {
-                              return parseLocalISO(feed.last_synced_at!).toLocaleDateString(
-                                'de-DE',
-                              );
+                              return parseLocalISO(feed.last_synced_at).toLocaleDateString('de-DE');
                             } catch {
                               return 'Datum ungültig';
                             }

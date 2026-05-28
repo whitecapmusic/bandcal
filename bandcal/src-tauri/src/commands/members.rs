@@ -216,15 +216,13 @@ mod tests {
 
     /// Helper: insert one member with id `mid`. Email must be UNIQUE per schema.
     async fn insert_member(pool: &sqlx::SqlitePool, mid: i64) {
-        sqlx::query(
-            "INSERT OR IGNORE INTO members (id, name, email, active) VALUES (?, ?, ?, 1)",
-        )
-        .bind(mid)
-        .bind(format!("M{}", mid))
-        .bind(format!("m{}@test.local", mid))
-        .execute(pool)
-        .await
-        .expect("insert member");
+        sqlx::query("INSERT OR IGNORE INTO members (id, name, email, active) VALUES (?, ?, ?, 1)")
+            .bind(mid)
+            .bind(format!("M{}", mid))
+            .bind(format!("m{}@test.local", mid))
+            .execute(pool)
+            .await
+            .expect("insert member");
     }
 
     /// Helper: insert one event with id `eid`, default sequence = 0.
@@ -281,11 +279,10 @@ mod tests {
                 .expect("read sequence");
             assert_eq!(seq, 1, "events.sequence must be bumped to 1");
 
-            let n_members: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count members");
+            let n_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
             assert_eq!(n_members, 0, "member row must be deleted");
         });
     }
@@ -310,19 +307,17 @@ mod tests {
                 "german guard message expected, got: {msg}"
             );
 
-            let n_members: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
-                    .fetch_one(&pool)
-                    .await
-                    .expect("count members");
+            let n_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
             assert_eq!(n_members, 1, "member row must still exist after guard");
 
-            let n_log: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM event_send_log WHERE member_id = 1",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("count event_send_log");
+            let n_log: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_send_log WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count event_send_log");
             assert_eq!(n_log, 1, "send-log row must still exist after guard");
 
             let seq: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = 100")
@@ -346,16 +341,14 @@ mod tests {
 
             delete_member_inner(&pool, 1).await.expect("delete ok");
 
-            let seq_100: i64 =
-                sqlx::query_scalar("SELECT sequence FROM events WHERE id = 100")
-                    .fetch_one(&pool)
-                    .await
-                    .expect("read sequence 100");
-            let seq_200: i64 =
-                sqlx::query_scalar("SELECT sequence FROM events WHERE id = 200")
-                    .fetch_one(&pool)
-                    .await
-                    .expect("read sequence 200");
+            let seq_100: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = 100")
+                .fetch_one(&pool)
+                .await
+                .expect("read sequence 100");
+            let seq_200: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = 200")
+                .fetch_one(&pool)
+                .await
+                .expect("read sequence 200");
             assert_eq!(seq_100, 1, "event 100 sequence must be 1");
             assert_eq!(seq_200, 1, "event 200 sequence must be 1");
         });

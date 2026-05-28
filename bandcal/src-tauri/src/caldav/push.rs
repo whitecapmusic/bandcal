@@ -732,7 +732,11 @@ mod tests {
             ),
         ];
         let segments = compute_segments(&blockers);
-        assert_eq!(segments.len(), 1, "adjacent same-member blockers must merge");
+        assert_eq!(
+            segments.len(),
+            1,
+            "adjacent same-member blockers must merge"
+        );
         assert_eq!(segments[0].start, "2026-06-01T10:00:00.000Z");
         assert_eq!(segments[0].end, "2026-06-01T12:00:00.000Z");
         assert_eq!(segments[0].initials, vec!["RL".to_string()]);

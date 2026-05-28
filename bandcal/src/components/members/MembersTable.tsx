@@ -85,11 +85,7 @@ export function MembersTable({
                 key={col.key}
                 role="columnheader"
                 aria-sort={
-                  sortCol === col.key
-                    ? sortDir === 'asc'
-                      ? 'ascending'
-                      : 'descending'
-                    : 'none'
+                  sortCol === col.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'
                 }
                 tabIndex={0}
                 className="px-4 py-3 text-left font-medium text-muted-foreground cursor-pointer hover:text-foreground transition-colors select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-inset"

@@ -271,7 +271,10 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         try {
           setStartTime(parseTimeFromISO(event.start_at));
         } catch (err) {
-          console.warn('[useEventForm] parseTimeFromISO(event.start_at) failed, using default', err);
+          console.warn(
+            '[useEventForm] parseTimeFromISO(event.start_at) failed, using default',
+            err,
+          );
           setStartTime('19:00');
         }
         setEndDate(parseLocalISO(event.end_at));
@@ -310,14 +313,20 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           try {
             setStartTime(parseTimeFromISO(prefill.startAt));
           } catch (err) {
-            console.warn('[useEventForm] parseTimeFromISO(prefill.startAt) failed, using default', err);
+            console.warn(
+              '[useEventForm] parseTimeFromISO(prefill.startAt) failed, using default',
+              err,
+            );
             setStartTime('19:00');
           }
           setEndDate(parseLocalISO(prefill.endAt));
           try {
             setEndTime(parseTimeFromISO(prefill.endAt));
           } catch (err) {
-            console.warn('[useEventForm] parseTimeFromISO(prefill.endAt) failed, using default', err);
+            console.warn(
+              '[useEventForm] parseTimeFromISO(prefill.endAt) failed, using default',
+              err,
+            );
             setEndTime('22:00');
           }
           setLocation(prefill.location);

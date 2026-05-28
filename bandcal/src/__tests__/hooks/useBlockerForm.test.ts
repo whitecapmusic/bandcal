@@ -196,7 +196,7 @@ describe('useBlockerForm', () => {
       // Assert — no recurrence error, createBlocker called with a Date end-spec
       expect(result.current.recurrenceError).toBeNull();
       expect(mockCreateBlocker).toHaveBeenCalledTimes(1);
-      const recEnd = mockCreateBlocker.mock.calls[0][8];
+      const recEnd: unknown = mockCreateBlocker.mock.calls[0][8];
       expect(recEnd).toHaveProperty('Date');
     });
 
@@ -217,7 +217,7 @@ describe('useBlockerForm', () => {
       // Assert
       expect(result.current.recurrenceError).toBeNull();
       expect(mockCreateBlocker).toHaveBeenCalledTimes(1);
-      const recEnd = mockCreateBlocker.mock.calls[0][8];
+      const recEnd: unknown = mockCreateBlocker.mock.calls[0][8];
       expect(recEnd).toEqual({ Count: 4 });
     });
 

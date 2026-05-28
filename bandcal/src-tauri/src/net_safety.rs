@@ -185,19 +185,25 @@ mod tests {
         assert!(is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
         assert!(is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
         assert!(is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
-        assert!(is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))));
+        assert!(is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
         assert!(is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
         assert!(is_blocked_ip(&"::1".parse::<IpAddr>().unwrap()));
         assert!(is_blocked_ip(&"fe80::1".parse::<IpAddr>().unwrap()));
         assert!(is_blocked_ip(&"fc00::1".parse::<IpAddr>().unwrap()));
         // IPv4-mapped loopback
-        assert!(is_blocked_ip(&"::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_blocked_ip(
+            &"::ffff:127.0.0.1".parse::<IpAddr>().unwrap()
+        ));
     }
 
     #[test]
     fn allows_public() {
         assert!(!is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(!is_blocked_ip(&IpAddr::V4(Ipv4Addr::new(140, 82, 121, 4))));
-        assert!(!is_blocked_ip(&"2606:4700:4700::1111".parse::<IpAddr>().unwrap()));
+        assert!(!is_blocked_ip(
+            &"2606:4700:4700::1111".parse::<IpAddr>().unwrap()
+        ));
     }
 }

@@ -104,7 +104,10 @@ impl std::fmt::Display for CaldavError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CaldavError::Unauthorized => {
-                write!(f, "App-Passwort ungueltig -- bitte in Einstellungen aktualisieren")
+                write!(
+                    f,
+                    "App-Passwort ungueltig -- bitte in Einstellungen aktualisieren"
+                )
             }
             CaldavError::Other(s) => write!(f, "{}", s),
         }
@@ -175,7 +178,10 @@ pub async fn caldav_request(
             status,
             text.chars().take(500).collect::<String>()
         );
-        Err(CaldavError::Other(format!("CalDAV-Fehler {}: {}", status, text)))
+        Err(CaldavError::Other(format!(
+            "CalDAV-Fehler {}: {}",
+            status, text
+        )))
     }
 }
 
@@ -596,8 +602,12 @@ fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> 
 
     let candidate_host = host_of(candidate)
         .ok_or_else(|| format!("Discovery-Ziel hat keinen gueltigen Host: {}", candidate))?;
-    let anchor_host = host_of(anchor)
-        .ok_or_else(|| format!("Konfigurierte CalDAV-URL hat keinen gueltigen Host: {}", anchor))?;
+    let anchor_host = host_of(anchor).ok_or_else(|| {
+        format!(
+            "Konfigurierte CalDAV-URL hat keinen gueltigen Host: {}",
+            anchor
+        )
+    })?;
 
     if registrable_domain(&candidate_host) != registrable_domain(&anchor_host) {
         return Err(format!(
@@ -888,7 +898,9 @@ mod tests {
     #[test]
     fn validate_discovered_url_accepts_matching_ipv6_anchor() {
         // L08: self-hosted IPv6 CalDAV: same IPv6 literal on both sides must PASS.
-        assert!(validate_discovered_url("https://[2001:db8::1]/", "https://[2001:db8::1]/dav").is_ok());
+        assert!(
+            validate_discovered_url("https://[2001:db8::1]/", "https://[2001:db8::1]/dav").is_ok()
+        );
     }
 
     #[test]
@@ -904,8 +916,7 @@ mod tests {
         // non-HTTPS URL, returning Err BEFORE any network request is made.
         let client = reqwest::Client::new();
         for bad in ["http://attacker.example/", "ftp://x/", "caldav.icloud.com"] {
-            let result =
-                tauri::async_runtime::block_on(discover(&client, bad, "user", "app-pw"));
+            let result = tauri::async_runtime::block_on(discover(&client, bad, "user", "app-pw"));
             assert!(result.is_err(), "non-https url {:?} must be rejected", bad);
             assert!(
                 result.unwrap_err().contains("HTTPS"),
@@ -938,29 +949,25 @@ mod tests {
 
     #[test]
     fn validate_accepts_same_host_self_hosted() {
-        assert!(validate_discovered_url(
-            "https://dav.example.org",
-            "https://dav.example.org/cal/"
-        )
-        .is_ok());
+        assert!(
+            validate_discovered_url("https://dav.example.org", "https://dav.example.org/cal/")
+                .is_ok()
+        );
     }
 
     #[test]
     fn validate_rejects_attacker_off_domain() {
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "https://evil.example/"
-        )
-        .is_err());
+        assert!(
+            validate_discovered_url("https://caldav.icloud.com", "https://evil.example/").is_err()
+        );
     }
 
     #[test]
     fn validate_rejects_http_downgrade() {
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "http://caldav.icloud.com/"
-        )
-        .is_err());
+        assert!(
+            validate_discovered_url("https://caldav.icloud.com", "http://caldav.icloud.com/")
+                .is_err()
+        );
     }
 
     #[test]
@@ -982,10 +989,8 @@ mod tests {
             "https://CALDAV.ICLOUD.COM/12345/calendars/"
         )
         .is_ok());
-        assert!(validate_discovered_url(
-            "https://caldav.icloud.com",
-            "https://EVIL.EXAMPLE/"
-        )
-        .is_err());
+        assert!(
+            validate_discovered_url("https://caldav.icloud.com", "https://EVIL.EXAMPLE/").is_err()
+        );
     }
 }

@@ -72,11 +72,7 @@ export default function Header() {
       <div className="flex items-center gap-2">
         {/* Last sync label */}
         {lastSyncAt && (
-          <span
-            aria-live="polite"
-            aria-atomic="true"
-            className="text-xs text-muted-foreground"
-          >
+          <span aria-live="polite" aria-atomic="true" className="text-xs text-muted-foreground">
             Letzter Sync:{' '}
             {formatDistanceToNow(new Date(lastSyncAt), { addSuffix: true, locale: de })}
           </span>

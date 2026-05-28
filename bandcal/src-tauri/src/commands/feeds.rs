@@ -303,10 +303,12 @@ mod tests {
     /// Seed one member, two enabled feeds, two feed-sourced blockers (one per
     /// feed), and one manual blocker. Returns (member_id, feed1_id, feed2_id).
     async fn seed_member_with_two_feeds(pool: &sqlx::SqlitePool) -> (i64, i64, i64) {
-        sqlx::query("INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)")
-            .execute(pool)
-            .await
-            .expect("insert member");
+        sqlx::query(
+            "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("insert member");
         sqlx::query(
             "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES \
              (10, 1, 'https://feed-one.test/a.ics', 1), \
@@ -379,7 +381,11 @@ mod tests {
             .into_iter()
             .map(|r| r.get::<i64, _>("id"))
             .collect();
-            assert_eq!(remaining, vec![20], "snapshot must exclude the deleted feed");
+            assert_eq!(
+                remaining,
+                vec![20],
+                "snapshot must exclude the deleted feed"
+            );
 
             tx.commit().await.expect("commit");
 
@@ -400,7 +406,11 @@ mod tests {
                 "all feed-sourced blockers wiped (restored later by re-sync)"
             );
             assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM blockers WHERE source = 'manual'").await,
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM blockers WHERE source = 'manual'"
+                )
+                .await,
                 1,
                 "manual blocker must be untouched"
             );
@@ -431,7 +441,11 @@ mod tests {
             tx.rollback().await.expect("rollback");
 
             assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM member_feeds WHERE member_id = 1").await,
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM member_feeds WHERE member_id = 1"
+                )
+                .await,
                 2,
                 "rollback must restore both feed rows"
             );

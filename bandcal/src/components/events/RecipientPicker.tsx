@@ -284,8 +284,8 @@ export function RecipientPicker({
       {/* Counter — Zaehler nur aktive Mitglieder (sonst '6/5 ausgewaehlt' bei
           gespeicherten Selections von inzwischen deaktivierten Mitgliedern). */}
       <p className="text-xs text-muted-foreground">
-        {selectedIds.filter((id) => activeIds.includes(id)).length}/{activeIds.length}{' '}
-        Mitglieder ausgewählt
+        {selectedIds.filter((id) => activeIds.includes(id)).length}/{activeIds.length} Mitglieder
+        ausgewählt
       </p>
 
       {/* Diff display (edit mode only) */}

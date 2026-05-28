@@ -1901,8 +1901,10 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
     // H-8: surface member-name → initials collisions before they collapse into
     // shared segments (one member would be unrepresented in the pushed ICS).
-    let push_member_names: Vec<String> =
-        rows.iter().map(|row| row.get::<String, _>("member_name")).collect();
+    let push_member_names: Vec<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("member_name"))
+        .collect();
     caldav::push::detect_initials_collisions(&push_member_names);
 
     // Build input tuples for segment computation
@@ -2224,11 +2226,7 @@ pub struct SyncAndNotifyResult {
 /// Log title+sequence for each event ID in one batched query, gated on
 /// `log::log_enabled!(Info)` so disabled-logging callers pay nothing.
 /// Replaces three N+1 per-event SELECT loops in `sync_and_notify` (L04).
-async fn log_events_for_send(
-    db: &sqlx::SqlitePool,
-    event_ids: &[i64],
-    label: &str,
-) {
+async fn log_events_for_send(db: &sqlx::SqlitePool, event_ids: &[i64], label: &str) {
     if !log::log_enabled!(log::Level::Info) || event_ids.is_empty() {
         return;
     }
@@ -2412,7 +2410,10 @@ pub async fn sync_and_notify(
     let new_event_ids: Vec<i64> = match new_query.fetch_all(&state.db).await {
         Ok(ids) => ids,
         Err(e) => {
-            log::warn!("Sync-and-Notify: Abfrage neuer Events fehlgeschlagen: {}", e);
+            log::warn!(
+                "Sync-and-Notify: Abfrage neuer Events fehlgeschlagen: {}",
+                e
+            );
             sync_errors.push(format!("E-Mail-Erkennung (neue Events): {}", e));
             Vec::new()
         }
@@ -2481,9 +2482,7 @@ pub async fn sync_and_notify(
             Ok(m) => match m.test_connection().await {
                 Ok(true) => Some(m),
                 _ => {
-                    log::warn!(
-                        "SMTP nicht erreichbar – Pro-Event-Verbindungsaufbau als Fallback"
-                    );
+                    log::warn!("SMTP nicht erreichbar – Pro-Event-Verbindungsaufbau als Fallback");
                     None
                 }
             },
@@ -2498,7 +2497,15 @@ pub async fn sync_and_notify(
 
     // Send emails for NEW events
     for event_id in &new_event_ids {
-        match send_invitation_inner(&state.db, &app, *event_id, shared_mailer.as_ref(), Some(&settings)).await {
+        match send_invitation_inner(
+            &state.db,
+            &app,
+            *event_id,
+            shared_mailer.as_ref(),
+            Some(&settings),
+        )
+        .await
+        {
             Ok(result) => {
                 new_emails_sent += result.succeeded as i64;
                 for e in result.errors {
@@ -2513,7 +2520,15 @@ pub async fn sync_and_notify(
 
     // Send emails for UPDATED events
     for event_id in &updated_event_ids {
-        match send_invitation_inner(&state.db, &app, *event_id, shared_mailer.as_ref(), Some(&settings)).await {
+        match send_invitation_inner(
+            &state.db,
+            &app,
+            *event_id,
+            shared_mailer.as_ref(),
+            Some(&settings),
+        )
+        .await
+        {
             Ok(result) => {
                 update_emails_sent += result.succeeded as i64;
                 for e in result.errors {
@@ -2582,7 +2597,17 @@ pub async fn sync_and_notify(
         // CANCELLED with a bumped sequence (set by `update_event` when the
         // user changed status via the EventModal). We only want to send the
         // CANCEL mail using the existing sequence.
-        match send_cancel_inner(&state.db, &app, *event_id, None, false, shared_mailer.as_ref(), Some(&settings)).await {
+        match send_cancel_inner(
+            &state.db,
+            &app,
+            *event_id,
+            None,
+            false,
+            shared_mailer.as_ref(),
+            Some(&settings),
+        )
+        .await
+        {
             Ok(result) => {
                 cancel_emails_sent += result.succeeded as i64;
                 for e in result.errors {
@@ -2844,8 +2869,10 @@ async fn push_blockers_to_caldav_inner(
 
     // H-8: surface member-name → initials collisions before they collapse into
     // shared segments (one member would be unrepresented in the pushed ICS).
-    let push_member_names: Vec<String> =
-        rows.iter().map(|row| row.get::<String, _>("member_name")).collect();
+    let push_member_names: Vec<String> = rows
+        .iter()
+        .map(|row| row.get::<String, _>("member_name"))
+        .collect();
     caldav::push::detect_initials_collisions(&push_member_names);
 
     // Build input tuples for segment computation
@@ -3445,7 +3472,12 @@ mod tests {
             .unwrap();
             assert_eq!(
                 all,
-                vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string()]
+                vec![
+                    "a".to_string(),
+                    "b".to_string(),
+                    "c".to_string(),
+                    "d".to_string()
+                ]
             );
         });
     }

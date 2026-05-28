@@ -14,9 +14,7 @@ import Settings from './routes/Settings';
 // `lazy(() => import(...))` branch is tree-shaken in `npm run build` and
 // the chunk for RouteCrasher is never emitted.
 const RouteCrasher = import.meta.env.DEV
-  ? lazy(() =>
-      import('./components/debug/RouteCrasher').then((m) => ({ default: m.RouteCrasher })),
-    )
+  ? lazy(() => import('./components/debug/RouteCrasher').then((m) => ({ default: m.RouteCrasher })))
   : null;
 
 const router = createHashRouter([

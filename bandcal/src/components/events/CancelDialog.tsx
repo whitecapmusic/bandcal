@@ -125,7 +125,9 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
         <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
           {/* aria-live Region — IMMER im DOM (nicht innerhalb von isCancelling), damit SR den Mount-stabilen Container sieht */}
-          <div role="status" aria-live="polite" className="sr-only">{liveStatus}</div>
+          <div role="status" aria-live="polite" className="sr-only">
+            {liveStatus}
+          </div>
 
           <AlertDialog.Title className="text-base font-semibold mb-1">
             Termin absagen

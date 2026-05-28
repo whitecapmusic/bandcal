@@ -819,14 +819,13 @@ pub async fn import_database(
 
     // H-7: read the running DB's migration version BEFORE closing it, so we can
     // fingerprint the imported DB against the schema this build expects.
-    let expected_version: i64 = sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT MAX(version) FROM _sqlx_migrations",
-    )
-    .fetch_one(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(0);
+    let expected_version: i64 =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
 
     // H-7: validate without trusting the path as a URI, reject symlinks, and
     // fingerprint the schema against _sqlx_migrations.
@@ -1073,7 +1072,11 @@ mod tests {
             let v = make_migrated_db(&path).await;
             let r = validate_import_source(&path, v).await;
             let _ = std::fs::remove_file(&path);
-            assert!(r.is_ok(), "a real BandCal DB at the expected version must validate: {:?}", r.err());
+            assert!(
+                r.is_ok(),
+                "a real BandCal DB at the expected version must validate: {:?}",
+                r.err()
+            );
         });
     }
 
@@ -1108,7 +1111,8 @@ mod tests {
             // filenames, so we assert the URI is not parsed: the (nonexistent)
             // literal file is rejected with an error rather than silently
             // opening some other DB via injected URI parameters.
-            let path = std::env::temp_dir().join("bandcal_test_q_param.sqlite?mode=memory&cache=shared");
+            let path =
+                std::env::temp_dir().join("bandcal_test_q_param.sqlite?mode=memory&cache=shared");
             let r = validate_import_source(&path, 1).await;
             assert!(
                 r.is_err(),
@@ -1171,10 +1175,12 @@ mod tests {
                 .await
                 .expect("set smtp password");
 
-            let public: SettingsPublic =
-                get_settings_inner(&pool).await.expect("settings").into();
+            let public: SettingsPublic = get_settings_inner(&pool).await.expect("settings").into();
             assert!(public.smtp_password_set, "non-empty smtp password -> set");
-            assert!(!public.caldav_password_set, "empty caldav password -> not set");
+            assert!(
+                !public.caldav_password_set,
+                "empty caldav password -> not set"
+            );
 
             let json = serde_json::to_string(&public).expect("serialize");
             assert!(

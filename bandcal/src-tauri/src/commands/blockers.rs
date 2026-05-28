@@ -647,8 +647,8 @@ fn expand_blocker_instances(
     };
 
     let recurrence_end = recurrence_end.unwrap_or(RecurrenceEnd::Count(52)); // safety cap
-    // H-10: resolve & validate the recurrence end date ONCE, fail-closed
-    // (see resolve_recurrence_end_date). Copy value reused in the loop below.
+                                                                             // H-10: resolve & validate the recurrence end date ONCE, fail-closed
+                                                                             // (see resolve_recurrence_end_date). Copy value reused in the loop below.
     let recurrence_end_date = resolve_recurrence_end_date(&recurrence_end, start_date)?;
 
     let mut instances = Vec::new();
@@ -758,8 +758,13 @@ pub async fn create_blocker(
     let mut total_inserted: i64 = 0;
 
     // Determine date instances to create (pure expansion — see expand_blocker_instances)
-    let instances: Vec<(String, String)> =
-        expand_blocker_instances(&start_at, &end_at, all_day, recurrence_pattern, recurrence_end)?;
+    let instances: Vec<(String, String)> = expand_blocker_instances(
+        &start_at,
+        &end_at,
+        all_day,
+        recurrence_pattern,
+        recurrence_end,
+    )?;
 
     // Generate a shared recurrence_group_id if there is more than one instance
     let recurrence_group_id: Option<String> = if instances.len() > 1 {
@@ -1006,7 +1011,10 @@ mod tests {
         let start = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
         let r = resolve_recurrence_end_date(&RecurrenceEnd::Date("2026-12-31".to_string()), start)
             .expect("valid end date");
-        assert_eq!(r, Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()));
+        assert_eq!(
+            r,
+            Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 31).unwrap())
+        );
     }
 
     #[test]
@@ -1019,11 +1027,9 @@ mod tests {
     #[test]
     fn recurrence_end_date_garbage_errors_not_silent() {
         let start = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let err = resolve_recurrence_end_date(
-            &RecurrenceEnd::Date("not-a-date".to_string()),
-            start,
-        )
-        .expect_err("garbage end date must error (fail-closed, not 365 blockers)");
+        let err =
+            resolve_recurrence_end_date(&RecurrenceEnd::Date("not-a-date".to_string()), start)
+                .expect_err("garbage end date must error (fail-closed, not 365 blockers)");
         match err {
             AppError::Other(m) => assert!(m.contains("Recurrence-Enddatum"), "got: {}", m),
             other => panic!("unexpected error variant: {:?}", other),
@@ -1033,11 +1039,9 @@ mod tests {
     #[test]
     fn recurrence_end_date_before_start_errors() {
         let start = chrono::NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let err = resolve_recurrence_end_date(
-            &RecurrenceEnd::Date("2026-01-01".to_string()),
-            start,
-        )
-        .expect_err("end before start must error");
+        let err =
+            resolve_recurrence_end_date(&RecurrenceEnd::Date("2026-01-01".to_string()), start)
+                .expect_err("end before start must error");
         match err {
             AppError::Other(m) => assert!(m.contains("vor dem Startdatum"), "got: {}", m),
             other => panic!("unexpected error variant: {:?}", other),
@@ -1132,8 +1136,16 @@ mod tests {
         assert_eq!(r[2].0, "2026-03-15T19:00:00.000Z");
         assert_eq!(r[2].1, "2026-03-15T21:00:00.000Z");
         for (s, e) in &r {
-            assert!(s.ends_with(".000Z") && !s.contains('+'), "canonical start: {}", s);
-            assert!(e.ends_with(".000Z") && !e.contains('+'), "canonical end: {}", e);
+            assert!(
+                s.ends_with(".000Z") && !s.contains('+'),
+                "canonical start: {}",
+                s
+            );
+            assert!(
+                e.ends_with(".000Z") && !e.contains('+'),
+                "canonical end: {}",
+                e
+            );
         }
     }
 

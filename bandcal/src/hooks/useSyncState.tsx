@@ -291,40 +291,37 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const triggerMemberSync = useCallback(
-    async (memberId: number): Promise<void> => {
-      if (isSyncingRef.current) return;
-      isSyncingRef.current = true;
-      setIsSyncing(true);
-      toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
-      try {
-        const result: SyncResult = await api.syncSingleMemberFeed(memberId);
-        const { message, description } = formatSyncResult(result);
-        const hasErrors = result.failed.length > 0;
-        if (hasErrors) {
-          toast.error(message, {
-            id: 'sync',
-            description,
-            duration: Infinity,
-          });
-        } else {
-          toast.success(message, {
-            id: 'sync',
-            description,
-            duration: 5000,
-          });
-        }
-        persistLastSync(new Date().toISOString());
-      } catch (err) {
-        const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
-        toast.error(msg, { id: 'sync', duration: Infinity });
-      } finally {
-        setIsSyncing(false);
-        isSyncingRef.current = false;
+  const triggerMemberSync = useCallback(async (memberId: number): Promise<void> => {
+    if (isSyncingRef.current) return;
+    isSyncingRef.current = true;
+    setIsSyncing(true);
+    toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
+    try {
+      const result: SyncResult = await api.syncSingleMemberFeed(memberId);
+      const { message, description } = formatSyncResult(result);
+      const hasErrors = result.failed.length > 0;
+      if (hasErrors) {
+        toast.error(message, {
+          id: 'sync',
+          description,
+          duration: Infinity,
+        });
+      } else {
+        toast.success(message, {
+          id: 'sync',
+          description,
+          duration: 5000,
+        });
       }
-    },
-    [],
-  );
+      persistLastSync(new Date().toISOString());
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
+      toast.error(msg, { id: 'sync', duration: Infinity });
+    } finally {
+      setIsSyncing(false);
+      isSyncingRef.current = false;
+    }
+  }, []);
 
   const cancel = useCallback((): void => {
     api.cancelSync().catch((err) => showApiError(err, 'Sync konnte nicht abgebrochen werden'));

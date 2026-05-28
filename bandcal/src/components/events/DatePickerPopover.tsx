@@ -166,6 +166,7 @@ export function DatePickerPopover({
           <div
             role="grid"
             aria-label="Datum waehlen"
+            tabIndex={-1}
             onKeyDown={handleGridKeyDown}
             className="grid grid-cols-7 gap-y-0.5"
           >

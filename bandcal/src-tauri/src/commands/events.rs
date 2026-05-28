@@ -263,11 +263,7 @@ pub async fn update_event_status(
 /// M-8: read + validate + write in one transaction so the status transition is
 /// checked against the same snapshot it overwrites, and assert the UPDATE
 /// actually hit a row (`rows_affected`) instead of silently succeeding on none.
-async fn update_event_status_inner(
-    db: &sqlx::SqlitePool,
-    id: i64,
-    status: String,
-) -> Result<()> {
+async fn update_event_status_inner(db: &sqlx::SqlitePool, id: i64, status: String) -> Result<()> {
     log::info!("Event-Status geaendert: {} -> {}", id, status);
 
     let mut tx = db.begin().await?;
@@ -1154,12 +1150,7 @@ mod tests {
     }
 
     /// Helper: insert one event with explicit type/status/sequence for status tests.
-    async fn insert_event_full(
-        pool: &sqlx::SqlitePool,
-        id: i64,
-        event_type: &str,
-        status: &str,
-    ) {
+    async fn insert_event_full(pool: &sqlx::SqlitePool, id: i64, event_type: &str, status: &str) {
         sqlx::query(
             "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
              VALUES (?, ?, 'T', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', ?, ?, 0)",
@@ -1212,7 +1203,10 @@ mod tests {
                 .expect("event still exists");
             let status: String = row.get("status");
             let sequence: i64 = row.get("sequence");
-            assert_eq!(status, "CANCELLED", "status must be unchanged after rollback");
+            assert_eq!(
+                status, "CANCELLED",
+                "status must be unchanged after rollback"
+            );
             assert_eq!(sequence, 0, "SEQUENCE must not have been bumped");
         });
     }

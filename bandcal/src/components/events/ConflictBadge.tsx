@@ -44,9 +44,7 @@ export function ConflictBadge({ conflicts, compact = false }: ConflictBadgeProps
   })();
 
   const wrapperLabel =
-    count === 1
-      ? `Konflikt: ${tooltipLines[0]}`
-      : `${count} Konflikte: ${tooltipLines.join('; ')}`;
+    count === 1 ? `Konflikt: ${tooltipLines[0]}` : `${count} Konflikte: ${tooltipLines.join('; ')}`;
 
   return (
     <TooltipProvider>

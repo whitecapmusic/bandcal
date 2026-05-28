@@ -78,9 +78,7 @@ export function TagsInput({ value, onChange, ariaLabel }: TagsInputProps) {
   type Option = { value: string; label: string };
   const options: Option[] = [
     ...filteredSuggestions.map((t) => ({ value: t, label: t })),
-    ...(showCustomOption
-      ? [{ value: inputVal.trim(), label: `“${inputVal}” hinzufügen` }]
-      : []),
+    ...(showCustomOption ? [{ value: inputVal.trim(), label: `“${inputVal}” hinzufügen` }] : []),
   ];
   const hasOptions = options.length > 0;
   const safeActiveIdx = hasOptions ? Math.min(activeIdx, options.length - 1) : 0;
