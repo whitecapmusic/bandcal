@@ -30,3 +30,6 @@
 # Internal planning / GSD workflow (kept local, not published)
 /.planning/
 /bandcal/.planning/
+
+# Machine-specific Cargo config (hardcoded local MSVC/linker paths; not portable)
+/bandcal/src-tauri/.cargo/config.toml
