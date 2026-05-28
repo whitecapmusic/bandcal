@@ -1,0 +1,88 @@
+# BandCal – Band-Termin-Manager
+
+BandCal is a **Tauri 2.0 desktop app** for managing a band's schedule: events, member
+availability, calendar invitations, and two-way calendar sync. It runs as a native
+Windows application with a German-language UI.
+
+> Status: **v0.3** · Single-developer hobby/portfolio project.
+
+## Features
+
+- **Events** — create and manage gigs, rehearsals, and other dates with a status
+  workflow (Option → Vertrag → Bestätigt → Abgesagt) and per-event-type colors.
+- **Members & availability** — track band members and their blockers (unavailable
+  periods); overlapping blockers are surfaced as conflicts.
+- **Calendar views** — month/list views with blocker overlays.
+- **ICS email invitations** — RFC 5545 compliant `.ics` invites sent via SMTP
+  (dual-MIME: text/plain + text/html + text/calendar + attachment).
+- **CalDAV / iCloud sync** — subscribe to per-member calendar feeds and push events
+  to a CalDAV calendar.
+- **Local-first** — all data lives in a local SQLite database; no cloud account
+  required.
+
+## Tech Stack
+
+| Layer    | Technology |
+|----------|------------|
+| Shell    | Tauri 2.0 (Rust) |
+| Frontend | React 19, TypeScript, Vite, Tailwind CSS v4, shadcn/ui, React Router v7 |
+| Backend  | Rust (Tauri commands), SQLx, SQLite (WAL), SMTP, HTTP/CalDAV |
+| Storage  | SQLite at the app data directory, migrations run on startup |
+
+The frontend talks to the Rust backend exclusively through `invoke()` wrappers in
+`bandcal/src/lib/api.ts`. Backend command modules live in `bandcal/src-tauri/src/commands/`.
+
+## Project Layout
+
+```
+.
+├── bandcal/                 # the application
+│   ├── src/                 # React + TypeScript frontend
+│   └── src-tauri/           # Rust backend (commands, SQLite, SMTP, HTTP)
+│       └── migrations/      # SQLx migration files
+├── README.md
+└── LICENSE
+```
+
+## Development
+
+Requires [Rust](https://www.rust-lang.org/tools/install) (stable) and
+[Node.js](https://nodejs.org/) (18+). All commands run from `bandcal/`:
+
+```bash
+cd bandcal
+npm install
+
+# Start dev (Vite HMR + Tauri window)
+npm run tauri dev
+
+# Type-check + production build
+npm run build
+
+# Build native installer (.msi / .exe)
+npm run tauri build
+
+# Rust-only type check (faster feedback)
+cd src-tauri && cargo check
+```
+
+### Tests
+
+```bash
+# Frontend (Vitest — hooks/lib)
+cd bandcal && npm run test
+
+# Backend (Rust unit tests)
+cd bandcal/src-tauri && cargo test
+```
+
+## Conventions
+
+- **UI language:** German throughout (labels, buttons, toasts, errors).
+- **Timestamps:** stored in UTC with a `Z` suffix; displayed in Europe/Berlin local time.
+- **Event UIDs:** generated once on insert (uuid v4), never regenerated; only the
+  iCalendar `sequence` increments on updates.
+
+## License
+
+[MIT](./LICENSE) © 2026 WhiteCapMusic

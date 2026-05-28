@@ -1,7 +1,17 @@
-# Tauri + React + Typescript
+# BandCal (application)
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+This is the BandCal application (Tauri 2.0 + React 19 + Rust).
+See the [top-level README](../README.md) for an overview, features, and the full
+development guide.
 
-## Recommended IDE Setup
+## Quick start
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+```bash
+npm install
+npm run tauri dev      # dev window with HMR
+npm run build          # type-check + production build
+npm run tauri build    # native installer (.msi / .exe)
+```
+
+- Frontend: `src/` (React + TypeScript)
+- Backend: `src-tauri/` (Rust commands, SQLite, SMTP, HTTP)

@@ -21,12 +21,12 @@
 # Graphify analysis outputs
 /graphify-out/
 /bandcal/graphify-out/
-/.planning/graphs/
 
 # Ad-hoc working artefacts
 /terminics/
 /04042026.txt
 /*.png
 
-# Accidental duplicate planning subtree (real one lives at repo root)
+# Internal planning / GSD workflow (kept local, not published)
+/.planning/
 /bandcal/.planning/
