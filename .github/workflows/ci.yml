@@ -128,6 +128,20 @@ jobs:
       - run: cargo fmt -- --check
         working-directory: bandcal/src-tauri
 
+  cargo-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      # RUSTSEC-2023-0071 (rsa "Marvin attack") is ignored: `rsa` is pulled in only via the
+      # optional sqlx-mysql feature, which is NOT enabled (Cargo.toml uses runtime-tokio + sqlite
+      # only), so it is never compiled into the shipped binary. No fixed upstream release exists.
+      - run: cargo audit --ignore RUSTSEC-2023-0071
+        working-directory: bandcal/src-tauri
+
   prettier:
     runs-on: ubuntu-latest
     timeout-minutes: 15
