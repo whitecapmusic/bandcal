@@ -1,10 +1,17 @@
 # BandCal – Band-Termin-Manager
 
+[![CI](https://github.com/whitecapmusic/bandcal/actions/workflows/ci.yml/badge.svg)](https://github.com/whitecapmusic/bandcal/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#development)
+[![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202.0-FFC131.svg)](https://tauri.app)
+
 BandCal is a **Tauri 2.0 desktop app** for managing a band's schedule: events, member
 availability, calendar invitations, and two-way calendar sync. It runs as a native
 Windows application with a German-language UI.
 
 > Status: **v0.3** · Single-developer hobby/portfolio project.
+>
+> Built installers are published on the [Releases](https://github.com/whitecapmusic/bandcal/releases) page.
 
 ## Features
 
