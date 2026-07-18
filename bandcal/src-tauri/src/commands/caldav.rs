@@ -103,6 +103,24 @@ async fn find_pushed_events_in_window(
     Ok(rows)
 }
 
+/// D-02 (CAL-02, Defense-in-Depth Teil a): loescht die `icloud_event_forwards`,
+/// deren zugehoerige `icloud_events`-Row vom 30-Tage-Cleanup gleich mitentfernt
+/// wird. Muss VOR dem bestehenden `DELETE FROM icloud_events WHERE start_at <
+/// cutoff` aufgerufen werden, damit die Subquery die Rows noch sieht. Ohne
+/// diesen Vorab-Cleanup wuerde `apply_icloud_changes_inner`s LEFT JOIN einen
+/// verwaisten Forward-Eintrag ohne passende icloud_events-Row finden und ein
+/// laengst vergangenes Event faelschlich als "auf iCloud geloescht" CANCELLEn.
+async fn delete_forwards_older_than(db: &sqlx::SqlitePool, cutoff: &str) -> Result<u64> {
+    let result = sqlx::query(
+        "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
+         SELECT id FROM icloud_events WHERE start_at < ?)",
+    )
+    .bind(cutoff)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 pub async fn sync_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
@@ -679,6 +697,14 @@ pub async fn sync_caldav_inner(
 
     // Delete cached events whose start_at < 30 days ago (cleanup)
     let cutoff = format_utc_canonical(now - chrono::Duration::days(30));
+
+    // D-02 (CAL-02, Defense-in-Depth Teil a): erst die zugehoerigen Forwards
+    // entfernen, BEVOR die icloud_events-Rows selbst geloescht werden -- die
+    // Subquery in delete_forwards_older_than muss die Rows noch sehen.
+    if let Err(e) = delete_forwards_older_than(db, &cutoff).await {
+        errors.push(format!("30-Tage-Forward-Cleanup-Fehler: {}", e));
+    }
+
     let delete_result = sqlx::query("DELETE FROM icloud_events WHERE start_at < ?")
         .bind(&cutoff)
         .execute(db)
@@ -1494,6 +1520,13 @@ async fn forward_icloud_event_inner(
 /// Compares current iCloud event fields against the snapshot stored at forward time.
 #[tauri::command]
 pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<ICloudChangeInfo>> {
+    // D-02 (CAL-02, Teil c) / L-3: dasselbe Sync-Fenster wie in
+    // apply_icloud_changes_inner, damit die schreibgeschuetzte
+    // ImportTab-Ansicht konsistent zum Mutations-Pfad bleibt.
+    let now = chrono::Utc::now();
+    let window_start = format_utc_canonical(now - chrono::Duration::days(7));
+    let window_end = format_utc_canonical(now + chrono::Duration::days(365));
+
     // Get all forwards with their current iCloud event data (LEFT JOIN to detect deletions)
     let rows = sqlx::query(
         "SELECT ief.icloud_event_id, ief.bandcal_event_id, \
@@ -1516,6 +1549,16 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
         let current_id: Option<i64> = row.get("current_id");
 
         if current_id.is_none() {
+            // D-02c / L-3: nur innerhalb des Sync-Fensters als "deleted"
+            // melden -- sonst ist die Row lediglich aus dem 30-Tage-Cache
+            // gefallen bzw. liegt ausserhalb des Push-Horizonts.
+            let source_start: String = row.get("source_start_at");
+            if source_start.as_str() < window_start.as_str()
+                || source_start.as_str() > window_end.as_str()
+            {
+                continue;
+            }
+
             // iCloud event was deleted (no longer in icloud_events table)
             changes.push(ICloudChangeInfo {
                 icloud_event_id,
@@ -1588,6 +1631,16 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 /// Deleted iCloud events set the BandCal event to CANCELLED + increment sequence.
 /// Returns (modified_count, cancelled_count).
 async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
+    // D-02 (CAL-02, Defense-in-Depth Teil b) / L-3: dasselbe Sync-Fenster wie
+    // sync_caldav_inner (now-7d..now+365d). Ein Forward ohne aktuelle
+    // icloud_events-Row wird nur dann als "auf iCloud geloescht" gewertet,
+    // wenn sein Snapshot-Start innerhalb dieses Fensters liegt -- sonst ist
+    // die Row schlicht aus dem Cache gefallen (30-Tage-Cleanup bzw.
+    // ausserhalb des Push-Horizonts), nicht wirklich remote geloescht.
+    let now = chrono::Utc::now();
+    let window_start = format_utc_canonical(now - chrono::Duration::days(7));
+    let window_end = format_utc_canonical(now + chrono::Duration::days(365));
+
     let rows = sqlx::query(
         "SELECT ief.icloud_event_id, ief.bandcal_event_id, \
          ief.source_etag, ief.source_title, ief.source_start_at, ief.source_end_at, \
@@ -1611,6 +1664,15 @@ async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usi
         let current_id: Option<i64> = row.get("current_id");
 
         if current_id.is_none() {
+            // D-02b / L-3: nur innerhalb des Sync-Fensters als "geloescht"
+            // interpretieren -- sonst weder Status noch Sequence anfassen.
+            let source_start: String = row.get("source_start_at");
+            if source_start.as_str() < window_start.as_str()
+                || source_start.as_str() > window_end.as_str()
+            {
+                continue;
+            }
+
             // iCloud event deleted -> cancel BandCal event (guard: only if not already cancelled)
             let result = sqlx::query(
                 "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
@@ -3205,6 +3267,116 @@ mod tests {
                 .expect("query");
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0], (1, "uid-1".to_string()));
+        });
+    }
+
+    /// D-02 (CAL-02a): the 30-day forward cleanup removes forwards whose
+    /// icloud_events row is about to be deleted by the same cutoff.
+    #[test]
+    fn cal02_forward_cleanup_removes_stale_forwards() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let old = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(40));
+            insert_event(&pool, 1, "CONFIRMED", "Alt", &old, &old, 0).await;
+            insert_icloud(&pool, 1, "ic-old", "Alt", &old, &old, "etag-1").await;
+            insert_forward(&pool, 1, 1, "Alt", &old, &old, "etag-1", false).await;
+
+            let cutoff = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(30));
+            let deleted = delete_forwards_older_than(&pool, &cutoff)
+                .await
+                .expect("cleanup");
+            assert_eq!(deleted, 1);
+
+            let remaining: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE icloud_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            assert_eq!(
+                remaining, 0,
+                "stale forward must be removed alongside the icloud_events row"
+            );
+        });
+    }
+
+    /// D-02b/L-3: a forward whose icloud_events row is gone must NOT be
+    /// interpreted as "deleted on iCloud" when its snapshot start lies
+    /// outside the sync window (here: far in the past, before now-7d).
+    #[test]
+    fn cal02_apply_changes_skips_out_of_window_forward() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let out_of_window =
+                format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(400));
+            insert_event(&pool, 1, "CONFIRMED", "Alt", &out_of_window, &out_of_window, 3).await;
+            // Project convention (per caldav.rs Step-A comment): PRAGMA foreign_keys
+            // is not enabled in production, so an icloud_events row can disappear
+            // (30-day cleanup) leaving a dangling forward. Mirror that here so the
+            // fixture can insert a forward with no matching icloud_events row.
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&pool)
+                .await
+                .expect("disable fk for orphan fixture");
+            // No matching icloud_events row -> current_id is NULL for this forward.
+            insert_forward(
+                &pool,
+                999,
+                1,
+                "Alt",
+                &out_of_window,
+                &out_of_window,
+                "etag-1",
+                false,
+            )
+            .await;
+
+            let (modified, cancelled) = apply_icloud_changes_inner(&pool).await.expect("apply");
+            assert_eq!(modified, 0);
+            assert_eq!(
+                cancelled, 0,
+                "out-of-window forward must not trigger a pseudo-deletion CANCEL"
+            );
+
+            let row = sqlx::query("SELECT status, sequence FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch event");
+            assert_eq!(row.get::<String, _>("status"), "CONFIRMED");
+            assert_eq!(row.get::<i64, _>("sequence"), 3);
+        });
+    }
+
+    /// Control: same setup, but source_start_at is inside the sync window ->
+    /// apply_icloud_changes_inner still cancels (existing in-window behavior
+    /// stays intact).
+    #[test]
+    fn cal02_apply_changes_cancels_in_window_forward() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let in_window = format_utc_canonical(chrono::Utc::now());
+            insert_event(&pool, 1, "CONFIRMED", "Alt", &in_window, &in_window, 3).await;
+            // See cal02_apply_changes_skips_out_of_window_forward: dangling forward
+            // fixture requires foreign_keys off (matches production convention).
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&pool)
+                .await
+                .expect("disable fk for orphan fixture");
+            insert_forward(&pool, 999, 1, "Alt", &in_window, &in_window, "etag-1", false).await;
+
+            let (modified, cancelled) = apply_icloud_changes_inner(&pool).await.expect("apply");
+            assert_eq!(modified, 0);
+            assert_eq!(
+                cancelled, 1,
+                "in-window forward without a current row IS a real deletion"
+            );
+
+            let row = sqlx::query("SELECT status, sequence FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch event");
+            assert_eq!(row.get::<String, _>("status"), "CANCELLED");
+            assert_eq!(row.get::<i64, _>("sequence"), 4);
         });
     }
 
