@@ -348,6 +348,9 @@ export interface SyncCaldavResult {
   deleted: number;
   errors: string[];
   cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
+  // D-09 (CAL-03): set when this run's deletion-detection was suspended
+  // because too many raw REPORT entries failed to parse.
+  syncWarning?: string | null;
 }
 
 export interface ICloudChangeInfo {

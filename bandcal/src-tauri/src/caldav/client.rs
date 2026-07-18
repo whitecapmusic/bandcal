@@ -305,6 +305,39 @@ pub async fn list_calendars(
 // Fetch Events
 // ---------------------------------------------------------------------------
 
+/// Result of [`fetch_events`]: parsed events for upsert, plus raw-uid/count
+/// bookkeeping so the caller can distinguish "no longer on iCloud" from
+/// "present on iCloud but unparsable" (D-07/CAL-03) -- a single ICS parse
+/// failure must never be mistaken for a remote deletion.
+pub struct FetchEventsResult {
+    /// Successfully parsed events (unchanged from the old `fetch_events` return).
+    pub events: Vec<ICloudEvent>,
+    /// One identifier per RAW XML entry (UID if parsable, else the href),
+    /// regardless of whether that entry's ICS body parsed into an `ICloudEvent`.
+    /// Deletion-detection callers should build their "still alive on iCloud"
+    /// UID set from this, not from `events`.
+    pub raw_uids: Vec<String>,
+    /// Total number of raw `<response>` entries returned by the REPORT.
+    pub raw_count: usize,
+    /// Number of raw entries that parsed into an `ICloudEvent` (== `events.len()`).
+    pub parsed_count: usize,
+}
+
+/// Extract the UID from a raw ICS VEVENT fragment without requiring a full
+/// calendar parse (D-07: used as the `raw_uids` fallback identifier when
+/// `parse_ics_event` fails on the very same fragment). Scans line-by-line for
+/// a line starting with `UID:`, trims an optional trailing `\r`, and returns
+/// the trimmed value after the colon. Returns `None` if no such line exists.
+fn extract_uid_from_ics(ics_data: &str) -> Option<String> {
+    for line in ics_data.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("UID:") {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
 /// Fetch events from a specific calendar within a time range.
 ///
 /// `calendar_url` is the full URL to the calendar resource
@@ -321,7 +354,7 @@ pub async fn fetch_events(
     password: &str,
     start_utc: &str,
     end_utc: &str,
-) -> Result<Vec<ICloudEvent>, CaldavError> {
+) -> Result<FetchEventsResult, CaldavError> {
     let query_body = xml::build_calendar_query(start_utc, end_utc);
 
     let resp = caldav_request(
@@ -338,8 +371,14 @@ pub async fn fetch_events(
     let raw_events = xml::parse_calendar_events(&resp).map_err(CaldavError::Other)?;
     let raw_count = raw_events.len();
     let mut events = Vec::new();
+    let mut raw_uids: Vec<String> = Vec::with_capacity(raw_count);
 
     for (href, etag, ics_data) in raw_events {
+        // D-07: every raw entry contributes an identifier to raw_uids
+        // regardless of whether it parses below -- a parse-skip must still
+        // count as "lebt noch auf iCloud" for deletion-detection purposes.
+        raw_uids.push(extract_uid_from_ics(&ics_data).unwrap_or_else(|| href.clone()));
+
         match parse_ics_event(&ics_data) {
             Some(mut ev) => {
                 ev.href = Some(href);
@@ -364,7 +403,12 @@ pub async fn fetch_events(
         raw_count
     );
 
-    Ok(events)
+    Ok(FetchEventsResult {
+        parsed_count: events.len(),
+        events,
+        raw_uids,
+        raw_count,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -847,6 +891,32 @@ mod tests {
             ev.start_at,
             ev.end_at
         );
+    }
+
+    /// D-07 (CAL-03): extract_uid_from_ics is the fallback identifier for
+    /// deletion-detection when a raw entry does not parse into an
+    /// `ICloudEvent` -- it must find the UID even in a multi-line fragment,
+    /// and return `None` when no UID line is present at all.
+    #[test]
+    fn extract_uid_from_ics_finds_uid_line() {
+        let ics = "BEGIN:VCALENDAR\r\n\
+                   VERSION:2.0\r\n\
+                   BEGIN:VEVENT\r\n\
+                   UID:some-uid-42\r\n\
+                   DTSTART:20260601T190000Z\r\n\
+                   SUMMARY:Test\r\n\
+                   END:VEVENT\r\n\
+                   END:VCALENDAR\r\n";
+        assert_eq!(extract_uid_from_ics(ics), Some("some-uid-42".to_string()));
+
+        let no_uid = "BEGIN:VCALENDAR\r\n\
+                      VERSION:2.0\r\n\
+                      BEGIN:VEVENT\r\n\
+                      DTSTART:20260601T190000Z\r\n\
+                      SUMMARY:Kein UID\r\n\
+                      END:VEVENT\r\n\
+                      END:VCALENDAR\r\n";
+        assert_eq!(extract_uid_from_ics(no_uid), None);
     }
 
     #[test]

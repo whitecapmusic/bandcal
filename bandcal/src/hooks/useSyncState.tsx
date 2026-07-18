@@ -154,6 +154,18 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
               duration: 10000,
             });
           }
+
+          // D-09 (CAL-03): surface a suspended deletion-detection run as its
+          // own warning toast, same pattern/duration as the push/pull warning.
+          const syncWarnings = [caldavResult?.syncWarning, blockerPullResult?.syncWarning].filter(
+            (w): w is string => !!w,
+          );
+          if (syncWarnings.length > 0) {
+            toast.warning('CalDAV-Sync: Lösch-Erkennung ausgesetzt', {
+              description: syncWarnings.join('\n'),
+              duration: 10000,
+            });
+          }
         }
       } catch (err) {
         // Sync-Fehler beim App-Start: kein Toast (per locked decision)

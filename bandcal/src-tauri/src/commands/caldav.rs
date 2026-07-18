@@ -67,6 +67,11 @@ pub struct SyncCaldavResponse {
     pub errors: Vec<String>,
     #[serde(default)]
     pub cancelled: bool,
+    /// D-09 (CAL-03): set when this run's deletion-detection was suspended
+    /// because too many raw REPORT entries failed to parse (see
+    /// `deletion_detection_suspended`). `None` on a normal run.
+    #[serde(default)]
+    pub sync_warning: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +126,19 @@ async fn delete_forwards_older_than(db: &sqlx::SqlitePool, cutoff: &str) -> Resu
     Ok(result.rows_affected())
 }
 
+/// D-08 (CAL-03): true when more than 10% of this run's raw REPORT entries
+/// failed to parse into an `ICloudEvent`. When true, callers must suspend
+/// deletion-detection for the run (D-09: user-visible via `sync_warning` +
+/// log) instead of silently risking a bulk of parse-skips being misread as
+/// remote deletions.
+fn deletion_detection_suspended(raw_count: usize, parsed_count: usize) -> bool {
+    if raw_count == 0 {
+        return false;
+    }
+    let skip_ratio = 1.0 - (parsed_count as f64 / raw_count as f64);
+    skip_ratio > 0.10
+}
+
 pub async fn sync_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
@@ -151,6 +169,7 @@ pub async fn sync_caldav_inner(
             deleted: 0,
             errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
             cancelled: false,
+            sync_warning: None,
         });
     }
 
@@ -170,7 +189,7 @@ pub async fn sync_caldav_inner(
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
     // Fetch events
-    let events = match caldav::client::fetch_events(
+    let fetch_result = match caldav::client::fetch_events(
         &client,
         &calendar_url,
         &username,
@@ -180,7 +199,7 @@ pub async fn sync_caldav_inner(
     )
     .await
     {
-        Ok(evts) => evts,
+        Ok(r) => r,
         Err(e) => {
             // M-11: typed auth detection instead of a fragile substring match.
             if e.is_unauthorized() {
@@ -201,6 +220,27 @@ pub async fn sync_caldav_inner(
         }
     };
 
+    // D-08/D-09 (CAL-03): decide up-front whether this run's deletion-detection
+    // must be suspended (raw parse-skip ratio > 10%), and build the user-visible
+    // warning once so every SyncCaldavResponse constructed below can carry it.
+    let raw_count = fetch_result.raw_count;
+    let parsed_count = fetch_result.parsed_count;
+    let suspend_deletion_detection = deletion_detection_suspended(raw_count, parsed_count);
+    let sync_warning: Option<String> = if suspend_deletion_detection {
+        let msg = format!(
+            "Lösch-Erkennung für diesen Lauf ausgesetzt — {} von {} Kalendereinträgen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        );
+        log::warn!("{}", msg);
+        Some(msg)
+    } else {
+        None
+    };
+
+    let events = fetch_result.events;
+    let raw_uids = fetch_result.raw_uids;
+
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
@@ -212,6 +252,7 @@ pub async fn sync_caldav_inner(
             deleted: 0,
             errors,
             cancelled: true,
+            sync_warning,
         });
     }
 
@@ -229,6 +270,7 @@ pub async fn sync_caldav_inner(
                 deleted: 0,
                 errors,
                 cancelled: true,
+                sync_warning,
             });
         }
 
@@ -333,7 +375,11 @@ pub async fn sync_caldav_inner(
 
     // --- Zombie cleanup: remove icloud_events within sync window that were NOT in the REPORT ---
     let mut zombie_deleted = 0usize;
-    let fetched_uids: Vec<&str> = events.iter().map(|e| e.uid.as_str()).collect();
+    // D-07 (CAL-03): build the "still alive on iCloud" UID set from the RAW
+    // REPORT entries (raw_uids), not just the successfully parsed events --
+    // a single ICS parse-skip must still count as "lebt noch auf iCloud" and
+    // must NOT be misread as a remote deletion.
+    let fetched_uids: Vec<&str> = raw_uids.iter().map(|s| s.as_str()).collect();
     // L03: O(1)-Lookup-Set fuer den Remote-Deletion-Loop unten; vermeidet
     // O(P*F) Linearscan ueber fetched_uids pro pushed-event.
     let fetched_uid_set: std::collections::HashSet<&str> = fetched_uids.iter().copied().collect();
@@ -346,10 +392,21 @@ pub async fn sync_caldav_inner(
             deleted: 0,
             errors,
             cancelled: true,
+            sync_warning,
         });
     }
 
-    if fetched_uids.is_empty() {
+    // D-08 (CAL-03): while deletion-detection is suspended for this run, skip
+    // BOTH the remote-deletion-loop AND the zombie-forward-lookup/Step-A/B
+    // cleanup below entirely -- neither may infer "deleted on iCloud" from a
+    // REPORT whose parse-skip ratio exceeded the 10% threshold.
+    if suspend_deletion_detection {
+        log::warn!(
+            "CalDAV Sync: Loesch-Erkennung ausgesetzt ({} von {} Eintraegen nicht parsebar) - Remote-Loeschungs-Erkennung und Zombie-Cleanup uebersprungen",
+            raw_count - parsed_count,
+            raw_count
+        );
+    } else if fetched_uids.is_empty() {
         log::warn!("CalDAV Sync: Keine Events im REPORT - ueberspringe Zombie-Cleanup");
     } else {
         let start_rfc = format_utc_canonical(start);
@@ -374,6 +431,7 @@ pub async fn sync_caldav_inner(
                             deleted: zombie_deleted,
                             errors,
                             cancelled: true,
+                            sync_warning,
                         });
                     }
                     if !fetched_uid_set.contains(caldav_uid.as_str()) {
@@ -747,6 +805,7 @@ pub async fn sync_caldav_inner(
         deleted,
         errors,
         cancelled: false,
+        sync_warning,
     })
 }
 
@@ -1144,7 +1203,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
     // Fetch events from the blocker calendar
-    let events = match caldav::client::fetch_events(
+    let fetch_result = match caldav::client::fetch_events(
         &client,
         &calendar_url,
         &username,
@@ -1154,7 +1213,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     )
     .await
     {
-        Ok(evts) => evts,
+        Ok(r) => r,
         Err(e) => {
             // M-11: typed auth detection instead of a fragile substring match
             // (same pattern as sync_caldav_inner).
@@ -1174,6 +1233,25 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
             return Err(AppError::Other(e.to_string()));
         }
     };
+
+    // D-08/D-09 (CAL-03): same skip-ratio gate as sync_caldav_inner.
+    let raw_count = fetch_result.raw_count;
+    let parsed_count = fetch_result.parsed_count;
+    let suspend_deletion_detection = deletion_detection_suspended(raw_count, parsed_count);
+    let sync_warning: Option<String> = if suspend_deletion_detection {
+        let msg = format!(
+            "Lösch-Erkennung für diesen Lauf ausgesetzt — {} von {} Kalendereinträgen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        );
+        log::warn!("{}", msg);
+        Some(msg)
+    } else {
+        None
+    };
+
+    let events = fetch_result.events;
+    let raw_uids = fetch_result.raw_uids;
 
     // Query all active members with names for initials matching
     let member_rows = sqlx::query("SELECT id, name FROM members WHERE active = 1")
@@ -1306,11 +1384,21 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         }
     }
 
-    // Reconciliation: delete blocker entries for events no longer on iCloud
-    let fetched_uids: Vec<&str> = events.iter().map(|e| e.uid.as_str()).collect();
+    // Reconciliation: delete blocker entries for events no longer on iCloud.
+    // D-07 (CAL-03): build from raw_uids, not just successfully parsed events.
+    let fetched_uids: Vec<&str> = raw_uids.iter().map(|s| s.as_str()).collect();
     let mut deleted = 0usize;
 
-    if fetched_uids.is_empty() {
+    // D-08 (CAL-03): suspend the reconciliation-DELETE while this run's
+    // parse-skip ratio exceeds 10% -- a bulk parse failure must not be
+    // misread as "no longer on iCloud" and delete live blockers.
+    if suspend_deletion_detection {
+        log::warn!(
+            "CalDAV Blocker-Sync: Loesch-Erkennung ausgesetzt ({} von {} Eintraegen nicht parsebar) - Reconciliation-Cleanup uebersprungen",
+            raw_count - parsed_count,
+            raw_count
+        );
+    } else if fetched_uids.is_empty() {
         log::warn!("CalDAV Blocker-Sync: Keine Events im REPORT - ueberspringe Cleanup");
     } else {
         // Bind live UIDs as one JSON-array via json_each (L01: avoids
@@ -1341,6 +1429,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         deleted,
         errors,
         cancelled: false,
+        sync_warning,
     })
 }
 
@@ -3097,6 +3186,25 @@ mod tests {
         }
     }
 
+    /// D-08 (CAL-03): 1 unparsable entry out of 10 (10% skip ratio) must NOT
+    /// suspend deletion-detection; 2 out of 10 (20%, over the threshold) MUST.
+    /// Exact boundary at 10% itself stays on the "not suspended" side.
+    #[test]
+    fn deletion_detection_suspended_threshold() {
+        assert!(
+            !deletion_detection_suspended(10, 9),
+            "1/10 (10%) skip ratio must not suspend deletion-detection"
+        );
+        assert!(
+            deletion_detection_suspended(10, 8),
+            "2/10 (20%) skip ratio must suspend deletion-detection"
+        );
+        assert!(
+            !deletion_detection_suspended(0, 0),
+            "an empty REPORT (raw_count=0) must not suspend deletion-detection"
+        );
+    }
+
     // ----- DB-backed regression tests for the cancel-flow / iCloud cluster -----
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -3309,7 +3417,16 @@ mod tests {
             let pool = setup_pool().await;
             let out_of_window =
                 format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(400));
-            insert_event(&pool, 1, "CONFIRMED", "Alt", &out_of_window, &out_of_window, 3).await;
+            insert_event(
+                &pool,
+                1,
+                "CONFIRMED",
+                "Alt",
+                &out_of_window,
+                &out_of_window,
+                3,
+            )
+            .await;
             // Project convention (per caldav.rs Step-A comment): PRAGMA foreign_keys
             // is not enabled in production, so an icloud_events row can disappear
             // (30-day cleanup) leaving a dangling forward. Mirror that here so the
@@ -3362,7 +3479,10 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("disable fk for orphan fixture");
-            insert_forward(&pool, 999, 1, "Alt", &in_window, &in_window, "etag-1", false).await;
+            insert_forward(
+                &pool, 999, 1, "Alt", &in_window, &in_window, "etag-1", false,
+            )
+            .await;
 
             let (modified, cancelled) = apply_icloud_changes_inner(&pool).await.expect("apply");
             assert_eq!(modified, 0);
