@@ -1133,6 +1133,31 @@ pub(crate) async fn send_invitation_inner(
             continue;
         }
 
+        // MAIL-01 / Landmine L-1: the removed member is by definition NOT in
+        // `all_members` (it was selected via the event_members-anti-join,
+        // :1023-1035 above), so the shared `attendees` list never contains it.
+        // Without this, the CANCEL ICS lists no ATTENDEE matching the
+        // recipient's own address, and RFC-5546-compliant calendar clients
+        // (Google/Outlook/Apple) silently discard the CANCEL. Build a
+        // per-member attendee list: the shared list PLUS this removed member,
+        // deduplicated by email (defensive — a removed member should never
+        // already appear in `attendees`, but a dupe would still be harmless
+        // to a calendar client; we dedupe to keep the ICS clean regardless).
+        let mut removed_attendees: Vec<AttendeeInfo> = attendees
+            .iter()
+            .filter(|a| a.email != member_email)
+            .map(|a| AttendeeInfo {
+                email: a.email.clone(),
+                name: a.name.clone(),
+                role: a.role.clone(),
+            })
+            .collect();
+        removed_attendees.push(AttendeeInfo {
+            email: member_email.clone(),
+            name: member_name.clone(),
+            role: member.get::<String, _>("role"),
+        });
+
         // Build CANCEL ICS — same argument shape as send_event_cancel.
         let ics = build_ics(
             "CANCEL",
@@ -1147,7 +1172,7 @@ pub(crate) async fn send_invitation_inner(
             event_all_day == 1,
             &settings.organizer_name,
             &settings.organizer_email,
-            &attendees,
+            &removed_attendees,
         )?;
 
         let subject = build_subject("CANCEL", &event_type, &event_title, false);
@@ -1512,13 +1537,17 @@ pub(crate) async fn send_cancel_inner(
     let event_all_day: i64 = event.get("all_day");
     let event_type: String = event.get("event_type");
 
-    // Load only members who previously received a REQUEST for this event
+    // MAIL-02: the REQUEST send-log is the sole source of truth for who must
+    // receive a CANCEL — deliberately NO `event_members` JOIN and NO
+    // `m.active = 1` filter. A member who was later deactivated or removed
+    // from event_members still received the original invite and must be
+    // told it is off, otherwise their calendar keeps a stale entry (D-01
+    // analog for MAIL-01, applied to the cancel path).
     let members = sqlx::query(
         "SELECT DISTINCT m.id, m.name, m.email, m.role \
          FROM members m \
-         JOIN event_members em ON em.member_id = m.id \
-         JOIN event_send_log esl ON esl.event_id = em.event_id AND esl.member_id = m.id \
-         WHERE em.event_id = ? AND m.role != 'Manager' AND m.active = 1 \
+         JOIN event_send_log esl ON esl.member_id = m.id \
+         WHERE esl.event_id = ? AND m.role != 'Manager' \
            AND esl.method = 'REQUEST' AND esl.status = 'sent'",
     )
     .bind(event_id)
@@ -1570,9 +1599,15 @@ pub(crate) async fn send_cancel_inner(
 
     if mutate_status_and_seq {
         // Public command path: flip status + bump sequence after SMTP gate.
+        // MAIL-03 / L-2: `AND status != 'CANCELLED'` makes this idempotent
+        // against retries — a retry against an already-CANCELLED event
+        // affects 0 rows, so `sequence` does not bump a second time. This
+        // guard is NOT meant to stop legitimate resend attempts to members
+        // whose CANCEL previously failed — that is the per-member duplicate
+        // guard below (`sequence_sent >= event_seq`), which is untouched.
         sqlx::query(
             "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-             updated_at = datetime('now') WHERE id = ?",
+             updated_at = datetime('now') WHERE id = ? AND status != 'CANCELLED'",
         )
         .bind(event_id)
         .execute(db)
@@ -1590,7 +1625,15 @@ pub(crate) async fn send_cancel_inner(
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    let attendees: Vec<AttendeeInfo> = all_members
+    // MAIL-02 Zusatzfix / Landmine L-1: `attendees` must cover the SAME
+    // expanded recipient circle as `members` above (REQUEST-log-driven,
+    // inactive/removed members included) — otherwise a newly-reached
+    // inactive/removed CANCEL recipient is not listed as ATTENDEE in the
+    // ICS they receive, and RFC-5546-compliant calendar clients silently
+    // discard the CANCEL (identical failure mode to MAIL-01). Union
+    // `all_members` (active event_members) with `members` (the expanded
+    // CANCEL recipient set), deduplicated by email.
+    let mut attendees: Vec<AttendeeInfo> = all_members
         .iter()
         .map(|m| AttendeeInfo {
             email: m.get::<String, _>("email"),
@@ -1598,6 +1641,16 @@ pub(crate) async fn send_cancel_inner(
             role: m.get::<String, _>("role"),
         })
         .collect();
+    for m in members.iter() {
+        let email: String = m.get("email");
+        if !attendees.iter().any(|a| a.email == email) {
+            attendees.push(AttendeeInfo {
+                email,
+                name: m.get::<String, _>("name"),
+                role: m.get::<String, _>("role"),
+            });
+        }
+    }
 
     let reason_str = cancel_reason.as_deref();
 
