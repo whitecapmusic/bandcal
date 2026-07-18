@@ -73,6 +73,36 @@ pub struct SyncCaldavResponse {
 // Internal sync logic (shared by sync_caldav command and select_caldav_calendar)
 // ---------------------------------------------------------------------------
 
+/// D-01 (CAL-01): pushed events whose `caldav_uid` must be checked against the
+/// current REPORT for remote-deletion detection. Window-bounded on BOTH sides,
+/// symmetric to `find_forwarded_sql`'s `ie.start_at >= ? AND ie.start_at <= ?`
+/// (caldav.rs, Zombie-Forward-Lookup): events ending before `start_rfc` are
+/// already past (existing lower bound); events starting after `end_rfc` (i.e.
+/// more than the sync window's ~365 days out) are still pushed/visible on
+/// iCloud, but our own REPORT never re-queries that far out, so they must
+/// NEVER be interpreted as "no longer on iCloud" just because they fall
+/// outside this run's fetch window.
+async fn find_pushed_events_in_window(
+    db: &sqlx::SqlitePool,
+    start_rfc: &str,
+    end_rfc: &str,
+) -> Result<Vec<(i64, String)>> {
+    let rows = sqlx::query_as::<_, (i64, String)>(
+        "SELECT cpl.item_id, cpl.caldav_uid \
+         FROM caldav_push_log cpl \
+         INNER JOIN events e ON cpl.item_id = e.id \
+         WHERE cpl.item_type = 'event' \
+           AND e.status != 'CANCELLED' \
+           AND e.end_at >= ? \
+           AND e.start_at <= ?",
+    )
+    .bind(start_rfc)
+    .bind(end_rfc)
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
 pub async fn sync_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
@@ -310,17 +340,7 @@ pub async fn sync_caldav_inner(
         // --- Detect BandCal-pushed events deleted on iCloud ---
         // If a pushed event's caldav_uid is no longer in the REPORT, iCloud deleted it.
         // Cancel locally instead of re-pushing.
-        let pushed_events_result = sqlx::query_as::<_, (i64, String)>(
-            "SELECT cpl.item_id, cpl.caldav_uid \
-             FROM caldav_push_log cpl \
-             INNER JOIN events e ON cpl.item_id = e.id \
-             WHERE cpl.item_type = 'event' \
-               AND e.status != 'CANCELLED' \
-               AND e.end_at >= ?",
-        )
-        .bind(&start_rfc)
-        .fetch_all(db)
-        .await;
+        let pushed_events_result = find_pushed_events_in_window(db, &start_rfc, &end_rfc).await;
 
         match pushed_events_result {
             Ok(pushed_rows) => {
@@ -3114,6 +3134,78 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert forward");
+    }
+
+    /// D-01 (CAL-01): a pushed event with `start_at` beyond `end_rfc` (>365
+    /// days out) must never surface from `find_pushed_events_in_window` — it
+    /// is still pushed/visible on iCloud, just outside this run's REPORT
+    /// window, and must not be mistaken for a remote deletion.
+    #[test]
+    fn cal01_event_beyond_end_rfc_excluded_from_remote_deletion() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(
+                &pool,
+                1,
+                "TENTATIVE",
+                "Weit in der Zukunft",
+                "2027-06-01T10:00:00.000Z",
+                "2027-06-01T11:00:00.000Z",
+                0,
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                 VALUES ('event', 1, 'uid-1')",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert push_log");
+
+            let start_rfc = "2026-06-24T00:00:00.000Z";
+            let end_rfc = "2026-07-19T00:00:00.000Z"; // well before the event's start_at
+            let rows = find_pushed_events_in_window(&pool, start_rfc, end_rfc)
+                .await
+                .expect("query");
+            assert!(
+                rows.is_empty(),
+                "event beyond end_rfc must NOT be selected for remote-deletion checks"
+            );
+        });
+    }
+
+    /// Control: a pushed event within the window IS still returned (existing
+    /// lower-bound behavior stays intact after adding the upper bound).
+    #[test]
+    fn cal01_event_within_window_included_control() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(
+                &pool,
+                1,
+                "TENTATIVE",
+                "Im Fenster",
+                "2026-07-01T10:00:00.000Z",
+                "2026-07-01T11:00:00.000Z",
+                0,
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                 VALUES ('event', 1, 'uid-1')",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert push_log");
+
+            let start_rfc = "2026-06-24T00:00:00.000Z";
+            let end_rfc = "2027-06-24T00:00:00.000Z";
+            let rows = find_pushed_events_in_window(&pool, start_rfc, end_rfc)
+                .await
+                .expect("query");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0], (1, "uid-1".to_string()));
+        });
     }
 
     /// K-3: an iCloud edit to an already-CANCELLED forwarded event must NOT
