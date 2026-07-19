@@ -670,21 +670,17 @@ pub async fn remove_band_logo(
 
 /// Export the SQLite database to a user-chosen location via native save dialog.
 ///
-/// Flushes the WAL journal first, then copies the main database file.
+/// PERS-01: uses `VACUUM INTO` against the running pool (which already points
+/// at `state.db_path`, the actually configured DB -- default or custom) to
+/// produce a transactionally consistent snapshot, instead of a raw file copy
+/// that can tear under concurrent writes.
 /// Returns the destination path on success.
 #[tauri::command]
 pub async fn export_database(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String> {
-    use tauri::Manager;
     use tauri_plugin_dialog::DialogExt;
-
-    let data_dir = app_handle
-        .path()
-        .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
-    let db_path = data_dir.join("bandcal.sqlite");
 
     // Open native save dialog
     let dest = app_handle
@@ -703,12 +699,25 @@ pub async fn export_database(
         None => return Err(AppError::Other("Abgebrochen".to_string())),
     };
 
-    // Flush WAL to main database file before copying
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&state.db)
-        .await?;
+    // VACUUM INTO fails if the destination file already exists (Landmine
+    // L-5): the native save dialog can return an existing path (overwrite
+    // confirmed by the OS dialog itself), so remove it first.
+    if dest.exists() {
+        std::fs::remove_file(&dest).map_err(|e| {
+            AppError::Other(format!(
+                "Vorhandene Zieldatei konnte nicht entfernt werden: {}",
+                e
+            ))
+        })?;
+    }
 
-    std::fs::copy(&db_path, &dest)
+    // Transactionally consistent snapshot -- respects state.db_path (the path
+    // of the running pool) automatically, and stays consistent even under
+    // concurrent writes.
+    sqlx::query("VACUUM INTO ?")
+        .bind(dest.to_string_lossy().to_string())
+        .execute(&state.db)
+        .await
         .map_err(|e| AppError::Other(format!("Sicherung fehlgeschlagen: {}", e)))?;
 
     log::info!("Datenbank-Sicherung erstellt: {}", dest.display());
@@ -770,7 +779,10 @@ async fn validate_import_source(source: &std::path::Path, expected_version: i64)
     check_pool.close().await;
 
     match imported_version {
-        Some(v) if v == expected_version => Ok(()),
+        // PERS-07: accept older, compatible backups too (v <= expected) -- the
+        // normal sqlx::migrate! startup path migrates them forward after
+        // restart. Never accept a newer/foreign schema (v > expected).
+        Some(v) if v <= expected_version => Ok(()),
         other => Err(AppError::Other(format!(
             "Inkompatibles Datenbank-Schema (erwartet Migrations-Version {}, gefunden {:?}) -- Import abgebrochen",
             expected_version, other
@@ -795,7 +807,12 @@ pub async fn import_database(
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
-    let db_path = data_dir.join("bandcal.sqlite");
+    // PERS-01: derive the primary db_path from state.db_path (the actually
+    // configured DB -- default or custom via change_db_path), not a
+    // hardcoded data_dir.join("bandcal.sqlite"). The timestamped backup path
+    // below stays in data_dir for Phase 1 (full close()/copy() robustness for
+    // custom paths is PERS-04, Phase 4, Landmine L-6 -- not pulled forward).
+    let db_path = state.db_path.clone();
 
     // Open native file picker
     let source = app_handle
@@ -846,9 +863,28 @@ pub async fn import_database(
     std::fs::copy(&source, &db_path)
         .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
 
-    // Remove WAL/SHM files for clean start
-    let _ = std::fs::remove_file(data_dir.join("bandcal.sqlite-wal"));
-    let _ = std::fs::remove_file(data_dir.join("bandcal.sqlite-shm"));
+    // Remove WAL/SHM files for clean start -- siblings of db_path (state.db_path),
+    // not hardcoded data_dir.join(...), so a custom DB location is respected.
+    let wal_path = {
+        let mut p = db_path.clone();
+        let file_name = p
+            .file_name()
+            .map(|n| format!("{}-wal", n.to_string_lossy()))
+            .unwrap_or_else(|| "bandcal.sqlite-wal".to_string());
+        p.set_file_name(file_name);
+        p
+    };
+    let shm_path = {
+        let mut p = db_path.clone();
+        let file_name = p
+            .file_name()
+            .map(|n| format!("{}-shm", n.to_string_lossy()))
+            .unwrap_or_else(|| "bandcal.sqlite-shm".to_string());
+        p.set_file_name(file_name);
+        p
+    };
+    let _ = std::fs::remove_file(&wal_path);
+    let _ = std::fs::remove_file(&shm_path);
 
     log::info!("Datenbank importiert von: {}", source.display());
 
@@ -1085,10 +1121,20 @@ mod tests {
         block_on(async {
             let path = temp_db_path("import_mismatch");
             let v = make_migrated_db(&path).await;
-            // H-7: a DB at a different migration version must be refused.
-            let r = validate_import_source(&path, v + 100).await;
+            // H-7/PERS-07: a DB at a NEWER migration version than expected
+            // (imported v > expected) must still be refused -- only v <=
+            // expected (older/equal, migratable forward on restart) is
+            // accepted. Previously this test passed `v + 100` as
+            // expected_version, which under the PERS-07 loosening now models
+            // the legitimate "import an older backup" case and would wrongly
+            // pass; `v - 100` correctly models an imported file newer than
+            // this build's schema (foreign/future schema), which must reject.
+            let r = validate_import_source(&path, v - 100).await;
             let _ = std::fs::remove_file(&path);
-            assert!(r.is_err(), "version mismatch must be rejected");
+            assert!(
+                r.is_err(),
+                "version mismatch (imported newer than expected) must be rejected"
+            );
         });
     }
 
