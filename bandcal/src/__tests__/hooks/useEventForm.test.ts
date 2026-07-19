@@ -9,6 +9,24 @@ vi.mock('@/lib/errors', () => ({
   showApiError: vi.fn(),
 }));
 
+// D-06c: control the authoritative getEventMembers reload path (eventMemberIds
+// undefined -> useEventForm must fetch it itself) and observe whether
+// updateEvent is ever reached.
+const mockGetEventMembers = vi.fn();
+const mockUpdateEvent = vi.fn();
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      getEventMembers: (...args: unknown[]) => mockGetEventMembers(...args) as Promise<unknown>,
+      updateEvent: (...args: unknown[]) => mockUpdateEvent(...args) as Promise<unknown>,
+    },
+  };
+});
+
 function makeParams(overrides: Partial<UseEventFormParams> = {}): UseEventFormParams {
   return {
     open: true,
@@ -25,6 +43,7 @@ function makeParams(overrides: Partial<UseEventFormParams> = {}): UseEventFormPa
 describe('useEventForm', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUpdateEvent.mockResolvedValue(undefined);
   });
 
   describe('create mode', () => {
@@ -154,6 +173,57 @@ describe('useEventForm', () => {
       // Assert — the guard throws before any updateEvent call and surfaces
       // a German error; CANCELLED is final.
       expect(result.current.saveError).toContain('Abgesagte Termine');
+    });
+
+    it('D-06c: eventMemberIds undefined -> authoritative getEventMembers reload succeeds, save proceeds', async () => {
+      // Arrange — eventMemberIds is undefined (unknown, e.g. after a batch-load
+      // failure elsewhere): useEventForm must reload it itself, authoritatively.
+      mockGetEventMembers.mockResolvedValueOnce([3, 4]);
+      const params = makeParams({ event: mockEvent, eventMemberIds: undefined });
+
+      // Act
+      const { result } = renderHook(() => useEventForm(params));
+
+      // Assert — reloaded recipients land in state and getEventMembers was
+      // called authoritatively for this event.
+      await waitFor(() => {
+        expect(result.current.recipientIds).toEqual([3, 4]);
+      });
+      expect(mockGetEventMembers).toHaveBeenCalledWith(mockEvent.id);
+
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      // Assert — save proceeds normally once recipients are known.
+      expect(mockUpdateEvent).toHaveBeenCalledTimes(1);
+      expect(result.current.saveError).toBeNull();
+    });
+
+    it('D-06c: eventMemberIds undefined -> authoritative reload fails, save is blocked before updateEvent', async () => {
+      // Arrange — both the batch load AND the single authoritative reload fail.
+      mockGetEventMembers.mockRejectedValueOnce(new Error('network down'));
+      const params = makeParams({ event: mockEvent, eventMemberIds: undefined });
+
+      // Act
+      const { result } = renderHook(() => useEventForm(params));
+
+      await waitFor(() => {
+        expect(mockGetEventMembers).toHaveBeenCalledWith(mockEvent.id);
+      });
+      // Let the rejected promise settle (recipientIds falls back to []).
+      await waitFor(() => {
+        expect(result.current.recipientIds).toEqual([]);
+      });
+
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      // Assert — a German error blocks the save; updateEvent must never fire
+      // with an unverified (possibly stale/empty) recipient list.
+      expect(result.current.saveError).toContain('Teilnehmer');
+      expect(mockUpdateEvent).not.toHaveBeenCalled();
     });
   });
 
