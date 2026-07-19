@@ -390,7 +390,13 @@ export const api = {
   exportDatabase: () => invoke<string>('export_database'),
   importDatabase: () => invoke('import_database'),
   getDbPath: () => invoke<string>('get_db_path'),
-  changeDbPath: () => invoke('change_db_path'),
+  // PERS-06: returns null on success (change applied, app restarts) or a
+  // structured conflict { folder } if the target already has a bandcal.sqlite
+  // -- the caller must then resolve it via applyDbPathChange(folder, action)
+  // instead of re-calling changeDbPath (which would re-open the folder picker).
+  changeDbPath: () => invoke<{ folder: string } | null>('change_db_path'),
+  applyDbPathChange: (folder: string, action: 'adopt' | 'overwrite') =>
+    invoke<void>('apply_db_path_change', { folder, action }),
   resetDbPath: () => invoke('reset_db_path'),
   uploadBandLogo: (data: string) => invoke('upload_band_logo', { data }),
   getBandLogo: () => invoke<string | null>('get_band_logo'),

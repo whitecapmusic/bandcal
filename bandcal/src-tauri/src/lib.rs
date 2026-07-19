@@ -101,6 +101,7 @@ pub fn run() {
             commands::settings::import_database,
             commands::settings::get_db_path,
             commands::settings::change_db_path,
+            commands::settings::apply_db_path_change,
             commands::settings::reset_db_path,
             commands::caldav::test_caldav_connection,
             commands::caldav::select_caldav_calendar,

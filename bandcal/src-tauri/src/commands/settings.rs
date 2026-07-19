@@ -898,39 +898,32 @@ pub async fn get_db_path(state: State<'_, AppState>) -> Result<String> {
     Ok(state.db_path.to_string_lossy().to_string())
 }
 
-/// Change the database storage location.
-/// Opens a native folder picker, validates write access, copies the DB,
-/// writes config, and restarts the app.
-#[tauri::command]
-pub async fn change_db_path(
-    app_handle: tauri::AppHandle,
-    state: State<'_, AppState>,
+/// PERS-06 (D-03): returned by `change_db_path` when the chosen target folder
+/// already contains a `bandcal.sqlite` -- the frontend must ask the user to
+/// explicitly "adopt" (NAS-sharing) or "overwrite" (with backup) via
+/// `apply_db_path_change`, instead of a silent copy-over.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbPathConflict {
+    pub folder: String,
+}
+
+/// D-05: pure self-copy check -- `new_db_path == current_db_path` is a no-op,
+/// never a conflict or a mutation. Extracted so it is independently testable.
+fn is_self_copy(new_path: &std::path::Path, current_path: &std::path::Path) -> bool {
+    new_path == current_path
+}
+
+/// Shared checkpoint/close/copy/write_config/restart flow. Used by both the
+/// non-conflict branch of `change_db_path` and the "overwrite" branch of
+/// `apply_db_path_change`, so the flow is implemented exactly once (no
+/// duplication of the Checkpoint/close/copy/write_config/restart block).
+async fn finish_db_path_change(
+    app_handle: &tauri::AppHandle,
+    state: &AppState,
+    new_db_path: std::path::PathBuf,
 ) -> Result<()> {
     use tauri::Manager;
-    use tauri_plugin_dialog::DialogExt;
-
-    // Open native folder picker (Rust-side, consistent with export/import pattern)
-    let folder = app_handle
-        .dialog()
-        .file()
-        .set_title("Datenbank-Speicherort auswählen")
-        .blocking_pick_folder();
-
-    let folder = match folder {
-        Some(path) => path
-            .as_path()
-            .ok_or_else(|| AppError::Other("Ungültiger Ordnerpfad".to_string()))?
-            .to_path_buf(),
-        None => return Err(AppError::Other("Abgebrochen".to_string())),
-    };
-
-    let new_db_path = folder.join("bandcal.sqlite");
-
-    // Validate: test-write a temp file to prove the directory is writable
-    let test_file = folder.join(".bandcal-write-test");
-    std::fs::write(&test_file, b"test")
-        .map_err(|e| AppError::Other(format!("Ordner nicht beschreibbar: {}", e)))?;
-    let _ = std::fs::remove_file(&test_file);
 
     // Flush WAL before copying
     let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -965,6 +958,135 @@ pub async fn change_db_path(
 
     // Restart
     app_handle.restart();
+}
+
+/// Change the database storage location.
+/// Opens a native folder picker, validates write access, then either applies
+/// the change directly (no conflict) or returns a structured `DbPathConflict`
+/// for the frontend to resolve via `apply_db_path_change` -- WITHOUT
+/// re-opening the folder picker (Landmine L-4).
+#[tauri::command]
+pub async fn change_db_path(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<DbPathConflict>> {
+    use tauri_plugin_dialog::DialogExt;
+
+    // Open native folder picker (Rust-side, consistent with export/import pattern)
+    let folder = app_handle
+        .dialog()
+        .file()
+        .set_title("Datenbank-Speicherort auswählen")
+        .blocking_pick_folder();
+
+    let folder = match folder {
+        Some(path) => path
+            .as_path()
+            .ok_or_else(|| AppError::Other("Ungültiger Ordnerpfad".to_string()))?
+            .to_path_buf(),
+        None => return Err(AppError::Other("Abgebrochen".to_string())),
+    };
+
+    let new_db_path = folder.join("bandcal.sqlite");
+
+    // D-05: new_db_path == state.db_path (self-copy) is a no-op -- nothing to
+    // do, no restart/copy needed.
+    if is_self_copy(&new_db_path, &state.db_path) {
+        return Ok(None);
+    }
+
+    // D-03: an existing bandcal.sqlite at the target must never be silently
+    // overwritten (NAS-sharing scenario). Return a structured conflict result
+    // instead of mutating anything -- the frontend must re-call with an
+    // explicit decision via apply_db_path_change.
+    if new_db_path.exists() {
+        return Ok(Some(DbPathConflict {
+            folder: folder.to_string_lossy().to_string(),
+        }));
+    }
+
+    // Validate: test-write a temp file to prove the directory is writable
+    let test_file = folder.join(".bandcal-write-test");
+    std::fs::write(&test_file, b"test")
+        .map_err(|e| AppError::Other(format!("Ordner nicht beschreibbar: {}", e)))?;
+    let _ = std::fs::remove_file(&test_file);
+
+    finish_db_path_change(&app_handle, &state, new_db_path).await?;
+    Ok(None)
+}
+
+/// Applies the user's explicit decision after `change_db_path` returned a
+/// `DbPathConflict` (Landmine L-4: the folder picker already ran once in
+/// `change_db_path` and must not be re-opened).
+///
+/// - `"adopt"` (D-04): the existing target DB AND the current DB at the old
+///   path are left untouched -- only the config is repointed at the existing
+///   target DB, then the app restarts (NAS-sharing scenario).
+/// - `"overwrite"`: a timestamp-backup of the EXISTING target file is made
+///   first (mirrors `import_database`'s backup pattern), then the shared
+///   checkpoint/close/copy/write_config/restart flow runs via
+///   `finish_db_path_change`.
+#[tauri::command]
+pub async fn apply_db_path_change(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    folder: String,
+    action: String,
+) -> Result<()> {
+    use tauri::Manager;
+
+    let new_db_path = std::path::PathBuf::from(&folder).join("bandcal.sqlite");
+
+    match action.as_str() {
+        "adopt" => {
+            // D-04: leave both the existing target DB and the current DB at
+            // the old path untouched -- just repoint config at the existing DB.
+            let data_dir = app_handle.path().app_data_dir().map_err(|e| {
+                AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e))
+            })?;
+
+            crate::config::write_config(
+                &data_dir,
+                &crate::config::DbConfig {
+                    db_path: Some(new_db_path.to_string_lossy().to_string()),
+                },
+            )
+            .map_err(|e| {
+                AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e))
+            })?;
+
+            log::info!(
+                "Datenbank-Speicherort auf vorhandene Datenbank umgestellt: {}",
+                new_db_path.display()
+            );
+
+            app_handle.restart();
+        }
+        "overwrite" => {
+            // Timestamp-backup of the EXISTING target file before overwriting
+            // it (mirrors import_database's backup pattern, settings.rs).
+            let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let backup_path = {
+                let mut p = new_db_path.clone();
+                let file_name = p
+                    .file_name()
+                    .map(|n| format!("{}.bak-{}", n.to_string_lossy(), timestamp))
+                    .unwrap_or_else(|| format!("bandcal.sqlite.bak-{}", timestamp));
+                p.set_file_name(file_name);
+                p
+            };
+            std::fs::copy(&new_db_path, &backup_path).map_err(|e| {
+                AppError::Other(format!("Backup der Zieldatei fehlgeschlagen: {}", e))
+            })?;
+            log::info!(
+                "Vorhandene Zieldatenbank gesichert: {}",
+                backup_path.display()
+            );
+
+            finish_db_path_change(&app_handle, &state, new_db_path).await
+        }
+        _ => Err(AppError::Other("Ungültige Aktion".to_string())),
+    }
 }
 
 /// Reset database path to default (app_data_dir).
@@ -1260,5 +1382,22 @@ mod tests {
             assert!(json.contains("\"smtp_password_set\":true"));
             assert!(json.contains("\"caldav_password_set\":false"));
         });
+    }
+
+    // ---------------------------------------------------------------------
+    // PERS-06 / D-05: change_db_path self-copy no-op guard.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn is_self_copy_same_path_is_true() {
+        let path = std::path::PathBuf::from("C:/data/bandcal.sqlite");
+        assert!(is_self_copy(&path, &path));
+    }
+
+    #[test]
+    fn is_self_copy_different_paths_is_false() {
+        let a = std::path::PathBuf::from("C:/data/bandcal.sqlite");
+        let b = std::path::PathBuf::from("D:/other/bandcal.sqlite");
+        assert!(!is_self_copy(&a, &b));
     }
 }
