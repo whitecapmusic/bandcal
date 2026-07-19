@@ -654,6 +654,12 @@ fn expand_blocker_instances(
     let mut instances = Vec::new();
     let mut current_start = start_date;
     let mut count = 0usize;
+    // BLOCK-01: capture the anchor day ONCE, before the loop. The Monthly
+    // branch below must always clamp against this original anchor, not
+    // against current_start.day() (which is itself the previous iteration's
+    // clamped result) -- otherwise a start anchored on day 31 permanently
+    // drifts to day 28 after the first February and never recovers.
+    let anchor_day = start_date.day();
 
     loop {
         let current_end = current_start + chrono::Duration::days(duration);
@@ -684,10 +690,10 @@ fn expand_blocker_instances(
                 let m = current_start.month();
                 let y = current_start.year();
                 let (new_y, new_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-                let day = current_start.day();
-                // Clamp to last day of new month
+                // Clamp to last day of new month, always against the original
+                // anchor_day (not the previous iteration's clamped day).
                 let last_day = days_in_month(new_y, new_m)?;
-                current_start = NaiveDate::from_ymd_opt(new_y, new_m, day.min(last_day))
+                current_start = NaiveDate::from_ymd_opt(new_y, new_m, anchor_day.min(last_day))
                     .unwrap_or(current_start + chrono::Duration::days(30));
             }
         }
