@@ -1150,6 +1150,26 @@ mod tests {
     }
 
     #[test]
+    fn expand_monthly_anchor_holds() {
+        // BLOCK-01: a monthly recurrence anchored on 2026-01-31 must keep the
+        // anchor day (31) every month, clamping only to each month's actual
+        // last day, instead of drifting permanently to day 28 after February.
+        let r = expand_blocker_instances(
+            "2026-01-31T00:00:00.000Z",
+            "2026-01-31T23:59:59.000Z",
+            true,
+            Some(RecurrencePattern::Monthly),
+            Some(RecurrenceEnd::Count(4)),
+        )
+        .expect("monthly expansion");
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0].0, "2026-01-31T00:00:00.000Z");
+        assert_eq!(r[1].0, "2026-02-28T00:00:00.000Z");
+        assert_eq!(r[2].0, "2026-03-31T00:00:00.000Z");
+        assert_eq!(r[3].0, "2026-04-30T00:00:00.000Z");
+    }
+
+    #[test]
     fn expand_allday_weekly_uses_fixed_bounds() {
         let r = expand_blocker_instances(
             "2026-03-01T00:00:00.000Z",
