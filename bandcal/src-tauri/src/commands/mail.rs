@@ -1453,6 +1453,123 @@ pub(crate) async fn send_invitation_inner(
     })
 }
 
+/// A CANCEL recipient in the expanded (REQUEST-send-log-driven) recipient
+/// circle. Deliberately owns its data (rather than borrowing a `SqliteRow`)
+/// so it can be returned from `expanded_cancel_recipients_and_attendees`
+/// without tying its lifetime to the query, and so it can be constructed
+/// and asserted on directly in DB-only regression tests.
+struct CancelRecipient {
+    id: i64,
+    name: String,
+    email: String,
+}
+
+/// MAIL-02 + MAIL-02-Zusatzfix (Landmine L-1): builds the expanded CANCEL
+/// recipient set (REQUEST-send-log-driven, includes inactive/removed
+/// members) together with an ATTENDEE list for the CANCEL ICS that covers
+/// the SAME expanded circle — union of active `event_members` and the
+/// expanded recipient set, deduplicated by email. Every CANCEL recipient
+/// therefore also appears as ATTENDEE in the ICS they receive (RFC 5546).
+///
+/// Extracted as a standalone DB-only helper (no SMTP dependency) so this
+/// recipient/attendee consistency can be regression-tested directly, without
+/// a live SMTP connection — see
+/// `mail02_cancel_reaches_removed_and_inactive_members_with_attendee_match`.
+async fn expanded_cancel_recipients_and_attendees(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+) -> Result<(Vec<CancelRecipient>, Vec<crate::ics::AttendeeInfo>)> {
+    use crate::ics::AttendeeInfo;
+    use sqlx::Row;
+
+    // MAIL-02: the REQUEST send-log is the sole source of truth for who must
+    // receive a CANCEL — deliberately NO `event_members` JOIN and NO
+    // `m.active = 1` filter. A member who was later deactivated or removed
+    // from event_members still received the original invite and must be
+    // told it is off, otherwise their calendar keeps a stale entry (D-01
+    // analog for MAIL-01, applied to the cancel path).
+    let members = sqlx::query(
+        "SELECT DISTINCT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_send_log esl ON esl.member_id = m.id \
+         WHERE esl.event_id = ? AND m.role != 'Manager' \
+           AND esl.method = 'REQUEST' AND esl.status = 'sent'",
+    )
+    .bind(event_id)
+    .fetch_all(db)
+    .await?;
+
+    // All active members for ATTENDEE list in ICS
+    let all_members = sqlx::query(
+        "SELECT m.id, m.name, m.email, m.role \
+         FROM members m \
+         JOIN event_members em ON em.member_id = m.id \
+         WHERE em.event_id = ? AND m.active = 1",
+    )
+    .bind(event_id)
+    .fetch_all(db)
+    .await?;
+
+    // `attendees` must cover the SAME expanded recipient circle as `members`
+    // above (REQUEST-log-driven, inactive/removed members included) —
+    // otherwise a newly-reached inactive/removed CANCEL recipient is not
+    // listed as ATTENDEE in the ICS they receive, and RFC-5546-compliant
+    // calendar clients silently discard the CANCEL (identical failure mode
+    // to MAIL-01). Union `all_members` (active event_members) with
+    // `members` (the expanded CANCEL recipient set), deduplicated by email.
+    let mut attendees: Vec<AttendeeInfo> = all_members
+        .iter()
+        .map(|m| AttendeeInfo {
+            email: m.get::<String, _>("email"),
+            name: m.get::<String, _>("name"),
+            role: m.get::<String, _>("role"),
+        })
+        .collect();
+    for m in members.iter() {
+        let email: String = m.get("email");
+        if !attendees.iter().any(|a| a.email == email) {
+            attendees.push(AttendeeInfo {
+                email,
+                name: m.get("name"),
+                role: m.get("role"),
+            });
+        }
+    }
+
+    let recipients: Vec<CancelRecipient> = members
+        .iter()
+        .map(|m| CancelRecipient {
+            id: m.get("id"),
+            name: m.get("name"),
+            email: m.get("email"),
+        })
+        .collect();
+
+    Ok((recipients, attendees))
+}
+
+/// MAIL-03 / Landmine L-2: idempotent CANCELLED status-flip + sequence bump.
+/// `AND status != 'CANCELLED'` makes a retry against an already-CANCELLED
+/// event a no-op UPDATE (0 rows affected), so `sequence` is not bumped a
+/// second time. This guard is NOT meant to stop legitimate resend attempts
+/// to members whose CANCEL previously failed — that is the per-member
+/// duplicate guard in `send_cancel_inner` (`sequence_sent >= event_seq`),
+/// which is untouched by this function.
+///
+/// Extracted as a standalone helper so this guard can be regression-tested
+/// directly, without a live SMTP connection — see
+/// `mail03_retry_on_cancelled_event_does_not_rebump_sequence`.
+async fn apply_cancel_status_flip(db: &sqlx::SqlitePool, event_id: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
+         updated_at = datetime('now') WHERE id = ? AND status != 'CANCELLED'",
+    )
+    .bind(event_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Send cancellation emails (METHOD:CANCEL) to all non-Manager active event members.
 ///
 /// Also updates the event status to 'CANCELLED' and increments SEQUENCE before sending.
@@ -1492,7 +1609,7 @@ pub(crate) async fn send_cancel_inner(
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
-    use crate::ics::{build_ics, AttendeeInfo};
+    use crate::ics::build_ics;
     use lettre::AsyncTransport;
     use sqlx::Row;
     use tauri::Emitter;
@@ -1537,22 +1654,13 @@ pub(crate) async fn send_cancel_inner(
     let event_all_day: i64 = event.get("all_day");
     let event_type: String = event.get("event_type");
 
-    // MAIL-02: the REQUEST send-log is the sole source of truth for who must
-    // receive a CANCEL — deliberately NO `event_members` JOIN and NO
-    // `m.active = 1` filter. A member who was later deactivated or removed
-    // from event_members still received the original invite and must be
-    // told it is off, otherwise their calendar keeps a stale entry (D-01
-    // analog for MAIL-01, applied to the cancel path).
-    let members = sqlx::query(
-        "SELECT DISTINCT m.id, m.name, m.email, m.role \
-         FROM members m \
-         JOIN event_send_log esl ON esl.member_id = m.id \
-         WHERE esl.event_id = ? AND m.role != 'Manager' \
-           AND esl.method = 'REQUEST' AND esl.status = 'sent'",
-    )
-    .bind(event_id)
-    .fetch_all(db)
-    .await?;
+    // MAIL-02 + Landmine L-1: expanded recipient set (REQUEST-send-log
+    // driven, inactive/removed members included) and a matching ATTENDEE
+    // list for the ICS (union with active event_members, deduped by email).
+    // Extracted into `expanded_cancel_recipients_and_attendees` so the
+    // recipient/attendee RFC-5546 consistency can be regression-tested
+    // directly (DB-only, no SMTP dependency).
+    let (members, attendees) = expanded_cancel_recipients_and_attendees(db, event_id).await?;
 
     let total_event_members: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM event_members em \
@@ -1568,17 +1676,6 @@ pub(crate) async fn send_cancel_inner(
         members.len(),
         total_event_members
     );
-
-    // All active members for ATTENDEE list in ICS
-    let all_members = sqlx::query(
-        "SELECT m.id, m.name, m.email, m.role \
-         FROM members m \
-         JOIN event_members em ON em.member_id = m.id \
-         WHERE em.event_id = ? AND m.active = 1",
-    )
-    .bind(event_id)
-    .fetch_all(db)
-    .await?;
 
     // Build SMTP transport (or reuse the shared one from sync_and_notify) — M12.
     // `owned_mailer` MUST be declared before the match so it outlives the borrow.
@@ -1599,19 +1696,12 @@ pub(crate) async fn send_cancel_inner(
 
     if mutate_status_and_seq {
         // Public command path: flip status + bump sequence after SMTP gate.
-        // MAIL-03 / L-2: `AND status != 'CANCELLED'` makes this idempotent
-        // against retries — a retry against an already-CANCELLED event
-        // affects 0 rows, so `sequence` does not bump a second time. This
-        // guard is NOT meant to stop legitimate resend attempts to members
-        // whose CANCEL previously failed — that is the per-member duplicate
-        // guard below (`sequence_sent >= event_seq`), which is untouched.
-        sqlx::query(
-            "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-             updated_at = datetime('now') WHERE id = ? AND status != 'CANCELLED'",
-        )
-        .bind(event_id)
-        .execute(db)
-        .await?;
+        // MAIL-03 / L-2: idempotent against retries (extracted, see
+        // `apply_cancel_status_flip`). NOT meant to stop legitimate resend
+        // attempts to members whose CANCEL previously failed — that is the
+        // per-member duplicate guard below (`sequence_sent >= event_seq`),
+        // which is untouched.
+        apply_cancel_status_flip(db, event_id).await?;
     }
 
     // Reload the (now incremented, or already-bumped) sequence for ICS generation.
@@ -1625,39 +1715,12 @@ pub(crate) async fn send_cancel_inner(
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    // MAIL-02 Zusatzfix / Landmine L-1: `attendees` must cover the SAME
-    // expanded recipient circle as `members` above (REQUEST-log-driven,
-    // inactive/removed members included) — otherwise a newly-reached
-    // inactive/removed CANCEL recipient is not listed as ATTENDEE in the
-    // ICS they receive, and RFC-5546-compliant calendar clients silently
-    // discard the CANCEL (identical failure mode to MAIL-01). Union
-    // `all_members` (active event_members) with `members` (the expanded
-    // CANCEL recipient set), deduplicated by email.
-    let mut attendees: Vec<AttendeeInfo> = all_members
-        .iter()
-        .map(|m| AttendeeInfo {
-            email: m.get::<String, _>("email"),
-            name: m.get::<String, _>("name"),
-            role: m.get::<String, _>("role"),
-        })
-        .collect();
-    for m in members.iter() {
-        let email: String = m.get("email");
-        if !attendees.iter().any(|a| a.email == email) {
-            attendees.push(AttendeeInfo {
-                email,
-                name: m.get::<String, _>("name"),
-                role: m.get::<String, _>("role"),
-            });
-        }
-    }
-
     let reason_str = cancel_reason.as_deref();
 
     for (i, member) in members.iter().enumerate() {
-        let member_id: i64 = member.get("id");
-        let member_name: String = member.get("name");
-        let member_email: String = member.get("email");
+        let member_id: i64 = member.id;
+        let member_name: String = member.name.clone();
+        let member_email: String = member.email.clone();
 
         // Per-member duplicate guard: skip if already sent CANCEL at this or higher sequence
         let already_sent: bool = sqlx::query_scalar::<_, i64>(
@@ -2114,5 +2177,201 @@ mod tests {
         );
         assert!(!result.contains("Wo:"));
         assert!(!result.contains("Beschreibung:"));
+    }
+
+    // ----- DB-backed regression tests for the MAIL-01/02/03 cluster fix -----
+    //
+    // These exercise `apply_cancel_status_flip` and
+    // `expanded_cancel_recipients_and_attendees` directly (DB-only, no SMTP)
+    // instead of `send_cancel_inner` as a whole — a full call requires a live
+    // SMTP handshake (`build_mailer` + `test_connection`), which is
+    // impractical in a unit test. Both helpers are the exact production
+    // logic `send_cancel_inner` calls, so this proves the fixed behaviour
+    // without duplicating it.
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    async fn mem_pool() -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    /// Minimal `events` fixture row (only the columns our queries touch).
+    async fn insert_event(pool: &sqlx::SqlitePool, id: i64, status: &str, seq: i64) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, status, sequence) \
+             VALUES (?, ?, 'Testevent', '2026-08-01T18:00:00.000Z', \
+             '2026-08-01T20:00:00.000Z', ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .bind(status)
+        .bind(seq)
+        .execute(pool)
+        .await
+        .expect("insert event");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_member(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        name: &str,
+        email: &str,
+        role: &str,
+        active: i64,
+    ) {
+        sqlx::query("INSERT INTO members (id, name, email, role, active) VALUES (?, ?, ?, ?, ?)")
+            .bind(id)
+            .bind(name)
+            .bind(email)
+            .bind(role)
+            .bind(active)
+            .execute(pool)
+            .await
+            .expect("insert member");
+    }
+
+    async fn insert_event_member(pool: &sqlx::SqlitePool, event_id: i64, member_id: i64) {
+        sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
+            .bind(event_id)
+            .bind(member_id)
+            .execute(pool)
+            .await
+            .expect("insert event_member");
+    }
+
+    /// MAIL-03 / Landmine L-2: a CANCEL retry against an event that is
+    /// already CANCELLED must not bump `sequence` a second time — otherwise
+    /// a legitimate resend attempt bumps SEQUENCE on every retry, which
+    /// would make RFC-5546 conflict resolution on the recipient's calendar
+    /// client unreliable (T-02-02).
+    #[test]
+    fn mail03_retry_on_cancelled_event_does_not_rebump_sequence() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CANCELLED", 5).await;
+
+            apply_cancel_status_flip(&pool, 1)
+                .await
+                .expect("status flip must not error on an already-CANCELLED event");
+
+            let (status, seq): (String, i64) =
+                sqlx::query_as("SELECT status, sequence FROM events WHERE id = ?")
+                    .bind(1)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("reload event");
+
+            assert_eq!(status, "CANCELLED");
+            assert_eq!(
+                seq, 5,
+                "a retry against an already-CANCELLED event must not bump sequence again"
+            );
+        });
+    }
+
+    /// MAIL-03 / Landmine L-2 (sanity counterpart): a genuine first-time
+    /// cancel of a non-CANCELLED event DOES flip status and bump sequence by
+    /// exactly one — proves the guard only suppresses the *retry* case.
+    #[test]
+    fn mail03_first_cancel_flips_status_and_bumps_sequence_once() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "TENTATIVE", 2).await;
+
+            apply_cancel_status_flip(&pool, 1)
+                .await
+                .expect("status flip on a non-CANCELLED event must succeed");
+
+            let (status, seq): (String, i64) =
+                sqlx::query_as("SELECT status, sequence FROM events WHERE id = ?")
+                    .bind(1)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("reload event");
+
+            assert_eq!(status, "CANCELLED");
+            assert_eq!(seq, 3, "first cancel must bump sequence by exactly one");
+        });
+    }
+
+    /// MAIL-02 + Landmine L-1 (combined Cluster-B regression): a member who
+    /// was removed from `event_members` (or deactivated) but has a
+    /// successful REQUEST send-log entry for the event must appear BOTH in
+    /// the expanded CANCEL recipient set AND in the ATTENDEE list of the ICS
+    /// built for that recipient set — otherwise an RFC-5546-compliant
+    /// calendar client silently discards the CANCEL (T-02-01).
+    #[test]
+    fn mail02_cancel_reaches_removed_and_inactive_members_with_attendee_match() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 0).await;
+
+            // Active member, still in event_members: baseline "normal" recipient.
+            insert_member(&pool, 1, "Anna Aktiv", "anna@band.de", "Musiker", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_send_log(&pool, 1, 1, 0, "REQUEST", "sent", None)
+                .await
+                .expect("insert send log (active member)");
+
+            // Removed member: got the original REQUEST, then was taken out of
+            // event_members entirely (e.g. no longer plays this gig).
+            insert_member(&pool, 2, "Bert Entfernt", "bert@band.de", "Musiker", 1).await;
+            insert_send_log(&pool, 1, 2, 0, "REQUEST", "sent", None)
+                .await
+                .expect("insert send log (removed member)");
+            // Deliberately no insert_event_member for member 2.
+
+            // Deactivated member: still in event_members, but `active = 0`.
+            insert_member(&pool, 3, "Clara Inaktiv", "clara@band.de", "Musiker", 0).await;
+            insert_event_member(&pool, 1, 3).await;
+            insert_send_log(&pool, 1, 3, 0, "REQUEST", "sent", None)
+                .await
+                .expect("insert send log (deactivated member)");
+
+            let (recipients, attendees) = expanded_cancel_recipients_and_attendees(&pool, 1)
+                .await
+                .expect("expanded recipients/attendees query");
+
+            let recipient_emails: Vec<&str> = recipients.iter().map(|r| r.email.as_str()).collect();
+            assert!(
+                recipient_emails.contains(&"bert@band.de"),
+                "removed member must still be a CANCEL recipient (MAIL-02): {:?}",
+                recipient_emails
+            );
+            assert!(
+                recipient_emails.contains(&"clara@band.de"),
+                "deactivated member must still be a CANCEL recipient (MAIL-02): {:?}",
+                recipient_emails
+            );
+            assert!(
+                recipient_emails.contains(&"anna@band.de"),
+                "active member must remain a CANCEL recipient: {:?}",
+                recipient_emails
+            );
+
+            // RFC-5546 core assertion: every recipient must also be listed as
+            // ATTENDEE, otherwise the calendar client silently drops the CANCEL.
+            let attendee_emails: Vec<&str> = attendees.iter().map(|a| a.email.as_str()).collect();
+            for email in &recipient_emails {
+                assert!(
+                    attendee_emails.contains(email),
+                    "recipient {} must also appear as ATTENDEE in the CANCEL ICS (Landmine L-1): attendees={:?}",
+                    email,
+                    attendee_emails
+                );
+            }
+        });
     }
 }
