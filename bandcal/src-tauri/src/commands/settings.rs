@@ -1093,6 +1093,24 @@ mod tests {
     }
 
     #[test]
+    fn validate_import_accepts_older_compatible_version() {
+        block_on(async {
+            let path = temp_db_path("import_older");
+            let v = make_migrated_db(&path).await;
+            // PERS-07: an older, migrated-forward-compatible DB (v <= expected)
+            // must be accepted -- the normal sqlx::migrate! startup path
+            // migrates it forward after restart.
+            let r = validate_import_source(&path, v + 1).await;
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                r.is_ok(),
+                "an older compatible DB (v <= expected) must validate: {:?}",
+                r.err()
+            );
+        });
+    }
+
+    #[test]
     fn validate_import_rejects_non_database_file() {
         block_on(async {
             let path = temp_db_path("import_garbage");
