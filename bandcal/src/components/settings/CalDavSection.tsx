@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type Settings, type CalendarInfo } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
+import { useSettings } from '@/hooks/useSettings';
 
 // MED-041: server-supplied calendar colors are rendered via inline backgroundColor.
 // Reject anything that isn't a strict 6-digit hex and fall back to a neutral grey
@@ -26,6 +27,11 @@ interface CalDavSectionProps {
 }
 
 export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
+  // AUD-017: patch the global SettingsContext directly after a successful
+  // connect/disconnect so Header.tsx's autoSendEnabled-Memo reflects
+  // caldav_connected without an app restart.
+  const { applyLocalSettingsPatch } = useSettings();
+
   const isConnected = settings.caldav_connected === 1;
 
   // Local state for input fields (not-connected mode).
@@ -124,6 +130,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setIsConnecting(true);
     try {
       const response = await api.selectCaldavCalendar(cal.href, cal.displayName);
+      applyLocalSettingsPatch({ caldav_connected: 1, caldav_calendar_name: cal.displayName });
       if (response.syncWarning) {
         // BE-ERR-01 / D-07 (Phase 15): kein roter Fehler -- Auswahl OK,
         // nur initialer Sync gescheitert (Quick-56-Pattern).
@@ -149,6 +156,11 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setIsDisconnecting(true);
     try {
       await api.disconnectCaldav();
+      applyLocalSettingsPatch({
+        caldav_connected: 0,
+        caldav_calendar_name: '',
+        caldav_blocker_calendar_name: '',
+      });
       toast.success('iCloud-Kalender getrennt', { duration: 5000 });
       setCalendars(null);
       setSelectedCalendar(null);

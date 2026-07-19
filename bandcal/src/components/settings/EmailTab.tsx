@@ -3,6 +3,7 @@ import { Check, Info, Loader2 } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Settings, api } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
+import { useSettings } from '@/hooks/useSettings';
 import { SettingsField } from './SettingsField';
 import { smtpPresets } from './SmtpPresets';
 import {
@@ -30,6 +31,10 @@ type TestStatus =
   | { phase: 'error'; message: string };
 
 export function EmailTab({ settings, refresh }: EmailTabProps) {
+  // AUD-017: patch the global SettingsContext directly after a successful save so
+  // Header.tsx's autoSendEnabled-Memo reflects the new state without an app restart.
+  const { applyLocalSettingsPatch } = useSettings();
+
   // Local mirror of SMTP fields — updated by preset selection and onValueChange callbacks
   const [smtpHost, setSmtpHost] = useState(settings.smtp_host);
   const [smtpPort, setSmtpPort] = useState(String(settings.smtp_port));
@@ -178,9 +183,12 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   }
 
   async function handleAutoSendToggle(checked: boolean) {
-    await api
-      .updateSetting('auto_send_mail_on_sync', checked ? '1' : '0')
-      .catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
+    try {
+      await api.updateSetting('auto_send_mail_on_sync', checked ? '1' : '0');
+      applyLocalSettingsPatch({ auto_send_mail_on_sync: checked ? 1 : 0 });
+    } catch (err) {
+      showApiError(err, 'Einstellung konnte nicht gespeichert werden');
+    }
     refresh();
   }
 
