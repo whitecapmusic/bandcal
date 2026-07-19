@@ -153,6 +153,14 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // "unknown" status reads fail-safe (possibly-sent) for dialog wording.
   const [sendStatusLoaded, setSendStatusLoaded] = useState(false);
 
+  // [D-06c / AUD-008] True once the current event's participant list is
+  // KNOWN — either passed in directly via eventMemberIds, or authoritatively
+  // reloaded via api.getEventMembers(). Stays false while unresolved or on
+  // reload failure, so handleSubmit can refuse to save with an unverified
+  // (possibly empty) recipient list — "unknown" must never be treated as
+  // "no recipients".
+  const [recipientsLoaded, setRecipientsLoaded] = useState(false);
+
   // iCloud event ID for forward tracking
   const [icloudEventId, setIcloudEventId] = useState<number | null>(null);
 
@@ -196,6 +204,17 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       }
 
       if (isEdit && event) {
+        // [D-06c / AUD-008] Der Teilnehmerkreis ist unbekannt (weder direkt
+        // uebergeben noch autoritativ nachgeladen) -- Speichern wuerde
+        // event_members mit einer unverifizierten (moeglicherweise leeren)
+        // Liste ueberschreiben. Blockiert, BEVOR api.updateEvent aufgerufen
+        // wird; ein seltener Doppel-Fehlschlag (Batch + Einzel-Reload) ist
+        // die Alternative zum stillen Datenverlust und strikt vorzuziehen.
+        if (!recipientsLoaded) {
+          throw new Error(
+            'Teilnehmer konnten nicht geladen werden — bitte Dialog schließen und erneut öffnen',
+          );
+        }
         // H-12: CANCELLED is final — never push edits to a cancelled event.
         // The Save button is disabled for CANCELLED events; this is the guard
         // behind it (defense in depth, also guards programmatic/race paths).
@@ -262,6 +281,11 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
     async function initForm() {
       if (event) {
+        // [D-06c] Zuruecksetzen VOR dem Aufloesen -- ein stales true von einem
+        // vorherigen Event darf nicht ueber ein Wieder-Oeffnen hinweg bestehen
+        // bleiben (sonst koennte ein neues Event mit unbekanntem Teilnehmerkreis
+        // faelschlich als "geladen" gelten).
+        setRecipientsLoaded(false);
         // Edit mode: populate from event (unchanged — preserves original selection)
         setEventType(event.event_type);
         setTitle(event.title);
@@ -288,9 +312,34 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setDescription(event.description ?? '');
         setManagerNotes(event.manager_notes ?? '');
         setAllDay(event.all_day === 1);
-        const recipients = eventMemberIds ?? [];
-        setRecipientIds(recipients);
-        setOriginalRecipientIds(recipients);
+        // [D-06c / AUD-008] "Unbekannt" (eventMemberIds === undefined, z.B.
+        // nach einem Batch-Load-Fehler in useEventsPage) darf niemals mit
+        // "leer" verwechselt werden. Ist der Teilnehmerkreis direkt bekannt,
+        // wird er uebernommen; ist er unbekannt, wird er HIER autoritativ
+        // per Einzel-Call nachgeladen. Schlaegt auch das fehl, bleibt
+        // recipientsLoaded=false — handleSubmit blockiert dann das Speichern.
+        if (eventMemberIds !== undefined) {
+          setRecipientIds(eventMemberIds);
+          setOriginalRecipientIds(eventMemberIds);
+          setRecipientsLoaded(true);
+        } else {
+          try {
+            const fetched = await api.getEventMembers(event.id);
+            if (!ignore) {
+              setRecipientIds(fetched);
+              setOriginalRecipientIds(fetched);
+              setRecipientsLoaded(true);
+            }
+          } catch (err) {
+            if (!ignore) {
+              console.warn('[useEventForm] getEventMembers failed', err);
+              setRecipientIds([]);
+              setOriginalRecipientIds([]);
+              // Intentionally do NOT set recipientsLoaded(true): unknown must
+              // remain fail-safe and block handleSubmit (D-06c).
+            }
+          }
+        }
         setIcloudEventId(null);
       } else {
         // Create or prefill mode: fetch all active members for default selection
