@@ -4,11 +4,18 @@ import { HardDrive, FolderOpen, RotateCcw, Loader2, Info } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 
+const DB_PATH_ADOPTED_FROM_KEY = 'bandcal:dbPathAdoptedFrom';
+
 export function DatabasePathSection() {
   const [dbPath, setDbPath] = useState('');
   const [isChanging, setIsChanging] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  // PERS-06 (D-03): set when change_db_path reports a conflict (target
+  // folder already has a bandcal.sqlite) -- the folder picker already ran
+  // once, so we must resolve via applyDbPathChange, not re-call changeDbPath.
+  const [conflictFolder, setConflictFolder] = useState<string | null>(null);
+  const [isApplyingConflict, setIsApplyingConflict] = useState(false);
 
   useEffect(() => {
     api
@@ -17,19 +24,67 @@ export function DatabasePathSection() {
       .catch(() => {});
   }, []);
 
+  // PERS-06 (D-04): after "Vorhandene Datenbank übernehmen" the app restarts
+  // before a toast could be shown -- show the deferred success toast once,
+  // naming the old path, on the first mount after restart.
+  useEffect(() => {
+    const adoptedFrom = localStorage.getItem(DB_PATH_ADOPTED_FROM_KEY);
+    if (adoptedFrom) {
+      toast.success(`Ihre bisherige Datenbank bleibt unter „${adoptedFrom}" erhalten.`);
+      localStorage.removeItem(DB_PATH_ADOPTED_FROM_KEY);
+    }
+  }, []);
+
   const isNetworkPath = dbPath.startsWith('\\\\') || dbPath.startsWith('//');
 
   async function handleChange() {
     setIsChanging(true);
     try {
-      // This call will not resolve on success -- app restarts
-      await api.changeDbPath();
+      // PERS-06: null means either applied directly (app restarts, this call
+      // never actually resolves in that case) or a self-copy no-op (D-05,
+      // nothing changed -- no visible action needed). A conflict result opens
+      // the confirm dialog below instead of re-calling changeDbPath.
+      const result = await api.changeDbPath();
+      if (result) {
+        setConflictFolder(result.folder);
+      }
+      setIsChanging(false);
     } catch (err) {
       const msg = typeof err === 'string' ? err : String(err);
       if (!msg.includes('Abgebrochen')) {
         toast.error(`Speicherort ändern fehlgeschlagen: ${msg}`);
       }
       setIsChanging(false);
+    }
+  }
+
+  async function handleAdoptExisting() {
+    if (!conflictFolder) return;
+    setIsApplyingConflict(true);
+    // D-04: persist the OLD path before applying -- the app restarts, so a
+    // toast now would be lost; this survives the restart via localStorage.
+    localStorage.setItem(DB_PATH_ADOPTED_FROM_KEY, dbPath);
+    try {
+      // This call will not resolve on success -- app restarts
+      await api.applyDbPathChange(conflictFolder, 'adopt');
+    } catch (err) {
+      localStorage.removeItem(DB_PATH_ADOPTED_FROM_KEY);
+      const msg = typeof err === 'string' ? err : String(err);
+      toast.error(`Übernehmen fehlgeschlagen: ${msg}`);
+      setIsApplyingConflict(false);
+    }
+  }
+
+  async function handleOverwriteExisting() {
+    if (!conflictFolder) return;
+    setIsApplyingConflict(true);
+    try {
+      // This call will not resolve on success -- app restarts
+      await api.applyDbPathChange(conflictFolder, 'overwrite');
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : String(err);
+      toast.error(`Überschreiben fehlgeschlagen: ${msg}`);
+      setIsApplyingConflict(false);
     }
   }
 
@@ -173,6 +228,78 @@ export function DatabasePathSection() {
                       Zurücksetzen
                     </button>
                   </AlertDialog.Action>
+                </div>
+              </>
+            )}
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+
+      {/* PERS-06 (D-03): conflict dialog -- target folder already has a
+          bandcal.sqlite. "Vorhandene Datenbank übernehmen" vs. "Überschreiben",
+          separate from the reset-confirm dialog above. */}
+      <AlertDialog.Root
+        open={conflictFolder !== null}
+        onOpenChange={(val) => {
+          if (!isApplyingConflict && !val) setConflictFolder(null);
+        }}
+      >
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
+          <AlertDialog.Content
+            className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[460px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
+            aria-describedby="db-path-conflict-description"
+          >
+            {isApplyingConflict ? (
+              <div className="flex flex-col items-center justify-center py-8 gap-4">
+                <Loader2 size={40} className="text-primary animate-spin" />
+                <p className="text-sm text-muted-foreground text-center">
+                  Speicherort wird geändert...
+                  <br />
+                  App wird neu gestartet
+                </p>
+              </div>
+            ) : (
+              <>
+                <AlertDialog.Title className="text-base font-semibold mb-1">
+                  Datenbank bereits vorhanden
+                </AlertDialog.Title>
+                <AlertDialog.Description
+                  id="db-path-conflict-description"
+                  className="text-sm text-muted-foreground mt-2 break-all"
+                >
+                  Im Ordner „{conflictFolder}" liegt bereits eine bandcal.sqlite. Soll die
+                  vorhandene Datenbank übernommen werden (z. B. wenn ein anderes Bandmitglied diesen
+                  Ordner bereits nutzt), oder soll sie überschrieben werden (vorherige Sicherung
+                  wird automatisch erstellt)?
+                </AlertDialog.Description>
+                <div className="mt-5 flex flex-col gap-2">
+                  <AlertDialog.Action asChild>
+                    <button
+                      type="button"
+                      onClick={() => void handleAdoptExisting()}
+                      className="px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+                    >
+                      Vorhandene Datenbank übernehmen
+                    </button>
+                  </AlertDialog.Action>
+                  <AlertDialog.Action asChild>
+                    <button
+                      type="button"
+                      onClick={() => void handleOverwriteExisting()}
+                      className="px-4 py-2 rounded-md border border-destructive/50 text-destructive text-sm font-medium hover:bg-destructive/10 transition-colors"
+                    >
+                      Überschreiben
+                    </button>
+                  </AlertDialog.Action>
+                  <AlertDialog.Cancel asChild>
+                    <button
+                      type="button"
+                      className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+                    >
+                      Abbrechen
+                    </button>
+                  </AlertDialog.Cancel>
                 </div>
               </>
             )}
