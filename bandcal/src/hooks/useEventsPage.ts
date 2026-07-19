@@ -196,6 +196,12 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       // Load member IDs per event in ONE batch call (FE-PERF-03 / D-14),
       // plus blockers + members in parallel.
       let map: Record<number, number[]> = {};
+      // [D-06a / AUD-008] Ein fehlgeschlagener Batch-Load darf memberMap nie
+      // ueberschreiben — sonst loescht das naechste Speichern eines VOELLIG
+      // ANDEREN, gerade offenen Events dessen komplette Teilnehmerliste
+      // (stiller Datenverlust). Bei Fehlschlag bleibt der bisherige
+      // memberMap-State unangetastet (kein setMemberMap weiter unten).
+      let batchLoadFailed = false;
       if (list.length > 0) {
         try {
           const ids = list.map((e) => e.id);
@@ -205,6 +211,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
           map = Object.fromEntries(Object.entries(record).map(([k, v]) => [Number(k), v]));
         } catch (err) {
           if (myId !== loadSeqRef.current) return [];
+          batchLoadFailed = true;
           showApiError(err, 'Teilnehmer konnten nicht geladen werden');
         }
       }
@@ -219,7 +226,13 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         }),
       ]);
       if (myId !== loadSeqRef.current) return [];
-      setMemberMap(map);
+      // [D-06a] Kein unbedingtes setMemberMap mehr — bei Batch-Fehlschlag bleibt
+      // der vorherige State erhalten statt mit einer leeren Map ueberschrieben
+      // zu werden. Blocker/Members-Laden laeuft bewusst IMMER weiter (kein
+      // frueher Return im obigen catch-Block, Landmine L-7).
+      if (!batchLoadFailed) {
+        setMemberMap(map);
+      }
       setBlockers(blkrs);
       setMembers(mbrs);
 

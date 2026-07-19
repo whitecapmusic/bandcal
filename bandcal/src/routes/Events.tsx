@@ -224,7 +224,7 @@ export default function Events({ defaultView }: EventsProps) {
         open={page.modalOpen}
         onOpenChange={page.handleModalOpenChange}
         event={page.editEvent}
-        eventMemberIds={page.editEvent ? (page.memberMap[page.editEvent.id] ?? []) : undefined}
+        eventMemberIds={page.editEvent ? page.memberMap[page.editEvent.id] : undefined}
         onSaved={() => {
           void page.handleSaved();
           // Refresh ImportTab to update forwarded status
