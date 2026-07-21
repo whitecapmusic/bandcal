@@ -1744,7 +1744,7 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 /// Modified iCloud events update the BandCal event fields + increment sequence.
 /// Deleted iCloud events set the BandCal event to CANCELLED + increment sequence.
 /// Returns (modified_count, cancelled_count).
-async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
+pub(crate) async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
     // D-02 (CAL-02, Defense-in-Depth Teil b) / L-3: dasselbe Sync-Fenster wie
     // sync_caldav_inner (now-7d..now+365d). Ein Forward ohne aktuelle
     // icloud_events-Row wird nur dann als "auf iCloud geloescht" gewertet,
@@ -2838,7 +2838,7 @@ pub async fn sync_and_notify(
 }
 
 /// Internal push events helper (without Tauri State wrapper).
-async fn push_events_to_caldav_inner(
+pub(crate) async fn push_events_to_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PushCaldavResponse> {
@@ -2986,7 +2986,7 @@ async fn push_events_to_caldav_inner(
 
 /// Internal push blockers helper (without Tauri State wrapper).
 /// Uses segment-based approach identical to push_blockers_to_caldav.
-async fn push_blockers_to_caldav_inner(
+pub(crate) async fn push_blockers_to_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PushCaldavResponse> {

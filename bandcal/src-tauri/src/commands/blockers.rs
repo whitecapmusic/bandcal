@@ -53,7 +53,9 @@ pub struct SyncResult {
     pub cancelled: bool,
 }
 
-#[derive(Debug, serde::Serialize)]
+/// `Clone` wird von `commands::sync::FullSyncResult` benoetigt (feeds_failed
+/// wird dort als Vec<SyncError> uebernommen, 02-02-PLAN.md Task 1).
+#[derive(Debug, serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncError {
     pub member_name: String,

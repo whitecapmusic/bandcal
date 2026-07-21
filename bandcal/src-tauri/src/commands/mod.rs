@@ -6,3 +6,4 @@ pub mod feeds;
 pub mod mail;
 pub mod members;
 pub mod settings;
+pub mod sync;
