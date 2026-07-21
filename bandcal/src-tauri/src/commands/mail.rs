@@ -848,7 +848,7 @@ pub async fn get_send_statuses_batch(
 
 /// Build an `AsyncSmtpTransport` from settings WITHOUT testing the connection.
 ///
-/// Reused by `send_invitation_inner`, `send_cancel_inner` and `sync_and_notify`
+/// Reused by `send_invitation_inner`, `send_cancel_inner` and `full_sync`
 /// so the encryption-match + credential wiring lives in exactly one place. The
 /// caller is responsible for `test_connection()` (the SMTP gate) — see M12.
 pub(crate) fn build_mailer(
@@ -894,7 +894,7 @@ pub(crate) fn build_mailer(
 }
 
 /// Load settings from the DB, enforce the SMTP-host guard, and build the mailer.
-/// Used by `sync_and_notify` to build ONE shared transport for all 3 mail loops.
+/// Used by `full_sync` to build ONE shared transport for all 3 mail loops.
 pub(crate) async fn build_mailer_from_db(
     db: &sqlx::SqlitePool,
 ) -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>> {
@@ -927,7 +927,7 @@ pub async fn send_event_invitation(
 }
 
 /// Inner implementation of send_event_invitation, callable without Tauri State wrapper.
-/// Used by both the Tauri command and `sync_and_notify`.
+/// Used by both the Tauri command and `full_sync`.
 pub(crate) async fn send_invitation_inner(
     db: &sqlx::SqlitePool,
     app: &tauri::AppHandle,
@@ -941,7 +941,7 @@ pub(crate) async fn send_invitation_inner(
     use sqlx::Row;
     use tauri::Emitter;
 
-    // L10: optional shared Settings (sync_and_notify loads once and threads them in,
+    // L10: optional shared Settings (full_sync loads once and threads them in,
     // avoiding K Singleton-Reads). None -> per-call load preserves the single-call
     // contract for direct callers.
     let owned_settings;
@@ -1052,7 +1052,7 @@ pub(crate) async fn send_invitation_inner(
     let prior_count: i64 = prior_send.get("cnt");
     let is_update = prior_count > 0;
 
-    // Build SMTP transport (or reuse the shared one from sync_and_notify).
+    // Build SMTP transport (or reuse the shared one from full_sync).
     // M12: when `shared_mailer` is Some, the caller already built + tested it ONCE,
     // so we skip the per-event handshake. When None, we build + test here.
     //
@@ -1068,7 +1068,7 @@ pub(crate) async fn send_invitation_inner(
             // are owned by update_event and never mutated here. Any future addition MUST
             // stay below this line.
             // D-03: single SMTP gate. For the None path the test runs here; for the Some
-            // path it already ran once in the caller (sync_and_notify).
+            // path it already ran once in the caller (full_sync).
             owned_mailer.test_connection().await.map_err(|e| {
                 log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
                 AppError::Smtp(e)
@@ -1590,13 +1590,13 @@ pub async fn send_event_cancel(
 
 /// Inner implementation of send_event_cancel, callable without Tauri State wrapper.
 ///
-/// Used by both the Tauri command (`send_event_cancel`) and `sync_and_notify`.
+/// Used by both the Tauri command (`send_event_cancel`) and `full_sync`.
 ///
 /// `mutate_status_and_seq`:
 /// - `true`  -> sets event status to CANCELLED and bumps sequence (used by the
 ///   CancelDialog flow where the event has not yet been flipped).
 /// - `false` -> assumes the caller already flipped status to CANCELLED and bumped
-///   the sequence (used by `sync_and_notify` after `update_event` has
+///   the sequence (used by `full_sync` after `update_event` has
 ///   already done both). The function still loads the (current)
 ///   sequence from the DB so the ICS carries the right value.
 pub(crate) async fn send_cancel_inner(
@@ -1677,7 +1677,7 @@ pub(crate) async fn send_cancel_inner(
         total_event_members
     );
 
-    // Build SMTP transport (or reuse the shared one from sync_and_notify) — M12.
+    // Build SMTP transport (or reuse the shared one from full_sync) — M12.
     // `owned_mailer` MUST be declared before the match so it outlives the borrow.
     let owned_mailer;
     let mailer: &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = match shared_mailer {
@@ -1685,7 +1685,7 @@ pub(crate) async fn send_cancel_inner(
         None => {
             owned_mailer = build_mailer(settings)?;
             // SMTP gate before any DB mutation, mirroring the public command's contract.
-            // (Some path: gate already ran once in sync_and_notify.)
+            // (Some path: gate already ran once in full_sync.)
             owned_mailer.test_connection().await.map_err(|e| {
                 log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
                 AppError::Smtp(e)

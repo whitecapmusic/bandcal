@@ -114,7 +114,6 @@ pub fn run() {
             commands::caldav::push_blockers_to_caldav,
             commands::caldav::push_events_to_caldav,
             commands::caldav::sync_caldav_blockers,
-            commands::caldav::sync_and_notify,
             commands::sync::full_sync,
         ])
         .run(tauri::generate_context!())

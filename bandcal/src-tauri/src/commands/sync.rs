@@ -5,9 +5,9 @@
 //! E-Mails, unter genau EINEM `try_begin_cancellable`-Guard, ausschliesslich
 //! `_inner`-Aufrufe (Deadlock-Konvention, siehe 02-RESEARCH.md Pitfall 1).
 //!
-//! `sync_and_notify` (caldav.rs) bleibt bis zu seiner Entfernung in Plan
-//! 02-03 (D-13) unangetastet bestehen -- `full_sync` ist die neue,
-//! zu bevorzugende Oberflaeche und wird in Task 2 vollstaendig implementiert.
+//! `full_sync` ist die alleinige Sync-Oberflaeche -- der vormalige
+//! kombinierte Sync-und-Mail-Command wurde in Plan 02-03 (D-13) ersatzlos
+//! entfernt.
 
 use crate::commands::blockers::{sync_all_feeds_inner, SyncError};
 use crate::commands::caldav::{
@@ -248,9 +248,9 @@ pub(crate) async fn full_sync_inner(
     result.icloud_synced = sync_result.synced as i64;
     result.icloud_sync_warning = sync_result.sync_warning;
     // B6/M11: nicht-fatale Per-Event-CalDAV-Fehler aus sync_caldav_inner in
-    // sync_errors uebernehmen -- exakt das M11-Seeding aus sync_and_notify
-    // (caldav.rs). Ohne dieses Seeding waere ein Lauf mit stillen Per-Event-
-    // Fehlern faelschlich "fehlerfrei" (AUD-049-Klasse).
+    // sync_errors uebernehmen (M11-Seeding-Muster). Ohne dieses Seeding waere
+    // ein Lauf mit stillen Per-Event-Fehlern faelschlich "fehlerfrei"
+    // (AUD-049-Klasse).
     result
         .sync_errors
         .extend(sync_result.errors.into_iter().map(|e| format!("Sync: {}", e)));

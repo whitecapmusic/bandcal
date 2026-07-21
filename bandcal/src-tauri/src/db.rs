@@ -21,31 +21,23 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Startet eine stornierbare Sync-/Push-Operation.
+    /// Startet eine stornierbare Sync-/Push-Operation (D-11: einzige verbleibende
+    /// Variante seit der Entfernung des blockierenden `begin_cancellable` in
+    /// Plan 02-03 — alle Aufrufer laufen jetzt sofort-ablehnend statt zu warten).
     ///
-    /// Holt zuerst den exklusiven Sync-Lock (serialisiert gegen jede andere
-    /// stornierbare Operation), DANN wird das Cancel-Flag gelöscht. Gibt einen
-    /// Guard zurück, der für die gesamte Operation gehalten werden muss; beim
-    /// Droppen wird der Lock freigegeben.
-    ///
-    /// Reihenfolge ist wichtig: Der Reset passiert *nach* dem Holen des Locks,
-    /// sodass eine vorherige Operation vollständig beendet ist, bevor wir das Flag
-    /// löschen — und `cancel_sync` (das nur das Flag setzt, aber nie den Lock holt)
-    /// bleibt jederzeit reaktionsfähig.
-    pub async fn begin_cancellable(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        let guard = self.sync_lock.clone().lock_owned().await;
-        self.sync_cancel.store(false, Ordering::SeqCst);
-        guard
-    }
-
-    /// Nicht-blockierende Variante (D-11): lehnt sofort mit `None` ab, statt zu
-    /// warten, wenn bereits eine andere stornierbare Operation läuft.
+    /// Holt den exklusiven Sync-Lock nicht-blockierend; ist er bereits belegt,
+    /// wird sofort `None` zurückgegeben statt zu warten. Bei erfolgreichem Erwerb
+    /// wird das Cancel-Flag gelöscht und ein Guard zurückgegeben, der für die
+    /// gesamte Operation gehalten werden muss; beim Droppen wird der Lock
+    /// freigegeben.
     ///
     /// Kritische Reihenfolge (Pitfall 5): der Cancel-Reset darf NUR passieren,
     /// wenn der Lock tatsächlich erworben wurde — der `?`-Kurzschluss auf
     /// `try_lock_owned().ok()` verhindert den Reset bei belegtem Lock, sodass ein
     /// gerade laufender (evtl. gerade abgebrochener) Sync sein Cancel-Flag durch
-    /// einen fast gleichzeitigen, abgelehnten zweiten Versuch nicht verliert.
+    /// einen fast gleichzeitigen, abgelehnten zweiten Versuch nicht verliert —
+    /// und `cancel_sync` (das nur das Flag setzt, aber nie den Lock holt) bleibt
+    /// jederzeit reaktionsfähig.
     pub fn try_begin_cancellable(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let guard = self.sync_lock.clone().try_lock_owned().ok()?;
         self.sync_cancel.store(false, Ordering::SeqCst);
