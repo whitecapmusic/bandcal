@@ -2507,7 +2507,8 @@ pub async fn sync_and_notify(
     }
 
     // Push events to iCloud (non-fatal) + cancel propagation
-    match push_events_to_caldav_inner(&state.db, &state.sync_cancel).await {
+    // W1: sync_and_notify hat keinen full_sync_progress-Listener-Kontext -> None.
+    match push_events_to_caldav_inner(&state.db, &state.sync_cancel, None).await {
         Ok(r) if r.cancelled => {
             log::info!("Sync-and-Notify: Event-Push abgebrochen");
             return Ok(SyncAndNotifyResult {
@@ -2528,7 +2529,8 @@ pub async fn sync_and_notify(
     }
 
     // Push blockers to iCloud (non-fatal) + cancel propagation
-    match push_blockers_to_caldav_inner(&state.db, &state.sync_cancel).await {
+    // W1: sync_and_notify hat keinen full_sync_progress-Listener-Kontext -> None.
+    match push_blockers_to_caldav_inner(&state.db, &state.sync_cancel, None).await {
         Ok(r) if r.cancelled => {
             log::info!("Sync-and-Notify: Blocker-Push abgebrochen");
             return Ok(SyncAndNotifyResult {
@@ -2838,9 +2840,13 @@ pub async fn sync_and_notify(
 }
 
 /// Internal push events helper (without Tauri State wrapper).
+/// `app` (W1): optional AppHandle fuer die Per-Item-Fortschritts-Zaehler
+/// ueber `full_sync_progress` (None an den bestehenden sync_and_notify-
+/// Call-Sites, Some(&app) von full_sync_inner).
 pub(crate) async fn push_events_to_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<PushCaldavResponse> {
     let settings = read_caldav_push_settings(db, "event").await?;
     let (calendar_url, username, password) = match settings {
@@ -2899,13 +2905,14 @@ pub(crate) async fn push_events_to_caldav_inner(
         }
     }
 
-    for event in &events {
+    let total_events = events.len();
+    for (idx, event) in events.iter().enumerate() {
         // D-13 (Phase 14): cancel check per event
         if cancel.load(Ordering::SeqCst) {
             log::info!(
                 "CalDAV Event-Push (inner) abgebrochen durch Benutzer ({} von {} gepusht)",
                 pushed,
-                events.len()
+                total_events
             );
             return Ok(PushCaldavResponse {
                 pushed,
@@ -2933,6 +2940,15 @@ pub(crate) async fn push_events_to_caldav_inner(
             Ok(()) => pushed += 1,
             Err(e) => errors.push(format!("Event {}: {}", event.id, e)),
         }
+
+        // W1: echte Push-Zaehler statt Label-only (D-01-Beispiel "Events pushen… 5/50").
+        crate::commands::sync::emit_progress(
+            app,
+            crate::commands::sync::SyncPhase::Icloud,
+            "Events werden gepusht…",
+            Some(idx + 1),
+            Some(total_events),
+        );
     }
 
     // D-13 (Phase 14): cancel check before orphan cleanup
@@ -2986,9 +3002,13 @@ pub(crate) async fn push_events_to_caldav_inner(
 
 /// Internal push blockers helper (without Tauri State wrapper).
 /// Uses segment-based approach identical to push_blockers_to_caldav.
+/// `app` (W1): optional AppHandle fuer die Per-Item-Fortschritts-Zaehler
+/// ueber `full_sync_progress` (None an den bestehenden sync_and_notify-
+/// Call-Sites, Some(&app) von full_sync_inner).
 pub(crate) async fn push_blockers_to_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<PushCaldavResponse> {
     let settings = read_caldav_push_settings(db, "blocker").await?;
     let (calendar_url, username, password) = match settings {
@@ -3091,14 +3111,15 @@ pub(crate) async fn push_blockers_to_caldav_inner(
 
     let segments = caldav::push::compute_segments(&blocker_inputs);
 
+    let total_segments = segments.len();
     let mut pushed_hashes: Vec<i64> = Vec::new();
-    for seg in &segments {
+    for (idx, seg) in segments.iter().enumerate() {
         // D-13 (Phase 14): cancel check per segment
         if cancel.load(Ordering::SeqCst) {
             log::info!(
                 "CalDAV Blocker-Push (inner) abgebrochen durch Benutzer (Segment-Loop, {} von {} gepusht)",
                 pushed,
-                segments.len()
+                total_segments
             );
             return Ok(PushCaldavResponse {
                 pushed,
@@ -3132,6 +3153,15 @@ pub(crate) async fn push_blockers_to_caldav_inner(
             }
             Err(e) => errors.push(format!("Segment {}: {}", summary, e)),
         }
+
+        // W1: echte Push-Zaehler statt Label-only.
+        crate::commands::sync::emit_progress(
+            app,
+            crate::commands::sync::SyncPhase::Icloud,
+            "Blocker werden gepusht…",
+            Some(idx + 1),
+            Some(total_segments),
+        );
     }
 
     // D-13 (Phase 14): cancel check before orphan cleanup
