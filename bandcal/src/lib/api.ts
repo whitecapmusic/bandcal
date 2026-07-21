@@ -124,6 +124,7 @@ export interface SyncResult {
   succeeded: number;
   failed: { memberName: string; error: string }[];
   skippedNoFeed: number;
+  cancelled?: boolean; // Backend-Feld aus Plan 02-01 (sync_all_feeds_inner)
 }
 
 export interface FeedValidationResult {
@@ -367,16 +368,56 @@ export interface PushCaldavResult {
   cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
 }
 
-export interface SyncAndNotifyResult {
-  synced: number;
+/** Phasen-Progress-Event von `full_sync` (D-01/D-02). Eigenstaendiges Event
+ *  `full_sync_progress`, NICHT dasselbe Schema wie `sync_progress`. */
+export interface FullSyncProgress {
+  phase: 'feeds' | 'icloud' | 'emails';
+  label: string;
+  done?: number | null;
+  total?: number | null;
+}
+
+/** Aggregiertes Ergebnis von `full_sync` (SYNC-01, D-13: ersetzt den
+ *  vormaligen kombinierten Sync-und-Mail-Result-Typ ersatzlos). Camelcase-
+ *  Spiegel von `commands::sync::FullSyncResult`. */
+export interface FullSyncResult {
+  // --- Phase 1: Feeds ---
+  feedsSucceeded: number;
+  feedsFailed: { memberName: string; error: string }[];
+  feedsSkippedNoFeed: number;
+
+  // --- Phase 2: iCloud (Import + Apply + Event-Push + Blocker-Push + Blocker-Pull) ---
+  icloudSynced: number;
+  icloudDeleted: number;
+  eventsPushed: number;
+  blockersPushed: number;
+  blockersPulled: number;
+  icloudErrors: string[];
+  icloudSyncWarning?: string | null;
+
+  /** B6-Pflichtfeld: nicht-fatale Per-Event-CalDAV-Fehler + Mail-Erkennungs-
+   *  Query-Fehler. Ohne dieses Feld waere D-12 ("zero errors of any kind")
+   *  aus dem Result nicht berechenbar. */
+  syncErrors: string[];
+
+  // --- Phase 3: E-Mails (nur befuellt wenn notify=true) ---
   newEmailsSent: number;
   updateEmailsSent: number;
-  /** Cancel-mails (METHOD:CANCEL) sent for events that became CANCELLED
-   *  since the last successful REQUEST. */
-  cancelEmailsSent?: number;
+  cancelEmailsSent: number;
   emailErrors: string[];
-  syncErrors: string[];
-  cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
+
+  /** D-10: gesetzt, wenn iCloud-Import oder Settings-Laden fatal fehlschlug --
+   *  die Mail-Phase wurde dann NICHT ausgefuehrt, die bis dahin gesammelten
+   *  Feed-/iCloud-Zaehler bleiben trotzdem sichtbar. */
+  fatalError?: string | null;
+
+  /** true, wenn full_sync per User-Abbruch vorzeitig zurueckkehrte. */
+  cancelled: boolean;
+
+  /** D-12 woertlich: true genau dann, wenn der Lauf komplett fehlerfrei und
+   *  nicht abgebrochen durchlief (inkl. syncErrors, B6). Einzige Quelle fuer
+   *  "Letzter Sync"-Gating (SYNC-07). */
+  success: boolean;
 }
 
 export const api = {
@@ -589,7 +630,10 @@ export const api = {
   pushBlockersToCaldav: (): Promise<PushCaldavResult> => invoke('push_blockers_to_caldav'),
   pushEventsToCaldav: (): Promise<PushCaldavResult> => invoke('push_events_to_caldav'),
   syncCaldavBlockers: (): Promise<SyncCaldavResult> => invoke('sync_caldav_blockers'),
-  syncAndNotify: (): Promise<SyncAndNotifyResult> => invoke('sync_and_notify'),
+  /** SYNC-01/D-13: alleiniger Voll-Sync-Einstieg -- ersetzt die vormalige
+   *  5-Command-Kette im Frontend restlos. notify=true sendet auch die drei
+   *  Mail-Loops (NEW/UPDATED/CANCELLED). */
+  fullSync: (notify: boolean): Promise<FullSyncResult> => invoke('full_sync', { notify }),
 };
 
 // ---------------------------------------------------------------------------

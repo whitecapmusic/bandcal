@@ -14,7 +14,7 @@ const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/setti
 function AppShellInner() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { triggerSync } = useSyncState();
+  const { triggerFullSync } = useSyncState();
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -33,7 +33,7 @@ function AppShellInner() {
 
       if (e.key === 's' || e.key === 'S') {
         e.preventDefault();
-        void triggerSync();
+        void triggerFullSync(false);
         return;
       }
 
@@ -46,7 +46,7 @@ function AppShellInner() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [navigate, triggerSync]);
+  }, [navigate, triggerFullSync]);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">

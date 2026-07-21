@@ -9,22 +9,18 @@ import {
 } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import {
-  api,
-  type SyncProgress,
-  type SyncResult,
-  type SyncCaldavResult,
-  type PushCaldavResult,
-  type SyncAndNotifyResult,
-} from '../lib/api';
+import { api, type SyncProgress, type SyncResult, type FullSyncResult } from '../lib/api';
 import { showApiError } from '@/lib/errors';
 
 interface SyncState {
   isSyncing: boolean;
   lastSyncAt: string | null; // ISO string
   caldavSyncError: string | null;
-  triggerSync: () => Promise<void>;
-  triggerSyncAndNotify: () => Promise<void>;
+  /** SYNC-01/D-13: alleiniger Voll-Sync-Einstieg -- ersetzt die vormals getrennten
+   *  Trigger-Funktionen fuer Nur-Sync und Sync-mit-Mailversand.
+   *  notify=false: nur synchronisieren (Header "Nur synchronisieren", Ctrl+S, Sperrtermine-
+   *  Button, Auto-Start). notify=true: zusaetzlich E-Mails versenden (Header-Dialog). */
+  triggerFullSync: (notify: boolean) => Promise<void>;
   triggerMemberSync: (memberId: number) => Promise<void>;
   cancel: () => void;
 }
@@ -51,6 +47,66 @@ function formatSyncResult(result: SyncResult): { message: string; description?: 
     message,
     description: parts.length > 0 ? parts.join('\n') : undefined,
   };
+}
+
+/** Erfolgs-/Warn-Toast-Zusammenfassung fuer einen vollstaendig durchgelaufenen
+ *  full_sync -- nur Zaehler > 0 nennen (D-01-Stil, keine leeren "0 X"-Fragmente). */
+function formatFullSyncCounters(result: FullSyncResult): string | undefined {
+  const parts: string[] = [];
+  if (result.feedsSucceeded > 0) parts.push(`${result.feedsSucceeded} Feeds`);
+  if (result.icloudSynced > 0) parts.push(`${result.icloudSynced} iCloud-Termine`);
+  const totalPushed = result.eventsPushed + result.blockersPushed;
+  if (totalPushed > 0) parts.push(`${totalPushed} gepusht`);
+  if (result.blockersPulled > 0) parts.push(`${result.blockersPulled} Blocker importiert`);
+  const totalEmails = result.newEmailsSent + result.updateEmailsSent + result.cancelEmailsSent;
+  if (totalEmails > 0) parts.push(`${totalEmails} E-Mails versendet`);
+  return parts.length > 0 ? parts.join(', ') : undefined;
+}
+
+/** D-03: Teil-Zusammenfassung fuer den Abbruch-/Teil-Lauf-Toast -- z.B.
+ *  "2 Termine gepusht, 3 E-Mails bereits versendet". Nur Zaehler > 0 nennen. */
+function formatFullSyncPartialSummary(result: FullSyncResult): string | undefined {
+  const parts: string[] = [];
+  const totalPushed = result.eventsPushed + result.blockersPushed;
+  if (totalPushed > 0) parts.push(`${totalPushed} Termine gepusht`);
+  if (result.feedsSucceeded > 0) parts.push(`${result.feedsSucceeded} Feeds synchronisiert`);
+  if (result.icloudSynced > 0) parts.push(`${result.icloudSynced} iCloud-Termine importiert`);
+  const totalEmails = result.newEmailsSent + result.updateEmailsSent + result.cancelEmailsSent;
+  if (totalEmails > 0) parts.push(`${totalEmails} E-Mails bereits versendet`);
+  return parts.length > 0 ? parts.join(', ') : undefined;
+}
+
+/** D-09: alle nicht-fatalen Teilfehler-Klassen fuer den Warn-Toast-Description-Text. */
+function collectFullSyncPartialErrors(result: FullSyncResult): string[] {
+  const lines: string[] = [];
+  if (result.feedsFailed.length > 0) {
+    lines.push(
+      `Feeds: ${result.feedsFailed.map((f) => `${f.memberName} (${f.error})`).join(', ')}`,
+    );
+  }
+  if (result.icloudErrors.length > 0) {
+    lines.push(`iCloud: ${result.icloudErrors.join('; ')}`);
+  }
+  if (result.syncErrors.length > 0) {
+    lines.push(`Sync: ${result.syncErrors.join('; ')}`);
+  }
+  if (result.emailErrors.length > 0) {
+    lines.push(`E-Mail: ${result.emailErrors.join('; ')}`);
+  }
+  if (result.icloudSyncWarning) {
+    lines.push(result.icloudSyncWarning);
+  }
+  return lines;
+}
+
+/** B3/D-08: caldavSyncError wird aus den Result-Daten abgeleitet statt aus einer
+ *  geworfenen Exception -- muss in JEDEM Ergebnispfad laufen (Setzen bei Fehlern,
+ *  Leeren bei Erfolg), sonst stirbt das Import-Tab-Badge nach der full_sync-
+ *  Migration dauerhaft, weil sie ihren einzigen bisherigen Producer verliert. */
+function deriveCaldavSyncError(result: FullSyncResult): string | null {
+  if (result.fatalError) return result.fatalError;
+  if (result.icloudErrors.length > 0) return result.icloudErrors.join('; ');
+  return null;
 }
 
 export function SyncProvider({ children }: { children: React.ReactNode }) {
@@ -82,146 +138,75 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
-  const triggerSync = useCallback(async (): Promise<void> => {
+  // SYNC-01/D-13: alleiniger Voll-Sync-Kern. `silent` unterdrueckt NUR den
+  // fatalError-Toast (D-08: CalDAV-Startfehler beim App-Start erzeugen keinen
+  // Toast, nur das Badge) -- der Cancel-Toast und der Teilfehler-Warn-Toast
+  // feuern unveraendert, weil sie schon heute (Feed-/Push-Teilfehler,
+  // Nutzer-Klick auf "Abbrechen") sowohl am Start als auch manuell sichtbar sind.
+  const runFullSync = useCallback(async (notify: boolean, silent: boolean): Promise<void> => {
     if (isSyncingRef.current) return;
     isSyncingRef.current = true;
     setIsSyncing(true);
-    setCaldavSyncError(null);
-    toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
+    toast.loading(
+      notify ? 'Synchronisierung und E-Mail-Versand...' : 'Feeds werden synchronisiert...',
+      { id: 'sync' },
+    );
     try {
-      const result: SyncResult = await api.syncAllFeeds();
+      const result: FullSyncResult = await api.fullSync(notify);
 
-      // Sync iCloud CalDAV if connected
-      let caldavResult: SyncCaldavResult | null = null;
-      let eventPushResult: PushCaldavResult | null = null;
-      let blockerPushResult: PushCaldavResult | null = null;
-      let blockerPullResult: SyncCaldavResult | null = null;
+      // B3: caldavSyncError-Ableitung aus Result-Daten -- laeuft in JEDEM Pfad
+      // (Setzen bei Fehlern, Leeren bei Erfolg), bevor die vier Ergebnispfade
+      // unten ueberhaupt verzweigen.
+      setCaldavSyncError(deriveCaldavSyncError(result));
 
-      // Load settings separately from the CalDAV try/catch — a settings load
-      // failure should not be labelled as 'iCloud-Sync fehlgeschlagen'.
-      let settings: Awaited<ReturnType<typeof api.getSettings>> | null = null;
-      try {
-        settings = await api.getSettings();
-      } catch (err) {
-        const errStr =
-          typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
-        console.error('[BandCal] Failed to load settings for sync:', errStr);
-        setCaldavSyncError(`Einstellungen konnten nicht geladen werden: ${errStr}`);
+      if (result.cancelled) {
+        console.info('[BandCal] full_sync abgebrochen durch Benutzer');
+        toast.info('Sync abgebrochen', {
+          id: 'sync',
+          description: formatFullSyncPartialSummary(result),
+          duration: 6000,
+        });
+        return; // D-04: kein persistLastSync bei Abbruch
       }
 
-      try {
-        if (settings?.caldav_connected) {
-          const pushErrors: string[] = [];
-          toast.loading('iCloud-Kalender wird synchronisiert...', { id: 'sync' });
-          caldavResult = await api.syncCaldav();
-
-          // Push events to iCloud
-          try {
-            eventPushResult = await api.pushEventsToCaldav();
-          } catch (err) {
-            const errStr =
-              typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
-            pushErrors.push(`Event-Push: ${errStr}`);
-            console.error('[BandCal] CalDAV event push error:', errStr);
-          }
-
-          // Push blockers to iCloud
-          try {
-            blockerPushResult = await api.pushBlockersToCaldav();
-          } catch (err) {
-            const errStr =
-              typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
-            pushErrors.push(`Blocker-Push: ${errStr}`);
-            console.error('[BandCal] CalDAV blocker push error:', errStr);
-          }
-
-          // Pull blockers from iCloud blocker calendar
-          if (settings.caldav_blocker_calendar_path) {
-            try {
-              blockerPullResult = await api.syncCaldavBlockers();
-            } catch (err) {
-              const errStr =
-                typeof err === 'string' ? err : err instanceof Error ? err.message : String(err);
-              pushErrors.push(`Blocker-Pull: ${errStr}`);
-              console.error('[BandCal] CalDAV blocker pull error:', errStr);
-            }
-          }
-
-          // Show push/pull errors as warning toast (separate from main sync toast)
-          if (pushErrors.length > 0) {
-            toast.warning('CalDAV-Sync teilweise fehlgeschlagen', {
-              description: pushErrors.join('\n'),
-              duration: 10000,
-            });
-          }
-
-          // D-09 (CAL-03): surface a suspended deletion-detection run as its
-          // own warning toast, same pattern/duration as the push/pull warning.
-          const syncWarnings = [caldavResult?.syncWarning, blockerPullResult?.syncWarning].filter(
-            (w): w is string => !!w,
-          );
-          if (syncWarnings.length > 0) {
-            toast.warning('CalDAV-Sync: Lösch-Erkennung ausgesetzt', {
-              description: syncWarnings.join('\n'),
-              duration: 10000,
-            });
-          }
+      if (result.fatalError) {
+        // D-10: sichtbarer Teil-Lauf-Hinweis -- benennt, was lief (Zaehler)
+        // und was nicht (fatalError-Text). D-08: am Auto-Start unterdrueckt.
+        if (!silent) {
+          toast.error('Sync unvollständig', {
+            id: 'sync',
+            description: [result.fatalError, formatFullSyncPartialSummary(result)]
+              .filter((s): s is string => !!s)
+              .join(' — '),
+            duration: Infinity,
+          });
         }
-      } catch (err) {
-        // Sync-Fehler beim App-Start: kein Toast (per locked decision)
-        // Only log, set state flag for Import Tab badge
-        const errMsg = typeof err === 'string' ? err : 'iCloud-Sync fehlgeschlagen';
-        console.error('[BandCal] CalDAV sync error:', errMsg);
-        setCaldavSyncError(errMsg);
+        return; // D-12: kein persistLastSync
       }
 
-      // D-14/D-15 (Phase 14): if ANY CalDAV leg was cancelled by the user,
-      // surface a dedicated German info toast and skip the normal success/error toast.
-      const wasCancelled =
-        caldavResult?.cancelled === true ||
-        eventPushResult?.cancelled === true ||
-        blockerPushResult?.cancelled === true ||
-        blockerPullResult?.cancelled === true;
-
-      if (wasCancelled) {
-        console.info('[BandCal] CalDAV sync cancelled by user');
-        toast.info('Sync abgebrochen', { id: 'sync', duration: 4000 });
-        persistLastSync(new Date().toISOString());
+      if (!result.success) {
+        // D-09/D-12: nicht-fatale Teilfehler (Feeds/iCloud/Sync/E-Mail) --
+        // Mail-Phase lief ggf. trotzdem durch, aber "Letzter Sync" wird NICHT
+        // gesetzt (D-12: zero errors of any kind).
+        toast.warning(formatFullSyncCounters(result) ?? 'Sync teilweise fehlgeschlagen', {
+          id: 'sync',
+          description: collectFullSyncPartialErrors(result).join('\n'),
+          duration: 10000,
+        });
         return;
       }
 
-      const { message, description } = formatSyncResult(result);
-      const hasErrors = result.failed.length > 0;
-
-      // Build combined message including CalDAV results
-      let combinedMessage = message;
-      if (caldavResult && caldavResult.synced > 0) {
-        combinedMessage += ` + ${caldavResult.synced} iCloud-Termine`;
-      }
-      if (blockerPullResult && blockerPullResult.synced > 0) {
-        combinedMessage += ` + ${blockerPullResult.synced} Blocker importiert`;
-      }
-      const totalPushed = (eventPushResult?.pushed ?? 0) + (blockerPushResult?.pushed ?? 0);
-      if (totalPushed > 0) {
-        combinedMessage += ` + ${totalPushed} gepusht`;
-      }
-
-      if (hasErrors) {
-        toast.error(combinedMessage, {
-          id: 'sync',
-          description,
-          duration: Infinity,
-        });
-      } else {
-        toast.success(combinedMessage, {
-          id: 'sync',
-          description,
-          duration: 5000,
-        });
-      }
+      // result.success === true -- einzige verbleibende persistLastSync-
+      // Aufrufstelle im Voll-Sync-Pfad (D-04/D-12).
+      toast.success(formatFullSyncCounters(result) ?? 'Sync abgeschlossen', {
+        id: 'sync',
+        duration: 5000,
+      });
       persistLastSync(new Date().toISOString());
     } catch (err) {
-      const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
+      // z.B. D-11-Guard-Kollision ("Es läuft bereits ein Sync — bitte warten
+      // oder abbrechen") oder ein sonstiger invoke-Fehler.
+      const msg = typeof err === 'string' ? err : 'Sync fehlgeschlagen';
       toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
       setIsSyncing(false);
@@ -229,79 +214,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const triggerSyncAndNotify = useCallback(async (): Promise<void> => {
-    if (isSyncingRef.current) return;
-    isSyncingRef.current = true;
-    setIsSyncing(true);
-    setCaldavSyncError(null);
-    toast.loading('Synchronisierung und E-Mail-Versand...', { id: 'sync' });
-    try {
-      // First sync member feeds (same as triggerSync)
-      const feedResult: SyncResult = await api.syncAllFeeds();
-
-      // Then run combined CalDAV sync + email notifications
-      const result: SyncAndNotifyResult = await api.syncAndNotify();
-
-      // D-14/D-15 (Phase 14): if sync-and-notify was cancelled by user,
-      // surface dedicated German info toast and skip normal success/error branch.
-      if (result.cancelled === true) {
-        console.info('[BandCal] Sync-and-Notify cancelled by user');
-        toast.info('Sync abgebrochen', { id: 'sync', duration: 4000 });
-        persistLastSync(new Date().toISOString());
-        return;
-      }
-
-      const cancelEmails = result.cancelEmailsSent ?? 0;
-      const totalEmails = result.newEmailsSent + result.updateEmailsSent + cancelEmails;
-      let message = `${result.synced} Termine synchronisiert, ${totalEmails} E-Mails versendet`;
-      const parts: string[] = [];
-      if (result.newEmailsSent > 0) parts.push(`${result.newEmailsSent} neue`);
-      if (result.updateEmailsSent > 0) parts.push(`${result.updateEmailsSent} Update`);
-      if (cancelEmails > 0) parts.push(`${cancelEmails} Absage`);
-      if (parts.length > 1) {
-        message = `${result.synced} Termine synchronisiert, ${parts.join(' + ')}-E-Mails versendet`;
-      }
-
-      if (result.emailErrors.length > 0) {
-        toast.error(message, {
-          id: 'sync',
-          description: result.emailErrors.join('\n'),
-          duration: Infinity,
-        });
-      } else {
-        toast.success(message, {
-          id: 'sync',
-          duration: 5000,
-        });
-      }
-
-      // Show sync errors as warning (separate from email errors)
-      if (result.syncErrors.length > 0) {
-        toast.warning('CalDAV-Sync teilweise fehlgeschlagen', {
-          description: result.syncErrors.join('\n'),
-          duration: 10000,
-        });
-      }
-
-      // FE-H02: surface failed member feeds (previously the syncAllFeeds result
-      // was discarded). Mirror the triggerSync reporting via formatSyncResult.
-      if (feedResult.failed.length > 0) {
-        const { description } = formatSyncResult(feedResult);
-        toast.warning('Feed-Sync teilweise fehlgeschlagen', {
-          description,
-          duration: 10000,
-        });
-      }
-
-      persistLastSync(new Date().toISOString());
-    } catch (err) {
-      const msg = typeof err === 'string' ? err : 'Sync & E-Mail-Versand fehlgeschlagen';
-      toast.error(msg, { id: 'sync', duration: Infinity });
-    } finally {
-      setIsSyncing(false);
-      isSyncingRef.current = false;
-    }
-  }, []);
+  const triggerFullSync = useCallback(
+    (notify: boolean): Promise<void> => runFullSync(notify, false),
+    [runFullSync],
+  );
 
   const triggerMemberSync = useCallback(async (memberId: number): Promise<void> => {
     if (isSyncingRef.current) return;
@@ -358,11 +274,12 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Auto-sync on app start (once)
+  // Auto-sync on app start (once). D-07: immer notify=false (nie Mailversand
+  // ungefragt); D-08: silent=true unterdrueckt nur den fatalError-Toast.
   useEffect(() => {
     if (autoSyncFired.current) return;
     autoSyncFired.current = true;
-    void triggerSync();
+    void runFullSync(false, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -371,20 +288,11 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       isSyncing,
       lastSyncAt,
       caldavSyncError,
-      triggerSync,
-      triggerSyncAndNotify,
+      triggerFullSync,
       triggerMemberSync,
       cancel,
     }),
-    [
-      isSyncing,
-      lastSyncAt,
-      caldavSyncError,
-      triggerSync,
-      triggerSyncAndNotify,
-      triggerMemberSync,
-      cancel,
-    ],
+    [isSyncing, lastSyncAt, caldavSyncError, triggerFullSync, triggerMemberSync, cancel],
   );
 
   return <SyncContext.Provider value={contextValue}>{children}</SyncContext.Provider>;

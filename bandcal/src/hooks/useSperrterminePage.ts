@@ -53,7 +53,7 @@ export interface UseSperrterminePageReturn {
   listRef: React.RefObject<BlockerListHandle | null>;
 
   // Sync
-  triggerSync: () => Promise<void>;
+  triggerFullSync: () => Promise<void>;
 
   // Derived values
   activeMembers: Member[];
@@ -120,7 +120,13 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   );
 
   const listRef = useRef<BlockerListHandle>(null);
-  const { triggerSync } = useSyncState();
+  // D-07: der Sperrtermine-Sync-Button ist ein Sync ohne Mailversand --
+  // notify=true bleibt exklusiv dem Header-Bestaetigungsdialog vorbehalten.
+  const { triggerFullSync: triggerFullSyncNoNotify } = useSyncState();
+  const triggerFullSync = useCallback(
+    () => triggerFullSyncNoNotify(false),
+    [triggerFullSyncNoNotify],
+  );
 
   // Generation counter for loadData race protection. Rapid filter changes
   // would otherwise let the last-resolving call win — even if the user has
@@ -349,7 +355,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
     listRef,
 
-    triggerSync,
+    triggerFullSync,
 
     activeMembers,
     calendarBlockers,

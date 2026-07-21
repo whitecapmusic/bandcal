@@ -21,7 +21,7 @@ const routeTitles: Record<string, string> = {
 export default function Header() {
   const { theme, toggle } = useTheme();
   const location = useLocation();
-  const { isSyncing, lastSyncAt, triggerSync, triggerSyncAndNotify, cancel } = useSyncState();
+  const { isSyncing, lastSyncAt, triggerFullSync, cancel } = useSyncState();
   const [, setTick] = useState(0);
   const [showSyncConfirm, setShowSyncConfirm] = useState(false);
 
@@ -47,18 +47,18 @@ export default function Header() {
     if (autoSendEnabled) {
       setShowSyncConfirm(true);
     } else {
-      void triggerSync();
+      void triggerFullSync(false);
     }
   }
 
   function handleSyncOnly() {
     setShowSyncConfirm(false);
-    void triggerSync();
+    void triggerFullSync(false);
   }
 
   function handleSyncAndNotify() {
     setShowSyncConfirm(false);
-    void triggerSyncAndNotify();
+    void triggerFullSync(true);
   }
 
   const pageTitle = routeTitles[location.pathname] ?? 'BandCal';

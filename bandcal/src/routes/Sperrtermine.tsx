@@ -71,7 +71,7 @@ export default function Sperrtermine() {
           </p>
           <button
             type="button"
-            onClick={() => void page.triggerSync()}
+            onClick={() => void page.triggerFullSync()}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
           >
             <RefreshCw size={16} />
