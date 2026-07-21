@@ -37,6 +37,98 @@ impl AppState {
         self.sync_cancel.store(false, Ordering::SeqCst);
         guard
     }
+
+    /// Nicht-blockierende Variante (D-11): lehnt sofort mit `None` ab, statt zu
+    /// warten, wenn bereits eine andere stornierbare Operation läuft.
+    ///
+    /// Kritische Reihenfolge (Pitfall 5): der Cancel-Reset darf NUR passieren,
+    /// wenn der Lock tatsächlich erworben wurde — der `?`-Kurzschluss auf
+    /// `try_lock_owned().ok()` verhindert den Reset bei belegtem Lock, sodass ein
+    /// gerade laufender (evtl. gerade abgebrochener) Sync sein Cancel-Flag durch
+    /// einen fast gleichzeitigen, abgelehnten zweiten Versuch nicht verliert.
+    pub fn try_begin_cancellable(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.sync_lock.clone().try_lock_owned().ok()?;
+        self.sync_cancel.store(false, Ordering::SeqCst);
+        Some(guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    async fn build_state() -> AppState {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+
+        AppState {
+            db: pool,
+            db_path: PathBuf::from("test.sqlite"),
+            sync_cancel: Arc::new(AtomicBool::new(false)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Test 1 (Kollision): ein gehaltener Guard laesst einen zweiten
+    /// try_begin_cancellable-Aufruf sofort mit None scheitern -- kein .await,
+    /// kein Blockieren.
+    #[test]
+    fn try_begin_cancellable_rejects_when_locked() {
+        block_on(async {
+            let state = build_state().await;
+            let _held = state.try_begin_cancellable().expect("erster Guard frei");
+            assert!(
+                state.try_begin_cancellable().is_none(),
+                "zweiter Versuch muss sofort None liefern"
+            );
+        });
+    }
+
+    /// Test 2 (Pitfall 5, Flag-Erhalt): ein abgelehnter try_begin_cancellable-
+    /// Aufruf darf das Cancel-Flag eines laufenden (bereits auf true gesetzten)
+    /// Syncs nicht zuruecksetzen.
+    #[test]
+    fn try_begin_cancellable_preserves_cancel_flag_on_rejection() {
+        block_on(async {
+            let state = build_state().await;
+            let _held = state.try_begin_cancellable().expect("erster Guard frei");
+            state.sync_cancel.store(true, Ordering::SeqCst);
+
+            assert!(
+                state.try_begin_cancellable().is_none(),
+                "Lock ist belegt -- muss None liefern"
+            );
+            assert!(
+                state.sync_cancel.load(Ordering::SeqCst),
+                "abgelehnter Versuch darf das Cancel-Flag nicht zuruecksetzen"
+            );
+        });
+    }
+
+    /// Test 3 (Reset im Erfolgsfall): ist der Lock frei, resettet ein
+    /// erfolgreicher try_begin_cancellable-Aufruf das Cancel-Flag auf false.
+    #[test]
+    fn try_begin_cancellable_resets_flag_on_success() {
+        block_on(async {
+            let state = build_state().await;
+            state.sync_cancel.store(true, Ordering::SeqCst);
+
+            let guard = state.try_begin_cancellable();
+            assert!(guard.is_some(), "Lock ist frei -- muss Some liefern");
+            assert!(
+                !state.sync_cancel.load(Ordering::SeqCst),
+                "erfolgreicher Erwerb muss das Cancel-Flag zuruecksetzen"
+            );
+        });
+    }
 }
 
 /// Initialize the SQLite database for the application.
