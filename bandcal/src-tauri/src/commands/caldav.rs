@@ -1051,7 +1051,10 @@ pub async fn select_caldav_calendar(
 
     // M02/M06: Cancel-Flag unter dem Sync-Lock resetten, bevor der initiale Sync laeuft —
     // heilt das "stale true vom abgebrochenen Sync"-Problem.
-    let _guard = state.begin_cancellable().await;
+    // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
 
     // Check if a different calendar was previously connected
     let prev =
@@ -1169,8 +1172,10 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
 /// Sync CalDAV events from the connected calendar.
 #[tauri::command]
 pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavResponse> {
-    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
-    let _guard = state.begin_cancellable().await;
+    // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
     sync_caldav_inner(&state.db, &state.sync_cancel).await
 }
 
@@ -1178,7 +1183,10 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
 // CalDAV Blocker Pull: import blocker calendar events as blockers for all members
 // ---------------------------------------------------------------------------
 
-pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCaldavResponse> {
+pub async fn sync_caldav_blockers_inner(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<SyncCaldavResponse> {
     log::info!("CalDAV Blocker-Sync gestartet");
 
     // Read blocker calendar settings (reuses existing helper)
@@ -1313,9 +1321,18 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
 
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut was_cancelled = false;
 
     // Upsert each fetched event as a blocker for MATCHED members (by initials)
     for event in &events {
+        // D-11/CAL-06: billiger Cancel-Check am Kopf des aeusseren Event-Loops.
+        // Bei Abbruch wird die destruktive Reconciliation-DELETE-Phase unten
+        // uebersprungen -- ein Teil-Upsert-Lauf darf keine Loesch-Erkennung fahren.
+        if cancel.load(Ordering::SeqCst) {
+            log::info!("CalDAV Blocker-Sync abgebrochen durch Benutzer");
+            was_cancelled = true;
+            break;
+        }
         if pushed_uids.contains(&event.uid) {
             log::debug!(
                 "CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}",
@@ -1389,10 +1406,14 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
     let fetched_uids: Vec<&str> = raw_uids.iter().map(|s| s.as_str()).collect();
     let mut deleted = 0usize;
 
-    // D-08 (CAL-03): suspend the reconciliation-DELETE while this run's
-    // parse-skip ratio exceeds 10% -- a bulk parse failure must not be
-    // misread as "no longer on iCloud" and delete live blockers.
-    if suspend_deletion_detection {
+    // D-11/CAL-06: ein per Cancel abgebrochener Teil-Lauf darf die destruktive
+    // Reconciliation-DELETE-Phase nicht ausfuehren (gleiche Schutzlogik wie
+    // der bestehende D-08/CAL-03-Skip bei ausgesetzter Loesch-Erkennung).
+    if was_cancelled {
+        log::info!(
+            "CalDAV Blocker-Sync: Reconciliation-Cleanup uebersprungen (Abbruch durch Benutzer)"
+        );
+    } else if suspend_deletion_detection {
         log::warn!(
             "CalDAV Blocker-Sync: Loesch-Erkennung ausgesetzt ({} von {} Eintraegen nicht parsebar) - Reconciliation-Cleanup uebersprungen",
             raw_count - parsed_count,
@@ -1428,7 +1449,7 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
         synced,
         deleted,
         errors,
-        cancelled: false,
+        cancelled: was_cancelled,
         sync_warning,
     })
 }
@@ -1436,7 +1457,11 @@ pub async fn sync_caldav_blockers_inner(db: &sqlx::SqlitePool) -> Result<SyncCal
 /// Pull/import blockers from the connected CalDAV blocker calendar for all active members.
 #[tauri::command]
 pub async fn sync_caldav_blockers(state: State<'_, AppState>) -> Result<SyncCaldavResponse> {
-    sync_caldav_blockers_inner(&state.db).await
+    // CAL-06/D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
+    sync_caldav_blockers_inner(&state.db, &state.sync_cancel).await
 }
 
 /// Result of a CalDAV push operation (camelCase for frontend).
@@ -1986,8 +2011,10 @@ pub async fn read_caldav_push_settings(
 /// Orphan segments no longer needed are HTTP DELETEd from iCloud.
 #[tauri::command]
 pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
-    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
-    let _guard = state.begin_cancellable().await;
+    // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
     let cancel = &state.sync_cancel;
 
     let settings = read_caldav_push_settings(&state.db, "blocker").await?;
@@ -2211,8 +2238,10 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 /// Also cleans up push_log entries for deleted/cancelled events.
 #[tauri::command]
 pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
-    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
-    let _guard = state.begin_cancellable().await;
+    // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
     let cancel = &state.sync_cancel;
 
     let settings = read_caldav_push_settings(&state.db, "event").await?;
@@ -2520,8 +2549,9 @@ pub async fn sync_and_notify(
     }
 
     // Pull blockers from iCloud blocker calendar (non-fatal)
-    // Note: sync_caldav_blockers_inner is OUT OF SCOPE per Phase 14 D-11; it stays unthreaded.
-    if let Err(e) = sync_caldav_blockers_inner(&state.db).await {
+    // Mechanischer Signatur-Adapter (Plan 02-01 Task 3): sync_caldav_blockers_inner
+    // ist jetzt cancel-aware (CAL-06); Logik/Guard von sync_and_notify unangetastet.
+    if let Err(e) = sync_caldav_blockers_inner(&state.db, &state.sync_cancel).await {
         log::warn!("Sync-and-Notify: Blocker-Pull-Fehler: {}", e);
         sync_errors.push(format!("Blocker-Pull: {}", e));
     }

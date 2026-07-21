@@ -508,6 +508,12 @@ pub async fn sync_single_member_feed(
 ) -> Result<SyncResult> {
     log::info!("Einzelner Feed-Sync: Member {}", member_id);
 
+    // SYNC-05/D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft
+    // (verhindert interleaved Writes gegen einen laufenden Voll-Sync, AUD-021).
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
+
     use sqlx::Row;
 
     // CDAV-02 / D-14 audit (Phase 15): this query also JOINs members m ON m.id = mf.member_id.

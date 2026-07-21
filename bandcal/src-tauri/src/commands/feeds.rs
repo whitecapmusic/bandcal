@@ -2,6 +2,7 @@ use crate::{
     db::AppState,
     error::{AppError, Result},
 };
+use std::sync::atomic::Ordering;
 use tauri::State;
 
 /// Mirrors the `member_feeds` table schema.
@@ -219,17 +220,40 @@ pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Res
     // (best-effort, post-commit). H-4: re-sync failures were previously only
     // `log::warn!`-ed while the command returned Ok(()), silently leaving the
     // member with missing blockers. Aggregate failures and surface them.
+    //
+    // SYNC-05/W3-Ruling: das Loeschen selbst (oben) bleibt guard-frei, damit es
+    // auch waehrend eines laufenden Voll-Syncs funktioniert. NUR der Post-Commit-
+    // Re-Sync-Loop wird gegen einen laufenden Sync serialisiert (AUD-021) --
+    // laeuft bereits ein Sync, wird der Re-Sync komplett uebersprungen statt
+    // interleaved gegen dieselben blockers-Zeilen zu schreiben; die Sperrtermine
+    // werden beim naechsten Sync ohnehin wiederhergestellt.
     let mut resync_errors: Vec<String> = Vec::new();
-    for feed in &remaining_feeds {
-        match super::blockers::sync_member_feed_inner(&state.db, feed).await {
-            Ok(count) => log::info!(
-                "Re-sync Feed {}: {} Blocker wiederhergestellt",
-                feed.url,
-                count
-            ),
-            Err(e) => {
-                log::warn!("Re-sync Feed {} fehlgeschlagen: {}", feed.url, e);
-                resync_errors.push(format!("{}: {}", feed.url, e));
+    match state.try_begin_cancellable() {
+        Some(_guard) => {
+            for feed in &remaining_feeds {
+                // Cancel-Check pro Feed (Idiom aus blockers.rs sync_all_feeds_inner).
+                if state.sync_cancel.load(Ordering::SeqCst) {
+                    log::info!("Re-sync nach Feed-Loeschung abgebrochen durch Benutzer");
+                    break;
+                }
+                match super::blockers::sync_member_feed_inner(&state.db, feed).await {
+                    Ok(count) => log::info!(
+                        "Re-sync Feed {}: {} Blocker wiederhergestellt",
+                        feed.url,
+                        count
+                    ),
+                    Err(e) => {
+                        log::warn!("Re-sync Feed {} fehlgeschlagen: {}", feed.url, e);
+                        resync_errors.push(format!("{}: {}", feed.url, e));
+                    }
+                }
+            }
+        }
+        None => {
+            if !remaining_feeds.is_empty() {
+                log::info!(
+                    "Feed geloescht, Re-Sync uebersprungen -- es laeuft bereits ein Sync (Sperrtermine werden beim naechsten Sync wiederhergestellt)"
+                );
             }
         }
     }
