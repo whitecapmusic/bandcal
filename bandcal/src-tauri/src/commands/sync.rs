@@ -664,3 +664,193 @@ pub(crate) async fn full_sync_inner(
     result.success = compute_success(&result);
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    // Rust-DB-Fixture-Muster aus caldav.rs (block_on/setup_pool), reused wie in
+    // 02-PATTERNS.md dokumentiert.
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    async fn setup_pool() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    fn build_state(pool: sqlx::SqlitePool) -> AppState {
+        AppState {
+            db: pool,
+            db_path: std::path::PathBuf::from("test.sqlite"),
+            sync_cancel: Arc::new(AtomicBool::new(false)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    // ----- Test 1: Regression-Tripwire (Checker-Befund W4) -----
+    //
+    // KEIN SYNC-01-Nachweis: full_sync_inner nimmt &SqlitePool statt
+    // State<'_, AppState> und hat daher konstruktionsbedingt gar keinen
+    // Zugriff auf einen AppState-Lock -- dieser Test kann heute nicht
+    // fehlschlagen. Er bleibt als Stolperdraht gegen ein kuenftiges
+    // Refactoring, das full_sync_inner wieder State-/Lock-Zugriff geben
+    // wuerde (das waere ein Selbst-Deadlock im nicht-reentranten Mutex).
+    // Der massgebliche SYNC-01-Nachweis sind die Grep-Gates aus Task 2
+    // (nur _inner-Aufrufe) und die Signatur selbst (&SqlitePool).
+    #[test]
+    fn regression_tripwire_full_sync_inner_never_touches_the_appstate_lock() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let state = build_state(pool);
+            let _held_guard = state
+                .try_begin_cancellable()
+                .expect("Guard muss zu Testbeginn frei sein");
+
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                full_sync_inner(&state.db, None, &state.sync_cancel, false),
+            )
+            .await;
+
+            let result = outcome
+                .expect(
+                    "Timeout -- full_sync_inner haengt trotz gehaltenem AppState-Guard \
+                     (Regression-Tripwire ausgeloest, siehe Testkommentar)",
+                )
+                .expect("full_sync_inner darf trotz gehaltenem Guard keinen Err liefern");
+            // Ohne CalDAV-Konfiguration und ohne Feeds laeuft der Lauf trivial
+            // fehlerfrei durch -- der Punkt des Tests ist die Timeout-Grenze,
+            // nicht dieses Detail.
+            assert!(!result.cancelled);
+        });
+    }
+
+    // ----- Test 2: Cancel-Propagierung (SYNC-02) -----
+    #[test]
+    fn full_sync_inner_cancel_set_before_start_short_circuits_push_and_mail() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(true));
+
+            let result = full_sync_inner(&pool, None, &cancel, true)
+                .await
+                .expect("full_sync_inner darf nie Err liefern");
+
+            assert!(
+                result.cancelled,
+                "ein vor dem Start gesetztes Cancel-Flag muss cancelled=true liefern"
+            );
+            assert_eq!(
+                result.new_emails_sent + result.update_emails_sent + result.cancel_emails_sent,
+                0,
+                "bei Abbruch vor der Mail-Phase duerfen KEINE E-Mails versendet worden sein"
+            );
+            assert_eq!(
+                result.events_pushed, 0,
+                "bei Abbruch vor/waehrend der iCloud-Phase duerfen keine Events gepusht worden sein"
+            );
+            assert!(
+                !result.success,
+                "ein abgebrochener Lauf darf niemals success=true liefern (D-12)"
+            );
+        });
+    }
+
+    // ----- Test 3: D-10-Teilergebnis -----
+    #[test]
+    fn full_sync_inner_without_caldav_config_returns_structured_ok_not_bare_err() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+
+            let result = full_sync_inner(&pool, None, &cancel, false)
+                .await
+                .expect(
+                    "full_sync_inner darf NIE einen nackten Err liefern -- D-10 verlangt ein \
+                     strukturiertes Teilergebnis (verifiziert: sync_caldav_inner liefert bei \
+                     caldav_connected=0 [Default-Settings-Row] Ok(SyncCaldavResponse::default()), \
+                     kein Err -- die Kernaussage dieses Tests ist trotzdem, dass ein Err diesen \
+                     Test explodieren liesse statt die Feed-Zaehler zu verschlucken)",
+                );
+
+            assert!(
+                result.fatal_error.is_none(),
+                "ohne CalDAV-Konfiguration ist sync_caldav_inner kein Fehlerpfad"
+            );
+            assert_eq!(result.feeds_succeeded, 0);
+            assert!(result.feeds_failed.is_empty());
+            assert!(!result.cancelled);
+        });
+    }
+
+    // ----- Test 4: D-12/B6 -- compute_success -----
+    #[test]
+    fn compute_success_matches_d12_zero_errors_of_any_kind_semantics() {
+        // Positiv-Basisfall: komplett leeres Default-Result ist der einzige
+        // Fall, der success=true liefern darf.
+        let clean = FullSyncResult::default();
+        assert!(
+            compute_success(&clean),
+            "ein komplett fehlerfreies, nicht abgebrochenes Default-Result muss success=true liefern"
+        );
+
+        // Negativfall 1: feeds_failed.
+        let mut r = FullSyncResult::default();
+        r.feeds_failed.push(SyncError {
+            member_name: "Testmitglied".to_string(),
+            error: "Feed nicht erreichbar".to_string(),
+        });
+        assert!(!compute_success(&r), "ein feeds_failed-Eintrag muss success=false erzwingen");
+
+        // Negativfall 2: icloud_errors.
+        let mut r = FullSyncResult::default();
+        r.icloud_errors.push("Event-Push: Netzwerkfehler".to_string());
+        assert!(!compute_success(&r), "ein icloud_errors-Eintrag muss success=false erzwingen");
+
+        // Negativfall 3 (B6-Kernfall): sync_errors -- genau die Fehlerklasse,
+        // die vor B6 unentdeckt "Letzter Sync" gesetzt haette (stille
+        // Mail-Erkennungs-Query-Panne, AUD-049-Klasse).
+        let mut r = FullSyncResult::default();
+        r.sync_errors
+            .push("E-Mail-Erkennung (neue Events): Datenbankfehler".to_string());
+        assert!(
+            !compute_success(&r),
+            "ein sync_errors-Eintrag muss success=false erzwingen (B6-Negativfall)"
+        );
+
+        // Negativfall 4: email_errors.
+        let mut r = FullSyncResult::default();
+        r.email_errors.push("Event 42: SMTP-Fehler".to_string());
+        assert!(!compute_success(&r), "ein email_errors-Eintrag muss success=false erzwingen");
+
+        // Negativfall 5: icloud_sync_warning (Skip-Quoten-Warnung zaehlt als
+        // unvollstaendiger Lauf, D-12-Diskretionsentscheidung).
+        let mut r = FullSyncResult::default();
+        r.icloud_sync_warning = Some("Loesch-Erkennung ausgesetzt (Skip-Quote > 10%)".to_string());
+        assert!(
+            !compute_success(&r),
+            "eine icloud_sync_warning muss success=false erzwingen"
+        );
+
+        // Negativfall 6: cancelled.
+        let mut r = FullSyncResult::default();
+        r.cancelled = true;
+        assert!(!compute_success(&r), "ein abgebrochener Lauf muss success=false erzwingen");
+
+        // Negativfall 7: fatal_error (D-10-Teilergebnis-Pfad).
+        let mut r = FullSyncResult::default();
+        r.fatal_error = Some("iCloud-Import fehlgeschlagen: Zeitueberschreitung".to_string());
+        assert!(!compute_success(&r), "ein fatal_error muss success=false erzwingen");
+    }
+}
