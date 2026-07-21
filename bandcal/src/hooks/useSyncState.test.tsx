@@ -11,16 +11,26 @@ const LS_KEY = 'bandcal-last-sync-at';
 
 // vi.mock factories are hoisted above the module body -- mock fns referenced
 // inside them must be declared via vi.hoisted() so they exist by hoist-time.
-const { mockFullSync, mockToast } = vi.hoisted(() => ({
-  mockFullSync: vi.fn(),
-  mockToast: {
-    loading: vi.fn(),
-    success: vi.fn(),
-    warning: vi.fn(),
-    error: vi.fn(),
-    info: vi.fn(),
-  },
-}));
+const { mockFullSync, mockToast, mockListen, listenHandlers, listenUnlistens } = vi.hoisted(() => {
+  const listenHandlers = new Map<string, (event: { payload: unknown }) => void>();
+  const listenUnlistens = new Map<string, ReturnType<typeof vi.fn>>();
+  return {
+    mockFullSync: vi.fn(),
+    mockToast: {
+      loading: vi.fn(),
+      success: vi.fn(),
+      warning: vi.fn(),
+      error: vi.fn(),
+      info: vi.fn(),
+    },
+    // 02-04/Task 1: Handler-Capture-Mock statt eines statischen Stubs -- erlaubt
+    // den drei SYNC-06/08-Tests, den registrierten Event-Handler direkt aufzurufen
+    // und die pro Event gespeicherte unlisten-Mock-Funktion zu assertieren.
+    mockListen: vi.fn(),
+    listenHandlers,
+    listenUnlistens,
+  };
+});
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -37,11 +47,24 @@ vi.mock('sonner', () => ({
   toast: mockToast,
 }));
 
-// useSyncState only needs an unlisten stub -- the actual full_sync_progress
-// handler capture is Plan 02-04's concern (per 02-03-PLAN.md read_first note).
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: vi.fn(() => Promise.resolve(() => undefined)),
+  listen: (...args: unknown[]) => mockListen(...args) as Promise<unknown>,
 }));
+
+/** Default-Verhalten des listen()-Mocks: Handler + eine assertierbare
+ *  vi.fn()-unlisten-Funktion je Event-Name merken, sofort resolven. Einzelne
+ *  Tests (Cleanup/StrictMode) ueberschreiben dies gezielt per
+ *  mockImplementationOnce. */
+function setDefaultListenImpl() {
+  mockListen.mockImplementation(
+    (eventName: string, handler: (event: { payload: unknown }) => void) => {
+      listenHandlers.set(eventName, handler);
+      const unlistenFn = vi.fn();
+      listenUnlistens.set(eventName, unlistenFn);
+      return Promise.resolve(unlistenFn);
+    },
+  );
+}
 
 function makeFullSyncResult(overrides: Partial<FullSyncResult> = {}): FullSyncResult {
   return {
@@ -86,6 +109,10 @@ describe('useSyncState (full_sync)', () => {
     mockToast.warning.mockReset();
     mockToast.error.mockReset();
     mockToast.info.mockReset();
+    mockListen.mockReset();
+    listenHandlers.clear();
+    listenUnlistens.clear();
+    setDefaultListenImpl();
     // Default: der stille Auto-Sync-Mount-Call resolved sauber und beeinflusst
     // die Assertions der Tests nicht (kein Fehler, kein Abbruch).
     mockFullSync.mockResolvedValue(makeFullSyncResult());
@@ -185,5 +212,138 @@ describe('useSyncState (full_sync)', () => {
     });
 
     expect(result.current.caldavSyncError).toBeNull();
+  });
+});
+
+describe('useSyncState (full_sync_progress-Listener -- SYNC-06/SYNC-08, 02-04 Task 1)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    mockFullSync.mockReset();
+    mockToast.loading.mockReset();
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    mockToast.error.mockReset();
+    mockToast.info.mockReset();
+    mockListen.mockReset();
+    listenHandlers.clear();
+    listenUnlistens.clear();
+    setDefaultListenImpl();
+    mockFullSync.mockResolvedValue(makeFullSyncResult());
+  });
+
+  it('Test 6 (SYNC-06): full_sync_progress rendert Phasen-Label + Zaehler waehrend laufendem Sync, inkl. iCloud-Push-Zaehler (W1)', async () => {
+    const { result } = await renderSyncState();
+
+    let resolveFullSync: ((value: FullSyncResult) => void) | undefined;
+    mockFullSync.mockImplementationOnce(
+      () =>
+        new Promise<FullSyncResult>((resolve) => {
+          resolveFullSync = resolve;
+        }),
+    );
+
+    let syncPromise: Promise<void> = Promise.resolve();
+    act(() => {
+      syncPromise = result.current.triggerFullSync(false);
+    });
+
+    await waitFor(() => expect(result.current.isSyncing).toBe(true));
+
+    const handler = listenHandlers.get('full_sync_progress');
+    expect(handler).toBeDefined();
+
+    act(() => {
+      handler?.({
+        payload: { phase: 'emails', label: 'E-Mails werden versendet…', done: 3, total: 10 },
+      });
+    });
+
+    const emailsCallIndex = mockToast.loading.mock.calls.length - 1;
+    const emailsCall = mockToast.loading.mock.calls[emailsCallIndex] as [string, { id: string }];
+    expect(emailsCall[0]).toContain('E-Mails werden versendet…');
+    expect(emailsCall[0]).toContain('3/10');
+    expect(emailsCall[1]).toEqual({ id: 'sync' });
+
+    act(() => {
+      handler?.({
+        payload: { phase: 'icloud', label: 'Events werden gepusht…', done: 5, total: 50 },
+      });
+    });
+
+    const pushCallIndex = mockToast.loading.mock.calls.length - 1;
+    const pushCall = mockToast.loading.mock.calls[pushCallIndex] as [string, { id: string }];
+    expect(pushCall[0]).toContain('Events werden gepusht…');
+    expect(pushCall[0]).toContain('5/50');
+    expect(pushCall[1]).toEqual({ id: 'sync' });
+
+    // Pending fullSync sauber aufloesen, damit kein State-Update nach dem Test-Ende haengt.
+    await act(async () => {
+      resolveFullSync?.(makeFullSyncResult());
+      await syncPromise;
+    });
+  });
+
+  it('Test 7 (SYNC-08): verspaetetes full_sync_progress-Event nach Sync-Ende erzeugt keinen Toast', async () => {
+    const { result } = await renderSyncState();
+    mockFullSync.mockResolvedValueOnce(makeFullSyncResult({ success: true }));
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    await waitFor(() => expect(result.current.isSyncing).toBe(false));
+
+    const handler = listenHandlers.get('full_sync_progress');
+    expect(handler).toBeDefined();
+    const callCountBefore = mockToast.loading.mock.calls.length;
+
+    act(() => {
+      handler?.({
+        payload: { phase: 'feeds', label: 'Feeds werden synchronisiert…', done: 1, total: 2 },
+      });
+    });
+
+    expect(mockToast.loading.mock.calls.length).toBe(callCountBefore);
+  });
+
+  it('Test 8 (SYNC-08): Listener-Cleanup ist StrictMode-sicher -- unlisten wird auch bei Nach-Unmount-Resolution aufgerufen', async () => {
+    const deferredUnlisten = vi.fn();
+    let resolveDeferred: ((fn: () => void) => void) | undefined;
+
+    mockListen
+      .mockImplementationOnce(
+        (eventName: string, handler: (event: { payload: unknown }) => void) => {
+          // sync_progress -- resolved wie gewohnt sofort.
+          listenHandlers.set(eventName, handler);
+          const fn = vi.fn();
+          listenUnlistens.set(eventName, fn);
+          return Promise.resolve(fn);
+        },
+      )
+      .mockImplementationOnce(
+        (eventName: string, handler: (event: { payload: unknown }) => void) => {
+          // full_sync_progress -- resolved absichtlich erst NACH dem Unmount.
+          listenHandlers.set(eventName, handler);
+          return new Promise<() => void>((resolve) => {
+            resolveDeferred = resolve;
+          });
+        },
+      );
+
+    const { unmount } = renderHook(() => useSyncState(), { wrapper: SyncProvider });
+
+    await waitFor(() => expect(listenHandlers.get('sync_progress')).toBeDefined());
+    const syncProgressUnlisten = listenUnlistens.get('sync_progress');
+
+    unmount();
+
+    // Der bereits vor dem Unmount resolvte sync_progress-Listener wird sofort aufgeraeumt.
+    expect(syncProgressUnlisten).toHaveBeenCalled();
+
+    // Das full_sync_progress-listen()-Promise resolved erst NACH dem Unmount --
+    // die unlisten-Funktion muss trotzdem aufgerufen werden (kein verwaister Listener).
+    expect(deferredUnlisten).not.toHaveBeenCalled();
+    resolveDeferred?.(deferredUnlisten);
+    await waitFor(() => expect(deferredUnlisten).toHaveBeenCalled());
   });
 });

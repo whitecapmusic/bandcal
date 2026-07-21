@@ -9,7 +9,13 @@ import {
 } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { api, type SyncProgress, type SyncResult, type FullSyncResult } from '../lib/api';
+import {
+  api,
+  type SyncProgress,
+  type SyncResult,
+  type FullSyncResult,
+  type FullSyncProgress,
+} from '../lib/api';
 import { showApiError } from '@/lib/errors';
 
 interface SyncState {
@@ -256,21 +262,57 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     toast.info('Sync wird abgebrochen...', { id: 'sync', duration: 3000 });
   }, []);
 
-  // Tauri event listener for live sync progress updates
+  // Tauri event listener for live sync progress updates. Zwei getrennte Listener
+  // (RESEARCH.md Anti-Pattern: Payload-Formen nicht vermischen):
+  // (1) sync_progress -- Feed-Zaehler-Format, liefert waehrend der full_sync-
+  //     Feed-Phase und beim Einzel-Member-Sync die Per-Feed-Zaehler (D-01).
+  // (2) full_sync_progress -- NEU (SYNC-06, Plan 02-02): Phasen-Label + optionale
+  //     done/total-Zaehler, inkl. der W1-Push-Zaehler der iCloud-Phase
+  //     ("Events werden gepusht... 5/50").
+  // Beide Handler teilen sich zwei Haertungen (SYNC-08/AUD-050):
+  // - isSyncingRef.current-Gate als erste Zeile: kein Progress-Toast ausserhalb
+  //   eines laufenden Syncs, damit ein verspaetetes Event nicht den Final-/
+  //   Abbruch-Toast ueberschreibt.
+  // - StrictMode-sicheres Cleanup ueber ein Effect-lokales `cancelled`-Flag:
+  //   resolved ein listen()-Promise erst NACH dem Unmount (Double-Invoke-Fall),
+  //   wird die unlisten-Funktion sofort aufgerufen statt in der lokalen Liste zu
+  //   landen -- kein verwaister Listener.
   useEffect(() => {
-    let unlisten: UnlistenFn | null = null;
+    let cancelled = false;
+    const unlistenFns: UnlistenFn[] = [];
 
     listen<SyncProgress>('sync_progress', (event) => {
+      if (!isSyncingRef.current) return;
       const { done, total, memberName } = event.payload;
       toast.loading(`${done}/${total} Feeds synchronisiert... (${memberName})`, { id: 'sync' });
     })
       .then((fn) => {
-        unlisten = fn;
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlistenFns.push(fn);
+      })
+      .catch(console.error);
+
+    listen<FullSyncProgress>('full_sync_progress', (event) => {
+      if (!isSyncingRef.current) return;
+      const { label, done, total } = event.payload;
+      const counters = done != null && total != null ? ` ${done}/${total}` : '';
+      toast.loading(`${label}${counters}`, { id: 'sync' });
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlistenFns.push(fn);
       })
       .catch(console.error);
 
     return () => {
-      if (unlisten) unlisten();
+      cancelled = true;
+      unlistenFns.forEach((fn) => fn());
     };
   }, []);
 
