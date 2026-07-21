@@ -47,6 +47,10 @@ pub struct SyncResult {
     pub succeeded: usize,
     pub failed: Vec<SyncError>,
     pub skipped_no_feed: usize,
+    /// true, wenn der Lauf per Cancel-Flag vorzeitig abgebrochen wurde (full_sync
+    /// muss "alle Feeds fertig" von "nach Feed 2 von 5 abgebrochen" unterscheiden
+    /// koennen).
+    pub cancelled: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -329,17 +333,20 @@ pub(crate) async fn sync_member_feed_inner(
 // Tauri commands
 // ---------------------------------------------------------------------------
 
-/// Sync all enabled feeds for all members. Emits sync_progress events.
-#[tauri::command]
-pub async fn sync_all_feeds(
-    state: State<'_, AppState>,
-    app: tauri::AppHandle,
+/// Internal feed-sync loop, callable without a Tauri `State` wrapper.
+/// Used by both the guarded `sync_all_feeds` command and (in a later plan)
+/// `full_sync`. `app` is optional so this stays unit-testable without a
+/// mocked `AppHandle` (02-VALIDATION.md verbietet Mock-AppHandle-Infrastruktur).
+///
+/// Bewusste Signatur-Asymmetrie (Checker-Befund B1, siehe 02-01-PLAN.md Task 2):
+/// nimmt `&AtomicBool`, waehrend die CalDAV-_inner-Funktionen `&Arc<AtomicBool>`
+/// nehmen -- ein `&Arc<AtomicBool>` koerziert per Deref automatisch zu
+/// `&AtomicBool` an der Aufrufstelle, die Gegenrichtung existiert nicht.
+pub(crate) async fn sync_all_feeds_inner(
+    db: &sqlx::SqlitePool,
+    app: Option<&tauri::AppHandle>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<SyncResult> {
-    log::info!("Feed-Sync gestartet");
-
-    // Serialisiert gegen andere stornierbare Ops und resettet das Cancel-Flag (M06).
-    let _guard = state.begin_cancellable().await;
-
     use sqlx::Row;
 
     // CDAV-02 / D-14 (Phase 15): inactive members are filtered out at query time.
@@ -350,7 +357,7 @@ pub async fn sync_all_feeds(
          JOIN members m ON m.id = mf.member_id \
          WHERE mf.enabled = 1 AND m.active = 1",
     )
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
 
     let feeds: Vec<FeedRow> = rows
@@ -366,23 +373,25 @@ pub async fn sync_all_feeds(
     // Count members with no enabled feeds (skipped)
     let total_members: i64 =
         sqlx::query_scalar("SELECT COUNT(DISTINCT id) FROM members WHERE active = 1")
-            .fetch_one(&state.db)
+            .fetch_one(db)
             .await?;
 
     let members_with_feeds: i64 =
         sqlx::query_scalar("SELECT COUNT(DISTINCT member_id) FROM member_feeds WHERE enabled = 1")
-            .fetch_one(&state.db)
+            .fetch_one(db)
             .await?;
 
     let skipped_no_feed = (total_members - members_with_feeds).max(0) as usize;
     let total = feeds.len();
     let mut succeeded = 0usize;
     let mut failed: Vec<SyncError> = Vec::new();
+    let mut was_cancelled = false;
 
     for (idx, feed) in feeds.iter().enumerate() {
         // Check cancellation before each feed
-        if state.sync_cancel.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
             log::info!("Feed-Sync abgebrochen durch Benutzer");
+            was_cancelled = true;
             break;
         }
 
@@ -394,7 +403,7 @@ pub async fn sync_all_feeds(
             feed.url
         );
 
-        let result = sync_member_feed_inner(&state.db, feed).await;
+        let result = sync_member_feed_inner(db, feed).await;
         let (success, error_msg) = match &result {
             Ok(count) => {
                 succeeded += 1;
@@ -414,7 +423,7 @@ pub async fn sync_all_feeds(
                 .bind(e)
                 .bind(feed.member_id)
                 .bind(&feed.url)
-                .execute(&state.db)
+                .execute(db)
                 .await;
 
                 failed.push(SyncError {
@@ -425,16 +434,18 @@ pub async fn sync_all_feeds(
             }
         };
 
-        let _ = app.emit(
-            "sync_progress",
-            SyncProgress {
-                done: idx + 1,
-                total,
-                member_name: feed.member_name.clone(),
-                success,
-                error: error_msg,
-            },
-        );
+        if let Some(app) = app {
+            let _ = app.emit(
+                "sync_progress",
+                SyncProgress {
+                    done: idx + 1,
+                    total,
+                    member_name: feed.member_name.clone(),
+                    success,
+                    error: error_msg,
+                },
+            );
+        }
     }
 
     // Clean up orphaned feed blockers (from feeds that were deleted while app was closed)
@@ -442,7 +453,7 @@ pub async fn sync_all_feeds(
         "DELETE FROM blockers WHERE source = 'feed' \
          AND member_id NOT IN (SELECT DISTINCT member_id FROM member_feeds)",
     )
-    .execute(&state.db)
+    .execute(db)
     .await
     {
         // M-10: do not swallow the cleanup failure with `.ok()`. Surface it in
@@ -468,7 +479,24 @@ pub async fn sync_all_feeds(
         succeeded,
         failed,
         skipped_no_feed,
+        cancelled: was_cancelled,
     })
+}
+
+/// Sync all enabled feeds for all members. Emits sync_progress events.
+#[tauri::command]
+pub async fn sync_all_feeds(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<SyncResult> {
+    log::info!("Feed-Sync gestartet");
+
+    // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
+
+    sync_all_feeds_inner(&state.db, Some(&app), &state.sync_cancel).await
 }
 
 /// Sync all enabled feeds for a single member.
@@ -556,6 +584,7 @@ pub async fn sync_single_member_feed(
         succeeded,
         failed,
         skipped_no_feed,
+        cancelled: false,
     })
 }
 
@@ -973,6 +1002,78 @@ fn days_in_month(year: i32, month: u32) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+    use std::sync::atomic::AtomicBool;
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    async fn setup_pool() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    /// Test 1 (Refactoring-Aequivalenz, leer): Fixture-DB ohne member_feeds ->
+    /// sync_all_feeds_inner liefert Ok(SyncResult) mit succeeded=0, failed
+    /// leer, cancelled=false.
+    #[test]
+    fn sync_all_feeds_inner_empty_db_returns_zero_result() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = AtomicBool::new(false);
+
+            let result = sync_all_feeds_inner(&pool, None, &cancel)
+                .await
+                .expect("empty-db sync must succeed");
+
+            assert_eq!(result.succeeded, 0);
+            assert!(result.failed.is_empty());
+            assert!(!result.cancelled);
+        });
+    }
+
+    /// Test 2 (Cancel-Signal): Fixture-DB mit einem member + member_feed-
+    /// Eintrag, cancel VOR dem Aufruf auf true gesetzt -> sync_all_feeds_inner
+    /// liefert cancelled=true, succeeded=0 (der Per-Feed-Cancel-Check greift vor
+    /// dem ersten Netzwerk-Fetch).
+    #[test]
+    fn sync_all_feeds_inner_respects_cancel_flag() {
+        block_on(async {
+            let pool = setup_pool().await;
+
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert member");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES \
+                 (1, 1, 'https://feed.test/a.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert feed");
+
+            let cancel = AtomicBool::new(true);
+
+            let result = sync_all_feeds_inner(&pool, None, &cancel)
+                .await
+                .expect("cancelled sync must still return Ok");
+
+            assert!(result.cancelled, "cancel flag must propagate to result");
+            assert_eq!(result.succeeded, 0, "no feed should be processed");
+        });
+    }
 
     #[test]
     fn test_normalize_webcal() {
