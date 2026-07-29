@@ -55,9 +55,7 @@ pub fn normalize_feed_url(url: &str) -> String {
 /// Sync-/Validate-Zeit.
 pub fn https_host(url: &str) -> Option<String> {
     const PREFIX: &[u8] = b"https://";
-    if url.len() < PREFIX.len()
-        || !url.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-    {
+    if url.len() < PREFIX.len() || !url.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
         return None;
     }
     let rest = &url[PREFIX.len()..];

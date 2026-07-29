@@ -265,12 +265,10 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert event");
-        sqlx::query(
-            "INSERT INTO event_members (event_id, member_id) VALUES (1, 1), (1, 2)",
-        )
-        .execute(pool)
-        .await
-        .expect("insert event_members");
+        sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (1, 1), (1, 2)")
+            .execute(pool)
+            .await
+            .expect("insert event_members");
         sqlx::query(
             "INSERT INTO blockers (member_id, start_at, end_at, title, source) VALUES \
              (1, '2026-06-01T17:00:00.000Z', '2026-06-01T21:00:00.000Z', 'Manager-Blocker', 'manual'), \
@@ -312,8 +310,14 @@ mod tests {
             let batch_member_ids: std::collections::HashSet<i64> =
                 batch_conflicts.iter().map(|c| c.member_id).collect();
 
-            assert_eq!(live_member_ids, std::collections::HashSet::from([musiker_id]));
-            assert_eq!(batch_member_ids, std::collections::HashSet::from([musiker_id]));
+            assert_eq!(
+                live_member_ids,
+                std::collections::HashSet::from([musiker_id])
+            );
+            assert_eq!(
+                batch_member_ids,
+                std::collections::HashSet::from([musiker_id])
+            );
             assert_eq!(live_member_ids, batch_member_ids);
         });
     }

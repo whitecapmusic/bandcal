@@ -261,9 +261,12 @@ pub(crate) async fn full_sync_inner(
     // sync_errors uebernehmen (M11-Seeding-Muster). Ohne dieses Seeding waere
     // ein Lauf mit stillen Per-Event-Fehlern faelschlich "fehlerfrei"
     // (AUD-049-Klasse).
-    result
-        .sync_errors
-        .extend(sync_result.errors.into_iter().map(|e| format!("Sync: {}", e)));
+    result.sync_errors.extend(
+        sync_result
+            .errors
+            .into_iter()
+            .map(|e| format!("Sync: {}", e)),
+    );
     if sync_result.cancelled {
         log::info!("full_sync: nach iCloud-Import abgebrochen");
         result.cancelled = true;
@@ -789,15 +792,13 @@ mod tests {
             let pool = setup_pool().await;
             let cancel = Arc::new(AtomicBool::new(false));
 
-            let result = full_sync_inner(&pool, None, &cancel, false)
-                .await
-                .expect(
-                    "full_sync_inner darf NIE einen nackten Err liefern -- D-10 verlangt ein \
+            let result = full_sync_inner(&pool, None, &cancel, false).await.expect(
+                "full_sync_inner darf NIE einen nackten Err liefern -- D-10 verlangt ein \
                      strukturiertes Teilergebnis (verifiziert: sync_caldav_inner liefert bei \
                      caldav_connected=0 [Default-Settings-Row] Ok(SyncCaldavResponse::default()), \
                      kein Err -- die Kernaussage dieses Tests ist trotzdem, dass ein Err diesen \
                      Test explodieren liesse statt die Feed-Zaehler zu verschlucken)",
-                );
+            );
 
             assert!(
                 result.fatal_error.is_none(),
@@ -826,12 +827,19 @@ mod tests {
             member_name: "Testmitglied".to_string(),
             error: "Feed nicht erreichbar".to_string(),
         });
-        assert!(!compute_success(&r), "ein feeds_failed-Eintrag muss success=false erzwingen");
+        assert!(
+            !compute_success(&r),
+            "ein feeds_failed-Eintrag muss success=false erzwingen"
+        );
 
         // Negativfall 2: icloud_errors.
         let mut r = FullSyncResult::default();
-        r.icloud_errors.push("Event-Push: Netzwerkfehler".to_string());
-        assert!(!compute_success(&r), "ein icloud_errors-Eintrag muss success=false erzwingen");
+        r.icloud_errors
+            .push("Event-Push: Netzwerkfehler".to_string());
+        assert!(
+            !compute_success(&r),
+            "ein icloud_errors-Eintrag muss success=false erzwingen"
+        );
 
         // Negativfall 3 (B6-Kernfall): sync_errors -- genau die Fehlerklasse,
         // die vor B6 unentdeckt "Letzter Sync" gesetzt haette (stille
@@ -847,7 +855,10 @@ mod tests {
         // Negativfall 4: email_errors.
         let mut r = FullSyncResult::default();
         r.email_errors.push("Event 42: SMTP-Fehler".to_string());
-        assert!(!compute_success(&r), "ein email_errors-Eintrag muss success=false erzwingen");
+        assert!(
+            !compute_success(&r),
+            "ein email_errors-Eintrag muss success=false erzwingen"
+        );
 
         // Negativfall 5: icloud_sync_warning (Skip-Quoten-Warnung zaehlt als
         // unvollstaendiger Lauf, D-12-Diskretionsentscheidung).
@@ -861,12 +872,18 @@ mod tests {
         // Negativfall 6: cancelled.
         let mut r = FullSyncResult::default();
         r.cancelled = true;
-        assert!(!compute_success(&r), "ein abgebrochener Lauf muss success=false erzwingen");
+        assert!(
+            !compute_success(&r),
+            "ein abgebrochener Lauf muss success=false erzwingen"
+        );
 
         // Negativfall 7: fatal_error (D-10-Teilergebnis-Pfad).
         let mut r = FullSyncResult::default();
         r.fatal_error = Some("iCloud-Import fehlgeschlagen: Zeitueberschreitung".to_string());
-        assert!(!compute_success(&r), "ein fatal_error muss success=false erzwingen");
+        assert!(
+            !compute_success(&r),
+            "ein fatal_error muss success=false erzwingen"
+        );
     }
 
     // ----- Test 5 (Plan 03-05 Task 3, B8): Warnungen kippen success NICHT -----

@@ -143,9 +143,8 @@ mod tests {
     fn pre_04_backup_version_matches_migration_file() {
         // Beweist per include_str!, dass die Datei zu genau dieser Version
         // existiert (Pfadtiefe relativ zu src/).
-        const _MIGRATION_FILE_EXISTS: &str = include_str!(
-            "../migrations/20260722000017_feed_id_and_conditional_get.sql"
-        );
+        const _MIGRATION_FILE_EXISTS: &str =
+            include_str!("../migrations/20260722000017_feed_id_and_conditional_get.sql");
         assert_eq!(PRE_04_MIGRATION_VERSION, 20260722000017);
     }
 }
@@ -277,14 +276,13 @@ pub async fn setup_db(app: &App) -> (SqlitePool, PathBuf) {
     if db_existed {
         // Nur sichern, solange PRE_04_MIGRATION_VERSION noch NICHT appliziert
         // ist. Fehler/fehlende Tabelle -> safe-side (Backup anlegen).
-        let already_migrated = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ?",
-        )
-        .bind(PRE_04_MIGRATION_VERSION)
-        .fetch_one(&db)
-        .await
-        .map(|n| n > 0)
-        .unwrap_or(false);
+        let already_migrated =
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ?")
+                .bind(PRE_04_MIGRATION_VERSION)
+                .fetch_one(&db)
+                .await
+                .map(|n| n > 0)
+                .unwrap_or(false);
         if !already_migrated {
             let tmp_path = backup_path.with_extension("sqlite.part");
             // PFLICHT: .part-Leiche (sauberer Abbruch ODER harter Prozess-Kill

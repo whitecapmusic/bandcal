@@ -2156,8 +2156,8 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
     // additiv. Faellt ein Blocker aus diesem SELECT, verschwindet sein Segment
     // beim naechsten Lauf aus iCloud (Korrektur Phase 3, Runde 6).
     let rows = sqlx::query(PUSH_BLOCKER_SELECT_SQL)
-    .fetch_all(&state.db)
-    .await?;
+        .fetch_all(&state.db)
+        .await?;
 
     log::info!(
         "Push Blocker-Segmente gestartet: {} Blocker geladen",
@@ -2950,7 +2950,10 @@ mod tests {
         initials_map.insert("AB".to_string(), vec![3, 4]);
 
         // Kein Kuerzel-Match ("Zahnarzt" enthaelt kein bekanntes Kuerzel) -> leer.
-        assert_eq!(match_blocker_members("Zahnarzt", &initials_map), Vec::<i64>::new());
+        assert_eq!(
+            match_blocker_members("Zahnarzt", &initials_map),
+            Vec::<i64>::new()
+        );
 
         // Positiv-Gegenprobe: "FK + JL" matcht beide Mitglieder.
         let mut matched = match_blocker_members("FK + JL", &initials_map);
@@ -3072,7 +3075,8 @@ mod tests {
     /// PRAGMA-OFF in diesem Test).
     #[test]
     fn caldav_upsert_conflict_target_matches_schema() {
-        assert!(CALDAV_BLOCKER_UPSERT_SQL.contains("ON CONFLICT(member_id, feed_uid) WHERE source = 'caldav'"));
+        assert!(CALDAV_BLOCKER_UPSERT_SQL
+            .contains("ON CONFLICT(member_id, feed_uid) WHERE source = 'caldav'"));
 
         block_on(async {
             let pool = setup_pool().await;
@@ -3111,7 +3115,10 @@ mod tests {
                     .fetch_one(&pool)
                     .await
                     .expect("count");
-            assert_eq!(rows, 1, "gleiches (member_id, feed_uid) muss aktualisieren, nicht duplizieren");
+            assert_eq!(
+                rows, 1,
+                "gleiches (member_id, feed_uid) muss aktualisieren, nicht duplizieren"
+            );
 
             let title: String =
                 sqlx::query_scalar("SELECT title FROM blockers WHERE feed_uid = 'ic-uid-1'")
@@ -3132,10 +3139,11 @@ mod tests {
             .await
             .expect("third upsert (different uid)");
 
-            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE source = 'caldav'")
-                .fetch_one(&pool)
-                .await
-                .expect("total count");
+            let total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE source = 'caldav'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("total count");
             assert_eq!(total, 2, "andere feed_uid muss eine zweite Zeile ergeben");
         });
     }
@@ -3253,8 +3261,14 @@ mod tests {
 
             let titles: Vec<String> = rows.iter().map(|r| r.get::<String, _>("title")).collect();
 
-            assert!(titles.contains(&"Manuell".to_string()), "(a) manueller Blocker muss trotz nicht-leerem push_log enthalten sein");
-            assert!(titles.contains(&"Feed u1".to_string()), "(b) normale Feed-Zeile muss enthalten sein");
+            assert!(
+                titles.contains(&"Manuell".to_string()),
+                "(a) manueller Blocker muss trotz nicht-leerem push_log enthalten sein"
+            );
+            assert!(
+                titles.contains(&"Feed u1".to_string()),
+                "(b) normale Feed-Zeile muss enthalten sein"
+            );
             assert!(
                 titles.contains(&"Legacy u2".to_string()),
                 "(c) herkunftslose Legacy-Zeile muss weiterhin gepusht werden (Runde-6-Streichung)"

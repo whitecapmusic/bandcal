@@ -513,11 +513,13 @@ mod tests {
     // -------------------------------------------------------------------
 
     async fn seed_active_member(pool: &sqlx::SqlitePool, id: i64) {
-        sqlx::query("INSERT INTO members (id, name, email, active) VALUES (?, 'M', 'm@test.local', 1)")
-            .bind(id)
-            .execute(pool)
-            .await
-            .expect("insert member");
+        sqlx::query(
+            "INSERT INTO members (id, name, email, active) VALUES (?, 'M', 'm@test.local', 1)",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("insert member");
     }
 
     #[test]
@@ -537,9 +539,13 @@ mod tests {
                 .unwrap_or_else(|e| panic!("feed {} must be accepted: {}", i, e));
             }
 
-            let result =
-                add_member_feed_inner(&pool, 1, "https://feed5.test/a.ics".to_string(), String::new())
-                    .await;
+            let result = add_member_feed_inner(
+                &pool,
+                1,
+                "https://feed5.test/a.ics".to_string(),
+                String::new(),
+            )
+            .await;
             let err = result.expect_err("6. Feed muss abgelehnt werden");
             assert!(
                 err.to_string().contains("Maximal 5"),
@@ -555,9 +561,14 @@ mod tests {
             let pool = setup_pool().await;
             seed_active_member(&pool, 1).await;
 
-            add_member_feed_inner(&pool, 1, "https://dup.test/a.ics".to_string(), String::new())
-                .await
-                .expect("erster Insert muss klappen");
+            add_member_feed_inner(
+                &pool,
+                1,
+                "https://dup.test/a.ics".to_string(),
+                String::new(),
+            )
+            .await
+            .expect("erster Insert muss klappen");
 
             // Form 1: exakt gleiche URL.
             let err_exact = add_member_feed_inner(
@@ -605,7 +616,10 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .expect("select url");
-            assert_eq!(url, "https://norm.test/a.ics", "gespeicherte URL muss normalisiert sein");
+            assert_eq!(
+                url, "https://norm.test/a.ics",
+                "gespeicherte URL muss normalisiert sein"
+            );
         });
     }
 
@@ -615,7 +629,12 @@ mod tests {
             let pool = setup_pool().await;
             seed_active_member(&pool, 1).await;
 
-            for bad_url in ["http://plain.test/a.ics", "", "https:///no-host", "kein-schema"] {
+            for bad_url in [
+                "http://plain.test/a.ics",
+                "",
+                "https:///no-host",
+                "kein-schema",
+            ] {
                 let result =
                     add_member_feed_inner(&pool, 1, bad_url.to_string(), String::new()).await;
                 assert!(result.is_err(), "'{}' muss abgelehnt werden", bad_url);
@@ -678,11 +697,16 @@ mod tests {
                 "Feed 20 traegt weiterhin seine originale + die frische L2-Zeile (Sibling-Schutz)"
             );
 
-            let l1_feed_id: Option<i64> = sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'L1'")
-                .fetch_one(&pool)
-                .await
-                .expect("l1");
-            assert_eq!(l1_feed_id, Some(20), "Legacy L1 muss auf den letzten verbleibenden Feed backfilled werden");
+            let l1_feed_id: Option<i64> =
+                sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'L1'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("l1");
+            assert_eq!(
+                l1_feed_id,
+                Some(20),
+                "Legacy L1 muss auf den letzten verbleibenden Feed backfilled werden"
+            );
 
             let l2_null_count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM blockers WHERE feed_uid = 'L2' AND feed_id IS NULL",
@@ -695,10 +719,11 @@ mod tests {
                 "Kollisions-Guard darf die bereits unter Feed 20 existierende feed_uid 'L2' nicht ueberschreiben"
             );
 
-            let feed10_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-feed10'")
-                .fetch_one(&pool)
-                .await
-                .expect("feed10 count");
+            let feed10_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-feed10'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("feed10 count");
             assert_eq!(feed10_count, 0, "Feed-10-Blocker muessen weg sein");
         });
     }
@@ -734,16 +759,21 @@ mod tests {
                 .await
                 .expect("delete feed 10");
 
-            let remaining_feeds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds WHERE member_id = 1")
-                .fetch_one(&pool)
-                .await
-                .expect("remaining feeds");
-            assert_eq!(remaining_feeds, 2, "es muessen genau 2 Feeds uebrig bleiben");
+            let remaining_feeds: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("remaining feeds");
+            assert_eq!(
+                remaining_feeds, 2,
+                "es muessen genau 2 Feeds uebrig bleiben"
+            );
 
-            let l1_feed_id: Option<i64> = sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'L1'")
-                .fetch_one(&pool)
-                .await
-                .expect("l1");
+            let l1_feed_id: Option<i64> =
+                sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'L1'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("l1");
             assert_eq!(
                 l1_feed_id, None,
                 "bei mehr als einem Rest-Feed bleibt die Legacy-Zeile unveraendert NULL (kein Raten)"

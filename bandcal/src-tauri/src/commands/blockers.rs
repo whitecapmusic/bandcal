@@ -99,7 +99,9 @@ use crate::feed_url::normalize_feed_url;
 // Delegates to shared dateutil module (also used by CalDAV sync)
 // ---------------------------------------------------------------------------
 
-use crate::dateutil::{format_berlin_pseudo_utc, format_utc_canonical, normalize_datetime_to_canonical};
+use crate::dateutil::{
+    format_berlin_pseudo_utc, format_utc_canonical, normalize_datetime_to_canonical,
+};
 
 // ---------------------------------------------------------------------------
 // Internal: sync one member's feed
@@ -387,7 +389,12 @@ fn map_calendar_to_occurrences(
             {
                 Ok(set) => crate::recurrence::expand(set, window_start, window_end),
                 Err(e) => {
-                    log::warn!("Feed-Serie '{}' (UID {}) uebersprungen: {}", summary, uid, e);
+                    log::warn!(
+                        "Feed-Serie '{}' (UID {}) uebersprungen: {}",
+                        summary,
+                        uid,
+                        e
+                    );
                     warnings.push(format!(
                         "Serie '{}' uebersprungen: Wiederholungsregel nicht unterstuetzt",
                         summary
@@ -425,7 +432,11 @@ fn map_calendar_to_occurrences(
 
         let merged = crate::recurrence::merge_overrides(master_occurrences, override_occurrences);
         for occ in merged {
-            push_occurrence(&mut occurrences, filter_mode, occurrence_from_series(occ, all_day));
+            push_occurrence(
+                &mut occurrences,
+                filter_mode,
+                occurrence_from_series(occ, all_day),
+            );
         }
     }
 
@@ -667,12 +678,13 @@ pub(crate) async fn persist_feed_occurrences(
         // liefert der Feed 0 Events, aber es existieren bereits Feed-Blocker
         // dieses Feeds, ist das vermutlich ein Server-Glitch (leerer Body bei
         // 200 OK) -- Loeschung ueberspringen, um Datenverlust zu vermeiden.
-        let existing_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_id = ? AND source = 'feed'")
-                .bind(feed_id)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| format!("DB-Fehler: {}", e))?;
+        let existing_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blockers WHERE feed_id = ? AND source = 'feed'",
+        )
+        .bind(feed_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| format!("DB-Fehler: {}", e))?;
 
         if existing_count > 0 {
             log::warn!(
@@ -1793,7 +1805,8 @@ mod tests {
          WHERE source = 'feed' \
            AND feed_id IS NULL \
            AND NOT EXISTS (SELECT 1 FROM member_feeds mf WHERE mf.member_id = blockers.member_id);";
-    const CALDAV_INDEX_CREATE_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_blockers_caldav_member_uid \
+    const CALDAV_INDEX_CREATE_SQL: &str =
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_blockers_caldav_member_uid \
              ON blockers(member_id, feed_uid) WHERE source = 'caldav';";
 
     /// Kollabiert beliebige Whitespace-Laeufe zu einem Leerzeichen -- macht
@@ -1976,7 +1989,11 @@ END:VCALENDAR\r\n";
             map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
 
         assert!(warnings.is_empty());
-        assert_eq!(occurrences.len(), 5, "Override ERSETZT, erzeugt keine 6. Zeile");
+        assert_eq!(
+            occurrences.len(),
+            5,
+            "Override ERSETZT, erzeugt keine 6. Zeile"
+        );
         assert!(
             occurrences.iter().all(|o| o.feed_uid.contains('#')),
             "Serien-Okkurrenzen tragen den '#'-Suffix"
@@ -2020,7 +2037,11 @@ END:VCALENDAR\r\n";
             map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
 
         assert!(warnings.is_empty());
-        assert_eq!(occurrences.len(), 3, "DTSTART + 2 RDATEs, kein stiller Drop (B13)");
+        assert_eq!(
+            occurrences.len(),
+            3,
+            "DTSTART + 2 RDATEs, kein stiller Drop (B13)"
+        );
         assert!(occurrences.iter().all(|o| o.feed_uid.contains('#')));
     }
 
@@ -2059,7 +2080,9 @@ END:VCALENDAR\r\n";
             2,
             "die gueltige Serie muss trotz der kaputten Nachbar-Serie ihre 2 Okkurrenzen liefern"
         );
-        assert!(occurrences.iter().all(|o| o.feed_uid.starts_with("valid-rrule@test#")));
+        assert!(occurrences
+            .iter()
+            .all(|o| o.feed_uid.starts_with("valid-rrule@test#")));
     }
 
     /// FEED-06: DTSTART+DURATION (PT2H) OHNE DTEND ergibt Ende = Start + 2h --
@@ -2124,7 +2147,10 @@ END:VCALENDAR\r\n";
                 .await
                 .expect("count_skipped_no_feed must succeed");
 
-            assert_eq!(skipped, 1, "nur das aktive feedlose Mitglied zaehlt, nicht 2");
+            assert_eq!(
+                skipped, 1,
+                "nur das aktive feedlose Mitglied zaehlt, nicht 2"
+            );
         });
     }
 
@@ -2235,7 +2261,11 @@ END:VCALENDAR\r\n";
                     .fetch_one(&pool)
                     .await
                     .expect("select a");
-            assert_eq!(feed_id_a, Some(10), "enabled Single-Feed muss backfilled werden");
+            assert_eq!(
+                feed_id_a,
+                Some(10),
+                "enabled Single-Feed muss backfilled werden"
+            );
 
             let feed_id_b: Option<i64> =
                 sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'uid-b'")
@@ -2356,12 +2386,11 @@ END:VCALENDAR\r\n";
                 .await
                 .expect("merge label (3b)");
 
-            let legacy_before: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-a-legacy'",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("legacy count before dedupe");
+            let legacy_before: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-a-legacy'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("legacy count before dedupe");
             assert_eq!(legacy_before, 1);
 
             sqlx::query(DEDUPE_SQL)
@@ -2371,12 +2400,11 @@ END:VCALENDAR\r\n";
 
             // Kaskaden-Invariante: Dedupe VOR Backfill kann nichts kaskadieren --
             // die Legacy-NULL-Zeile existiert unveraendert.
-            let legacy_after_dedupe: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-a-legacy'",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("legacy count after dedupe");
+            let legacy_after_dedupe: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-a-legacy'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("legacy count after dedupe");
             assert_eq!(
                 legacy_after_dedupe, 1,
                 "Dedupe VOR Backfill darf nichts kaskadieren (jedes feed_id ist noch NULL)"
@@ -2388,19 +2416,20 @@ END:VCALENDAR\r\n";
                 .expect("backfill");
 
             // A4-Regression: Single-Feed nach Dedupe -> Legacy traegt feed_id=25.
-            let legacy_feed_id: Option<i64> = sqlx::query_scalar(
-                "SELECT feed_id FROM blockers WHERE feed_uid = 'uid-a-legacy'",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("legacy feed_id after backfill");
+            let legacy_feed_id: Option<i64> =
+                sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'uid-a-legacy'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("legacy feed_id after backfill");
             assert_eq!(legacy_feed_id, Some(25));
 
             // Konstellation A: genau 1 Zeile, id=25, url https, filter_mode='all', label='Privat'.
-            let rows_a = sqlx::query("SELECT id, url, filter_mode, label FROM member_feeds WHERE member_id = 1")
-                .fetch_all(&pool)
-                .await
-                .expect("member a feeds");
+            let rows_a = sqlx::query(
+                "SELECT id, url, filter_mode, label FROM member_feeds WHERE member_id = 1",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("member a feeds");
             assert_eq!(rows_a.len(), 1);
             assert_eq!(rows_a[0].get::<i64, _>("id"), 25);
             assert_eq!(rows_a[0].get::<String, _>("url"), "https://x/a.ics");
@@ -2408,19 +2437,21 @@ END:VCALENDAR\r\n";
             assert_eq!(rows_a[0].get::<String, _>("label"), "Privat");
 
             // Konstellation B: id 40 ueberlebt mit filter_mode='all'.
-            let rows_b = sqlx::query("SELECT id, filter_mode FROM member_feeds WHERE member_id = 2")
-                .fetch_all(&pool)
-                .await
-                .expect("member b feeds");
+            let rows_b =
+                sqlx::query("SELECT id, filter_mode FROM member_feeds WHERE member_id = 2")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("member b feeds");
             assert_eq!(rows_b.len(), 1);
             assert_eq!(rows_b[0].get::<i64, _>("id"), 40);
             assert_eq!(rows_b[0].get::<String, _>("filter_mode"), "all");
 
             // Konstellation C: MAX-id-Tie-Break -> id 60 ueberlebt.
-            let ids_c: Vec<i64> = sqlx::query_scalar("SELECT id FROM member_feeds WHERE member_id = 3")
-                .fetch_all(&pool)
-                .await
-                .expect("member c feeds");
+            let ids_c: Vec<i64> =
+                sqlx::query_scalar("SELECT id FROM member_feeds WHERE member_id = 3")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("member c feeds");
             assert_eq!(ids_c, vec![60]);
 
             // Konstellation D: id 80 ueberlebt mit label='Arbeit + Handy-Kalender'
@@ -2431,12 +2462,17 @@ END:VCALENDAR\r\n";
                 .expect("member d feeds");
             assert_eq!(rows_d.len(), 1);
             assert_eq!(rows_d[0].get::<i64, _>("id"), 80);
-            assert_eq!(rows_d[0].get::<String, _>("label"), "Arbeit + Handy-Kalender");
+            assert_eq!(
+                rows_d[0].get::<String, _>("label"),
+                "Arbeit + Handy-Kalender"
+            );
 
-            sqlx::query("CREATE UNIQUE INDEX idx_member_feeds_member_url ON member_feeds(member_id, url)")
-                .execute(&pool)
-                .await
-                .expect("recreate unique index");
+            sqlx::query(
+                "CREATE UNIQUE INDEX idx_member_feeds_member_url ON member_feeds(member_id, url)",
+            )
+            .execute(&pool)
+            .await
+            .expect("recreate unique index");
         });
     }
 
@@ -2732,10 +2768,11 @@ END:VCALENDAR\r\n";
                 .await
                 .expect("persist small set over 1200 stale rows");
 
-            let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_id = 10")
-                .fetch_one(&pool)
-                .await
-                .expect("count remaining");
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_id = 10")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count remaining");
             assert_eq!(
                 remaining, 1,
                 "nur die im neuen Lauf gesehene Zeile darf uebrig bleiben, kein SQL-Fehler bei >999 UIDs"
@@ -2858,7 +2895,10 @@ END:VCALENDAR\r\n";
                 Some("Mon, 01 Jan 2026 00:00:00 GMT"),
                 "304 darf last_modified nicht anfassen"
             );
-            assert!(last_synced_at.is_some(), "last_synced_at muss gesetzt werden");
+            assert!(
+                last_synced_at.is_some(),
+                "last_synced_at muss gesetzt werden"
+            );
         });
     }
 
@@ -3023,7 +3063,10 @@ END:VCALENDAR\r\n";
             .fetch_one(&pool)
             .await
             .expect("m1 legacy a");
-            assert_eq!(m1_legacy_a, 0, "Legacy uid-A muss ersatz-gedeckt geloescht sein");
+            assert_eq!(
+                m1_legacy_a, 0,
+                "Legacy uid-A muss ersatz-gedeckt geloescht sein"
+            );
 
             for uid in ["uid-B", "uid-C"] {
                 let count: i64 = sqlx::query_scalar(
@@ -3044,11 +3087,12 @@ END:VCALENDAR\r\n";
             .expect("fresh row");
             assert_eq!(fresh, 1);
 
-            let manual_count: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE member_id = 1 AND source = 'manual'")
-                    .fetch_one(&pool)
-                    .await
-                    .expect("manual count");
+            let manual_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM blockers WHERE member_id = 1 AND source = 'manual'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("manual count");
             assert_eq!(manual_count, 1, "manueller Blocker bleibt unangetastet");
 
             let m2_legacy: i64 = sqlx::query_scalar(
@@ -3075,7 +3119,10 @@ END:VCALENDAR\r\n";
                 .fetch_one(&pool)
                 .await
                 .expect("legacy remaining after empty run");
-                assert_eq!(count, 1, "leerer Lauf darf keine Legacy-Zeile ohne Ersatz loeschen");
+                assert_eq!(
+                    count, 1,
+                    "leerer Lauf darf keine Legacy-Zeile ohne Ersatz loeschen"
+                );
             }
         });
     }
@@ -3154,20 +3201,31 @@ END:VCALENDAR\r\n";
             .fetch_one(&pool)
             .await
             .expect("m1 legacy count");
-            assert_eq!(m1_legacy, 2, "Mitglied 1 hat eine member_feeds-Zeile -> Sweep greift nicht");
+            assert_eq!(
+                m1_legacy, 2,
+                "Mitglied 1 hat eine member_feeds-Zeile -> Sweep greift nicht"
+            );
 
-            let m2_legacy: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE member_id = 2 AND source = 'feed'")
+            let m2_legacy: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM blockers WHERE member_id = 2 AND source = 'feed'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("m2 legacy count");
+            assert_eq!(
+                m2_legacy, 0,
+                "Zero-Feed-Sweep muss Mitglied 2s Legacy-Zeile entfernt haben"
+            );
+
+            let manual_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE source = 'manual'")
                     .fetch_one(&pool)
                     .await
-                    .expect("m2 legacy count");
-            assert_eq!(m2_legacy, 0, "Zero-Feed-Sweep muss Mitglied 2s Legacy-Zeile entfernt haben");
-
-            let manual_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE source = 'manual'")
-                .fetch_one(&pool)
-                .await
-                .expect("manual count");
-            assert_eq!(manual_count, 2, "beide manuellen Blocker bleiben unangetastet");
+                    .expect("manual count");
+            assert_eq!(
+                manual_count, 2,
+                "beide manuellen Blocker bleiben unangetastet"
+            );
         });
     }
 
@@ -3410,7 +3468,9 @@ END:VCALENDAR\r\n";
     fn create_blocker_rejects_unparseable_datetime() {
         let valid_end = "2026-03-01T20:00:00.000Z";
         for bad in ["2026-13-45T99:99:99.000Z", "kein-datum", ""] {
-            let err = validate_blocker_times(bad, valid_end).unwrap_err().to_string();
+            let err = validate_blocker_times(bad, valid_end)
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("Ungueltiges"),
                 "unexpected error message for '{}': {}",
@@ -3573,7 +3633,10 @@ END:VCALENDAR\r\n";
                 .fetch_one(&pool)
                 .await
                 .expect("count remaining");
-            assert_eq!(remaining, 0, "alle 6 Termine beider Mitglieder muessen weg sein");
+            assert_eq!(
+                remaining, 0,
+                "alle 6 Termine beider Mitglieder muessen weg sein"
+            );
         });
     }
 
@@ -3623,7 +3686,10 @@ END:VCALENDAR\r\n";
             .await
             .expect("short series must succeed");
             assert_eq!(short.total_inserted, 3);
-            assert!(!short.truncated, "kurze Serie darf NICHT als gekappt gemeldet werden");
+            assert!(
+                !short.truncated,
+                "kurze Serie darf NICHT als gekappt gemeldet werden"
+            );
         });
     }
 
@@ -3772,7 +3838,11 @@ END:VCALENDAR\r\n";
             let deletable_by_id: std::collections::HashMap<i64, i64> =
                 blockers.iter().map(|b| (b.id, b.deletable)).collect();
 
-            assert_eq!(deletable_by_id.get(&1), Some(&1), "manual muss deletable=1 sein");
+            assert_eq!(
+                deletable_by_id.get(&1),
+                Some(&1),
+                "manual muss deletable=1 sein"
+            );
             assert_eq!(
                 deletable_by_id.get(&2),
                 Some(&1),

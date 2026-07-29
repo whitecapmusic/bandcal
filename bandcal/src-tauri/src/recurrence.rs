@@ -422,7 +422,11 @@ END:VCALENDAR\r\n";
         let calendar: Calendar = ICS_WEEKLY_ACROSS_FALLBACK.parse().unwrap();
         let event = first_event(&calendar);
         let (dates, limited) = expand_master(event);
-        assert_eq!(dates.len(), 4, "COUNT=4 muss ALLE 4 Instanzen liefern, kein 7-Tage-Cutoff-Verlust");
+        assert_eq!(
+            dates.len(),
+            4,
+            "COUNT=4 muss ALLE 4 Instanzen liefern, kein 7-Tage-Cutoff-Verlust"
+        );
         assert!(!limited);
     }
 
@@ -487,7 +491,11 @@ END:VCALENDAR\r\n";
             .into_iter()
             .map(|start| master_occurrence(&uid, start, duration, summary.clone()))
             .collect();
-        assert_eq!(master_occurrences.len(), 5, "COUNT=5 vor dem Override-Merge");
+        assert_eq!(
+            master_occurrences.len(),
+            5,
+            "COUNT=5 vor dem Override-Merge"
+        );
 
         let recurrence_id_cal = to_calendar_dt(override_event.get_recurrence_id().unwrap());
         let own_start = cal_dt_to_berlin(&to_calendar_dt(override_event.get_start().unwrap()));
@@ -522,7 +530,11 @@ END:VCALENDAR\r\n";
         let event = first_event(&calendar);
         let (dates, _limited) = expand_master(event);
 
-        assert_eq!(dates.len(), 3, "EXDATE muss genau eine von 4 Instanzen entfernen");
+        assert_eq!(
+            dates.len(),
+            3,
+            "EXDATE muss genau eine von 4 Instanzen entfernen"
+        );
         assert!(
             !dates
                 .iter()
@@ -531,7 +543,10 @@ END:VCALENDAR\r\n";
         );
         let expected_remaining = ["2026-06-02", "2026-06-16", "2026-06-23"];
         for (d, day) in dates.iter().zip(expected_remaining.iter()) {
-            assert_eq!(format_berlin_pseudo_utc(*d), format!("{}T18:00:00.000Z", day));
+            assert_eq!(
+                format_berlin_pseudo_utc(*d),
+                format!("{}T18:00:00.000Z", day)
+            );
         }
     }
 
@@ -559,7 +574,10 @@ END:VCALENDAR\r\n";
         assert!(!limited);
         let expected_days = ["2026-06-02", "2026-06-09", "2026-06-16"];
         for (d, day) in dates.iter().zip(expected_days.iter()) {
-            assert_eq!(format_berlin_pseudo_utc(*d), format!("{}T18:00:00.000Z", day));
+            assert_eq!(
+                format_berlin_pseudo_utc(*d),
+                format!("{}T18:00:00.000Z", day)
+            );
         }
 
         // Occurrence-Keys tragen den '#'-Suffix -- es IST eine Serie (B13).
@@ -594,7 +612,10 @@ END:VCALENDAR\r\n";
         let (dates, limited) = expand(set, window_start, window_end);
 
         assert_eq!(dates.len(), usize::from(INSTANCE_CAP));
-        assert!(limited, "D-02: das Cap-Signal muss aus RRuleResult durchgereicht werden");
+        assert!(
+            limited,
+            "D-02: das Cap-Signal muss aus RRuleResult durchgereicht werden"
+        );
     }
 
     #[test]
