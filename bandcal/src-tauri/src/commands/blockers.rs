@@ -51,6 +51,12 @@ pub struct SyncResult {
     /// muss "alle Feeds fertig" von "nach Feed 2 von 5 abgebrochen" unterscheiden
     /// koennen).
     pub cancelled: bool,
+    /// Nicht-fatale Feed-/RRULE-Warnungen (D-06-Serien-Skip,
+    /// BLOCK-08/D-02-366-Cap), pro Eintrag mit Mitgliedsname praefigiert
+    /// ("<Mitglied>: <Warnung>") -- gefuellt von `sync_all_feeds_inner` UND
+    /// `sync_single_member_feed` (Gegencheck B7). Nicht success-relevant;
+    /// Anzeige in der UI folgt in Plan 03-07.
+    pub feed_warnings: Vec<String>,
 }
 
 /// `Clone` wird von `commands::sync::FullSyncResult` benoetigt (feeds_failed
@@ -642,6 +648,27 @@ pub(crate) async fn persist_feed_occurrences(
 /// nimmt `&AtomicBool`, waehrend die CalDAV-_inner-Funktionen `&Arc<AtomicBool>`
 /// nehmen -- ein `&Arc<AtomicBool>` koerziert per Deref automatisch zu
 /// `&AtomicBool` an der Aufrufstelle, die Gegenrichtung existiert nicht.
+/// FEED-10 (AUD-062): zaehlt aktive Mitglieder OHNE aktivierten Feed. Beide
+/// COUNTs tragen dieselbe `m.active = 1`-Bedingung (Mitglieder-Gesamtzahl UND
+/// Mitglieder-mit-Feeds) -- ohne den JOIN in der zweiten COUNT wuerde ein
+/// inaktives Mitglied mit einem (weiterhin enabled) Feed die Differenz
+/// verfaelschen, obwohl es gar nicht Teil der aktiven Population ist.
+pub(crate) async fn count_skipped_no_feed(pool: &sqlx::SqlitePool) -> Result<i64> {
+    let total_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE active = 1")
+        .fetch_one(pool)
+        .await?;
+
+    let members_with_feeds: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT mf.member_id) FROM member_feeds mf \
+         JOIN members m ON m.id = mf.member_id \
+         WHERE mf.enabled = 1 AND m.active = 1",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    Ok((total_members - members_with_feeds).max(0))
+}
+
 pub(crate) async fn sync_all_feeds_inner(
     db: &sqlx::SqlitePool,
     app: Option<&tauri::AppHandle>,
@@ -671,22 +698,13 @@ pub(crate) async fn sync_all_feeds_inner(
         })
         .collect();
 
-    // Count members with no enabled feeds (skipped)
-    let total_members: i64 =
-        sqlx::query_scalar("SELECT COUNT(DISTINCT id) FROM members WHERE active = 1")
-            .fetch_one(db)
-            .await?;
-
-    let members_with_feeds: i64 =
-        sqlx::query_scalar("SELECT COUNT(DISTINCT member_id) FROM member_feeds WHERE enabled = 1")
-            .fetch_one(db)
-            .await?;
-
-    let skipped_no_feed = (total_members - members_with_feeds).max(0) as usize;
+    // FEED-10: Skip-Zaehler zaehlt nur AKTIVE Mitglieder ohne Feed (AUD-062).
+    let skipped_no_feed = count_skipped_no_feed(db).await? as usize;
     let total = feeds.len();
     let mut succeeded = 0usize;
     let mut failed: Vec<SyncError> = Vec::new();
     let mut was_cancelled = false;
+    let mut feed_warnings: Vec<String> = Vec::new();
 
     for (idx, feed) in feeds.iter().enumerate() {
         // Check cancellation before each feed
@@ -706,17 +724,18 @@ pub(crate) async fn sync_all_feeds_inner(
 
         let result = sync_member_feed_inner(db, feed).await;
         let (success, error_msg) = match &result {
-            // Ruecklieferung ist seit Task 2 (usize, Vec<String>) -- die
-            // Warnungen selbst werden erst in Task 3 in SyncResult
-            // durchgereicht (feed_warnings), hier nur destrukturiert, damit
-            // der Aufrufer weiter kompiliert.
-            Ok((count, _warnings)) => {
+            Ok((count, warnings)) => {
                 succeeded += 1;
                 log::info!(
                     "Feed-Sync erfolgreich fuer {}: {} Blocker",
                     feed.member_name,
                     count
                 );
+                // Feed-/RRULE-Warnungen mit Mitgliedsname praefigieren (Toast-
+                // Zeile in Plan 03-07).
+                for w in warnings {
+                    feed_warnings.push(format!("{}: {}", feed.member_name, w));
+                }
                 (true, None)
             }
             Err(e) => {
@@ -825,6 +844,7 @@ pub(crate) async fn sync_all_feeds_inner(
         failed,
         skipped_no_feed,
         cancelled: was_cancelled,
+        feed_warnings,
     })
 }
 
@@ -892,12 +912,18 @@ pub async fn sync_single_member_feed(
     let total = feeds.len();
     let mut succeeded = 0usize;
     let mut failed: Vec<SyncError> = Vec::new();
+    let mut feed_warnings: Vec<String> = Vec::new();
 
     for (idx, feed) in feeds.iter().enumerate() {
         let result = sync_member_feed_inner(&state.db, feed).await;
         let (success, error_msg) = match &result {
-            Ok(_) => {
+            Ok((_, warnings)) => {
                 succeeded += 1;
+                // Gegencheck B7: der Einzel-Member-Sync-Pfad befuellt
+                // feed_warnings identisch zum Bulk-Pfad (sync_all_feeds_inner).
+                for w in warnings {
+                    feed_warnings.push(format!("{}: {}", feed.member_name, w));
+                }
                 (true, None)
             }
             Err(e) => {
@@ -935,6 +961,7 @@ pub async fn sync_single_member_feed(
         failed,
         skipped_no_feed,
         cancelled: false,
+        feed_warnings,
     })
 }
 
@@ -1720,6 +1747,81 @@ END:VCALENDAR\r\n";
             occurrences[0].end_at, "2026-06-02T20:00:00.000Z",
             "DURATION PT2H muss VOR dem 1h-Fallback greifen"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // FEED-10 (Task 3, AUD-062): Skip-Zaehler zaehlt nur aktive Mitglieder.
+    // -----------------------------------------------------------------------
+
+    /// Seed: 2 aktive Mitglieder (1 mit Feed, 1 ohne) + 1 INAKTIVES Mitglied
+    /// ohne Feed. Der Helper muss 1 liefern (nur das aktive feedlose
+    /// Mitglied), nicht 2 -- ein inaktives Mitglied darf die aktive Population
+    /// weder als "hat Feed" noch als "hat kein Feed" mitzaehlen.
+    #[test]
+    fn skipped_no_feed_counts_only_active() {
+        block_on(async {
+            let pool = setup_pool().await;
+
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES \
+                 (1, 'Aktiv-mit-Feed', 'a@test.local', 1), \
+                 (2, 'Aktiv-ohne-Feed', 'b@test.local', 1), \
+                 (3, 'Inaktiv-ohne-Feed', 'c@test.local', 0)",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert members");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES \
+                 (10, 1, 'https://a.test/f.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert feed");
+
+            let skipped = count_skipped_no_feed(&pool)
+                .await
+                .expect("count_skipped_no_feed must succeed");
+
+            assert_eq!(skipped, 1, "nur das aktive feedlose Mitglied zaehlt, nicht 2");
+        });
+    }
+
+    /// Zusatz-Regressionsprobe fuer den eigentlichen AUD-062-Bug: ein
+    /// INAKTIVES Mitglied MIT (weiterhin enabled) Feed darf die aktive
+    /// Population nicht verfaelschen -- ohne den `m.active = 1`-Join in der
+    /// "Mitglieder-mit-Feeds"-COUNT wuerde dieses Mitglied den Skip-Zaehler
+    /// faelschlich senken, obwohl es gar nicht Teil der aktiven Population ist.
+    #[test]
+    fn skipped_no_feed_ignores_inactive_member_with_feed() {
+        block_on(async {
+            let pool = setup_pool().await;
+
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES \
+                 (1, 'Aktiv-ohne-Feed', 'a@test.local', 1), \
+                 (2, 'Inaktiv-mit-Feed', 'b@test.local', 0)",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert members");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES \
+                 (20, 2, 'https://b.test/f.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert feed (inactive member)");
+
+            let skipped = count_skipped_no_feed(&pool)
+                .await
+                .expect("count_skipped_no_feed must succeed");
+
+            assert_eq!(
+                skipped, 1,
+                "das inaktive Mitglied MIT Feed darf die aktive Population nicht verfaelschen"
+            );
+        });
     }
 
     // -----------------------------------------------------------------------

@@ -92,6 +92,10 @@ pub struct FullSyncResult {
     pub feeds_succeeded: usize,
     pub feeds_failed: Vec<SyncError>,
     pub feeds_skipped_no_feed: usize,
+    /// Nicht-fatale Feed-/RRULE-Warnungen aus der Feed-Phase (D-06-Serien-Skip,
+    /// BLOCK-08/D-02-366-Cap; Plan 03-05 Task 3) -- NICHT success-relevant,
+    /// siehe `compute_success`. Anzeige in der UI folgt in Plan 03-07.
+    pub feed_warnings: Vec<String>,
 
     // --- Phase 2: iCloud (Import + Apply + Push Events + Push Blockers + Pull Blockers, D-02 zusammengefasst) ---
     pub icloud_synced: i64,
@@ -102,6 +106,11 @@ pub struct FullSyncResult {
     /// Nicht-fatale Fehler aus Import/Apply/Push/Pull (D-09: blockieren die
     /// Mail-Phase NICHT).
     pub icloud_errors: Vec<String>,
+    /// Nicht-fatale CAL-08-Warnungen (Blocker-Pull ohne Kuerzel-Match wurde
+    /// uebersprungen, Plan 03-04 `SyncCaldavResponse.warnings` durchgereicht;
+    /// Plan 03-05 Task 3, Gegencheck B8) -- NICHT success-relevant, siehe
+    /// `compute_success`. Anzeige in der UI folgt in Plan 03-07.
+    pub icloud_warnings: Vec<String>,
     /// D-09/CAL-03-Erbe: gesetzt, wenn die Loesch-Erkennung fuer diesen Lauf
     /// ausgesetzt wurde (Skip-Quote > 10%).
     pub icloud_sync_warning: Option<String>,
@@ -211,6 +220,7 @@ pub(crate) async fn full_sync_inner(
             result.feeds_succeeded = r.succeeded;
             result.feeds_failed = r.failed;
             result.feeds_skipped_no_feed = r.skipped_no_feed;
+            result.feed_warnings = r.feed_warnings;
             if r.cancelled {
                 log::info!(
                     "full_sync: nach Feed-Phase abgebrochen ({} von {} Feeds erledigt)",
@@ -325,6 +335,11 @@ pub(crate) async fn full_sync_inner(
             result.blockers_pulled = r.synced;
             result.icloud_deleted += r.deleted;
             result.icloud_errors.extend(r.errors);
+            // CAL-08/Gegencheck B8: SyncCaldavResponse.warnings (Plan 03-04)
+            // durchreichen -- NICHT in icloud_errors (wuerde compute_success
+            // bei jedem Sync mit einem fremden iCloud-Termin ohne Kuerzel
+            // kippen, D-12-Regression).
+            result.icloud_warnings.extend(r.warnings);
             if result.icloud_sync_warning.is_none() {
                 result.icloud_sync_warning = r.sync_warning;
             }
@@ -852,5 +867,23 @@ mod tests {
         let mut r = FullSyncResult::default();
         r.fatal_error = Some("iCloud-Import fehlgeschlagen: Zeitueberschreitung".to_string());
         assert!(!compute_success(&r), "ein fatal_error muss success=false erzwingen");
+    }
+
+    // ----- Test 5 (Plan 03-05 Task 3, B8): Warnungen kippen success NICHT -----
+    #[test]
+    fn warnings_do_not_flip_success() {
+        // FullSyncResult mit leeren Fehler-Vecs, aber befuellten
+        // feed_warnings + icloud_warnings -- eine Serie-gekappt-Warnung oder
+        // ein CAL-08-Skip ist kein Sync-Fehler (D-12: Warnungen != Fehler).
+        let mut r = FullSyncResult::default();
+        r.feed_warnings
+            .push("Anna: Serie 'Bandprobe' auf 365 Termine begrenzt".to_string());
+        r.icloud_warnings
+            .push("Zahnarzt: kein Mitglied zugeordnet, uebersprungen".to_string());
+
+        assert!(
+            compute_success(&r),
+            "feed_warnings/icloud_warnings duerfen success NICHT auf false kippen"
+        );
     }
 }
