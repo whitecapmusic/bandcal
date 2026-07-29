@@ -4,10 +4,21 @@
 //! Without a guard, `reqwest` would happily fetch `https://127.0.0.1:*`, the
 //! cloud-metadata endpoint `169.254.169.254`, or intranet hosts — leaking
 //! liveness and response bodies back to the renderer. This module enforces HTTPS
-//! and rejects any host that resolves to a non-public address, and provides a
-//! redirect-aware client builder so a 3xx hop cannot bounce to a private IP.
+//! and rejects any host that resolves to a non-public address.
+//!
+//! [`fetch_feed_pinned`] is the hardened fetch path (FEED-03/FEED-05): it pins
+//! the DNS-validated IP per redirect hop via `ClientBuilder::resolve()` so a
+//! DNS-rebinding attacker cannot swap the address between validation and the
+//! actual GET, and it retries exactly once on a timeout-class failure. Its
+//! call sites (`blockers.rs`/`feeds.rs`, still on the older
+//! [`build_guarded_client`] path) move over in Plan 03-05.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::future::Future;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+/// Max redirect hops `fetch_feed_pinned` follows before giving up (FEED-03/T-03-08).
+const MAX_HOPS: usize = 3;
 
 /// Extract `(scheme, host)` from an absolute URL without pulling in the `url`
 /// crate. Mirrors the `splitn` parsing used in `caldav::client::host_of`.
@@ -81,9 +92,14 @@ fn is_v6_link_local(ip: &Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10
 }
 
-/// Validate that `url` is HTTPS and that its host resolves only to public IPs.
-/// Returns `Ok(())` when safe to fetch, otherwise a German error string.
-pub(crate) async fn validate_public_feed_url(url: &str) -> Result<(), String> {
+/// Validate that `url` is HTTPS and that its host resolves only to public IPs,
+/// returning the validated address (T-03-06: this is the value a caller pins
+/// via `ClientBuilder::resolve()` immediately afterwards — no second DNS
+/// lookup happens between validation and the GET, closing the TOCTOU window a
+/// DNS-rebinding attacker would otherwise race). If the host resolves to
+/// several addresses, every one of them is checked, but the FIRST is returned
+/// as the pin.
+pub(crate) async fn validate_public_feed_url_pinned(url: &str) -> Result<IpAddr, String> {
     let (scheme, host) =
         scheme_and_host(url).ok_or_else(|| format!("Ungueltige Feed-URL (kein Host): {}", url))?;
 
@@ -99,7 +115,7 @@ pub(crate) async fn validate_public_feed_url(url: &str) -> Result<(), String> {
         if is_blocked_ip(&ip) {
             return Err(format!("Feed-Host {} ist keine oeffentliche Adresse.", ip));
         }
-        return Ok(());
+        return Ok(ip);
     }
 
     // Hostname → resolve and reject if ANY address is non-public.
@@ -111,6 +127,7 @@ pub(crate) async fn validate_public_feed_url(url: &str) -> Result<(), String> {
     if resolved.peek().is_none() {
         return Err(format!("Feed-Host {} loest auf keine Adresse auf.", host));
     }
+    let mut pin: Option<IpAddr> = None;
     for addr in resolved {
         if is_blocked_ip(&addr.ip()) {
             return Err(format!(
@@ -119,18 +136,29 @@ pub(crate) async fn validate_public_feed_url(url: &str) -> Result<(), String> {
                 addr.ip()
             ));
         }
+        if pin.is_none() {
+            pin = Some(addr.ip());
+        }
     }
-    Ok(())
+    pin.ok_or_else(|| format!("Feed-Host {} loest auf keine Adresse auf.", host))
 }
 
-/// Build a reqwest client for feed fetches: 10s timeout + a redirect policy that
-/// caps hops at 3 and re-checks each hop's scheme + IP-literal host.
+/// Thin wrapper over [`validate_public_feed_url_pinned`] for call sites that
+/// only need pass/fail (the pre-Plan-03-05 call sites in `blockers.rs`/`feeds.rs`).
+pub(crate) async fn validate_public_feed_url(url: &str) -> Result<(), String> {
+    validate_public_feed_url_pinned(url).await.map(|_ip| ())
+}
+
+/// **Deprecated** — kept only until the call sites in `blockers.rs`/`feeds.rs`
+/// switch to [`fetch_feed_pinned`] in Plan 03-05, then this is removed.
 ///
-/// Full per-hop DNS re-validation isn't possible inside reqwest's synchronous
-/// redirect closure; the initial host is DNS-validated by
-/// [`validate_public_feed_url`], and direct-to-private-IP redirects are blocked
-/// here. The residual gap (a redirect to a hostname that itself resolves to a
-/// private IP) is outside this desktop app's threat model.
+/// Builds a single `reqwest::Client` for the WHOLE redirect chain with a
+/// custom `Policy` that only catches redirects to an IP-literal private
+/// address. Because `ClientBuilder::resolve()` pins DNS at build time, this
+/// client cannot re-validate or re-pin per hop — a redirect to a private
+/// HOSTNAME (not just an IP literal) sails straight through. That gap is
+/// exactly what `fetch_feed_pinned` closes by building a fresh, freshly
+/// pinned client for every hop instead of reusing one client for the chain.
 pub(crate) fn build_guarded_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -155,10 +183,249 @@ pub(crate) fn build_guarded_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTP-Client-Fehler: {}", e))
 }
 
+/// Conditional-GET headers for a feed fetch (FEED-11, wired up in Plan 03-06).
+/// The signature of [`fetch_feed_pinned`] already accepts this so that plan
+/// doesn't need to touch `net_safety.rs` again; Plan 03-05 passes `None`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConditionalHeaders {
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+}
+
+/// One planned hop of the manual redirect loop: the URL to fetch and the IP
+/// address that was just validated for it — the transport MUST pin exactly
+/// this address (T-03-06 property).
+struct HopRequest {
+    url: String,
+    pinned_ip: IpAddr,
+}
+
+/// What a hop transport reports back. `location` only matters when `status`
+/// is a 3xx. `body` is the final answer and is only ever `Some` on a
+/// non-redirect hop — a fake transport in tests never has to construct a real
+/// `reqwest::Response` for the (common, multi-hop) redirect case.
+struct HopResponse<B> {
+    status: u16,
+    location: Option<String>,
+    body: Option<B>,
+}
+
+/// Transport-level failure. `is_timeout` distinguishes the one error class
+/// that gets a whole-flow retry (FEED-05) from HTTP-status failures (4xx/5xx),
+/// which are not transient and are passed straight through untouched.
+#[derive(Debug)]
+struct HopError {
+    message: String,
+    is_timeout: bool,
+}
+
+/// Resolve a `Location` header against the URL that produced it. Handles the
+/// common cases without pulling in a `url` crate (project convention: as few
+/// dependencies as possible) — absolute URLs, scheme-relative ("//host/..."),
+/// absolute-path ("/...") and same-directory-relative locations. Real feed
+/// servers almost always send absolute Locations; this covers the RFC 7231
+/// §7.1.2-permitted relative forms too.
+fn resolve_location(base: &str, location: &str) -> String {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return location.to_string();
+    }
+    let Some((scheme, host_and_rest)) = base.split_once("://") else {
+        return location.to_string();
+    };
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("{}://{}", scheme, rest);
+    }
+    let host_end = host_and_rest.find('/').unwrap_or(host_and_rest.len());
+    let host = &host_and_rest[..host_end];
+    if location.starts_with('/') {
+        return format!("{}://{}{}", scheme, host, location);
+    }
+    let path = &host_and_rest[host_end..];
+    let dir = match path.rfind('/') {
+        Some(idx) => &path[..=idx],
+        None => "/",
+    };
+    format!("{}://{}{}{}", scheme, host, dir, location)
+}
+
+/// Core per-hop loop (FEED-03): validate + pin, fetch, follow at most
+/// `MAX_HOPS` redirects — re-validating and re-pinning at EVERY hop so a
+/// redirect can never bounce to a private hostname or a rebound address.
+/// Generic over the validator and the hop transport (Wave-0 test-double
+/// decision, 03-VALIDATION.md: no `wiremock`, this seam is the substitute) so
+/// the redirect/hop-limit/pin/retry logic is fully testable without a real
+/// socket; [`fetch_feed_pinned`] instantiates it with the real resolver and a
+/// real per-hop `reqwest::Client`.
+async fn fetch_with_hops<B, Val, ValFut, Trans, TransFut>(
+    start_url: &str,
+    validate: &Val,
+    transport: &Trans,
+) -> Result<B, HopError>
+where
+    Val: Fn(String) -> ValFut,
+    ValFut: Future<Output = Result<IpAddr, String>>,
+    Trans: Fn(HopRequest) -> TransFut,
+    TransFut: Future<Output = Result<HopResponse<B>, HopError>>,
+{
+    let mut url = start_url.to_string();
+    for hop in 0..=MAX_HOPS {
+        let pinned_ip = validate(url.clone()).await.map_err(|message| HopError {
+            message,
+            is_timeout: false,
+        })?;
+        let response = transport(HopRequest {
+            url: url.clone(),
+            pinned_ip,
+        })
+        .await?;
+
+        if (300..400).contains(&response.status) {
+            if hop == MAX_HOPS {
+                return Err(HopError {
+                    message: "Zu viele Weiterleitungen (max. 3)".to_string(),
+                    is_timeout: false,
+                });
+            }
+            let location = response.location.ok_or_else(|| HopError {
+                message: "Weiterleitung ohne Location-Header".to_string(),
+                is_timeout: false,
+            })?;
+            url = resolve_location(&url, &location);
+            continue;
+        }
+        return response.body.ok_or_else(|| HopError {
+            message: "Interner Fehler: Antwort ohne Inhalt".to_string(),
+            is_timeout: false,
+        });
+    }
+    unreachable!("jeder Zweig der Schleife (0..=MAX_HOPS) gibt bereits zurueck")
+}
+
+/// Wraps [`fetch_with_hops`] with the FEED-05 retry rule: exactly one retry
+/// of the WHOLE flow (re-validates + re-pins every hop again) after a short
+/// backoff, and ONLY for a timeout-class failure — an HTTP 4xx/5xx never
+/// reaches this branch because a non-redirect hop always returns `Ok` (status
+/// evaluation is the caller's job, see `fetch_feed_pinned`'s doc comment).
+async fn fetch_pinned_with_retry<B, Val, ValFut, Trans, TransFut>(
+    url: &str,
+    validate: &Val,
+    transport: &Trans,
+) -> Result<B, String>
+where
+    Val: Fn(String) -> ValFut,
+    ValFut: Future<Output = Result<IpAddr, String>>,
+    Trans: Fn(HopRequest) -> TransFut,
+    TransFut: Future<Output = Result<HopResponse<B>, HopError>>,
+{
+    match fetch_with_hops(url, validate, transport).await {
+        Ok(response) => Ok(response),
+        Err(e) if e.is_timeout => {
+            log::warn!(
+                "Feed-Abruf-Timeout fuer {} -- einmaliger Retry nach Backoff: {}",
+                url,
+                e.message
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            fetch_with_hops(url, validate, transport)
+                .await
+                .map_err(|e| e.message)
+        }
+        Err(e) => Err(e.message),
+    }
+}
+
+/// Real hop transport: builds a FRESH `reqwest::Client` per hop, pinning
+/// EXACTLY the IP `fetch_with_hops` just validated via
+/// `ClientBuilder::resolve()` (T-03-06 — `resolve()` is build-time-only, so a
+/// reused client cannot re-pin per hop; see the module doc on
+/// `build_guarded_client`). `Policy::none()` — WE follow redirects manually,
+/// one re-validated+re-pinned hop at a time. `connect_timeout(10s)` +
+/// `timeout(60s)` per hop (FEED-05).
+async fn real_hop_transport(
+    req: HopRequest,
+    conditional: Option<&ConditionalHeaders>,
+) -> Result<HopResponse<reqwest::Response>, HopError> {
+    let (_scheme, host) = scheme_and_host(&req.url).ok_or_else(|| HopError {
+        message: format!("Ungueltige URL: {}", req.url),
+        is_timeout: false,
+    })?;
+
+    let client = reqwest::Client::builder()
+        .resolve(&host, SocketAddr::new(req.pinned_ip, 0)) // Port 0 = Schema-Standardport
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|e| HopError {
+            message: format!("HTTP-Client-Fehler: {}", e),
+            is_timeout: false,
+        })?;
+
+    let mut request = client.get(&req.url).header("User-Agent", "BandCal/1.0");
+    if let Some(cond) = conditional {
+        if let Some(etag) = &cond.etag {
+            request = request.header("If-None-Match", etag);
+        }
+        if let Some(last_modified) = &cond.last_modified {
+            request = request.header("If-Modified-Since", last_modified);
+        }
+    }
+
+    let response = request.send().await.map_err(|e| HopError {
+        is_timeout: e.is_timeout() || e.is_connect(),
+        message: format!("Feed-Abruf fehlgeschlagen: {}", e),
+    })?;
+
+    let status = response.status().as_u16();
+    if response.status().is_redirection() {
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        Ok(HopResponse {
+            status,
+            location,
+            body: None,
+        })
+    } else {
+        Ok(HopResponse {
+            status,
+            location: None,
+            body: Some(response),
+        })
+    }
+}
+
+/// SSRF-hardened feed fetch (FEED-03/FEED-05): per-hop DNS-Pinning against
+/// DNS-rebinding, a manual max-3-hop redirect loop that re-validates and
+/// re-pins on every hop, and exactly one retry on a timeout-class failure.
+/// Returns non-redirect responses as-is — INCLUDING 304 (a success case for
+/// the Conditional-GET path, FEED-11/D-04, wired in Plan 03-06); status
+/// evaluation (2xx/4xx/5xx) is the caller's responsibility. Call sites
+/// (`blockers.rs`/`feeds.rs`) switch over from [`build_guarded_client`] in
+/// Plan 03-05.
+#[allow(dead_code)] // Call-Site-Umstellung erfolgt in Plan 03-05 (Wave 2); bis dahin nur via Tests erreichbar.
+pub(crate) async fn fetch_feed_pinned(
+    url: &str,
+    conditional: Option<ConditionalHeaders>,
+) -> Result<reqwest::Response, String> {
+    let conditional_ref = conditional.as_ref();
+    let validate = |u: String| async move { validate_public_feed_url_pinned(&u).await };
+    let transport = |req: HopRequest| real_hop_transport(req, conditional_ref);
+    fetch_pinned_with_retry(url, &validate, &transport).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
 
     #[test]
     fn parses_scheme_and_host() {
@@ -205,5 +472,228 @@ mod tests {
         assert!(!is_blocked_ip(
             &"2606:4700:4700::1111".parse::<IpAddr>().unwrap()
         ));
+    }
+
+    #[test]
+    fn resolves_relative_location_against_base() {
+        assert_eq!(
+            resolve_location("https://feed.test/cal/a.ics", "https://other.test/x.ics"),
+            "https://other.test/x.ics"
+        );
+        assert_eq!(
+            resolve_location("https://feed.test/cal/a.ics", "//other.test/x.ics"),
+            "https://other.test/x.ics"
+        );
+        assert_eq!(
+            resolve_location("https://feed.test/cal/a.ics", "/moved.ics"),
+            "https://feed.test/moved.ics"
+        );
+        assert_eq!(
+            resolve_location("https://feed.test/cal/a.ics", "b.ics"),
+            "https://feed.test/cal/b.ics"
+        );
+    }
+
+    // FEED-03: ein Redirect auf einen privaten HOSTNAMEN (nicht nur ein
+    // IP-Literal) wird gestoppt -- der Transport wird fuer den privaten Host
+    // NIE aufgerufen, weil die Validierung schon vor dem Request greift.
+    #[test]
+    fn redirect_to_private_hostname_blocked() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+
+        let validate = |url: String| async move {
+            if url.contains("public.test") {
+                Ok(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
+            } else {
+                Err(format!(
+                    "Feed-Host {} loest auf eine nicht-oeffentliche Adresse auf.",
+                    url
+                ))
+            }
+        };
+        let transport = move |_req: HopRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok::<_, HopError>(HopResponse {
+                    status: 302,
+                    location: Some("https://internal-service.local/x".to_string()),
+                    body: None::<u16>,
+                })
+            }
+        };
+
+        let result = block_on(fetch_with_hops(
+            "https://public.test/feed.ics",
+            &validate,
+            &transport,
+        ));
+
+        let err = result.unwrap_err();
+        assert!(err.message.contains("nicht-oeffentliche"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "Transport darf fuer den privaten Host nie aufgerufen werden"
+        );
+    }
+
+    // FEED-03: eine Redirect-Kette mit mehr als 3 Hops wird abgebrochen --
+    // genau 4 Transport-Aufrufe (Initial + 3 Hops), nicht mehr.
+    #[test]
+    fn redirect_chain_exceeds_max_hops() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+
+        let validate = |_url: String| async move { Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))) };
+        let transport = move |_req: HopRequest| {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok::<_, HopError>(HopResponse {
+                    status: 302,
+                    location: Some(format!("https://redirect-{}.test/x", n)),
+                    body: None::<u16>,
+                })
+            }
+        };
+
+        let result = block_on(fetch_with_hops(
+            "https://redirect-start.test/feed.ics",
+            &validate,
+            &transport,
+        ));
+
+        let err = result.unwrap_err();
+        assert_eq!(err.message, "Zu viele Weiterleitungen (max. 3)");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "Initial + 3 Hops = 4 Transport-Aufrufe"
+        );
+    }
+
+    // FEED-05: Timeout wird genau einmal retried (gesamter Ablauf), 4xx/5xx
+    // dagegen nie -- der Status wird nur durchgereicht.
+    #[test]
+    fn fetch_retries_once_on_timeout() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+
+        let validate = |_url: String| async move { Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))) };
+        let transport = move |_req: HopRequest| {
+            let n = calls_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(HopError {
+                        message: "Timeout".to_string(),
+                        is_timeout: true,
+                    })
+                } else {
+                    Ok(HopResponse {
+                        status: 200,
+                        location: None,
+                        body: Some(200u16),
+                    })
+                }
+            }
+        };
+
+        let result = block_on(fetch_pinned_with_retry(
+            "https://feed.test/x.ics",
+            &validate,
+            &transport,
+        ));
+
+        assert_eq!(result, Ok(200));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "Timeout wird genau einmal retried"
+        );
+    }
+
+    #[test]
+    fn fetch_does_not_retry_on_http_error_status() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+
+        let validate = |_url: String| async move { Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))) };
+        let transport = move |_req: HopRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok::<_, HopError>(HopResponse {
+                    status: 500,
+                    location: None,
+                    body: Some(500u16),
+                })
+            }
+        };
+
+        let result = block_on(fetch_pinned_with_retry(
+            "https://feed.test/x.ics",
+            &validate,
+            &transport,
+        ));
+
+        assert_eq!(result, Ok(500));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "4xx/5xx sind kein Retry-Grund"
+        );
+    }
+
+    // Pin-Property-Test (Ersatz fuer echtes DNS-Rebinding, siehe
+    // 03-VALIDATION.md "Manual-Only"-Ersatzstrategie): der Transport erhaelt
+    // fuer JEDEN Hop exakt die IP, die der Validator FUER DIESEN HOP geliefert
+    // hat -- kein Race-Window zwischen Validierung und Pin.
+    #[test]
+    fn transport_receives_exactly_the_validated_pin_per_hop() {
+        let recorded: Arc<Mutex<Vec<(String, IpAddr)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+
+        let ip_one = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        let ip_two = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
+
+        let validate = move |url: String| {
+            let ip = if url.contains("hop-one") { ip_one } else { ip_two };
+            async move { Ok(ip) }
+        };
+        let transport = move |req: HopRequest| {
+            recorded_clone
+                .lock()
+                .unwrap()
+                .push((req.url.clone(), req.pinned_ip));
+            async move {
+                if req.url.contains("hop-one") {
+                    Ok::<_, HopError>(HopResponse {
+                        status: 302,
+                        location: Some("https://hop-two.test/final".to_string()),
+                        body: None::<u16>,
+                    })
+                } else {
+                    Ok(HopResponse {
+                        status: 200,
+                        location: None,
+                        body: Some(200u16),
+                    })
+                }
+            }
+        };
+
+        let result = block_on(fetch_with_hops(
+            "https://hop-one.test/start",
+            &validate,
+            &transport,
+        ));
+
+        assert_eq!(result.unwrap(), 200);
+        let log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0], ("https://hop-one.test/start".to_string(), ip_one));
+        assert_eq!(
+            log[1],
+            ("https://hop-two.test/final".to_string(), ip_two)
+        );
     }
 }
