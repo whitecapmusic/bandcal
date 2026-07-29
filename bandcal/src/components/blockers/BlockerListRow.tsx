@@ -36,6 +36,7 @@ export function BlockerListRow({
 }: BlockerListRowProps) {
   const [expanded, setExpanded] = useState(false);
   const isManual = blocker.source === 'manual';
+  const isDeletable = blocker.deletable === 1;
   const dateRange = formatDateRange(blocker.start_at, blocker.end_at);
   const detailId = `blocker-detail-${blocker.id}`;
 
@@ -105,23 +106,29 @@ export function BlockerListRow({
           {!isManual && blocker.feed_uid && (
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <Lock size={11} />
-              <span>Importiert aus Feed — nur ueber Feed-Sync aktualisierbar</span>
+              <span>
+                {isDeletable
+                  ? 'Aus einem früheren Feed importiert — wird von keinem Sync mehr verwaltet, kann gelöscht werden'
+                  : 'Importiert aus Feed — nur ueber Feed-Sync aktualisierbar'}
+              </span>
             </div>
           )}
 
-          {/* Actions */}
-          {isManual && (
+          {/* Actions (deletable: manuell ODER Legacy-Feed ohne Herkunft, Runde 5) */}
+          {isDeletable && (
             <div className="flex items-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onEdit(blocker);
-                }}
-                className="px-2.5 py-1 text-xs rounded border border-border hover:bg-accent transition-colors"
-              >
-                Bearbeiten
-              </button>
+              {isManual && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onEdit(blocker);
+                  }}
+                  className="px-2.5 py-1 text-xs rounded border border-border hover:bg-accent transition-colors"
+                >
+                  Bearbeiten
+                </button>
+              )}
               <button
                 type="button"
                 onClick={(e) => {

@@ -4,7 +4,9 @@ import { X, Rss, PenLine, Lock } from 'lucide-react';
 import { format, isSameDay } from 'date-fns';
 import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
-import { type Blocker } from '@/lib/api';
+import { api, type Blocker, type BlockerSeriesScope } from '@/lib/api';
+import { showApiError } from '@/lib/errors';
+import { seriesScopeDescription } from './seriesScopeDescription';
 
 interface BlockerDetailPopupProps {
   blocker: Blocker | null;
@@ -13,7 +15,7 @@ interface BlockerDetailPopupProps {
   anchorEl: HTMLElement | null;
   onClose: () => void;
   onEdit: (blocker: Blocker) => void;
-  onDelete: (blocker: Blocker, deleteSeries: boolean) => void;
+  onDelete: (blocker: Blocker, deleteSeries: boolean, allMembers: boolean) => void;
 }
 
 function formatDateRange(startIso: string, endIso: string): string {
@@ -39,6 +41,10 @@ export function BlockerDetailPopup({
   onDelete,
 }: BlockerDetailPopupProps) {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  // D-03/C2: Umfangs-Vorschau fuer den Serien-Loesch-Dialog + Request-Guard
+  // gegen veraltete Antworten bei schnellem Zielwechsel (Runde 4, Luecke 3).
+  const [seriesScope, setSeriesScope] = useState<BlockerSeriesScope | null>(null);
+  const scopeReqRef = useRef(0);
 
   // Keep a ref to the last non-null blocker so we can use it in delete callbacks
   // even after the parent has cleared the blocker prop
@@ -88,14 +94,24 @@ export function BlockerDetailPopup({
     onEdit(b);
   }
 
-  function handleDeleteRequest() {
+  async function handleDeleteRequest() {
     if (!blockerRef.current) return;
     const b = blockerRef.current;
     if (b.recurrence_group_id) {
+      const myReq = ++scopeReqRef.current;
+      setSeriesScope(null); // nie Counts eines vorherigen Ziels stehen lassen
+      let scope: BlockerSeriesScope | null = null;
+      try {
+        scope = await api.getBlockerSeriesScope(b.id);
+      } catch (err) {
+        showApiError(err, 'Serienumfang konnte nicht ermittelt werden');
+      }
+      if (myReq !== scopeReqRef.current) return; // out-of-order-Antwort: veralteter Klick, komplett verwerfen
+      setSeriesScope(scope);
       setDeleteConfirmOpen(true);
     } else {
       onClose();
-      onDelete(b, false);
+      onDelete(b, false, false);
     }
   }
 
@@ -104,7 +120,7 @@ export function BlockerDetailPopup({
     const b = blockerRef.current;
     setDeleteConfirmOpen(false);
     onClose();
-    onDelete(b, false);
+    onDelete(b, false, false);
   }
 
   function handleDeleteAll() {
@@ -112,7 +128,15 @@ export function BlockerDetailPopup({
     const b = blockerRef.current;
     setDeleteConfirmOpen(false);
     onClose();
-    onDelete(b, true);
+    onDelete(b, true, false);
+  }
+
+  function handleDeleteAllMembers() {
+    if (!blockerRef.current) return;
+    const b = blockerRef.current;
+    setDeleteConfirmOpen(false);
+    onClose();
+    onDelete(b, true, true);
   }
 
   return (
@@ -206,20 +230,26 @@ export function BlockerDetailPopup({
                 {!isManual && (
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-3">
                     <Lock size={11} />
-                    <span>Nur ueber Feed-Sync aktualisierbar</span>
+                    <span>
+                      {displayBlocker.deletable === 1
+                        ? 'Aus einem früheren Feed importiert — wird von keinem Sync mehr verwaltet, kann gelöscht werden'
+                        : 'Nur ueber Feed-Sync aktualisierbar'}
+                    </span>
                   </div>
                 )}
 
-                {/* Actions (manual only) */}
-                {isManual && (
+                {/* Actions (deletable: manuell ODER Legacy-Feed ohne Herkunft, Runde 5) */}
+                {displayBlocker.deletable === 1 && (
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleEdit}
-                      className="flex-1 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
-                    >
-                      Bearbeiten
-                    </button>
+                    {isManual && (
+                      <button
+                        type="button"
+                        onClick={handleEdit}
+                        className="flex-1 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+                      >
+                        Bearbeiten
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={handleDeleteRequest}
@@ -244,8 +274,7 @@ export function BlockerDetailPopup({
               Blocker löschen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Dieser Blocker gehört zu einer Wiederholungsserie. Möchten Sie nur diesen Blocker oder
-              alle Wiederholungen löschen?
+              {seriesScopeDescription(seriesScope)}
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>
@@ -265,15 +294,28 @@ export function BlockerDetailPopup({
                   Nur diesen
                 </button>
               </AlertDialog.Action>
-              <AlertDialog.Action asChild>
-                <button
-                  type="button"
-                  onClick={handleDeleteAll}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-                >
-                  Alle Wiederholungen
-                </button>
-              </AlertDialog.Action>
+              {(seriesScope === null || seriesScope.thisMemberCount > 1) && (
+                <AlertDialog.Action asChild>
+                  <button
+                    type="button"
+                    onClick={handleDeleteAll}
+                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  >
+                    Alle Wiederholungen (nur dieses Mitglied)
+                  </button>
+                </AlertDialog.Action>
+              )}
+              {(seriesScope === null || seriesScope.memberCount > 1) && (
+                <AlertDialog.Action asChild>
+                  <button
+                    type="button"
+                    onClick={handleDeleteAllMembers}
+                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  >
+                    Für alle Mitglieder löschen
+                  </button>
+                </AlertDialog.Action>
+              )}
             </div>
           </AlertDialog.Content>
         </AlertDialog.Portal>

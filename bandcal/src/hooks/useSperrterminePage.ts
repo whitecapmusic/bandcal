@@ -73,7 +73,11 @@ export interface UseSperrterminePageReturn {
   handleBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
   handlePopupClose: () => void;
   handlePopupEdit: (blocker: Blocker) => void;
-  handlePopupDelete: (blocker: Blocker, deleteSeries: boolean) => Promise<void>;
+  handlePopupDelete: (
+    blocker: Blocker,
+    deleteSeries: boolean,
+    allMembers: boolean,
+  ) => Promise<void>;
   handlePrevMonth: () => void;
   handleNextMonth: () => void;
   handleToday: () => void;
@@ -212,9 +216,9 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setModalOpen(true);
   }
 
-  async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean) {
+  async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean, allMembers: boolean) {
     try {
-      await api.deleteBlocker(blocker.id, deleteSeries);
+      await api.deleteBlocker(blocker.id, deleteSeries, allMembers);
       setPopupBlocker(null);
       setPopupAnchor(null);
       await loadData();

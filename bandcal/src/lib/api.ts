@@ -541,8 +541,11 @@ export const api = {
     allDay: boolean,
   ): Promise<void> =>
     invoke('update_blocker', { id, title, note, managerNotes, startAt, endAt, allDay }),
-  deleteBlocker: (id: number, deleteSeries: boolean): Promise<void> =>
-    invoke('delete_blocker', { id, deleteSeries }),
+  // C1: allMembers ist PFLICHT (kein Default) -- erzwingt an jeder Call-Site
+  // die explizite Scope-Wahl aus dem D-03-Dialog; das Rust-Command nimmt
+  // Option<bool>, ein vergessenes drittes Argument kompiliert hier nicht.
+  deleteBlocker: (id: number, deleteSeries: boolean, allMembers: boolean): Promise<void> =>
+    invoke('delete_blocker', { id, deleteSeries, allMembers }),
   // D-03/BLOCK-05: Umfangs-Vorschau vor der Serien-Löschbestätigung (Plan 03-06).
   getBlockerSeriesScope: (id: number): Promise<BlockerSeriesScope> =>
     invoke('get_blocker_series_scope', { id }),
