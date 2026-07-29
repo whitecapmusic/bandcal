@@ -8,6 +8,7 @@ pub mod feed_url;
 pub mod ics;
 mod logging;
 mod net_safety;
+pub mod recurrence;
 
 use db::{setup_db, AppState};
 use std::sync::atomic::AtomicBool;

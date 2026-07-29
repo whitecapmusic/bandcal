@@ -39,6 +39,7 @@ quick-xml = { version = "0.37", features = ["serialize"] }
 base64 = "0.22"
 log = "0.4"
 fern = { version = "0.7", features = ["colored"] }
+rrule = "0.14.0"
 
 [lints.clippy]
 all = "deny"

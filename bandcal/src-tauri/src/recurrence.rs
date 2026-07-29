@@ -1,0 +1,629 @@
+//! RRULE/RDATE/EXDATE/RECURRENCE-ID-Expansion (FEED-02), DST-sicher ueber die
+//! gemeinsame `resolve_tzid_to_berlin`-Funktion aus `dateutil.rs` (CAL-07-Lock,
+//! Plan 03-02). Netzwerk- und DB-frei -- reine Datentransformation, konsumiert
+//! von `commands::blockers::sync_member_feed_inner` (Plan 03-05 Task 2).
+//!
+//! Oeffentliche Signaturen (alle `pub(crate)`) nehmen/liefern
+//! `chrono_tz::DateTime<Tz>` -- der `rrule::Tz`-Wrapper (eigener Enum-Typ der
+//! `rrule`-Crate, NICHT `chrono_tz::Tz`) bleibt modul-intern (Gegencheck B4).
+//! `rrule` rechnet in der Quellzeitzone (Wallclock bleibt ueber DST-Wechsel
+//! konstant, der UTC-Offset verschiebt sich automatisch) -- NIE naive
+//! Stunden-Arithmetik auf Pseudo-UTC-Strings (RESEARCH.md Anti-Pattern,
+//! siehe der bestehende manuelle `expand_blocker_instances`-Pfad in
+//! `blockers.rs`, der fuer FEED-02 explizit NICHT kopiert werden darf).
+
+use chrono::DateTime;
+use chrono_tz::Tz as ChronoTz;
+use rrule::{RRule, RRuleSet, Tz as RRuleTz, Unvalidated};
+use std::str::FromStr;
+
+use crate::dateutil::{format_berlin_pseudo_utc, resolve_tzid_to_berlin};
+
+/// D-02: Instanz-Sicherung knapp ueber 366 -- `.all(367)` liefert `limited`,
+/// sobald das Cap greift (BLOCK-08-Meldelogik, dieselbe wie der manuelle
+/// Serien-Pfad in `create_blocker`). Die unbegrenzte Schwester-Methode der
+/// Crate (ohne Cap-Parameter) darf hier NIE verwendet werden (T-03-13).
+const INSTANCE_CAP: u16 = 367;
+
+/// Kanonische Abbildung eines ICS-DateTime-Werts (DTSTART/DTEND/RECURRENCE-ID/
+/// EXDATE/RDATE) auf die gemeinsame TZID-Aufloesung aus `dateutil`
+/// (CAL-07-Lock: "DIESELBE Funktion", keine zweite TZID-Implementierung).
+/// B4: Utc- und Floating-Arm sind explizit behandelt, nicht nur der
+/// TZID-Arm.
+pub(crate) fn cal_dt_to_berlin(cal_dt: &icalendar::CalendarDateTime) -> DateTime<ChronoTz> {
+    use icalendar::CalendarDateTime;
+    match cal_dt {
+        // TZID-Arm: naive Wallclock in der Quellzone aufloesen.
+        CalendarDateTime::WithTimezone { date_time, tzid } => {
+            resolve_tzid_to_berlin(tzid, *date_time)
+        }
+        // Utc-Arm (B4): "...Z"-Werte -- naive UTC-Zeit + tzid "UTC" ("UTC" ist
+        // ein gueltiger IANA-Name in chrono-tz; from_local_datetime ist dort
+        // immer Single, nie Ambiguous/Gap).
+        CalendarDateTime::Utc(dt) => resolve_tzid_to_berlin("UTC", dt.naive_utc()),
+        // Floating-Arm (B4): projektweit Berlin-Wallclock (bestehende
+        // Konvention der Floating-Behandlung in date_perhaps_time_to_utc).
+        CalendarDateTime::Floating(naive) => resolve_tzid_to_berlin("Europe/Berlin", *naive),
+    }
+}
+
+/// Baut ein `RRuleSet` aus den rohen ICS-Werten eines Master-VEVENTs.
+/// Schnittstelle nach aussen: `chrono_tz`-DateTimes (Ergebnis von
+/// `cal_dt_to_berlin`/`resolve_tzid_to_berlin`); der `rrule::Tz`-Wrapper bleibt
+/// modul-intern (B4). Parse-/Validierungsfehler sind ein typisiertes `Err`
+/// (kein Panic -- das IST der D-06-Mechanismus: der Aufrufer ueberspringt die
+/// Serie und meldet eine Warnung).
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+pub(crate) fn build_rruleset(
+    dtstart: DateTime<ChronoTz>,
+    rrule_value: &str,
+    exdates: &[DateTime<ChronoTz>],
+    rdates: &[DateTime<ChronoTz>],
+) -> Result<RRuleSet, rrule::RRuleError> {
+    // Hinein: impl From<chrono_tz::Tz> for rrule::Tz (core/timezone_impl.rs).
+    let rr_tz: RRuleTz = dtstart.timezone().into();
+    let dtstart_rr: DateTime<RRuleTz> = dtstart.with_timezone(&rr_tz);
+
+    let rrule: RRule<Unvalidated> = RRule::from_str(rrule_value)?;
+    let validated = rrule.validate(dtstart_rr)?;
+
+    let mut set = RRuleSet::new(dtstart_rr).rrule(validated);
+    for ex in exdates {
+        let ex_tz: RRuleTz = ex.timezone().into();
+        set = set.exdate(ex.with_timezone(&ex_tz));
+    }
+    for rd in rdates {
+        let rd_tz: RRuleTz = rd.timezone().into();
+        set = set.rdate(rd.with_timezone(&rd_tz));
+    }
+    Ok(set)
+}
+
+/// D-02: setzt das Fenster (−7 Tage … +12 Monate, vom Aufrufer als Parameter
+/// uebergeben -- Testbarkeit mit fixen Datumswerten statt `Utc::now()`) ueber
+/// die RRuleSet-Window-API (`after`/`before`) durch und kappt bei 366/367
+/// Instanzen. `limited` stammt direkt aus `RRuleResult` (kein manueller
+/// Zaehler). Die zurueckgegebenen Okkurrenzen sind bereits nach
+/// `Europe::Berlin` zurueckkonvertiert (B4) -- die anschliessende
+/// Pseudo-UTC-Formatierung ist Sache des Aufrufers (`format_berlin_pseudo_utc`
+/// -- NIE der UTC-Formatter aus `dateutil.rs`, siehe Plan-Kopf-FALLE B1).
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+pub(crate) fn expand(
+    set: RRuleSet,
+    window_start: DateTime<ChronoTz>,
+    window_end: DateTime<ChronoTz>,
+) -> (Vec<DateTime<ChronoTz>>, bool) {
+    let start_tz: RRuleTz = window_start.timezone().into();
+    let start_rr = window_start.with_timezone(&start_tz);
+    let end_tz: RRuleTz = window_end.timezone().into();
+    let end_rr = window_end.with_timezone(&end_tz);
+
+    let result = set.after(start_rr).before(end_rr).all(INSTANCE_CAP);
+    let dates = result
+        .dates
+        .into_iter()
+        .map(|d| d.with_timezone(&chrono_tz::Europe::Berlin))
+        .collect();
+    (dates, result.limited)
+}
+
+/// B13: Master OHNE RRULE aber MIT RDATE (gueltig per RFC 5545, real in
+/// Outlook-Exporten). Okkurrenzmenge = {DTSTART} ∪ RDATEs − EXDATEs, DIREKT
+/// berechnet ohne `rrule`-Crate (kein RRuleSet noetig -- vermeidet die
+/// API-Unsicherheit, ob ein Set ohne RRULE ueberhaupt das DTSTART emittiert).
+/// Fenster + 366-Cap identisch zur RRULE-Serie angewandt.
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+pub(crate) fn expand_rdate_only(
+    dtstart: DateTime<ChronoTz>,
+    rdates: &[DateTime<ChronoTz>],
+    exdates: &[DateTime<ChronoTz>],
+    window_start: DateTime<ChronoTz>,
+    window_end: DateTime<ChronoTz>,
+) -> (Vec<DateTime<ChronoTz>>, bool) {
+    let mut all: Vec<DateTime<ChronoTz>> = Vec::with_capacity(1 + rdates.len());
+    all.push(dtstart);
+    all.extend_from_slice(rdates);
+    all.sort();
+    all.dedup();
+    all.retain(|d| !exdates.contains(d));
+    all.retain(|d| *d >= window_start && *d <= window_end);
+
+    let limited = all.len() > usize::from(INSTANCE_CAP);
+    all.truncate(usize::from(INSTANCE_CAP));
+    (all, limited)
+}
+
+/// Liest alle Werte einer MULTI-Property (`EXDATE`/`RDATE`) als
+/// Berlin-lokalisierte DateTimes -- Zugriff ueber `multi_properties()`
+/// (B5: `property_value("EXDATE"/"RDATE")` liefert IMMER `None`, diese
+/// Properties sind in `icalendar` MULTIS). Jede Property-Zeile kann eine
+/// eigene TZID tragen (`.params().get("TZID").map(|p| p.value())`, B3); fehlt
+/// sie, greift `default_tzid` (ueblicherweise die DTSTART-TZID). Werte mit
+/// `Z`-Suffix sind UTC-Form und werden IMMER als solche behandelt, unabhaengig
+/// von einer evtl. gesetzten TZID (defensiv gegen malformte Feeds). Liefert
+/// einen leeren `Vec`, wenn die Property fehlt (EXDATE/RDATE sind optional,
+/// KEIN Fehlerfall) -- panicfrei bei unparsebaren Einzelwerten (die werden
+/// uebersprungen, nicht die ganze Property verworfen).
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+pub(crate) fn extract_multi_datetimes(
+    event: &icalendar::Event,
+    key: &str,
+    default_tzid: Option<&str>,
+) -> Vec<DateTime<ChronoTz>> {
+    use chrono::TimeZone;
+    use icalendar::Component;
+
+    let Some(properties) = event.multi_properties().get(key) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for prop in properties {
+        let own_tzid = prop.params().get("TZID").map(icalendar::Parameter::value);
+        for raw in prop.value().split(',') {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let cal_dt = if let Some(naive_str) = raw.strip_suffix('Z') {
+                match chrono::NaiveDateTime::parse_from_str(naive_str, "%Y%m%dT%H%M%S") {
+                    Ok(naive) => {
+                        icalendar::CalendarDateTime::Utc(chrono::Utc.from_utc_datetime(&naive))
+                    }
+                    Err(_) => continue,
+                }
+            } else if let Some(tz) = own_tzid.or(default_tzid) {
+                match chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S") {
+                    Ok(naive) => icalendar::CalendarDateTime::WithTimezone {
+                        date_time: naive,
+                        tzid: tz.to_string(),
+                    },
+                    Err(_) => continue,
+                }
+            } else {
+                match chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S") {
+                    Ok(naive) => icalendar::CalendarDateTime::Floating(naive),
+                    Err(_) => continue,
+                }
+            };
+            out.push(cal_dt_to_berlin(&cal_dt));
+        }
+    }
+    out
+}
+
+/// Okkurrenz-Schluessel (D-05): `<UID>#<RECURRENCE-DATE>`, wobei
+/// RECURRENCE-DATE der kanonische Pseudo-UTC-Start der ORIGINAL-Okkurrenz ist.
+pub(crate) fn occurrence_key(uid: &str, original_start_berlin_pseudo_utc: &str) -> String {
+    format!("{}#{}", uid, original_start_berlin_pseudo_utc)
+}
+
+/// Eine fertig aufgeloeste Okkurrenz, bereit fuer die Persistenz-Abbildung des
+/// Aufrufers (`FeedOccurrence` in `blockers.rs`). Bewusst generisch/minimal --
+/// dieses Modul rechnet KEINE Endzeiten/DURATION-Fallbacks (das bleibt
+/// `blockers.rs`s FEED-06-Logik, einheitlich fuer Master- UND
+/// Override-Okkurrenzen), sondern nur die Schluessel-Zuordnung (D-05).
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Occurrence {
+    pub(crate) key: String,
+    pub(crate) title: String,
+    pub(crate) start: DateTime<ChronoTz>,
+    pub(crate) end: DateTime<ChronoTz>,
+}
+
+/// Baut eine Master-Okkurrenz: Schluessel aus `uid` + Pseudo-UTC-Start (B1),
+/// Ende = Start + `duration` (Master-Dauer aus DTEND−DTSTART bzw.
+/// FEED-06-DURATION, vom Aufrufer einmal pro Serie berechnet und auf JEDE
+/// Okkurrenz angewendet).
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+pub(crate) fn master_occurrence(
+    uid: &str,
+    start: DateTime<ChronoTz>,
+    duration: chrono::Duration,
+    title: String,
+) -> Occurrence {
+    Occurrence {
+        key: occurrence_key(uid, &format_berlin_pseudo_utc(start)),
+        title,
+        start,
+        end: start + duration,
+    }
+}
+
+/// Baut eine Override-Okkurrenz aus einem RECURRENCE-ID-VEVENT (D-05). Die
+/// RECURRENCE-ID dient AUSSCHLIESSLICH zur Bildung des Lookup-Schluessels
+/// (welche Original-Okkurrenz ersetzt wird) -- `own_start`/`own_end`/`title`
+/// (die EIGENEN Werte des Override-VEVENTs, vom Aufrufer bereits durch die
+/// normale Endzeit-Berechnungskette gejagt) sind die tatsaechlich angezeigten
+/// Werte (RESEARCH.md Anti-Pattern: "RECURRENCE-ID-Wert als Anzeige-Zeit
+/// verwenden" ist verboten).
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+pub(crate) fn override_occurrence(
+    uid: &str,
+    recurrence_id: &icalendar::CalendarDateTime,
+    own_start: DateTime<ChronoTz>,
+    own_end: DateTime<ChronoTz>,
+    title: String,
+) -> Occurrence {
+    let recurrence_berlin = cal_dt_to_berlin(recurrence_id);
+    Occurrence {
+        key: occurrence_key(uid, &format_berlin_pseudo_utc(recurrence_berlin)),
+        title,
+        start: own_start,
+        end: own_end,
+    }
+}
+
+/// D-05: mischt `overrides` in `master_occurrences` per Schluessel. Ein
+/// Override, dessen Schluessel eine bestehende Master-Okkurrenz trifft,
+/// ERSETZT sie an ihrer Position (eigene DTSTART/DTEND/SUMMARY gewinnen, die
+/// RECURRENCE-ID diente nur als Lookup). Ein Override ohne Treffer (EXDATE'te
+/// Original-Okkurrenz oder ausserhalb des Fensters) wird als STANDALONE-Eintrag
+/// angehaengt (D-05-Leitmotiv: Belegt-Zeiten muessen exakt stimmen).
+#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
+pub(crate) fn merge_overrides(
+    mut master_occurrences: Vec<Occurrence>,
+    overrides: Vec<Occurrence>,
+) -> Vec<Occurrence> {
+    for over in overrides {
+        if let Some(existing) = master_occurrences.iter_mut().find(|o| o.key == over.key) {
+            *existing = over;
+        } else {
+            master_occurrences.push(over);
+        }
+    }
+    master_occurrences
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use icalendar::{Calendar, CalendarComponent, Component};
+
+    // -----------------------------------------------------------------------
+    // ICS-Fixtures (Wave 0, RESEARCH.md § "Konkrete DST-Testfixture-Werte" --
+    // woertlich uebernommen, plus RDATE-only/EXDATE-Varianten fuer B13).
+    // -----------------------------------------------------------------------
+
+    /// FEED-02 DST-Herbst-Testfall: woechentliche Serie 6.10.-27.10.2026 (4
+    /// Instanzen), TZID=Europe/Berlin, 20:00 Ortszeit. Erwartung: ALLE 4
+    /// Instanzen lesen "20:00:00.000Z" (Wallclock bleibt konstant, auch nach
+    /// dem DST-Wechsel am 25.10.).
+    const ICS_WEEKLY_ACROSS_FALLBACK: &str = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-dst-fallback@test\r\n\
+DTSTART;TZID=Europe/Berlin:20261006T200000\r\n\
+DTEND;TZID=Europe/Berlin:20261006T220000\r\n\
+RRULE:FREQ=WEEKLY;COUNT=4\r\n\
+SUMMARY:Bandprobe\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    /// FEED-02 DST-Fruehjahr-Testfall: woechentliche Serie 16.3.-6.4.2026 (4
+    /// Instanzen) -- die letzten beiden liegen NACH dem Wechsel am 29.03.
+    const ICS_WEEKLY_ACROSS_SPRINGFORWARD: &str = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-dst-springforward@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260316T200000\r\n\
+DTEND;TZID=Europe/Berlin:20260316T220000\r\n\
+RRULE:FREQ=WEEKLY;COUNT=4\r\n\
+SUMMARY:Bandprobe\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    /// FEED-02 EXDATE-Testfall: dieselbe woechentliche Serie, aber die zweite
+    /// Instanz (9.6.) ist per EXDATE gestrichen.
+    const ICS_WEEKLY_WITH_EXDATE: &str = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-exdate@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260602T180000\r\n\
+DTEND;TZID=Europe/Berlin:20260602T190000\r\n\
+RRULE:FREQ=WEEKLY;COUNT=4\r\n\
+EXDATE;TZID=Europe/Berlin:20260609T180000\r\n\
+SUMMARY:Bandprobe\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    /// FEED-02 RDATE-only-Testfall (B13, Gegencheck): DTSTART + zwei RDATEs,
+    /// KEIN RRULE (gueltig per RFC 5545, kommt real in Outlook-Exporten vor).
+    const ICS_RDATE_ONLY: &str = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:rdate-only@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260602T180000\r\n\
+DTEND;TZID=Europe/Berlin:20260602T190000\r\n\
+RDATE;TZID=Europe/Berlin:20260609T180000,20260616T180000\r\n\
+SUMMARY:Sonderprobe\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    /// FEED-02 RECURRENCE-ID-Override-Testfall (Google-Stil, UTC-Zeiten, A2 --
+    /// Pflicht-Fixture). DTSTART/RECURRENCE-ID stehen in der "...Z"-UTC-Form --
+    /// die Aufloesung laeuft ueber den Utc-Arm von `cal_dt_to_berlin` (B4).
+    const ICS_RECURRENCE_OVERRIDE: &str = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-tuesday@test\r\n\
+DTSTART:20260602T160000Z\r\n\
+DTEND:20260602T170000Z\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=5\r\n\
+SUMMARY:Bandprobe\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-tuesday@test\r\n\
+RECURRENCE-ID:20260609T160000Z\r\n\
+DTSTART:20260610T170000Z\r\n\
+DTEND:20260610T180000Z\r\n\
+SUMMARY:Bandprobe (verschoben auf Mittwoch)\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    // -----------------------------------------------------------------------
+    // Test-Helfer
+    // -----------------------------------------------------------------------
+
+    fn all_events(calendar: &Calendar) -> Vec<&icalendar::Event> {
+        calendar
+            .components
+            .iter()
+            .filter_map(|c| match c {
+                CalendarComponent::Event(e) => Some(e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn first_event(calendar: &Calendar) -> &icalendar::Event {
+        all_events(calendar)
+            .into_iter()
+            .next()
+            .expect("keine VEVENT-Komponente in Fixture gefunden")
+    }
+
+    fn to_calendar_dt(dpt: icalendar::DatePerhapsTime) -> icalendar::CalendarDateTime {
+        match dpt {
+            icalendar::DatePerhapsTime::DateTime(cal_dt) => cal_dt,
+            icalendar::DatePerhapsTime::Date(_) => {
+                panic!("erwartete DateTime, Fixture liefert Date")
+            }
+        }
+    }
+
+    /// Weites, fixes Testfenster (kein `Utc::now()` -- Testbarkeit mit festen
+    /// Datumswerten, wie vom Plan gefordert).
+    fn wide_window() -> (DateTime<ChronoTz>, DateTime<ChronoTz>) {
+        let start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
+            .unwrap();
+        let end = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2030, 1, 1, 0, 0, 0)
+            .unwrap();
+        (start, end)
+    }
+
+    fn expand_master(event: &icalendar::Event) -> (Vec<DateTime<ChronoTz>>, bool) {
+        let dtstart = cal_dt_to_berlin(&to_calendar_dt(event.get_start().unwrap()));
+        let rrule_value = event.property_value("RRULE").unwrap();
+        let exdates = extract_multi_datetimes(event, "EXDATE", None);
+        let rdates = extract_multi_datetimes(event, "RDATE", None);
+        let set = build_rruleset(dtstart, rrule_value, &exdates, &rdates).unwrap();
+        let (window_start, window_end) = wide_window();
+        expand(set, window_start, window_end)
+    }
+
+    // -----------------------------------------------------------------------
+    // Tests (Namen verbindlich aus 03-VALIDATION.md)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rrule_weekly_expands_all_instances() {
+        let calendar: Calendar = ICS_WEEKLY_ACROSS_FALLBACK.parse().unwrap();
+        let event = first_event(&calendar);
+        let (dates, limited) = expand_master(event);
+        assert_eq!(dates.len(), 4, "COUNT=4 muss ALLE 4 Instanzen liefern, kein 7-Tage-Cutoff-Verlust");
+        assert!(!limited);
+    }
+
+    #[test]
+    fn rrule_dst_fallback_no_drift() {
+        let calendar: Calendar = ICS_WEEKLY_ACROSS_FALLBACK.parse().unwrap();
+        let event = first_event(&calendar);
+        let (dates, _limited) = expand_master(event);
+
+        let expected_days = ["2026-10-06", "2026-10-13", "2026-10-20", "2026-10-27"];
+        assert_eq!(dates.len(), expected_days.len());
+        for (d, day) in dates.iter().zip(expected_days.iter()) {
+            assert_eq!(
+                format_berlin_pseudo_utc(*d),
+                format!("{}T20:00:00.000Z", day),
+                "Wallclock muss ueber den DST-Wechsel (25.10.) hinweg 20:00 bleiben"
+            );
+        }
+    }
+
+    #[test]
+    fn rrule_dst_springforward_no_drift() {
+        let calendar: Calendar = ICS_WEEKLY_ACROSS_SPRINGFORWARD.parse().unwrap();
+        let event = first_event(&calendar);
+        let (dates, _limited) = expand_master(event);
+
+        let expected_days = ["2026-03-16", "2026-03-23", "2026-03-30", "2026-04-06"];
+        assert_eq!(dates.len(), expected_days.len());
+        for (d, day) in dates.iter().zip(expected_days.iter()) {
+            assert_eq!(
+                format_berlin_pseudo_utc(*d),
+                format!("{}T20:00:00.000Z", day),
+                "Wallclock muss ueber den DST-Wechsel (29.03.) hinweg 20:00 bleiben"
+            );
+        }
+    }
+
+    #[test]
+    fn recurrence_id_override_replaces_occurrence() {
+        let calendar: Calendar = ICS_RECURRENCE_OVERRIDE.parse().unwrap();
+        let events = all_events(&calendar);
+        let master = *events
+            .iter()
+            .find(|e| e.get_recurrence_id().is_none())
+            .expect("Master-VEVENT fehlt");
+        let override_event = *events
+            .iter()
+            .find(|e| e.get_recurrence_id().is_some())
+            .expect("Override-VEVENT fehlt");
+
+        let uid = master.get_uid().unwrap().to_string();
+        let master_start = cal_dt_to_berlin(&to_calendar_dt(master.get_start().unwrap()));
+        let master_end = cal_dt_to_berlin(&to_calendar_dt(master.get_end().unwrap()));
+        let duration = master_end - master_start;
+        let summary = master.get_summary().unwrap().to_string();
+        let rrule_value = master.property_value("RRULE").unwrap();
+
+        let (window_start, window_end) = wide_window();
+        let set = build_rruleset(master_start, rrule_value, &[], &[]).unwrap();
+        let (dates, _limited) = expand(set, window_start, window_end);
+        let master_occurrences: Vec<Occurrence> = dates
+            .into_iter()
+            .map(|start| master_occurrence(&uid, start, duration, summary.clone()))
+            .collect();
+        assert_eq!(master_occurrences.len(), 5, "COUNT=5 vor dem Override-Merge");
+
+        let recurrence_id_cal = to_calendar_dt(override_event.get_recurrence_id().unwrap());
+        let own_start = cal_dt_to_berlin(&to_calendar_dt(override_event.get_start().unwrap()));
+        let own_end = cal_dt_to_berlin(&to_calendar_dt(override_event.get_end().unwrap()));
+        let own_summary = override_event.get_summary().unwrap().to_string();
+        let override_occ =
+            override_occurrence(&uid, &recurrence_id_cal, own_start, own_end, own_summary);
+
+        let merged = merge_overrides(master_occurrences, vec![override_occ]);
+
+        assert_eq!(merged.len(), 5, "Override ERSETZT, erzeugt keine 6. Zeile");
+        assert!(
+            !merged
+                .iter()
+                .any(|o| format_berlin_pseudo_utc(o.start) == "2026-06-09T18:00:00.000Z"),
+            "Original-Okkurrenz vom 9.6. muss verdraengt sein"
+        );
+        let shifted = merged
+            .iter()
+            .find(|o| format_berlin_pseudo_utc(o.start) == "2026-06-10T19:00:00.000Z")
+            .expect("verschobene Okkurrenz am 10.6. 19:00 Berlin nicht gefunden");
+        assert_eq!(
+            format_berlin_pseudo_utc(shifted.end),
+            "2026-06-10T20:00:00.000Z"
+        );
+        assert_eq!(shifted.title, "Bandprobe (verschoben auf Mittwoch)");
+    }
+
+    #[test]
+    fn exdate_removes_occurrence() {
+        let calendar: Calendar = ICS_WEEKLY_WITH_EXDATE.parse().unwrap();
+        let event = first_event(&calendar);
+        let (dates, _limited) = expand_master(event);
+
+        assert_eq!(dates.len(), 3, "EXDATE muss genau eine von 4 Instanzen entfernen");
+        assert!(
+            !dates
+                .iter()
+                .any(|d| format_berlin_pseudo_utc(*d) == "2026-06-09T18:00:00.000Z"),
+            "die per EXDATE gestrichene Instanz darf nicht mehr auftauchen"
+        );
+        let expected_remaining = ["2026-06-02", "2026-06-16", "2026-06-23"];
+        for (d, day) in dates.iter().zip(expected_remaining.iter()) {
+            assert_eq!(format_berlin_pseudo_utc(*d), format!("{}T18:00:00.000Z", day));
+        }
+    }
+
+    #[test]
+    fn rdate_without_rrule_expands() {
+        let calendar: Calendar = ICS_RDATE_ONLY.parse().unwrap();
+        let event = first_event(&calendar);
+
+        let dtstart = cal_dt_to_berlin(&to_calendar_dt(event.get_start().unwrap()));
+        assert!(
+            event.property_value("RRULE").is_none(),
+            "Fixture darf KEIN RRULE tragen (B13-Testfall)"
+        );
+        let rdates = extract_multi_datetimes(event, "RDATE", None);
+        assert_eq!(rdates.len(), 2);
+
+        let (window_start, window_end) = wide_window();
+        let (dates, limited) = expand_rdate_only(dtstart, &rdates, &[], window_start, window_end);
+
+        assert_eq!(
+            dates.len(),
+            3,
+            "DTSTART + 2 RDATEs -- kein stiller Drop der RDATEs (B13/Gegencheck)"
+        );
+        assert!(!limited);
+        let expected_days = ["2026-06-02", "2026-06-09", "2026-06-16"];
+        for (d, day) in dates.iter().zip(expected_days.iter()) {
+            assert_eq!(format_berlin_pseudo_utc(*d), format!("{}T18:00:00.000Z", day));
+        }
+
+        // Occurrence-Keys tragen den '#'-Suffix -- es IST eine Serie (B13).
+        let uid = event.get_uid().unwrap().to_string();
+        for d in &dates {
+            let key = occurrence_key(&uid, &format_berlin_pseudo_utc(*d));
+            assert!(key.contains('#'));
+            assert!(key.starts_with(&uid));
+        }
+    }
+
+    #[test]
+    fn invalid_rrule_skips_with_warning() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2026, 6, 2, 18, 0, 0)
+            .unwrap();
+        let result = build_rruleset(dtstart, "FREQ=BOGUS", &[], &[]);
+        assert!(
+            result.is_err(),
+            "eine unparsebare RRULE muss ein typisiertes Err liefern, nie Panic (D-06)"
+        );
+    }
+
+    #[test]
+    fn rrule_instance_cap_366() {
+        // FREQ=DAILY ohne UNTIL/COUNT + weites Fenster -> Cap muss greifen.
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2020, 1, 1, 20, 0, 0)
+            .unwrap();
+        let set = build_rruleset(dtstart, "FREQ=DAILY", &[], &[]).unwrap();
+        let (window_start, window_end) = wide_window();
+        let (dates, limited) = expand(set, window_start, window_end);
+
+        assert_eq!(dates.len(), usize::from(INSTANCE_CAP));
+        assert!(limited, "D-02: das Cap-Signal muss aus RRuleResult durchgereicht werden");
+    }
+
+    #[test]
+    fn cal_dt_to_berlin_covers_utc_and_floating() {
+        let utc = icalendar::CalendarDateTime::Utc(
+            chrono::Utc.with_ymd_and_hms(2026, 6, 2, 16, 0, 0).unwrap(),
+        );
+        assert_eq!(
+            format_berlin_pseudo_utc(cal_dt_to_berlin(&utc)),
+            "2026-06-02T18:00:00.000Z"
+        );
+
+        let floating = icalendar::CalendarDateTime::Floating(
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 2)
+                .unwrap()
+                .and_hms_opt(18, 0, 0)
+                .unwrap(),
+        );
+        assert_eq!(
+            format_berlin_pseudo_utc(cal_dt_to_berlin(&floating)),
+            "2026-06-02T18:00:00.000Z"
+        );
+    }
+}
