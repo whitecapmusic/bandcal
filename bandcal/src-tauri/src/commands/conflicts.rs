@@ -44,11 +44,21 @@ pub struct EventConflict {
 ///
 /// Returns one ConflictInfo row per (member, blocker) overlap.
 /// - Does NOT apply a recency cutoff — historical conflicts are shown.
-/// - Does NOT filter by role — callers decide what roles to query.
+/// - Excludes Manager-role members (BLOCK-03/AUD-037) — identical predicate to
+///   `get_conflicts_for_events`, single source of truth for the Manager-filter.
 /// - Returns empty Vec immediately if member_ids is empty.
 #[tauri::command]
 pub async fn check_conflicts(
     state: State<'_, AppState>,
+    start_at: String,
+    end_at: String,
+    member_ids: Vec<i64>,
+) -> Result<Vec<ConflictInfo>> {
+    check_conflicts_inner(&state.db, start_at, end_at, member_ids).await
+}
+
+pub(crate) async fn check_conflicts_inner(
+    pool: &sqlx::SqlitePool,
     start_at: String,
     end_at: String,
     member_ids: Vec<i64>,
@@ -85,7 +95,8 @@ pub async fn check_conflicts(
          WHERE m.id IN ({}) \
            AND b.start_at < ? \
            AND b.end_at > ? \
-           AND m.active = 1",
+           AND m.active = 1 \
+           AND m.role != 'Manager'",
         placeholders
     );
 
@@ -96,7 +107,7 @@ pub async fn check_conflicts(
     q = q.bind(&end_at_norm);
     q = q.bind(&start_at_norm);
 
-    let rows = q.fetch_all(&state.db).await?;
+    let rows = q.fetch_all(pool).await?;
 
     Ok(rows
         .into_iter()
@@ -145,6 +156,13 @@ pub async fn get_conflicts_for_events(
     state: State<'_, AppState>,
     event_ids: Vec<i64>,
 ) -> Result<Vec<EventConflict>> {
+    get_conflicts_for_events_inner(&state.db, event_ids).await
+}
+
+pub(crate) async fn get_conflicts_for_events_inner(
+    pool: &sqlx::SqlitePool,
+    event_ids: Vec<i64>,
+) -> Result<Vec<EventConflict>> {
     if event_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -188,7 +206,7 @@ pub async fn get_conflicts_for_events(
         q = q.bind(*id);
     }
 
-    let rows = q.fetch_all(&state.db).await?;
+    let rows = q.fetch_all(pool).await?;
 
     Ok(rows
         .into_iter()
@@ -204,6 +222,101 @@ pub async fn get_conflicts_for_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    /// In-memory SqlitePool with all migrations applied (identisches Idiom zu
+    /// feeds.rs/blockers.rs — `max_connections(1)` haelt Transaktion und Pool-Reads
+    /// auf derselben `sqlite::memory:`-Instanz).
+    async fn setup_pool() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    /// Seed ein Manager-Mitglied + ein Musiker-Mitglied, beide aktiv, beide mit
+    /// einem ueberlappenden Blocker; ein Event mit beiden als event_members.
+    /// Returns (manager_id, musiker_id, event_id).
+    async fn seed_manager_and_musiker_with_overlapping_blockers(
+        pool: &sqlx::SqlitePool,
+    ) -> (i64, i64, i64) {
+        sqlx::query(
+            "INSERT INTO members (id, name, email, role, active) VALUES \
+             (1, 'Manager M', 'manager@test.local', 'Manager', 1), \
+             (2, 'Musiker M', 'musiker@test.local', 'Musiker', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("insert members");
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at) VALUES \
+             (1, 'evt-uid-1', 'Probe', '2026-06-01T18:00:00.000Z', '2026-06-01T20:00:00.000Z')",
+        )
+        .execute(pool)
+        .await
+        .expect("insert event");
+        sqlx::query(
+            "INSERT INTO event_members (event_id, member_id) VALUES (1, 1), (1, 2)",
+        )
+        .execute(pool)
+        .await
+        .expect("insert event_members");
+        sqlx::query(
+            "INSERT INTO blockers (member_id, start_at, end_at, title, source) VALUES \
+             (1, '2026-06-01T17:00:00.000Z', '2026-06-01T21:00:00.000Z', 'Manager-Blocker', 'manual'), \
+             (2, '2026-06-01T17:00:00.000Z', '2026-06-01T21:00:00.000Z', 'Musiker-Blocker', 'manual')",
+        )
+        .execute(pool)
+        .await
+        .expect("insert blockers");
+        (1, 2, 1)
+    }
+
+    /// BLOCK-03 (AUD-037): `check_conflicts_inner` (Live-Check) und
+    /// `get_conflicts_for_events_inner` (Batch-Check) muessen Manager-Mitglieder
+    /// identisch ausfiltern -- ein Manager-Blocker darf in KEINEM der beiden
+    /// Pfade ein Konflikt-Badge erzeugen.
+    #[test]
+    fn manager_filter_consistent_across_conflict_checks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (manager_id, musiker_id, event_id) =
+                seed_manager_and_musiker_with_overlapping_blockers(&pool).await;
+
+            let live_conflicts = check_conflicts_inner(
+                &pool,
+                "2026-06-01T18:00:00.000Z".to_string(),
+                "2026-06-01T20:00:00.000Z".to_string(),
+                vec![manager_id, musiker_id],
+            )
+            .await
+            .expect("check_conflicts_inner");
+
+            let batch_conflicts = get_conflicts_for_events_inner(&pool, vec![event_id])
+                .await
+                .expect("get_conflicts_for_events_inner");
+
+            // Nur das Nicht-Manager-Mitglied darf in beiden Ergebnismengen stehen.
+            let live_member_ids: std::collections::HashSet<i64> =
+                live_conflicts.iter().map(|c| c.member_id).collect();
+            let batch_member_ids: std::collections::HashSet<i64> =
+                batch_conflicts.iter().map(|c| c.member_id).collect();
+
+            assert_eq!(live_member_ids, std::collections::HashSet::from([musiker_id]));
+            assert_eq!(batch_member_ids, std::collections::HashSet::from([musiker_id]));
+            assert_eq!(live_member_ids, batch_member_ids);
+        });
+    }
 
     #[test]
     fn test_normalize_datetime_z_suffix() {
