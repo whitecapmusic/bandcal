@@ -77,18 +77,10 @@ pub enum RecurrenceEnd {
 }
 
 // ---------------------------------------------------------------------------
-// Helper: normalize webcal:// → https://
+// Helper: normalize webcal:// → https:// (FEED-08, shared module)
 // ---------------------------------------------------------------------------
 
-fn normalize_feed_url(url: &str) -> String {
-    if let Some(stripped) = url.strip_prefix("webcal://") {
-        format!("https://{}", stripped)
-    } else if let Some(stripped) = url.strip_prefix("webcals://") {
-        format!("https://{}", stripped)
-    } else {
-        url.to_string()
-    }
-}
+use crate::feed_url::normalize_feed_url;
 
 // ---------------------------------------------------------------------------
 // Helper: DatePerhapsTime → UTC ISO 8601 string
@@ -1083,37 +1075,8 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_normalize_webcal() {
-        assert_eq!(
-            normalize_feed_url("webcal://example.com/cal.ics"),
-            "https://example.com/cal.ics"
-        );
-    }
-
-    #[test]
-    fn test_normalize_webcals() {
-        assert_eq!(
-            normalize_feed_url("webcals://example.com/cal.ics"),
-            "https://example.com/cal.ics"
-        );
-    }
-
-    #[test]
-    fn test_normalize_https_unchanged() {
-        assert_eq!(
-            normalize_feed_url("https://example.com/cal.ics"),
-            "https://example.com/cal.ics"
-        );
-    }
-
-    #[test]
-    fn test_normalize_http_unchanged() {
-        assert_eq!(
-            normalize_feed_url("http://example.com/cal.ics"),
-            "http://example.com/cal.ics"
-        );
-    }
+    // normalize_feed_url-Regressionstests sind nach feed_url.rs umgezogen
+    // (FEED-08, Plan 03-01 Task 1) -- siehe dortiges #[cfg(test)] mod tests.
 
     // ---------------------------------------------------------------------
     // H-10: resolve_recurrence_end_date must be fail-closed — a corrupt end

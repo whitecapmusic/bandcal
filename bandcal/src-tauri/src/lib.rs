@@ -4,6 +4,7 @@ pub mod config;
 pub mod dateutil;
 mod db;
 mod error;
+pub mod feed_url;
 pub mod ics;
 mod logging;
 mod net_safety;

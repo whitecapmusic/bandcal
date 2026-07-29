@@ -33,13 +33,11 @@ pub struct FeedValidationResult {
 pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
     use icalendar::{Calendar, CalendarComponent};
 
-    // Normalize webcal:// to https://
-    let converted = url.starts_with("webcal://");
-    let normalized = if converted {
-        url.replacen("webcal://", "https://", 1)
-    } else {
-        url.clone()
-    };
+    // Normalize webcal://webcals:// to https:// (FEED-08, shared module --
+    // ersetzt die frühere Inline-Logik hier, die nur lowercase "webcal://"
+    // kannte und "webcals://" gar nicht behandelte, AUD-059).
+    let normalized = crate::feed_url::normalize_feed_url(&url);
+    let converted = normalized != url;
 
     log::info!("Feed-Validierung: {}", normalized);
 
