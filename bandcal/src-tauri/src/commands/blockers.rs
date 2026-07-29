@@ -27,6 +27,12 @@ pub struct Blocker {
     pub source: String, // 'manual' | 'feed'
     pub recurrence_group_id: Option<String>,
     pub created_at: String,
+    /// Runde-5-Loeschbarkeits-Flag (0|1, gleiches Idiom wie `all_day`): vom
+    /// Backend berechnete Absicht "darf per delete_blocker geloescht werden"
+    /// (manual ODER herkunftslose Legacy-Feed-Zeile) -- B11 bleibt sonst in
+    /// Kraft, `feed_id` selbst wird NICHT ins Frontend gehoben. Konsument ist
+    /// die UI in Plan 03-07.
+    pub deletable: i64,
 }
 
 /// Progress event emitted during feed sync.
@@ -1095,18 +1101,24 @@ fn resolve_recurrence_end_date(
 /// via `format_utc_canonical` rather than slicing `&start_at[10..]`, so a
 /// non-canonical input fails closed instead of silently persisting a
 /// non-canonical row.
+///
+/// BLOCK-08 (D-02/AUD-065): der zweite Rueckgabewert signalisiert, ob die
+/// harte 365-Sicherung gegriffen hat -- vorher wurde die Kappung STILL
+/// verworfen (der Aufrufer bekam nur die (bereits gekappten) Instanzen ohne
+/// jedes Signal). `create_blocker` reicht das Flag als `truncated` im
+/// `CreateBlockerResult` weiter (Warn-Toast folgt in Plan 03-07).
 fn expand_blocker_instances(
     start_at: &str,
     end_at: &str,
     all_day: bool,
     recurrence_pattern: Option<RecurrencePattern>,
     recurrence_end: Option<RecurrenceEnd>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<(Vec<(String, String)>, bool)> {
     use chrono::{NaiveDate, NaiveDateTime};
 
     let Some(pattern) = recurrence_pattern else {
-        // Single occurrence
-        return Ok(vec![(start_at.to_string(), end_at.to_string())]);
+        // Single occurrence -- kann per Definition nie gekappt werden.
+        return Ok((vec![(start_at.to_string(), end_at.to_string())], false));
     };
 
     // Parse start and end as dates for recurrence expansion
@@ -1143,6 +1155,7 @@ fn expand_blocker_instances(
     let mut instances = Vec::new();
     let mut current_start = start_date;
     let mut count = 0usize;
+    let mut truncated = false;
     // BLOCK-01: capture the anchor day ONCE, before the loop. The Monthly
     // branch below must always clamp against this original anchor, not
     // against current_start.day() (which is itself the previous iteration's
@@ -1205,13 +1218,15 @@ fn expand_blocker_instances(
             }
         }
 
-        // Hard safety cap to avoid infinite loops
+        // Hard safety cap to avoid infinite loops (BLOCK-08: signalisiert
+        // statt still zu kappen).
         if count >= 365 {
+            truncated = true;
             break;
         }
     }
 
-    Ok(instances)
+    Ok((instances, truncated))
 }
 
 /// BLOCK-02/BLOCK-04 (fail-closed): gemeinsame Zeit-Validierung fuer
@@ -1244,6 +1259,18 @@ fn validate_blocker_times(start_at: &str, end_at: &str) -> Result<()> {
     Ok(())
 }
 
+/// BLOCK-08 (D-02/AUD-065): Rueckgabe von `create_blocker` -- `truncated`
+/// signalisiert, dass die harte 365-Instanz-Sicherung in
+/// `expand_blocker_instances` gegriffen hat (Warn-Toast folgt in Plan
+/// 03-07). Serialisiert camelCase (`totalInserted`/`truncated`), gleiches
+/// Idiom wie `SyncResult`.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateBlockerResult {
+    pub total_inserted: i64,
+    pub truncated: bool,
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_blocker(
@@ -1257,7 +1284,7 @@ pub async fn create_blocker(
     all_day: bool,
     recurrence_pattern: Option<RecurrencePattern>,
     recurrence_end: Option<RecurrenceEnd>,
-) -> Result<i64> {
+) -> Result<CreateBlockerResult> {
     create_blocker_inner(
         &state.db,
         member_ids,
@@ -1287,7 +1314,7 @@ pub(crate) async fn create_blocker_inner(
     all_day: bool,
     recurrence_pattern: Option<RecurrencePattern>,
     recurrence_end: Option<RecurrenceEnd>,
-) -> Result<i64> {
+) -> Result<CreateBlockerResult> {
     log::info!(
         "Blocker erstellt: '{}' fuer {} Mitglieder",
         title,
@@ -1316,7 +1343,7 @@ pub(crate) async fn create_blocker_inner(
     let mut total_inserted: i64 = 0;
 
     // Determine date instances to create (pure expansion — see expand_blocker_instances)
-    let instances: Vec<(String, String)> = expand_blocker_instances(
+    let (instances, truncated): (Vec<(String, String)>, bool) = expand_blocker_instances(
         &start_at,
         &end_at,
         all_day,
@@ -1358,7 +1385,10 @@ pub(crate) async fn create_blocker_inner(
 
     tx.commit().await?;
 
-    Ok(total_inserted)
+    Ok(CreateBlockerResult {
+        total_inserted,
+        truncated,
+    })
 }
 
 /// List blockers, optionally filtered by member_id and/or including past blockers.
@@ -1368,27 +1398,51 @@ pub async fn list_blockers(
     member_id: Option<i64>,
     include_past: Option<bool>,
 ) -> Result<Vec<Blocker>> {
+    list_blockers_inner(&state.db, member_id, include_past).await
+}
+
+/// Tx-freier Kern von `list_blockers`, extrahiert fuer Testbarkeit ohne
+/// Tauri-`State`-Wrapper (etabliertes `_inner`-Muster).
+///
+/// Loeschbarkeits-Praedikat der `deletable`-Spalte -- MUSS wortgleich mit dem
+/// DELETE-WHERE in `delete_blocker_inner` bleiben (Runde 5): trifft manuelle
+/// Blocker UND herkunftslose Legacy-Feed-Zeilen (source='feed' AND feed_id IS
+/// NULL), NICHT caldav-Zeilen (haben ebenfalls feed_id IS NULL, aber
+/// source='caldav') und NICHT live Feed-Zeilen (feed_id gesetzt).
+pub(crate) async fn list_blockers_inner(
+    pool: &sqlx::SqlitePool,
+    member_id: Option<i64>,
+    include_past: Option<bool>,
+) -> Result<Vec<Blocker>> {
     let include_past = include_past.unwrap_or(false);
 
     let query_str = match (member_id.is_some(), include_past) {
         (true, true) => {
             "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
-             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             feed_uid, source, recurrence_group_id, created_at, \
+             (source = 'manual' OR (source = 'feed' AND feed_id IS NULL)) AS deletable \
+             FROM blockers \
              WHERE member_id = ? ORDER BY start_at ASC"
         }
         (true, false) => {
             "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
-             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             feed_uid, source, recurrence_group_id, created_at, \
+             (source = 'manual' OR (source = 'feed' AND feed_id IS NULL)) AS deletable \
+             FROM blockers \
              WHERE member_id = ? AND end_at >= datetime('now') ORDER BY start_at ASC"
         }
         (false, true) => {
             "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
-             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             feed_uid, source, recurrence_group_id, created_at, \
+             (source = 'manual' OR (source = 'feed' AND feed_id IS NULL)) AS deletable \
+             FROM blockers \
              ORDER BY start_at ASC"
         }
         (false, false) => {
             "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
-             feed_uid, source, recurrence_group_id, created_at FROM blockers \
+             feed_uid, source, recurrence_group_id, created_at, \
+             (source = 'manual' OR (source = 'feed' AND feed_id IS NULL)) AS deletable \
+             FROM blockers \
              WHERE end_at >= datetime('now') ORDER BY start_at ASC"
         }
     };
@@ -1397,12 +1451,20 @@ pub async fn list_blockers(
     if let Some(mid) = member_id {
         q = q.bind(mid);
     }
-    let blockers = q.fetch_all(&state.db).await?;
+    let blockers = q.fetch_all(pool).await?;
 
     Ok(blockers)
 }
 
 /// Update a manual blocker (feed-sourced blockers are read-only).
+///
+/// `AND source = 'manual'` bleibt UNVERAENDERT (Runde 5, Legacy-Oeffnung gilt
+/// NUR fuer `delete_blocker`, nicht hier) -- Feed-Daten bleiben read-only: ein
+/// editierbarer `source='feed'`-Blocker waere ein Hybrid ohne verlaessliche
+/// Herkunft, dessen Werte beim Wiederauftauchen der UID (naechster Sync)
+/// stillschweigend ueberschrieben wuerden. Wer den Termin inhaltlich braucht,
+/// loescht die Legacy-Zeile (jetzt moeglich) und legt einen manuellen Blocker
+/// an.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn update_blocker(
@@ -1448,45 +1510,175 @@ pub async fn update_blocker(
     Ok(())
 }
 
-/// Delete a manual blocker (optionally delete entire recurrence series).
+/// D-03: Umfangs-Vorschau vor dem Serien-Loeschen -- der Dialog zeigt damit
+/// "Loescht N Termine fuer M Mitglieder" VOR der Bestaetigung (UI folgt in
+/// Plan 03-07). `this_member_count`/`total_count`/`member_count` beziehen
+/// sich alle auf die `recurrence_group_id`-Serie des angegebenen Blockers.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockerSeriesScope {
+    pub this_member_count: i64,
+    pub total_count: i64,
+    pub member_count: i64,
+}
+
+/// D-03: liefert den Umfang der Serie eines Blockers, OHNE zu loeschen --
+/// Vorschau fuer den Bestaetigungsdialog. Kein Treffer (kein Serien-Blocker
+/// oder Blocker existiert nicht) liefert lauter Nullen statt eines Fehlers,
+/// da eine Vorschau-Abfrage kein "nicht gefunden" braucht.
+#[tauri::command]
+pub async fn get_blocker_series_scope(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<BlockerSeriesScope> {
+    get_blocker_series_scope_inner(&state.db, id).await
+}
+
+pub(crate) async fn get_blocker_series_scope_inner(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+) -> Result<BlockerSeriesScope> {
+    let row: Option<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT recurrence_group_id, member_id FROM blockers WHERE id = ? AND source = 'manual'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some((Some(gid), member_id)) = row else {
+        return Ok(BlockerSeriesScope {
+            this_member_count: 0,
+            total_count: 0,
+            member_count: 0,
+        });
+    };
+
+    let this_member_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM blockers WHERE recurrence_group_id = ? AND source = 'manual' AND member_id = ?",
+    )
+    .bind(&gid)
+    .bind(member_id)
+    .fetch_one(pool)
+    .await?;
+
+    let total_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM blockers WHERE recurrence_group_id = ? AND source = 'manual'",
+    )
+    .bind(&gid)
+    .fetch_one(pool)
+    .await?;
+
+    let member_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT member_id) FROM blockers WHERE recurrence_group_id = ? AND source = 'manual'",
+    )
+    .bind(&gid)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(BlockerSeriesScope {
+        this_member_count,
+        total_count,
+        member_count,
+    })
+}
+
+/// Delete a manual blocker or a herkunftslose Legacy-Feed-Zeile (optionally
+/// delete entire recurrence series).
 #[tauri::command]
 pub async fn delete_blocker(
     state: State<'_, AppState>,
     id: i64,
     delete_series: bool,
+    all_members: Option<bool>,
 ) -> Result<()> {
-    log::info!("Blocker geloescht: {} (Serie: {})", id, delete_series);
+    delete_blocker_inner(&state.db, id, delete_series, all_members).await
+}
+
+/// Tx-freier Kern von `delete_blocker`, extrahiert fuer Testbarkeit ohne
+/// Tauri-`State`-Wrapper (etabliertes `_inner`-Muster).
+///
+/// D-03: `all_members` steuert das Serien-Scoping -- `None`/`Some(false)`
+/// (Default) loescht NUR die Serie DIESES Mitglieds (`AND member_id = ?`),
+/// `Some(true)` loescht wie zuvor gruppenweit. Die Option haelt die zwei
+/// bestehenden 2-Argument-Frontend-Call-Sites (`BlockerList.tsx`,
+/// `useSperrterminePage.ts`) zwischen Wave 4 und Wave 5 kompilier- und
+/// aufruffaehig -- ohne `allMembers` landet hier `None` -> der sichere
+/// member-gescopte Default.
+pub(crate) async fn delete_blocker_inner(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+    delete_series: bool,
+    all_members: Option<bool>,
+) -> Result<()> {
+    log::info!(
+        "Blocker geloescht: {} (Serie: {}, alle Mitglieder: {:?})",
+        id,
+        delete_series,
+        all_members
+    );
 
     if delete_series {
-        // Look up the recurrence_group_id for this blocker
+        // Serien-Lookup bleibt AND source = 'manual' -- Serien existieren nur
+        // fuer manuelle Blocker (weder der Feed- noch der caldav-Upsert
+        // schreiben je recurrence_group_id); Legacy-Feed-Zeilen liefern hier
+        // korrekt None und fallen in den Einzel-Delete-Zweig unten durch.
         let group_id: Option<String> = sqlx::query_scalar(
             "SELECT recurrence_group_id FROM blockers WHERE id = ? AND source = 'manual'",
         )
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(pool)
         .await?
         .flatten();
 
         if let Some(gid) = group_id {
-            // Delete all blockers in the same recurrence series
-            sqlx::query("DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual'")
+            if all_members == Some(true) {
+                // Explizites Opt-in: gruppenweit wie zuvor.
+                sqlx::query(
+                    "DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual'",
+                )
                 .bind(&gid)
-                .execute(&state.db)
+                .execute(pool)
                 .await?;
+            } else {
+                // D-03-Default: nur die Serie DIESES Mitglieds.
+                sqlx::query(
+                    "DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual' \
+                     AND member_id = (SELECT member_id FROM blockers WHERE id = ?)",
+                )
+                .bind(&gid)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            }
             return Ok(());
         }
     }
 
-    // Delete just this blocker
-    let rows_affected = sqlx::query("DELETE FROM blockers WHERE id = ? AND source = 'manual'")
-        .bind(id)
-        .execute(&state.db)
-        .await?
-        .rows_affected();
+    // Einzel-Delete-Praedikat (Runde 5 -- Legacy-Oeffnung, Phantom-Fix Teil
+    // 2). Trifft ZWEI Teilmengen: (1) manuelle Blocker; (2) herkunftslose
+    // Legacy-Feed-Zeilen (source='feed' AND feed_id IS NULL) -- sowohl
+    // TERMINALE Zeilen (UID taucht nie wieder auf) als auch VORUEBERGEHENDE
+    // Zeilen eines Multi-Feed-Mitglieds vor dessen erstem Post-Migrations-
+    // Sync (Migrations-Backfill greift nur bei genau EINEM Feed). Beide
+    // Klassen sind gefahrlos loeschbar: taucht die UID doch wieder auf, legt
+    // der naechste Sync eine korrekte Zeile MIT feed_id an.
+    // `source='caldav'`-Zeilen tragen EBENFALLS feed_id IS NULL (der
+    // caldav.rs-Upsert setzt die Spalte nie), werden vom Praedikat aber NICHT
+    // getroffen -- beide Disjunkte verlangen ihren jeweiligen source-Wert
+    // explizit. WICHTIG: dieses Praedikat MUSS wortgleich mit der
+    // `deletable`-Spalte in `list_blockers_inner` bleiben (Source-Assertion).
+    let rows_affected = sqlx::query(
+        "DELETE FROM blockers WHERE id = ? \
+         AND (source = 'manual' OR (source = 'feed' AND feed_id IS NULL))",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?
+    .rows_affected();
 
     if rows_affected == 0 {
         return Err(AppError::Other(
-            "Blocker nicht gefunden oder ist ein Feed-Blocker (nicht löschbar)".to_string(),
+            "Blocker nicht gefunden oder wird von einem Feed-/iCloud-Sync verwaltet (nicht löschbar)".to_string(),
         ));
     }
 
@@ -3084,7 +3276,7 @@ END:VCALENDAR\r\n";
 
     #[test]
     fn expand_no_recurrence_passes_through() {
-        let r = expand_blocker_instances(
+        let (r, truncated) = expand_blocker_instances(
             "2026-03-01T19:00:00.000Z",
             "2026-03-01T21:00:00.000Z",
             false,
@@ -3099,11 +3291,12 @@ END:VCALENDAR\r\n";
                 "2026-03-01T21:00:00.000Z".to_string()
             )]
         );
+        assert!(!truncated, "single occurrence can never be truncated");
     }
 
     #[test]
     fn expand_weekly_timed_instances_are_canonical() {
-        let r = expand_blocker_instances(
+        let (r, truncated) = expand_blocker_instances(
             "2026-03-01T19:00:00.000Z",
             "2026-03-01T21:00:00.000Z",
             false,
@@ -3112,6 +3305,7 @@ END:VCALENDAR\r\n";
         )
         .expect("weekly expansion");
         assert_eq!(r.len(), 3);
+        assert!(!truncated);
         // Time-of-day preserved, date advances by 7 days, all canonical .000Z.
         assert_eq!(r[0].0, "2026-03-01T19:00:00.000Z");
         assert_eq!(r[1].0, "2026-03-08T19:00:00.000Z");
@@ -3136,7 +3330,7 @@ END:VCALENDAR\r\n";
         // BLOCK-01: a monthly recurrence anchored on 2026-01-31 must keep the
         // anchor day (31) every month, clamping only to each month's actual
         // last day, instead of drifting permanently to day 28 after February.
-        let r = expand_blocker_instances(
+        let (r, _truncated) = expand_blocker_instances(
             "2026-01-31T00:00:00.000Z",
             "2026-01-31T23:59:59.000Z",
             true,
@@ -3153,7 +3347,7 @@ END:VCALENDAR\r\n";
 
     #[test]
     fn expand_allday_weekly_uses_fixed_bounds() {
-        let r = expand_blocker_instances(
+        let (r, _truncated) = expand_blocker_instances(
             "2026-03-01T00:00:00.000Z",
             "2026-03-01T23:59:59.000Z",
             true,
@@ -3260,6 +3454,340 @@ END:VCALENDAR\r\n";
                 .await
                 .expect("count");
             assert_eq!(count, 0, "Validierungsfehler darf keine Zeile schreiben");
+        });
+    }
+
+    /// D-03: Serien-Delete scoped standardmaessig NUR auf die Serie DIESES
+    /// Mitglieds -- Serie (gleiche recurrence_group_id) mit je 3 Terminen
+    /// fuer Mitglied A und B; `delete_blocker_inner(id_von_A, true, None)`
+    /// loescht NUR As 3 Termine, Bs 3 bleiben unangetastet.
+    #[test]
+    fn delete_series_scoped_to_member_by_default() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES \
+                 (1, 'A', 'a@test.local', 1), (2, 'B', 'b@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("members");
+
+            for (idx, id) in [101i64, 102, 103].into_iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO blockers (id, member_id, source, title, start_at, end_at, recurrence_group_id) \
+                     VALUES (?, 1, 'manual', 'A-Serie', ?, ?, 'grp-1')",
+                )
+                .bind(id)
+                .bind(format!("2026-06-0{}T00:00:00.000Z", idx + 1))
+                .bind(format!("2026-06-0{}T23:59:59.000Z", idx + 1))
+                .execute(&pool)
+                .await
+                .expect("insert A");
+            }
+            for (idx, id) in [201i64, 202, 203].into_iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO blockers (id, member_id, source, title, start_at, end_at, recurrence_group_id) \
+                     VALUES (?, 2, 'manual', 'B-Serie', ?, ?, 'grp-1')",
+                )
+                .bind(id)
+                .bind(format!("2026-07-0{}T00:00:00.000Z", idx + 1))
+                .bind(format!("2026-07-0{}T23:59:59.000Z", idx + 1))
+                .execute(&pool)
+                .await
+                .expect("insert B");
+            }
+
+            delete_blocker_inner(&pool, 101, true, None)
+                .await
+                .expect("delete series scoped to A");
+
+            let remaining_a: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count A");
+            assert_eq!(remaining_a, 0, "As Serie muss vollstaendig weg sein");
+
+            let remaining_b: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE member_id = 2")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count B");
+            assert_eq!(remaining_b, 3, "Bs Serie darf NICHT angefasst werden");
+        });
+    }
+
+    /// D-03: `get_blocker_series_scope_inner` liefert den korrekten Umfang
+    /// VOR dem Loeschen; `all_members: Some(true)` loescht anschliessend
+    /// gruppenweit (alle 6 Termine, beide Mitglieder).
+    #[test]
+    fn delete_series_all_members_returns_scope() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES \
+                 (1, 'A', 'a@test.local', 1), (2, 'B', 'b@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("members");
+
+            for (idx, id) in [101i64, 102, 103].into_iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO blockers (id, member_id, source, title, start_at, end_at, recurrence_group_id) \
+                     VALUES (?, 1, 'manual', 'A-Serie', ?, ?, 'grp-2')",
+                )
+                .bind(id)
+                .bind(format!("2026-06-0{}T00:00:00.000Z", idx + 1))
+                .bind(format!("2026-06-0{}T23:59:59.000Z", idx + 1))
+                .execute(&pool)
+                .await
+                .expect("insert A");
+            }
+            for (idx, id) in [201i64, 202, 203].into_iter().enumerate() {
+                sqlx::query(
+                    "INSERT INTO blockers (id, member_id, source, title, start_at, end_at, recurrence_group_id) \
+                     VALUES (?, 2, 'manual', 'B-Serie', ?, ?, 'grp-2')",
+                )
+                .bind(id)
+                .bind(format!("2026-07-0{}T00:00:00.000Z", idx + 1))
+                .bind(format!("2026-07-0{}T23:59:59.000Z", idx + 1))
+                .execute(&pool)
+                .await
+                .expect("insert B");
+            }
+
+            let scope = get_blocker_series_scope_inner(&pool, 101)
+                .await
+                .expect("scope preview");
+            assert_eq!(scope.this_member_count, 3);
+            assert_eq!(scope.total_count, 6);
+            assert_eq!(scope.member_count, 2);
+
+            delete_blocker_inner(&pool, 101, true, Some(true))
+                .await
+                .expect("delete series for all members");
+
+            let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers")
+                .fetch_one(&pool)
+                .await
+                .expect("count remaining");
+            assert_eq!(remaining, 0, "alle 6 Termine beider Mitglieder muessen weg sein");
+        });
+    }
+
+    /// BLOCK-08 (D-02/AUD-065): eine manuelle Serie "woechentlich bis 2035"
+    /// (der CONTEXT-Testfall) wird bei Instanz 365 gekappt und `truncated`
+    /// wird true; eine kurze Gegenprobe-Serie bleibt `truncated == false`.
+    #[test]
+    fn create_blocker_365_cap_sets_truncated() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+
+            let capped = create_blocker_inner(
+                &pool,
+                vec![1],
+                "Probe".to_string(),
+                None,
+                None,
+                "2026-01-01T19:00:00.000Z".to_string(),
+                "2026-01-01T21:00:00.000Z".to_string(),
+                false,
+                Some(RecurrencePattern::Weekly),
+                Some(RecurrenceEnd::Date("2035-01-01".to_string())),
+            )
+            .await
+            .expect("weekly series until 2035 must succeed (capped, not rejected)");
+            assert_eq!(capped.total_inserted, 365, "muss exakt am 365-Cap greifen");
+            assert!(capped.truncated, "muss die Kappung signalisieren");
+
+            let short = create_blocker_inner(
+                &pool,
+                vec![1],
+                "Kurzserie".to_string(),
+                None,
+                None,
+                "2026-02-01T19:00:00.000Z".to_string(),
+                "2026-02-01T21:00:00.000Z".to_string(),
+                false,
+                Some(RecurrencePattern::Weekly),
+                Some(RecurrenceEnd::Count(3)),
+            )
+            .await
+            .expect("short series must succeed");
+            assert_eq!(short.total_inserted, 3);
+            assert!(!short.truncated, "kurze Serie darf NICHT als gekappt gemeldet werden");
+        });
+    }
+
+    /// FEED-01 (Phantom-Fix Teil 2, Runde 5): eine herkunftslose Legacy-
+    /// Feed-Zeile (source='feed', feed_id IS NULL) ist per
+    /// `delete_blocker_inner` loeschbar.
+    #[test]
+    fn delete_blocker_removes_legacy_feed_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, source, feed_id, feed_uid, title, start_at, end_at) \
+                 VALUES (1, 1, 'feed', NULL, 'legacy-1', 'Legacy', '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed legacy feed row");
+
+            delete_blocker_inner(&pool, 1, false, None)
+                .await
+                .expect("legacy feed row must be deletable");
+
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(count, 0);
+        });
+    }
+
+    /// FEED-01: der gefaehrlichste Teil des neuen Praedikats -- weder eine
+    /// `source='caldav'`-Zeile (hat EBENFALLS feed_id IS NULL!) noch eine
+    /// live `source='feed'`-Zeile MIT gesetztem feed_id darf ueber
+    /// `delete_blocker_inner` loeschbar sein.
+    #[test]
+    fn delete_blocker_rejects_caldav_and_live_feed_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("feed");
+
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, source, feed_uid, title, start_at, end_at) \
+                 VALUES (1, 1, 'caldav', 'caldav-uid', 'iCloud', '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed caldav row");
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, source, feed_id, feed_uid, title, start_at, end_at) \
+                 VALUES (2, 1, 'feed', 10, 'live-uid', 'Live-Feed', '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed live feed row");
+
+            let err_caldav = delete_blocker_inner(&pool, 1, false, None)
+                .await
+                .expect_err("caldav row must not be deletable");
+            assert!(err_caldav.to_string().contains("nicht löschbar"));
+
+            let err_live = delete_blocker_inner(&pool, 2, false, None)
+                .await
+                .expect_err("live feed row must not be deletable");
+            assert!(err_live.to_string().contains("nicht löschbar"));
+
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(count, 2, "beide Zeilen muessen unveraendert existieren");
+        });
+    }
+
+    /// FEED-01: `list_blockers_inner` liefert das `deletable`-Flag,
+    /// wortgleich zum Loesch-Praedikat -- manual=1, Legacy-feed-NULL=1,
+    /// live-feed-mit-feed_id=0, caldav=0. PFLICHT (Runde-6-Gegencheck):
+    /// `end_at` weit in der Zukunft seeden, sonst haengt der `(false,false)`-
+    /// Default-Filter (`end_at >= datetime('now')`, Formatasymmetrie
+    /// `blockers.rs`) datumsabhaengig am Test statt am deletable-Praedikat.
+    #[test]
+    fn list_blockers_marks_legacy_deletable() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("feed");
+
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, source, title, start_at, end_at) \
+                 VALUES (1, 1, 'manual', 'Manual', '2099-01-01T00:00:00.000Z', '2099-01-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed manual");
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, source, feed_id, feed_uid, title, start_at, end_at) \
+                 VALUES (2, 1, 'feed', NULL, 'legacy-uid', 'Legacy', '2099-01-01T00:00:00.000Z', '2099-01-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed legacy");
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, source, feed_id, feed_uid, title, start_at, end_at) \
+                 VALUES (3, 1, 'feed', 10, 'live-uid', 'Live', '2099-01-01T00:00:00.000Z', '2099-01-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed live");
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, source, feed_uid, title, start_at, end_at) \
+                 VALUES (4, 1, 'caldav', 'caldav-uid', 'iCloud', '2099-01-01T00:00:00.000Z', '2099-01-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed caldav");
+
+            let blockers = list_blockers_inner(&pool, None, Some(true))
+                .await
+                .expect("list blockers");
+            let deletable_by_id: std::collections::HashMap<i64, i64> =
+                blockers.iter().map(|b| (b.id, b.deletable)).collect();
+
+            assert_eq!(deletable_by_id.get(&1), Some(&1), "manual muss deletable=1 sein");
+            assert_eq!(
+                deletable_by_id.get(&2),
+                Some(&1),
+                "Legacy-Feed-Zeile muss deletable=1 sein"
+            );
+            assert_eq!(
+                deletable_by_id.get(&3),
+                Some(&0),
+                "live Feed-Zeile (feed_id gesetzt) muss deletable=0 sein"
+            );
+            assert_eq!(
+                deletable_by_id.get(&4),
+                Some(&0),
+                "caldav-Zeile muss deletable=0 sein"
+            );
         });
     }
 }

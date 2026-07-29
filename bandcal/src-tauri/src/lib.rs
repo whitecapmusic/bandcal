@@ -86,6 +86,7 @@ pub fn run() {
             commands::blockers::list_blockers,
             commands::blockers::update_blocker,
             commands::blockers::delete_blocker,
+            commands::blockers::get_blocker_series_scope,
             commands::mail::check_send_conflicts,
             commands::mail::get_event_send_status,
             commands::mail::get_send_statuses_batch,
