@@ -91,6 +91,47 @@ pub fn resolve_tzid_to_berlin(
     }
 }
 
+/// Parse an RFC 5545 §3.3.6 ISO-8601 `DURATION` value string (e.g. `PT1H30M`,
+/// `P1D`, `-PT15M`) into a `chrono::Duration`.
+///
+/// FEED-06-Helper: liefert `None` bei jeder Abweichung von der Grammatik
+/// (fail-closed) — insbesondere die `W`-Wochenform wird bewusst NICHT
+/// unterstuetzt. Panic-frei: nur `Option`-Rueckgabe, kein `unwrap()`/`expect()`
+/// auf Eingabedaten.
+pub fn parse_ics_duration(s: &str) -> Option<chrono::Duration> {
+    let (sign, rest) = match s.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let rest = rest.strip_prefix('P')?;
+    let (date_part, time_part) = match rest.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
+    };
+
+    let mut total = chrono::Duration::zero();
+    if let Some(days_str) = date_part.strip_suffix('D') {
+        total += chrono::Duration::days(days_str.parse().ok()?);
+    } else if !date_part.is_empty() {
+        return None; // unbekanntes Datumsformat (z.B. "W"-Wochenform, hier nicht unterstuetzt)
+    }
+    if let Some(t) = time_part {
+        let mut remaining = t;
+        if let Some(idx) = remaining.find('H') {
+            total += chrono::Duration::hours(remaining[..idx].parse().ok()?);
+            remaining = &remaining[idx + 1..];
+        }
+        if let Some(idx) = remaining.find('M') {
+            total += chrono::Duration::minutes(remaining[..idx].parse().ok()?);
+            remaining = &remaining[idx + 1..];
+        }
+        if let Some(idx) = remaining.find('S') {
+            total += chrono::Duration::seconds(remaining[..idx].parse().ok()?);
+        }
+    }
+    Some(total * sign as i32)
+}
+
 /// Convert an icalendar `DatePerhapsTime` to a UTC ISO 8601 / RFC 3339 string.
 ///
 /// - `VALUE=DATE` (all-day): store as local midnight without timezone conversion
@@ -350,6 +391,34 @@ mod tests {
         // Sanity: earliest interpretation of the fall-back hour is still CEST (UTC+2).
         use chrono::Offset;
         assert_eq!(result.offset().fix().local_minus_utc(), 2 * 3600);
+    }
+
+    #[test]
+    fn duration_parses_iso8601() {
+        assert_eq!(
+            parse_ics_duration("PT1H30M"),
+            Some(chrono::Duration::minutes(90))
+        );
+        assert_eq!(
+            parse_ics_duration("P1D"),
+            Some(chrono::Duration::minutes(1440))
+        );
+        assert_eq!(
+            parse_ics_duration("P1DT2H"),
+            Some(chrono::Duration::minutes(1560))
+        );
+        assert_eq!(
+            parse_ics_duration("-PT15M"),
+            Some(chrono::Duration::minutes(-15))
+        );
+        assert_eq!(
+            parse_ics_duration("PT45S"),
+            Some(chrono::Duration::seconds(45))
+        );
+        assert_eq!(parse_ics_duration("P2W"), None); // Wochenform unsupported
+        assert_eq!(parse_ics_duration("1H"), None); // fehlendes P-Praefix
+        assert_eq!(parse_ics_duration("P"), Some(chrono::Duration::zero())); // leere Dauer -> 0
+        assert_eq!(parse_ics_duration("garbage"), None);
     }
 
     /// BE-ERR-04 / D-13 (Phase 15): A Berlin-wallclock-as-UTC ".000Z" string
