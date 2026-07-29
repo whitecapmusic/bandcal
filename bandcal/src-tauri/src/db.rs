@@ -20,6 +20,19 @@ pub struct AppState {
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Version-Literal der feed_id-Migration (Phase 3) -- MUSS mit dem echten
+/// Dateinamen unter `migrations/` uebereinstimmen. Der Test
+/// `pre_04_backup_version_matches_migration_file` beweist per `include_str!`,
+/// dass genau diese Datei existiert.
+///
+/// BEGRUENDUNG (Runde-6-Gegencheck): weicht dieses Literal je vom echten
+/// Dateinamen ab (Umbenennung, Renumbering, Tippfehler), ist `already_migrated`
+/// DAUERHAFT false -- dann legt JEDER Start ein neues Backup an, und
+/// `std::fs::rename` ueberschreibt `bandcal.pre-0.4.bak.sqlite` beim zweiten
+/// Start mit einem POST-Migrations-Stand. Der Downgrade-Pfad waere still
+/// zerstoert, ohne jede Fehlermeldung -- exakt das Gegenteil des Zwecks.
+const PRE_04_MIGRATION_VERSION: i64 = 20260722000017;
+
 impl AppState {
     /// Startet eine stornierbare Sync-/Push-Operation (D-11: einzige verbleibende
     /// Variante seit der Entfernung des blockierenden `begin_cancellable` in
@@ -121,6 +134,20 @@ mod tests {
             );
         });
     }
+
+    /// Runde-6-Gegencheck: das Backup-Versions-Literal MUSS zum echten
+    /// Migrationsdateinamen passen -- sonst ist `already_migrated` dauerhaft
+    /// false und jeder Start ueberschreibt das Prae-0.4-Backup still mit
+    /// einem Post-Migrations-Stand (siehe Kommentar an PRE_04_MIGRATION_VERSION).
+    #[test]
+    fn pre_04_backup_version_matches_migration_file() {
+        // Beweist per include_str!, dass die Datei zu genau dieser Version
+        // existiert (Pfadtiefe relativ zu src/).
+        const _MIGRATION_FILE_EXISTS: &str = include_str!(
+            "../migrations/20260722000017_feed_id_and_conditional_get.sql"
+        );
+        assert_eq!(PRE_04_MIGRATION_VERSION, 20260722000017);
+    }
 }
 
 /// Initialize the SQLite database for the application.
@@ -185,6 +212,10 @@ pub async fn setup_db(app: &App) -> (SqlitePool, PathBuf) {
         sqlx::sqlite::SqliteJournalMode::Wal
     };
 
+    // Muss VOR dem Connect erfasst werden -- create_if_missing(true) legt die
+    // Datei sonst an und der Check waere immer true.
+    let db_existed = db_path.exists();
+
     let options = SqliteConnectOptions::from_str(&format!(
         "sqlite:{}",
         db_path.to_str().expect("Path contains invalid UTF-8")
@@ -199,6 +230,99 @@ pub async fn setup_db(app: &App) -> (SqlitePool, PathBuf) {
     });
 
     log::info!("Datenbank initialisiert: {}", db_path.display());
+
+    // --- Einmaliges Prae-0.4-Backup (Phase 3 / PRE_04_MIGRATION_VERSION) ---
+    // Die feed_id-Migration ist eine Einbahnstrasse: nach dem Drop von
+    // idx_blockers_member_feed_uid findet ein aelterer Build kein
+    // ON-CONFLICT-Ziel mehr, und sqlx::migrate! panikt auf die unbekannte
+    // Version. VACUUM INTO schreibt einen konsistenten Snapshot inkl.
+    // WAL-Inhalt in EINE Datei -- -wal/-shm-Seitendateien muessen nicht
+    // mitkopiert werden. Die Konsistenz kommt aus der impliziten
+    // Lese-Transaktion, in der VACUUM INTO laeuft (Snapshot-Isolation) --
+    // nicht daraus, dass die Verbindung "offen" ist.
+    // ENTSCHEIDUNG: ein fehlgeschlagenes Backup blockiert den Start NICHT --
+    // die Migration selbst ist transaktional (sqlx wrappt jede Datei); das
+    // Backup ist ein Downgrade-Pfad, kein Integritaetsschutz. Ein Start-Block
+    // (z.B. bei voller Platte) wuerde die App auch dann unbenutzbar machen,
+    // wenn die Migration problemlos durchliefe. D-07: still -- nur Log.
+    // Die Endung .sqlite (statt .bak) ist PFLICHT: import_database filtert
+    // den nativen Picker auf ["sqlite", "db"] -- ein .bak waere dort
+    // unsichtbar und das Backup de facto nicht wiederherstellbar.
+    // BEWUSST KEIN Datei-Existenz-Guard auf den Backup-Pfad: (1) already_migrated deckt
+    // dessen erklaerten Zweck ("nicht aus Post-Migrations-Stand nachbauen")
+    // vollstaendig ab; (2) nach import_database einer alten Sicherung waere
+    // exists() true bei already_migrated == false -- die Einbahnstrassen-
+    // Migration liefe OHNE frisches Backup ueber die importierten Daten,
+    // waehrend das liegende Backup einen ANDEREN Datenstand beschreibt.
+    // std::fs::rename ersetzt ein vorhandenes Ziel (Unix rename / Windows
+    // MOVEFILE_REPLACE_EXISTING) -- das Backup beschreibt damit immer den
+    // JUENGSTEN Prae-Migrations-Stand.
+    // Bekannte Einschraenkung (dokumentiert, nicht geloest): kein
+    // Single-Instance-Schutz im Projekt -- zwei parallele App-Starts koennen
+    // beide bis hierher laufen; der zweite scheitert dann am .part-Ziel und
+    // loggt einen Fehler (dank .part + rename ohne Korruptionsrisiko).
+    //
+    // ENTSCHEIDUNG (Kehrseite von D-07): ein fehlgeschlagenes Backup wird
+    // NICHT wiederholt. Die Migration laeuft trotzdem, _sqlx_migrations
+    // bekommt ihre Zeile, und ab dem naechsten Start greift
+    // already_migrated == true. Bei voller Platte oder schreibgeschuetztem/
+    // gesperrtem Ziel (Windows: rename scheitert mit PermissionDenied) heisst
+    // das nicht "beim naechsten Mal nochmal", sondern "Downgrade-Pfad
+    // dauerhaft weg, nur eine log::error!-Zeile" -- bewusst so (D-07).
+    // Beim Parallelstart zweier Instanzen kann der Fehlerzweig des zweiten
+    // Prozesses via remove_file(&tmp_path) dem ersten seinen fertigen
+    // Snapshot unter dem rename wegraeumen -- dann haben BEIDE kein Backup.
+    // Weiterhin keine Korruption und kein Start-Block.
+    let backup_path = db_path.with_extension("pre-0.4.bak.sqlite");
+    if db_existed {
+        // Nur sichern, solange PRE_04_MIGRATION_VERSION noch NICHT appliziert
+        // ist. Fehler/fehlende Tabelle -> safe-side (Backup anlegen).
+        let already_migrated = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = ?",
+        )
+        .bind(PRE_04_MIGRATION_VERSION)
+        .fetch_one(&db)
+        .await
+        .map(|n| n > 0)
+        .unwrap_or(false);
+        if !already_migrated {
+            let tmp_path = backup_path.with_extension("sqlite.part");
+            // PFLICHT: .part-Leiche (sauberer Abbruch ODER harter Prozess-Kill
+            // mitten im VACUUM) wuerde sonst jeden weiteren Versuch blockieren;
+            // das Rollback-Journal des abgebrochenen VACUUM-Ziels ebenfalls
+            // entfernen, damit SQLite keinen stale Hot-Journal-Playback in das
+            // frische Ziel versucht.
+            let _ = std::fs::remove_file(&tmp_path);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(format!(
+                "{}-journal",
+                tmp_path.display()
+            )));
+            match sqlx::query("VACUUM INTO ?")
+                .bind(tmp_path.to_string_lossy().as_ref())
+                .execute(&db)
+                .await
+            {
+                Ok(_) => match std::fs::rename(&tmp_path, &backup_path) {
+                    Ok(_) => log::info!("Prae-0.4-Backup angelegt: {}", backup_path.display()),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        log::error!(
+                            "Prae-0.4-Backup nicht finalisierbar: {} -- Start wird fortgesetzt",
+                            e
+                        );
+                    }
+                },
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    log::error!(
+                        "Prae-0.4-Backup fehlgeschlagen ({}): {} -- Start wird fortgesetzt",
+                        backup_path.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
 
     sqlx::migrate!("./migrations")
         .run(&db)

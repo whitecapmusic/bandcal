@@ -314,7 +314,7 @@ pub async fn sync_caldav_inner(
     // Events pushed via push_events_to_caldav() appear on iCloud with UID "{uuid}@bandcal.app".
     // When synced back they create duplicates in icloud_events. Remove them.
     // Step A: Delete orphaned icloud_event_forwards for these duplicate rows
-    // (PRAGMA foreign_keys not enabled — manual cascade per project convention from quick-17)
+    // Manueller Cascade bleibt fuer deterministische Loesch-Reihenfolge erhalten. Hinweis: sqlx-sqlite (0.8.x) schaltet FK-Enforcement per Default EIN; der fruehere Kommentar hier behauptete faelschlich das Gegenteil (Korrektur Phase 3, Befund 3d).
     let fwd_del = sqlx::query(
         "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
          SELECT ie.id FROM icloud_events ie \
@@ -1182,6 +1182,54 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
 // CalDAV Blocker Pull: import blocker calendar events as blockers for all members
 // ---------------------------------------------------------------------------
 
+/// Konfliktziel-SQL fuer den caldav-Blocker-Upsert (B1, Runde-5-Teil 4b): eine
+/// `pub(crate) const`, damit der Regressionstest
+/// `caldav_upsert_conflict_target_matches_schema` gegen den ECHTEN
+/// Statement-Text assertet, der `upsert_caldav_blocker` tatsaechlich ausfuehrt
+/// -- statt per `include_str!` auf die Datei zu pruefen, in der die
+/// Assert-Zeile selbst steht (das waere eine immer-wahre Tautologie).
+///
+/// Die WHERE-Klausel im Konfliktziel ist PFLICHT: der Migrations-Drop von
+/// `idx_blockers_member_feed_uid` (Migration 20260722000017) nimmt dem
+/// WHERE-losen Konfliktziel sein Ziel; ohne die WHERE-Klausel findet SQLite
+/// den neuen partiellen `idx_blockers_caldav_member_uid`-Index nicht (Vermerk
+/// (i) der Migration: partielle Indizes SIND ON-CONFLICT-tauglich, wenn das
+/// Konfliktziel die WHERE-Klausel wortgleich mitfuehrt). Diese Umstellung
+/// laeuft ATOMAR im selben Task wie der Index-Drop (Gegencheck B1) --
+/// getrennt hinterliesse das einen Zustand, in dem JEDER gepullte iCloud-
+/// Event mit "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE
+/// constraint" scheitert (non-fatal, in `errors` gesammelt -> stiller
+/// Totalausfall des iCloud-Blocker-Imports).
+pub(crate) const CALDAV_BLOCKER_UPSERT_SQL: &str = "INSERT INTO blockers \
+     (member_id, feed_uid, source, title, note, start_at, end_at, all_day, created_at) \
+     VALUES (?, ?, 'caldav', ?, NULL, ?, ?, ?, datetime('now')) \
+     ON CONFLICT(member_id, feed_uid) WHERE source = 'caldav' DO UPDATE SET \
+       title=excluded.title, start_at=excluded.start_at, \
+       end_at=excluded.end_at, all_day=excluded.all_day";
+
+/// Upsert-Helper fuer den caldav-Blocker-Pull, extrahiert aus
+/// `sync_caldav_blockers_inner`'s Insert-Loop (B1). Semantik ansonsten
+/// UNVERAENDERT (CAL-08-Skip-Logik kommt in Plan 03-04).
+async fn upsert_caldav_blocker(
+    db: &sqlx::SqlitePool,
+    member_id: i64,
+    uid: &str,
+    title: &str,
+    start_at: &str,
+    end_at: &str,
+    all_day: i64,
+) -> sqlx::Result<sqlx::sqlite::SqliteQueryResult> {
+    sqlx::query(CALDAV_BLOCKER_UPSERT_SQL)
+        .bind(member_id)
+        .bind(uid)
+        .bind(title)
+        .bind(start_at)
+        .bind(end_at)
+        .bind(all_day)
+        .execute(db)
+        .await
+}
+
 pub async fn sync_caldav_blockers_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
@@ -1374,20 +1422,15 @@ pub async fn sync_caldav_blockers_inner(
 
         // Insert one blocker per matched member (not all members)
         for member_id in &target_member_ids {
-            let result = sqlx::query(
-                "INSERT INTO blockers (member_id, feed_uid, source, title, note, start_at, end_at, all_day, created_at) \
-                 VALUES (?, ?, 'caldav', ?, NULL, ?, ?, ?, datetime('now')) \
-                 ON CONFLICT(member_id, feed_uid) DO UPDATE SET \
-                   title=excluded.title, start_at=excluded.start_at, \
-                   end_at=excluded.end_at, all_day=excluded.all_day"
+            let result = upsert_caldav_blocker(
+                db,
+                *member_id,
+                &event.uid,
+                &event.title,
+                &norm_start,
+                &norm_end,
+                all_day_val,
             )
-            .bind(member_id)
-            .bind(&event.uid)
-            .bind(&event.title)
-            .bind(&norm_start)
-            .bind(&norm_end)
-            .bind(all_day_val)
-            .execute(db)
             .await;
 
             match result {
@@ -2004,6 +2047,59 @@ pub async fn read_caldav_push_settings(
     Ok(Some((calendar_url, username, password)))
 }
 
+/// Geteilte SELECT-Konstante fuer beide Blocker-Push-Stellen (Command- und
+/// `_inner`-Variante, Teil 6c + Runde-6-Haertung). Basis-WHERE unveraendert
+/// gegenueber dem Bestandscode, PLUS zwei ECHO-Guards:
+///
+/// Guard A / push_log + Suffix: verhindert, dass ein als Mitglieds-Feed
+/// abonnierter eigener Blocker-Kalender die von BandCal selbst gepushten
+/// Segmente als Feed-Blocker re-importiert und wieder zurueckpusht
+/// (Endlos-Echo). Der Feed-Import-Pfad hat weder einen `@bandcal.app`-Filter
+/// noch einen push_log-Abgleich -- der Guard ist also echt zusaetzlich. Der
+/// reine push_log-Abgleich ist ZUSTANDSABHAENGIG und leckt (caldav_push_log-
+/// Zeilen werden beim Kalenderwechsel geloescht und vom Orphan-Cleanup
+/// entfernt; ausserdem deckt er `item_type='event'` nicht ab) -- deshalb
+/// ZUSAETZLICH das zustandsfreie Suffix-Praedikat `NOT LIKE '%@bandcal.app'`
+/// (dasselbe Kriterium wie an den drei `ends_with("@bandcal.app")`-Stellen im
+/// Bestandscode; die gepushten Segment-UIDs entstehen als
+/// `format!("bandcal-segment-{}@bandcal.app", seg_hash)`). ABWEICHUNG: SQLite
+/// `LIKE` ist fuer ASCII case-INsensitiv, Rusts `ends_with` case-sensitiv --
+/// der SQL-Guard greift also minimal breiter (auch `...@BANDCAL.APP`);
+/// Richtung ist die sichere (mehr Ausschluss). ACHTUNG NULL-FALLE: manuelle
+/// Blocker haben `feed_uid IS NULL`, und sowohl `NULL NOT IN (...)` als auch
+/// `NULL NOT LIKE ...` sind NULL=falsy -- ohne den vorangestellten
+/// `b.feed_uid IS NULL`-Escape wuerde der Guard ALLE manuellen Blocker vom
+/// Push ausschliessen. `caldav_push_log.caldav_uid` ist NOT NULL und das ist
+/// LASTTRAGEND -- kaeme je ein NULL in die Subquery-Menge, wuerde `NOT IN`
+/// alle Zeilen verwerfen und der Push fiele still komplett aus.
+///
+/// Guard B / caldav-Zwilling: ein feed-importierter Klon eines Events, das
+/// bereits als caldav-Zeile existiert (Doppel-Abo-Konstellation), stammt
+/// nachweislich aus dem Blocker-Kalender selbst -- ihn zurueckzupushen
+/// erzeugte ein Echo-Duplikat im echten Kalender. HARTE REIHENFOLGE-
+/// INVARIANTE: gegen ein Schema OHNE den Migrations-Index-Umbau (partieller
+/// `source='caldav'`-Index) ist Guard B ein beweisbares No-Op -- der
+/// nicht-partielle Alt-Index macht die feed/caldav-Koexistenz unmoeglich.
+/// Guard B darf deshalb NIEMALS ohne den Index-Umbau ausgeliefert werden.
+///
+/// **KEIN Guard gegen herkunftslose Legacy-Feed-Zeilen (source='feed' ohne
+/// bekannten Ursprungs-Feed)** -- ein fruehererwogener Phantom-Guard ist in
+/// Runde 6 ersatzlos gestrichen:
+/// herkunftslose Legacy-Zeilen werden bewusst WEITER gepusht. Der
+/// Orphan-Cleanup raeumt sie automatisch ab, sobald ihre DB-Zeile
+/// verschwindet (Backfill oder Zero-Feed-Sweep); sie auszufiltern wuerde ihre
+/// iCloud-Segmente AKTIV LOESCHEN und in-app "belegt" gegen iCloud "frei"
+/// stellen -- die unsichere Richtung des Phasen-Leitmotivs.
+pub(crate) const PUSH_BLOCKER_SELECT_SQL: &str =
+    "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
+     b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
+     FROM blockers b JOIN members m ON m.id = b.member_id \
+     WHERE (b.source = 'manual' OR b.source = 'feed') \
+       AND b.end_at >= datetime('now') \
+       AND m.active = 1 \
+       AND (b.feed_uid IS NULL OR (b.feed_uid NOT LIKE '%@bandcal.app' AND b.feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')))) \
+       AND NOT EXISTS (SELECT 1 FROM blockers bc WHERE bc.source = 'caldav' AND bc.member_id = b.member_id AND bc.feed_uid = b.feed_uid)";
+
 /// Push all blockers (manual + feed) as merged segments to the connected CalDAV calendar.
 /// Overlapping blockers are split into time segments with combined member initials.
 /// Old individual blocker pushes (item_type='blocker') are cleaned up on first run.
@@ -2027,17 +2123,12 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
     // Query ALL blockers (manual + feed) with future end_at.
-    // CDAV-01 / D-14 (Phase 15): filter inactive members. D-15 dictates
-    // we do NOT clean up already-pushed iCloud entries - only suppress
-    // future pushes.
-    let rows = sqlx::query(
-        "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
-         b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
-         FROM blockers b JOIN members m ON m.id = b.member_id \
-         WHERE (b.source = 'manual' OR b.source = 'feed') \
-           AND b.end_at >= datetime('now') \
-           AND m.active = 1",
-    )
+    // CDAV-01 / D-14 (Phase 15): nur aktive Mitglieder pushen. Hinweis: der
+    // Orphan-Cleanup weiter unten entfernt Segmente, deren Hash in diesem Lauf
+    // nicht neu berechnet wurde -- der Push ist also reconciling, nicht nur
+    // additiv. Faellt ein Blocker aus diesem SELECT, verschwindet sein Segment
+    // beim naechsten Lauf aus iCloud (Korrektur Phase 3, Runde 6).
+    let rows = sqlx::query(PUSH_BLOCKER_SELECT_SQL)
     .fetch_all(&state.db)
     .await?;
 
@@ -2581,19 +2672,12 @@ pub(crate) async fn push_blockers_to_caldav_inner(
 
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
-    // CDAV-01 / D-14 (Phase 15): filter inactive members. D-15 dictates
-    // we do NOT clean up already-pushed iCloud entries - only suppress
-    // future pushes.
-    let rows = sqlx::query(
-        "SELECT b.id, b.member_id, b.start_at, b.end_at, b.title, b.note, b.manager_notes, b.all_day, \
-         b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
-         FROM blockers b JOIN members m ON m.id = b.member_id \
-         WHERE (b.source = 'manual' OR b.source = 'feed') \
-           AND b.end_at >= datetime('now') \
-           AND m.active = 1",
-    )
-    .fetch_all(db)
-    .await?;
+    // CDAV-01 / D-14 (Phase 15): nur aktive Mitglieder pushen. Hinweis: der
+    // Orphan-Cleanup weiter unten entfernt Segmente, deren Hash in diesem Lauf
+    // nicht neu berechnet wurde -- der Push ist also reconciling, nicht nur
+    // additiv. Faellt ein Blocker aus diesem SELECT, verschwindet sein Segment
+    // beim naechsten Lauf aus iCloud (Korrektur Phase 3, Runde 6).
+    let rows = sqlx::query(PUSH_BLOCKER_SELECT_SQL).fetch_all(db).await?;
 
     let current_base = if calendar_url.ends_with('/') {
         calendar_url.clone()
@@ -2927,6 +3011,217 @@ mod tests {
         .expect("insert forward");
     }
 
+    /// B1 (PFLICHT): der caldav-Blocker-Upsert funktioniert gegen das
+    /// migrierte Schema (partieller `source='caldav'`-Index). Der Source-Guard
+    /// assertet auf CALDAV_BLOCKER_UPSERT_SQL selbst (Runde-5-Teil 4b) --
+    /// nicht per `include_str!` auf die Datei, in der die Assert-Zeile selbst
+    /// steht (das waere eine immer-wahre Tautologie). Laeuft mit FK=ON (kein
+    /// PRAGMA-OFF in diesem Test).
+    #[test]
+    fn caldav_upsert_conflict_target_matches_schema() {
+        assert!(CALDAV_BLOCKER_UPSERT_SQL.contains("ON CONFLICT(member_id, feed_uid) WHERE source = 'caldav'"));
+
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+
+            upsert_caldav_blocker(
+                &pool,
+                1,
+                "ic-uid-1",
+                "Erstversion",
+                "2026-06-01T00:00:00.000Z",
+                "2026-06-01T23:59:59.000Z",
+                0,
+            )
+            .await
+            .expect("first upsert");
+            upsert_caldav_blocker(
+                &pool,
+                1,
+                "ic-uid-1",
+                "Aktualisiert",
+                "2026-06-01T00:00:00.000Z",
+                "2026-06-01T23:59:59.000Z",
+                0,
+            )
+            .await
+            .expect("second upsert (same key) must update, not error");
+
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'ic-uid-1'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            assert_eq!(rows, 1, "gleiches (member_id, feed_uid) muss aktualisieren, nicht duplizieren");
+
+            let title: String =
+                sqlx::query_scalar("SELECT title FROM blockers WHERE feed_uid = 'ic-uid-1'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("title");
+            assert_eq!(title, "Aktualisiert");
+
+            upsert_caldav_blocker(
+                &pool,
+                1,
+                "ic-uid-2",
+                "Zweiter Termin",
+                "2026-06-02T00:00:00.000Z",
+                "2026-06-02T23:59:59.000Z",
+                0,
+            )
+            .await
+            .expect("third upsert (different uid)");
+
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE source = 'caldav'")
+                .fetch_one(&pool)
+                .await
+                .expect("total count");
+            assert_eq!(total, 2, "andere feed_uid muss eine zweite Zeile ergeben");
+        });
+    }
+
+    /// Teil 6c + Runde-6-Haertung: PUSH_BLOCKER_SELECT_SQL schliesst eigene
+    /// Push-Klone (push_log UND zustandsfreies `@bandcal.app`-Suffix) und
+    /// caldav-Zwillinge aus, pusht aber weiterhin herkunftslose Legacy-
+    /// Feed-Zeilen (Runde-6-Streichung des fruehereren Phantom-Guards).
+    #[test]
+    fn push_blocker_select_excludes_own_echo_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("feed10");
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                 VALUES ('blocker_segment', 999, 'bandcal-segment-999@bandcal.app')",
+            )
+            .execute(&pool)
+            .await
+            .expect("push log seed");
+
+            // Basis-WHERE vergleicht b.end_at >= datetime('now'); datetime('now')
+            // liefert 'YYYY-MM-DD HH:MM:SS' (kein 'T'/'Z') -- ein ISO-Wert weit in
+            // der Zukunft vermeidet Flakiness am Tagesrand im Stringvergleich.
+            const FAR_FUTURE_END: &str = "2099-01-01T00:00:00.000Z";
+
+            // (a) manuell, feed_uid NULL.
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, NULL, NULL, 'manual', '2026-06-01T00:00:00.000Z', ?, 'Manuell')",
+            )
+            .bind(FAR_FUTURE_END)
+            .execute(&pool)
+            .await
+            .expect("row a");
+
+            // (b) feed, feed_uid 'u1', feed_id 10.
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, 10, 'u1', 'feed', '2026-06-01T00:00:00.000Z', ?, 'Feed u1')",
+            )
+            .bind(FAR_FUTURE_END)
+            .execute(&pool)
+            .await
+            .expect("row b");
+
+            // (c) feed, feed_uid 'u2', feed_id NULL (herkunftslose Legacy-Zeile).
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, NULL, 'u2', 'feed', '2026-06-01T00:00:00.000Z', ?, 'Legacy u2')",
+            )
+            .bind(FAR_FUTURE_END)
+            .execute(&pool)
+            .await
+            .expect("row c");
+
+            // (d) feed, feed_uid 'bandcal-segment-999@bandcal.app', feed_id 10
+            // (eigener Push-Klon, vom push_log UND vom Suffix erfasst).
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, 10, 'bandcal-segment-999@bandcal.app', 'feed', '2026-06-01T00:00:00.000Z', ?, 'Echo mit Log')",
+            )
+            .bind(FAR_FUTURE_END)
+            .execute(&pool)
+            .await
+            .expect("row d");
+
+            // (e) feed, feed_uid 'bandcal-segment-777@bandcal.app', feed_id 10
+            // (eigener Klon OHNE push_log-Zeile -- beweist den zustandsfreien
+            // Suffix-Guard allein).
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, 10, 'bandcal-segment-777@bandcal.app', 'feed', '2026-06-01T00:00:00.000Z', ?, 'Echo ohne Log')",
+            )
+            .bind(FAR_FUTURE_END)
+            .execute(&pool)
+            .await
+            .expect("row e");
+
+            // (f) caldav-Zeile feed_uid 'u3' + feed-Zeile feed_uid 'u3'/feed_id 10
+            // (Doppel-Abo-Zwilling).
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, NULL, 'u3', 'caldav', '2026-06-01T00:00:00.000Z', ?, 'CalDAV u3')",
+            )
+            .bind(FAR_FUTURE_END)
+            .execute(&pool)
+            .await
+            .expect("row f caldav");
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, 10, 'u3', 'feed', '2026-06-01T00:00:00.000Z', ?, 'Feed-Zwilling u3')",
+            )
+            .bind(FAR_FUTURE_END)
+            .execute(&pool)
+            .await
+            .expect("row f feed twin");
+
+            let rows = sqlx::query(PUSH_BLOCKER_SELECT_SQL)
+                .fetch_all(&pool)
+                .await
+                .expect("push select");
+
+            let titles: Vec<String> = rows.iter().map(|r| r.get::<String, _>("title")).collect();
+
+            assert!(titles.contains(&"Manuell".to_string()), "(a) manueller Blocker muss trotz nicht-leerem push_log enthalten sein");
+            assert!(titles.contains(&"Feed u1".to_string()), "(b) normale Feed-Zeile muss enthalten sein");
+            assert!(
+                titles.contains(&"Legacy u2".to_string()),
+                "(c) herkunftslose Legacy-Zeile muss weiterhin gepusht werden (Runde-6-Streichung)"
+            );
+            assert!(
+                !titles.contains(&"Echo mit Log".to_string()),
+                "(d) eigener Push-Klon (push_log + Suffix) darf nicht gepusht werden"
+            );
+            assert!(
+                !titles.contains(&"Echo ohne Log".to_string()),
+                "(e) eigener Klon ohne push_log-Zeile muss der zustandsfreie Suffix-Guard allein abfangen"
+            );
+            assert!(
+                !titles.contains(&"Feed-Zwilling u3".to_string()),
+                "(f) caldav-Zwilling darf nicht zurueckgepusht werden"
+            );
+            assert_eq!(rows.len(), 3, "erwartet genau (a), (b), (c)");
+        });
+    }
+
     /// D-01 (CAL-01): a pushed event with `start_at` beyond `end_rfc` (>365
     /// days out) must never surface from `find_pushed_events_in_window` — it
     /// is still pushed/visible on iCloud, just outside this run's REPORT
@@ -3048,10 +3343,7 @@ mod tests {
                 3,
             )
             .await;
-            // Project convention (per caldav.rs Step-A comment): PRAGMA foreign_keys
-            // is not enabled in production, so an icloud_events row can disappear
-            // (30-day cleanup) leaving a dangling forward. Mirror that here so the
-            // fixture can insert a forward with no matching icloud_events row.
+            // Fixture braucht einen dangling forward (icloud_events-Zeile fehlt, z.B. nach 30-Tage-Cleanup). FK-Enforcement ist per sqlx-Default AN -- auch in diesem Test-Pool -- und wuerde den Seed ablehnen; daher NUR fuer dieses Fixture PRAGMA foreign_keys = OFF. Produktion laeuft mit FK AN.
             sqlx::query("PRAGMA foreign_keys = OFF")
                 .execute(&pool)
                 .await
@@ -3094,8 +3386,7 @@ mod tests {
             let pool = setup_pool().await;
             let in_window = format_utc_canonical(chrono::Utc::now());
             insert_event(&pool, 1, "CONFIRMED", "Alt", &in_window, &in_window, 3).await;
-            // See cal02_apply_changes_skips_out_of_window_forward: dangling forward
-            // fixture requires foreign_keys off (matches production convention).
+            // Siehe cal02_apply_changes_skips_out_of_window_forward: dangling-forward-Fixture braucht PRAGMA foreign_keys = OFF (FK-Enforcement ist per sqlx-Default AN, der Seed wuerde sonst abgelehnt).
             sqlx::query("PRAGMA foreign_keys = OFF")
                 .execute(&pool)
                 .await

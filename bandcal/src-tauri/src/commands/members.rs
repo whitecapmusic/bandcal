@@ -111,7 +111,7 @@ pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: b
 
 /// Hard-deletes a member after rejecting the call if open REQUEST mails exist
 /// (CANCEL must be sent via the event-edit-modal removal path first).
-/// Uses manual deletion in a transaction because PRAGMA foreign_keys is not enabled.
+/// Uses manual deletion in a transaction: deterministische Loesch-Reihenfolge, die nicht vom FK-Enforcement-Status der Verbindung abhaengt (sqlx-sqlite schaltet PRAGMA foreign_keys per Default EIN).
 #[tauri::command]
 pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
     delete_member_inner(&state.db, id).await

@@ -187,7 +187,7 @@ pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Res
         // Query remaining enabled feeds for this member (within the tx → excludes
         // the deleted feed).
         let rows = sqlx::query(
-            "SELECT mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
+            "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
              FROM member_feeds mf \
              JOIN members m ON m.id = mf.member_id \
              WHERE mf.enabled = 1 AND mf.member_id = ?",
@@ -198,6 +198,7 @@ pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Res
 
         rows.into_iter()
             .map(|r| super::blockers::FeedRow {
+                id: r.get("id"),
                 member_id: r.get("member_id"),
                 url: r.get("url"),
                 filter_mode: r.get("filter_mode"),
