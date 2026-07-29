@@ -208,6 +208,23 @@ fn resolve_location(base: &str, location: &str) -> String {
     format!("{}://{}{}{}", scheme, host, dir, location)
 }
 
+/// Der EINE Redirect-Begriff dieses Moduls (CR-01). `real_hop_transport` und
+/// [`fetch_with_hops`] MUESSEN dieselbe Frage identisch beantworten: der
+/// Transport entscheidet, ob er den Body verwirft, die Schleife entscheidet, ob
+/// sie dem `Location` folgt. Vorher taten das zwei verschiedene Ausdruecke
+/// (`StatusCode::is_redirection()` bzw. `(300..400)`) -- beide umfassen 304, das
+/// per RFC 9110 §15.4 aber KEIN Redirect ist und keinen `Location`-Header
+/// traegt. Ergebnis war ein harter "Weiterleitung ohne Location-Header"-Fehler
+/// bei jedem Conditional GET (FEED-11/D-04 damit unerreichbar).
+///
+/// Bewusst eine EXPLIZITE Liste statt eines Bereichs: nur diese Codes tragen
+/// Redirect-Semantik mit `Location`. 300 (Multiple Choices), 304 (Not Modified)
+/// und das abgeschaffte 305 (Use Proxy) werden wie jede andere Nicht-Redirect-
+/// Antwort mit Body an den Aufrufer durchgereicht, der den Status bewertet.
+fn is_followable_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
 /// Core per-hop loop (FEED-03): validate + pin, fetch, follow at most
 /// `MAX_HOPS` redirects — re-validating and re-pinning at EVERY hop so a
 /// redirect can never bounce to a private hostname or a rebound address.
@@ -239,7 +256,7 @@ where
         })
         .await?;
 
-        if (300..400).contains(&response.status) {
+        if is_followable_redirect(response.status) {
             if hop == MAX_HOPS {
                 return Err(HopError {
                     message: "Zu viele Weiterleitungen (max. 3)".to_string(),
@@ -337,7 +354,7 @@ async fn real_hop_transport(
     })?;
 
     let status = response.status().as_u16();
-    if response.status().is_redirection() {
+    if is_followable_redirect(status) {
         let location = response
             .headers()
             .get("location")
@@ -362,7 +379,11 @@ async fn real_hop_transport(
 /// re-pins on every hop, and exactly one retry on a timeout-class failure.
 /// Returns non-redirect responses as-is — INCLUDING 304 (a success case for
 /// the Conditional-GET path, FEED-11/D-04, wired in Plan 03-06); status
-/// evaluation (2xx/4xx/5xx) is the caller's responsibility. Both call sites
+/// evaluation (2xx/304/4xx/5xx) is the caller's responsibility. "Redirect"
+/// heisst hier ausschliesslich [`is_followable_redirect`] — diese Zusicherung
+/// ist dort und nur dort verankert, nicht in `StatusCode::is_redirection()`
+/// (das 304 mit einschliesst und genau deshalb CR-01 verursacht hat).
+/// Beide Call-Sites
 /// (`blockers.rs::sync_member_feed_inner`, `feeds.rs::validate_feed`) use this
 /// as of Plan 03-05.
 pub(crate) async fn fetch_feed_pinned(
@@ -602,6 +623,98 @@ mod tests {
         );
     }
 
+    // CR-01-Regressionstest. Deckt GENAU die Naht ab, die vorher von beiden
+    // Seiten getestet und in der Mitte durchtrennt war: der Transport lieferte
+    // 304, `handle_not_modified` wurde direkt getestet -- aber KEIN Test schickte
+    // je einen 304 durch `fetch_with_hops`. Ein 304 traegt per RFC 9110 keinen
+    // `Location`-Header; solange er als Redirect galt, endete er in
+    // "Weiterleitung ohne Location-Header" und der ganze Conditional-GET
+    // (FEED-11/D-04) war unerreichbar.
+    #[test]
+    fn status_304_is_returned_as_body_not_treated_as_redirect() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = calls.clone();
+
+        let validate = |_url: String| async move { Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))) };
+        let transport = move |_req: HopRequest| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                // Genau wie ein echter Server: 304, kein Location-Header.
+                Ok::<_, HopError>(HopResponse {
+                    status: 304,
+                    location: None,
+                    body: Some(304u16),
+                })
+            }
+        };
+
+        let result = block_on(fetch_pinned_with_retry(
+            "https://feed.test/x.ics",
+            &validate,
+            &transport,
+        ));
+
+        assert_eq!(
+            result,
+            Ok(304),
+            "304 muss als normale Antwort mit Body durchgereicht werden -- \
+             sonst ist der 304-Zweig in sync_member_feed_inner toter Code"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "ein 304 darf keinen weiteren Hop ausloesen"
+        );
+    }
+
+    // Die uebrigen 3xx ohne Redirect-Semantik duerfen ebenfalls nicht in die
+    // Location-Schleife laufen (vom Gegencheck als offene Frage markiert).
+    #[test]
+    fn non_redirect_3xx_statuses_are_not_followed() {
+        let validate = |_url: String| async move { Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))) };
+
+        for status in [300u16, 305, 306] {
+            let transport = move |_req: HopRequest| async move {
+                Ok::<_, HopError>(HopResponse {
+                    status,
+                    location: None,
+                    body: Some(status),
+                })
+            };
+            let result = block_on(fetch_pinned_with_retry(
+                "https://feed.test/x.ics",
+                &validate,
+                &transport,
+            ));
+            assert_eq!(
+                result,
+                Ok(status),
+                "HTTP {} traegt keine Redirect-Semantik und muss durchgereicht werden",
+                status
+            );
+        }
+    }
+
+    // Gegenprobe zum Prädikat selbst: die echten Redirect-Codes bleiben
+    // folgbar, damit der CR-01-Fix nicht versehentlich FEED-03 aufweicht.
+    #[test]
+    fn followable_redirect_predicate_covers_exactly_the_location_codes() {
+        for status in [301u16, 302, 303, 307, 308] {
+            assert!(
+                is_followable_redirect(status),
+                "HTTP {} muss weiterhin gefolgt werden",
+                status
+            );
+        }
+        for status in [200u16, 300, 304, 305, 306, 400, 500] {
+            assert!(
+                !is_followable_redirect(status),
+                "HTTP {} darf nicht als Redirect gelten",
+                status
+            );
+        }
+    }
+
     // Pin-Property-Test (Ersatz fuer echtes DNS-Rebinding, siehe
     // 03-VALIDATION.md "Manual-Only"-Ersatzstrategie): der Transport erhaelt
     // fuer JEDEN Hop exakt die IP, die der Validator FUER DIESEN HOP geliefert
@@ -615,7 +728,11 @@ mod tests {
         let ip_two = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 
         let validate = move |url: String| {
-            let ip = if url.contains("hop-one") { ip_one } else { ip_two };
+            let ip = if url.contains("hop-one") {
+                ip_one
+            } else {
+                ip_two
+            };
             async move { Ok(ip) }
         };
         let transport = move |req: HopRequest| {
@@ -650,9 +767,6 @@ mod tests {
         let log = recorded.lock().unwrap();
         assert_eq!(log.len(), 2);
         assert_eq!(log[0], ("https://hop-one.test/start".to_string(), ip_one));
-        assert_eq!(
-            log[1],
-            ("https://hop-two.test/final".to_string(), ip_two)
-        );
+        assert_eq!(log[1], ("https://hop-two.test/final".to_string(), ip_two));
     }
 }
