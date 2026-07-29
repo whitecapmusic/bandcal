@@ -93,6 +93,7 @@ export const mockBlocker: Blocker = {
   source: 'manual',
   recurrence_group_id: null,
   created_at: '2026-03-01T10:00:00.000Z',
+  deletable: 1,
 };
 
 export const mockConflict: ConflictInfo = {

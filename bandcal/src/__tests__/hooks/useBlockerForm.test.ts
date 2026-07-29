@@ -8,6 +8,16 @@ vi.mock('@/lib/errors', () => ({
   showApiError: vi.fn(),
 }));
 
+// Haus-Idiom (useSyncState.test.tsx): vi.mock('sonner') fuer den BLOCK-08-Warn-Toast.
+// vi.mock-Factories werden gehoisted -- die referenzierte Mock-Fn muss ueber
+// vi.hoisted() existieren, bevor der Factory-Call ausgefuehrt wird.
+const { mockToast } = vi.hoisted(() => ({
+  mockToast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+}));
+vi.mock('sonner', () => ({
+  toast: mockToast,
+}));
+
 // Spy on api.createBlocker so recurrence-validation tests can assert it is NOT called
 // when the pre-save guard aborts the save (FE-H04 / FE-H05).
 const mockCreateBlocker = vi.fn();
@@ -41,7 +51,7 @@ describe('useBlockerForm', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockCreateBlocker.mockReset();
-    mockCreateBlocker.mockResolvedValue(null);
+    mockCreateBlocker.mockResolvedValue({ totalInserted: 1, truncated: false });
   });
 
   describe('create mode', () => {
@@ -241,6 +251,76 @@ describe('useBlockerForm', () => {
 
       // Assert
       expect(result.current.recurrenceError).toBeNull();
+    });
+  });
+
+  describe('BLOCK-02/04/08 validation', () => {
+    async function makeReadyForm(params: UseBlockerFormParams) {
+      const { result } = renderHook(() => useBlockerForm(params));
+      await waitFor(() => {
+        expect(result.current.startDate).not.toBeNull();
+      });
+      act(() => {
+        result.current.setTitle('Blocker');
+        result.current.toggleMember(1);
+        result.current.setAllDay(false);
+      });
+      return result;
+    }
+
+    it('should block save when end is before start (BLOCK-02)', async () => {
+      const result = await makeReadyForm(makeParams());
+      const day = new Date(2026, 5, 10);
+      act(() => {
+        result.current.setStartDate(day);
+        result.current.setEndDate(day);
+        result.current.setStartTime('18:00');
+        result.current.setEndTime('09:00');
+      });
+
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      expect(result.current.saveError).toBe('Endzeit muss nach der Startzeit liegen');
+      expect(mockCreateBlocker).not.toHaveBeenCalled();
+    });
+
+    it('should block save on an empty/invalid time for a non-all-day blocker (BLOCK-04)', async () => {
+      const result = await makeReadyForm(makeParams());
+      const day = new Date(2026, 5, 10);
+      act(() => {
+        result.current.setStartDate(day);
+        result.current.setEndDate(day);
+        result.current.setStartTime('');
+        result.current.setEndTime('18:00');
+      });
+
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      expect(result.current.saveError).toBe('Ungültige Uhrzeit');
+      expect(mockCreateBlocker).not.toHaveBeenCalled();
+    });
+
+    it('should show a warning toast when the series was truncated at 365 (BLOCK-08)', async () => {
+      mockCreateBlocker.mockResolvedValueOnce({ totalInserted: 365, truncated: true });
+      const result = await makeReadyForm(makeParams());
+      const day = new Date(2026, 5, 10);
+      act(() => {
+        result.current.setStartDate(day);
+        result.current.setEndDate(day);
+        result.current.setStartTime('09:00');
+        result.current.setEndTime('18:00');
+      });
+
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      expect(mockCreateBlocker).toHaveBeenCalledTimes(1);
+      expect(mockToast.warning).toHaveBeenCalledWith('Serie auf 365 Termine begrenzt');
     });
   });
 

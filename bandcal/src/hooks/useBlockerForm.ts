@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { format, addDays } from 'date-fns';
+import { toast } from 'sonner';
 import { api, type Blocker, type Member } from '@/lib/api';
 import { useModalForm } from '@/hooks/useModalForm';
 import { parseLocalISO, parseTimeFromISO } from '@/lib/dates';
@@ -81,6 +82,10 @@ function getDefaultStartDate(): Date {
   return addDays(new Date(), 1);
 }
 
+// BLOCK-04: HH:MM, 24h -- fail-closed statt einer leeren/unparsebaren Uhrzeit
+// stillschweigend ins ISO-Ergebnis durchrutschen zu lassen.
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
 function buildDateTimeISO(
   date: Date | null,
   time: string,
@@ -90,6 +95,9 @@ function buildDateTimeISO(
   if (!date) return '';
   if (isAllDay) {
     return `${format(date, 'yyyy-MM-dd')}T${isEnd ? '23:59:59' : '00:00:00'}.000Z`;
+  }
+  if (!TIME_RE.test(time)) {
+    throw new Error('Ungültige Uhrzeit');
   }
   return `${format(date, 'yyyy-MM-dd')}T${time}:00.000Z`;
 }
@@ -141,6 +149,13 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
       const startAt = buildDateTimeISO(startDate, startTime, allDay, false);
       const endAt = buildDateTimeISO(endDate, endTime, allDay, true);
 
+      // BLOCK-02: kanonische ISO-Strings (.000Z) sortieren lexikographisch --
+      // ein reiner String-Vergleich nach der Normalisierung genuegt.
+      if (endAt <= startAt) {
+        setSaveError('Endzeit muss nach der Startzeit liegen');
+        throw new Error('Endzeit muss nach der Startzeit liegen');
+      }
+
       if (isEdit && editBlocker) {
         await api.updateBlocker(
           editBlocker.id,
@@ -176,7 +191,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
           }
         }
 
-        await api.createBlocker(
+        const result = await api.createBlocker(
           selectedMemberIds,
           title.trim(),
           note.trim() || null,
@@ -187,6 +202,10 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
           recPattern,
           recEnd,
         );
+        // BLOCK-08: 365-Instanz-Kappung wird gemeldet statt still verworfen.
+        if (result.truncated) {
+          toast.warning('Serie auf 365 Termine begrenzt');
+        }
       }
     },
     onSuccess: () => {

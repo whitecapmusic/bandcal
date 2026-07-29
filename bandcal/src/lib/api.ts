@@ -110,6 +110,21 @@ export interface Blocker {
   source: 'manual' | 'feed';
   recurrence_group_id: string | null;
   created_at: string;
+  deletable: number; // 0 | 1 — Backend-berechnet (03-06): manuell ODER Legacy-Feed ohne Herkunft; Lösch-Gate der UI
+}
+
+/** BLOCK-08: Rückgabe von `create_blocker` -- signalisiert die 365-Instanz-Kappung
+ *  statt sie still zu verwerfen (Plan 03-06). */
+export interface CreateBlockerResult {
+  totalInserted: number;
+  truncated: boolean;
+}
+
+/** D-03/BLOCK-05: Umfangs-Vorschau vor der Serien-Löschbestätigung (Plan 03-06). */
+export interface BlockerSeriesScope {
+  thisMemberCount: number;
+  totalCount: number;
+  memberCount: number;
 }
 
 export interface SyncProgress {
@@ -125,6 +140,8 @@ export interface SyncResult {
   failed: { memberName: string; error: string }[];
   skippedNoFeed: number;
   cancelled?: boolean; // Backend-Feld aus Plan 02-01 (sync_all_feeds_inner)
+  // D-06/FEED-02: nicht-fatale Warnungen (RRULE-Skip, 365-Cap), Plan 03-05
+  feedWarnings: string[];
 }
 
 export interface FeedValidationResult {
@@ -352,6 +369,8 @@ export interface SyncCaldavResult {
   // D-09 (CAL-03): set when this run's deletion-detection was suspended
   // because too many raw REPORT entries failed to parse.
   syncWarning?: string | null;
+  // CAL-08: nicht-fatale Blocker-Pull-Skip-Warnungen, Plan 03-04
+  warnings: string[];
 }
 
 export interface ICloudChangeInfo {
@@ -385,6 +404,8 @@ export interface FullSyncResult {
   feedsSucceeded: number;
   feedsFailed: { memberName: string; error: string }[];
   feedsSkippedNoFeed: number;
+  // D-06/FEED-02: nicht-fatale Feed-Warnungen (RRULE-Skip, 365-Cap), Plan 03-05
+  feedWarnings: string[];
 
   // --- Phase 2: iCloud (Import + Apply + Event-Push + Blocker-Push + Blocker-Pull) ---
   icloudSynced: number;
@@ -394,6 +415,8 @@ export interface FullSyncResult {
   blockersPulled: number;
   icloudErrors: string[];
   icloudSyncWarning?: string | null;
+  // CAL-08: nicht-fatale Blocker-Pull-Warnungen, Plan 03-04/03-05
+  icloudWarnings: string[];
 
   /** B6-Pflichtfeld: nicht-fatale Per-Event-CalDAV-Fehler + Mail-Erkennungs-
    *  Query-Fehler. Ohne dieses Feld waere D-12 ("zero errors of any kind")
@@ -496,7 +519,7 @@ export const api = {
     allDay: boolean,
     recurrencePattern?: 'Weekly' | 'Monthly',
     recurrenceEnd?: { Date: string } | { Count: number },
-  ): Promise<number> =>
+  ): Promise<CreateBlockerResult> =>
     invoke('create_blocker', {
       memberIds,
       title,
@@ -520,6 +543,9 @@ export const api = {
     invoke('update_blocker', { id, title, note, managerNotes, startAt, endAt, allDay }),
   deleteBlocker: (id: number, deleteSeries: boolean): Promise<void> =>
     invoke('delete_blocker', { id, deleteSeries }),
+  // D-03/BLOCK-05: Umfangs-Vorschau vor der Serien-Löschbestätigung (Plan 03-06).
+  getBlockerSeriesScope: (id: number): Promise<BlockerSeriesScope> =>
+    invoke('get_blocker_series_scope', { id }),
 
   // Mail commands
   checkSendConflicts: (eventId: number): Promise<ConflictMember[]> =>
