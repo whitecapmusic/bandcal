@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
-import { SyncProvider, useSyncState } from '@/hooks/useSyncState';
+import {
+  SyncProvider,
+  useSyncState,
+  formatSyncResult,
+  collectFullSyncWarnings,
+} from '@/hooks/useSyncState';
 import type { FullSyncResult } from '@/lib/api';
 
 // Wave-0-Gap (02-03-PLAN.md Task 2): kein `.tsx`-Hook-Test mit Provider-Wrapper
@@ -347,5 +352,100 @@ describe('useSyncState (full_sync_progress-Listener -- SYNC-06/SYNC-08, 02-04 Ta
     expect(deferredUnlisten).not.toHaveBeenCalled();
     resolveDeferred?.(deferredUnlisten);
     await waitFor(() => expect(deferredUnlisten).toHaveBeenCalled());
+  });
+});
+
+describe('useSyncState -- collectFullSyncWarnings/formatSyncResult (B6/B7/B8, 03-07 Task 3)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    mockFullSync.mockReset();
+    mockToast.loading.mockReset();
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    mockToast.error.mockReset();
+    mockToast.info.mockReset();
+    mockListen.mockReset();
+    listenHandlers.clear();
+    listenUnlistens.clear();
+    setDefaultListenImpl();
+    mockFullSync.mockResolvedValue(makeFullSyncResult());
+  });
+
+  it('collectFullSyncWarnings: Feed-Warnung erzeugt eine "Feed-Warnungen:"-Zeile', () => {
+    const result = makeFullSyncResult({
+      feedWarnings: ['Max: Serie auf 365 Termine begrenzt'],
+    });
+
+    const lines = collectFullSyncWarnings(result);
+
+    expect(lines).toEqual(['Feed-Warnungen: Max: Serie auf 365 Termine begrenzt']);
+  });
+
+  it('collectFullSyncWarnings: iCloud-Warnung erzeugt eine "iCloud-Warnungen:"-Zeile', () => {
+    const result = makeFullSyncResult({
+      icloudWarnings: ["Blocker 'Zahnarzt' ohne Kuerzel-Match uebersprungen"],
+    });
+
+    const lines = collectFullSyncWarnings(result);
+
+    expect(lines).toEqual([
+      "iCloud-Warnungen: Blocker 'Zahnarzt' ohne Kuerzel-Match uebersprungen",
+    ]);
+  });
+
+  it('collectFullSyncWarnings: ohne Warnungen liefert ein leeres Array', () => {
+    const result = makeFullSyncResult();
+
+    expect(collectFullSyncWarnings(result)).toEqual([]);
+  });
+
+  it('formatSyncResult (B7): feedWarnings erzeugt eine "Warnungen:"-Zeile in der Description', () => {
+    const { description } = formatSyncResult({
+      succeeded: 1,
+      failed: [],
+      skippedNoFeed: 0,
+      feedWarnings: ['Max: Serie auf 365 Termine begrenzt'],
+    });
+
+    expect(description).toContain('Warnungen: Max: Serie auf 365 Termine begrenzt');
+  });
+
+  it('Test 9 (B6): success:true MIT Warnungen zeigt toast.warning statt toast.success und setzt "Letzter Sync" trotzdem', async () => {
+    const { result } = await renderSyncState();
+    // Der stille Auto-Sync-Mount-Call (renderSyncState-Setup) hat bereits
+    // einen toast.success ausgeloest -- Zaehler zuruecksetzen, damit nur der
+    // im Test explizit ausgeloeste Lauf assertiert wird.
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    mockFullSync.mockResolvedValueOnce(
+      makeFullSyncResult({
+        success: true,
+        feedWarnings: ['Max: Serie auf 365 Termine begrenzt'],
+      }),
+    );
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.warning).toHaveBeenCalled();
+    const [, options] = mockToast.warning.mock.calls[0] as [string, { description?: string }];
+    expect(options.description).toContain('Max: Serie auf 365 Termine begrenzt');
+    expect(mockToast.success).not.toHaveBeenCalled();
+    expect(localStorage.getItem(LS_KEY)).not.toBeNull();
+  });
+
+  it('Test 10 (B6-Gegenprobe): success:true OHNE Warnungen zeigt weiterhin toast.success', async () => {
+    const { result } = await renderSyncState();
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    mockFullSync.mockResolvedValueOnce(makeFullSyncResult({ success: true }));
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.success).toHaveBeenCalled();
+    expect(mockToast.warning).not.toHaveBeenCalled();
   });
 });

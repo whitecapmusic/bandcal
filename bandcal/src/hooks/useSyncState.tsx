@@ -35,7 +35,8 @@ const SyncContext = createContext<SyncState | null>(null);
 
 const LS_KEY = 'bandcal-last-sync-at';
 
-function formatSyncResult(result: SyncResult): { message: string; description?: string } {
+// C6: exportiert fuer den Pure-Test in useSyncState.test.tsx (war modul-privat).
+export function formatSyncResult(result: SyncResult): { message: string; description?: string } {
   const total = result.succeeded + result.failed.length + result.skippedNoFeed;
   const message = `${result.succeeded} von ${total} Feeds erfolgreich`;
   const parts: string[] = [];
@@ -47,6 +48,13 @@ function formatSyncResult(result: SyncResult): { message: string; description?: 
 
   if (result.skippedNoFeed > 0) {
     parts.push(`${result.skippedNoFeed} Mitglieder ohne Feed-URL übersprungen`);
+  }
+
+  // B7: Feed-/RRULE-Warnungen (D-06/FEED-02) duerfen auch im Einzel-Member-
+  // Sync nicht still verschwinden -- formatSyncResult ist der einzige Ort, an
+  // dem triggerMemberSync seine Toast-Beschreibung baut.
+  if (result.feedWarnings.length > 0) {
+    parts.push(`Warnungen: ${result.feedWarnings.join('; ')}`);
   }
 
   return {
@@ -101,6 +109,22 @@ function collectFullSyncPartialErrors(result: FullSyncResult): string[] {
   }
   if (result.icloudSyncWarning) {
     lines.push(result.icloudSyncWarning);
+  }
+  return lines;
+}
+
+/** B6/B8: nicht-fatale Feed-/iCloud-Warnungen (RRULE-Skip, 365-Cap,
+ *  Blocker-Pull-Skip) -- getrennt von collectFullSyncPartialErrors, weil diese
+ *  Warnungen AUCH im Erfolgs-Pfad (success===true) angezeigt werden muessen.
+ *  Ohne diesen Helper wuerde der bisherige toast.success-Zweig sie still
+ *  verschlucken (D-06: nie stiller Drop). */
+export function collectFullSyncWarnings(result: FullSyncResult): string[] {
+  const lines: string[] = [];
+  if (result.feedWarnings.length > 0) {
+    lines.push(`Feed-Warnungen: ${result.feedWarnings.join('; ')}`);
+  }
+  if (result.icloudWarnings.length > 0) {
+    lines.push(`iCloud-Warnungen: ${result.icloudWarnings.join('; ')}`);
   }
   return lines;
 }
@@ -193,21 +217,37 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       if (!result.success) {
         // D-09/D-12: nicht-fatale Teilfehler (Feeds/iCloud/Sync/E-Mail) --
         // Mail-Phase lief ggf. trotzdem durch, aber "Letzter Sync" wird NICHT
-        // gesetzt (D-12: zero errors of any kind).
+        // gesetzt (D-12: zero errors of any kind). Warnungen (B8) erscheinen
+        // im selben Description-Text mit.
         toast.warning(formatFullSyncCounters(result) ?? 'Sync teilweise fehlgeschlagen', {
           id: 'sync',
-          description: collectFullSyncPartialErrors(result).join('\n'),
+          description: [
+            ...collectFullSyncPartialErrors(result),
+            ...collectFullSyncWarnings(result),
+          ].join('\n'),
           duration: 10000,
         });
         return;
       }
 
       // result.success === true -- einzige verbleibende persistLastSync-
-      // Aufrufstelle im Voll-Sync-Pfad (D-04/D-12).
-      toast.success(formatFullSyncCounters(result) ?? 'Sync abgeschlossen', {
-        id: 'sync',
-        duration: 5000,
-      });
+      // Aufrufstelle im Voll-Sync-Pfad (D-04/D-12). B6: nicht-fatale Feed-/
+      // iCloud-Warnungen duerfen den Erfolgs-Toast nicht still uebergehen --
+      // persistLastSync laeuft in BEIDEN Zweigen unveraendert (Warnungen sind
+      // keine Fehler).
+      const warnings = collectFullSyncWarnings(result);
+      if (warnings.length > 0) {
+        toast.warning(formatFullSyncCounters(result) ?? 'Sync abgeschlossen', {
+          id: 'sync',
+          description: warnings.join('\n'),
+          duration: 10000,
+        });
+      } else {
+        toast.success(formatFullSyncCounters(result) ?? 'Sync abgeschlossen', {
+          id: 'sync',
+          duration: 5000,
+        });
+      }
       persistLastSync(new Date().toISOString());
     } catch (err) {
       // z.B. D-11-Guard-Kollision ("Es läuft bereits ein Sync — bitte warten
@@ -239,6 +279,14 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
           id: 'sync',
           description,
           duration: Infinity,
+        });
+      } else if (result.feedWarnings.length > 0) {
+        // B7: keine Fehler, aber nicht-fatale Feed-Warnungen (RRULE-Skip,
+        // 365-Cap) -- formatSyncResult verschluckt sie nicht mehr.
+        toast.warning(message, {
+          id: 'sync',
+          description,
+          duration: 10000,
         });
       } else {
         toast.success(message, {

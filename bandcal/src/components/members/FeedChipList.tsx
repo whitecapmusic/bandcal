@@ -3,6 +3,7 @@ import { Plus, X, Loader2, CheckCircle, AlertCircle, RefreshCw } from 'lucide-re
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
+import { AlertDialog } from 'radix-ui';
 import { api, type MemberFeed, type FeedValidationResult } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSyncState } from '@/hooks/useSyncState';
@@ -33,6 +34,8 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
   const [validationError, setValidationError] = useState<string | null>(null);
   const [toggling, setToggling] = useState<number | null>(null);
   const [deleting, setDeleting] = useState<number | null>(null);
+  // FEED-09: Bestaetigung vor destruktivem Feed-Loeschen (statt Sofort-Delete).
+  const [deleteConfirmFeed, setDeleteConfirmFeed] = useState<MemberFeed | null>(null);
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [updatingFilter, setUpdatingFilter] = useState<number | null>(null);
@@ -201,10 +204,10 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
                   <span className="opacity-60">({feed.event_count})</span>
                 )}
 
-                {/* Delete button */}
+                {/* Delete button -- oeffnet FEED-09-Bestaetigung statt Sofort-Delete */}
                 <button
                   type="button"
-                  onClick={() => handleDelete(feed.id)}
+                  onClick={() => setDeleteConfirmFeed(feed)}
                   disabled={deleting === feed.id}
                   className="hover:opacity-70 transition-opacity ml-0.5"
                   title="Feed entfernen"
@@ -398,6 +401,49 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
           </button>
         </p>
       </div>
+
+      {/* FEED-09: Loesch-Bestaetigung */}
+      <AlertDialog.Root
+        open={deleteConfirmFeed !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteConfirmFeed(null);
+        }}
+      >
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="fixed inset-0 z-[100] bg-black/50" />
+          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[100] -translate-x-1/2 -translate-y-1/2 w-[420px] rounded-lg border border-border bg-card p-6 shadow-xl">
+            <AlertDialog.Title className="text-base font-semibold mb-2">
+              Feed löschen?
+            </AlertDialog.Title>
+            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
+              Feed &quot;{deleteConfirmFeed?.label || deleteConfirmFeed?.url}&quot; inkl.
+              importierter Sperrtermine entfernen?
+            </AlertDialog.Description>
+            <div className="flex justify-end gap-2">
+              <AlertDialog.Cancel asChild>
+                <button
+                  type="button"
+                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+                >
+                  Abbrechen
+                </button>
+              </AlertDialog.Cancel>
+              <AlertDialog.Action asChild>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (deleteConfirmFeed) void handleDelete(deleteConfirmFeed.id);
+                    setDeleteConfirmFeed(null);
+                  }}
+                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                >
+                  Entfernen
+                </button>
+              </AlertDialog.Action>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
     </div>
   );
 }
