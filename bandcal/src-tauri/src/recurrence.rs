@@ -53,7 +53,6 @@ pub(crate) fn cal_dt_to_berlin(cal_dt: &icalendar::CalendarDateTime) -> DateTime
 /// modul-intern (B4). Parse-/Validierungsfehler sind ein typisiertes `Err`
 /// (kein Panic -- das IST der D-06-Mechanismus: der Aufrufer ueberspringt die
 /// Serie und meldet eine Warnung).
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 pub(crate) fn build_rruleset(
     dtstart: DateTime<ChronoTz>,
     rrule_value: &str,
@@ -87,7 +86,6 @@ pub(crate) fn build_rruleset(
 /// `Europe::Berlin` zurueckkonvertiert (B4) -- die anschliessende
 /// Pseudo-UTC-Formatierung ist Sache des Aufrufers (`format_berlin_pseudo_utc`
 /// -- NIE der UTC-Formatter aus `dateutil.rs`, siehe Plan-Kopf-FALLE B1).
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 pub(crate) fn expand(
     set: RRuleSet,
     window_start: DateTime<ChronoTz>,
@@ -112,7 +110,6 @@ pub(crate) fn expand(
 /// berechnet ohne `rrule`-Crate (kein RRuleSet noetig -- vermeidet die
 /// API-Unsicherheit, ob ein Set ohne RRULE ueberhaupt das DTSTART emittiert).
 /// Fenster + 366-Cap identisch zur RRULE-Serie angewandt.
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 pub(crate) fn expand_rdate_only(
     dtstart: DateTime<ChronoTz>,
     rdates: &[DateTime<ChronoTz>],
@@ -144,7 +141,6 @@ pub(crate) fn expand_rdate_only(
 /// einen leeren `Vec`, wenn die Property fehlt (EXDATE/RDATE sind optional,
 /// KEIN Fehlerfall) -- panicfrei bei unparsebaren Einzelwerten (die werden
 /// uebersprungen, nicht die ganze Property verworfen).
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 pub(crate) fn extract_multi_datetimes(
     event: &icalendar::Event,
     key: &str,
@@ -203,7 +199,6 @@ pub(crate) fn occurrence_key(uid: &str, original_start_berlin_pseudo_utc: &str) 
 /// dieses Modul rechnet KEINE Endzeiten/DURATION-Fallbacks (das bleibt
 /// `blockers.rs`s FEED-06-Logik, einheitlich fuer Master- UND
 /// Override-Okkurrenzen), sondern nur die Schluessel-Zuordnung (D-05).
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Occurrence {
     pub(crate) key: String,
@@ -216,7 +211,6 @@ pub(crate) struct Occurrence {
 /// Ende = Start + `duration` (Master-Dauer aus DTEND−DTSTART bzw.
 /// FEED-06-DURATION, vom Aufrufer einmal pro Serie berechnet und auf JEDE
 /// Okkurrenz angewendet).
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 pub(crate) fn master_occurrence(
     uid: &str,
     start: DateTime<ChronoTz>,
@@ -238,7 +232,6 @@ pub(crate) fn master_occurrence(
 /// normale Endzeit-Berechnungskette gejagt) sind die tatsaechlich angezeigten
 /// Werte (RESEARCH.md Anti-Pattern: "RECURRENCE-ID-Wert als Anzeige-Zeit
 /// verwenden" ist verboten).
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 pub(crate) fn override_occurrence(
     uid: &str,
     recurrence_id: &icalendar::CalendarDateTime,
@@ -261,7 +254,6 @@ pub(crate) fn override_occurrence(
 /// RECURRENCE-ID diente nur als Lookup). Ein Override ohne Treffer (EXDATE'te
 /// Original-Okkurrenz oder ausserhalb des Fensters) wird als STANDALONE-Eintrag
 /// angehaengt (D-05-Leitmotiv: Belegt-Zeiten muessen exakt stimmen).
-#[allow(dead_code)] // Verdrahtung in blockers.rs folgt in Task 2 dieses Plans.
 pub(crate) fn merge_overrides(
     mut master_occurrences: Vec<Occurrence>,
     overrides: Vec<Occurrence>,

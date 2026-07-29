@@ -40,21 +40,13 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
 
     log::info!("Feed-Validierung: {}", normalized);
 
-    // SSRF guard (K-6): only public HTTPS hosts — reject loopback/metadata/intranet.
-    crate::net_safety::validate_public_feed_url(&normalized)
+    // FEED-03/05: SSRF-gepinnter Fetch mit Per-Hop-Re-Validierung, Timeout +
+    // einmaligem Retry -- ersetzt die fruehere Kombination aus separater
+    // Host-Validierung + wiederverwendetem Redirect-Client + client.get
+    // (zweite Call-Site, siehe blockers.rs::sync_member_feed_inner).
+    let response = crate::net_safety::fetch_feed_pinned(&normalized, None)
         .await
         .map_err(AppError::Other)?;
-
-    // Build a redirect-aware, SSRF-guarded client.
-    let client = crate::net_safety::build_guarded_client().map_err(AppError::Other)?;
-
-    // Fetch the feed URL
-    let response = client
-        .get(&normalized)
-        .header("User-Agent", "BandCal/1.0")
-        .send()
-        .await
-        .map_err(|e| AppError::Other(format!("Feed-Abruf fehlgeschlagen: {}", e)))?;
 
     if !response.status().is_success() {
         return Err(AppError::Other(format!(

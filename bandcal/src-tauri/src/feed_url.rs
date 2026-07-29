@@ -51,7 +51,8 @@ pub fn normalize_feed_url(url: &str) -> String {
 /// anfassen (Wave-1 File-Ownership: die Datei gehoert exklusiv Plan 03-03,
 /// Gegencheck B9). Nur ein lokaler Syntax-Check (Schema + nicht-leerer Host),
 /// KEIN SSRF-/DNS-Guard -- der laeuft weiterhin ausschliesslich ueber
-/// `net_safety::validate_public_feed_url` zur Sync-/Validate-Zeit.
+/// `net_safety::fetch_feed_pinned` (Per-Hop-Validierung+Pinning) zur
+/// Sync-/Validate-Zeit.
 pub fn https_host(url: &str) -> Option<String> {
     const PREFIX: &[u8] = b"https://";
     if url.len() < PREFIX.len()

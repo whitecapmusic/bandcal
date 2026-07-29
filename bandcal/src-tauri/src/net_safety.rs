@@ -9,9 +9,9 @@
 //! [`fetch_feed_pinned`] is the hardened fetch path (FEED-03/FEED-05): it pins
 //! the DNS-validated IP per redirect hop via `ClientBuilder::resolve()` so a
 //! DNS-rebinding attacker cannot swap the address between validation and the
-//! actual GET, and it retries exactly once on a timeout-class failure. Its
-//! call sites (`blockers.rs`/`feeds.rs`, still on the older
-//! [`build_guarded_client`] path) move over in Plan 03-05.
+//! actual GET, and it retries exactly once on a timeout-class failure. Both
+//! call sites (`blockers.rs::sync_member_feed_inner`, `feeds.rs::validate_feed`)
+//! moved over to it in Plan 03-05.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -141,46 +141,6 @@ pub(crate) async fn validate_public_feed_url_pinned(url: &str) -> Result<IpAddr,
         }
     }
     pin.ok_or_else(|| format!("Feed-Host {} loest auf keine Adresse auf.", host))
-}
-
-/// Thin wrapper over [`validate_public_feed_url_pinned`] for call sites that
-/// only need pass/fail (the pre-Plan-03-05 call sites in `blockers.rs`/`feeds.rs`).
-pub(crate) async fn validate_public_feed_url(url: &str) -> Result<(), String> {
-    validate_public_feed_url_pinned(url).await.map(|_ip| ())
-}
-
-/// **Deprecated** — kept only until the call sites in `blockers.rs`/`feeds.rs`
-/// switch to [`fetch_feed_pinned`] in Plan 03-05, then this is removed.
-///
-/// Builds a single `reqwest::Client` for the WHOLE redirect chain with a
-/// custom `Policy` that only catches redirects to an IP-literal private
-/// address. Because `ClientBuilder::resolve()` pins DNS at build time, this
-/// client cannot re-validate or re-pin per hop — a redirect to a private
-/// HOSTNAME (not just an IP literal) sails straight through. That gap is
-/// exactly what `fetch_feed_pinned` closes by building a fresh, freshly
-/// pinned client for every hop instead of reusing one client for the chain.
-pub(crate) fn build_guarded_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 3 {
-                return attempt.stop();
-            }
-            let next = attempt.url();
-            if next.scheme() != "https" {
-                return attempt.stop();
-            }
-            if let Some(host) = next.host_str() {
-                if let Ok(ip) = host.parse::<IpAddr>() {
-                    if is_blocked_ip(&ip) {
-                        return attempt.stop();
-                    }
-                }
-            }
-            attempt.follow()
-        }))
-        .build()
-        .map_err(|e| format!("HTTP-Client-Fehler: {}", e))
 }
 
 /// Conditional-GET headers for a feed fetch (FEED-11, wired up in Plan 03-06).
@@ -337,10 +297,10 @@ where
 /// Real hop transport: builds a FRESH `reqwest::Client` per hop, pinning
 /// EXACTLY the IP `fetch_with_hops` just validated via
 /// `ClientBuilder::resolve()` (T-03-06 — `resolve()` is build-time-only, so a
-/// reused client cannot re-pin per hop; see the module doc on
-/// `build_guarded_client`). `Policy::none()` — WE follow redirects manually,
-/// one re-validated+re-pinned hop at a time. `connect_timeout(10s)` +
-/// `timeout(60s)` per hop (FEED-05).
+/// single client reused across the whole redirect chain could never re-pin
+/// per hop, which is exactly why this function exists). `Policy::none()` —
+/// WE follow redirects manually, one re-validated+re-pinned hop at a time.
+/// `connect_timeout(10s)` + `timeout(60s)` per hop (FEED-05).
 async fn real_hop_transport(
     req: HopRequest,
     conditional: Option<&ConditionalHeaders>,
@@ -402,10 +362,9 @@ async fn real_hop_transport(
 /// re-pins on every hop, and exactly one retry on a timeout-class failure.
 /// Returns non-redirect responses as-is — INCLUDING 304 (a success case for
 /// the Conditional-GET path, FEED-11/D-04, wired in Plan 03-06); status
-/// evaluation (2xx/4xx/5xx) is the caller's responsibility. Call sites
-/// (`blockers.rs`/`feeds.rs`) switch over from [`build_guarded_client`] in
-/// Plan 03-05.
-#[allow(dead_code)] // Call-Site-Umstellung erfolgt in Plan 03-05 (Wave 2); bis dahin nur via Tests erreichbar.
+/// evaluation (2xx/4xx/5xx) is the caller's responsibility. Both call sites
+/// (`blockers.rs::sync_member_feed_inner`, `feeds.rs::validate_feed`) use this
+/// as of Plan 03-05.
 pub(crate) async fn fetch_feed_pinned(
     url: &str,
     conditional: Option<ConditionalHeaders>,

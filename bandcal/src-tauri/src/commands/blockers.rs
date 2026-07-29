@@ -87,9 +87,7 @@ use crate::feed_url::normalize_feed_url;
 // Delegates to shared dateutil module (also used by CalDAV sync)
 // ---------------------------------------------------------------------------
 
-use crate::dateutil::{
-    date_perhaps_time_to_utc, format_utc_canonical, normalize_datetime_to_canonical,
-};
+use crate::dateutil::{format_berlin_pseudo_utc, format_utc_canonical, normalize_datetime_to_canonical};
 
 // ---------------------------------------------------------------------------
 // Internal: sync one member's feed
@@ -115,29 +113,322 @@ pub(crate) struct FeedOccurrence {
     pub(crate) all_day: bool,
 }
 
+/// Konvertiert ein `DatePerhapsTime` in ein `CalendarDateTime` -- ganztaegige
+/// (`Date`) Werte werden als Berlin-lokale Mitternacht behandelt (Floating),
+/// Zeit-Werte unveraendert durchgereicht. Gemeinsamer Baustein fuer die
+/// RRULE-Serien- UND die Einzeltermin-/Override-Verarbeitung (FEED-02/06).
+fn to_calendar_dt_lossy(dpt: icalendar::DatePerhapsTime) -> icalendar::CalendarDateTime {
+    match dpt {
+        icalendar::DatePerhapsTime::DateTime(cal_dt) => cal_dt,
+        icalendar::DatePerhapsTime::Date(d) => {
+            icalendar::CalendarDateTime::Floating(d.and_hms_opt(0, 0, 0).unwrap())
+        }
+    }
+}
+
+fn to_berlin_datetime(dpt: icalendar::DatePerhapsTime) -> chrono::DateTime<chrono_tz::Tz> {
+    crate::recurrence::cal_dt_to_berlin(&to_calendar_dt_lossy(dpt))
+}
+
+/// FEED-06 + bestehende Fallback-Kette: berechnet die Endzeit eines VEVENTs in
+/// Berlin-Lokalzeit. Reihenfolge: DTEND -> DTSTART+DURATION (FEED-06, RFC 5545
+/// §3.3.6) -> 1h-Fallback (timed) / gleicher Tag 23:59:59 (all-day). Gemeinsam
+/// genutzt vom Einzeltermin-, Master-Dauer- UND Override-Pfad -- die
+/// Endzeit-Berechnung existiert dadurch nur EINMAL statt dreifach dupliziert.
+fn compute_end_berlin(
+    event: &icalendar::Event,
+    dtstart_berlin: chrono::DateTime<chrono_tz::Tz>,
+    all_day: bool,
+) -> chrono::DateTime<chrono_tz::Tz> {
+    if let Some(end_dpt) = event.get_end() {
+        return match end_dpt {
+            icalendar::DatePerhapsTime::DateTime(cal_dt) => {
+                crate::recurrence::cal_dt_to_berlin(&cal_dt)
+            }
+            icalendar::DatePerhapsTime::Date(d) => {
+                // All-day DTEND ist exklusiv (RFC 5545): 1 Tag zurueck, 23:59:59.
+                let d = d.pred_opt().unwrap_or(d);
+                crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(
+                    d.and_hms_opt(23, 59, 59).unwrap(),
+                ))
+            }
+        };
+    }
+
+    // FEED-06: DTSTART+DURATION VOR dem bisherigen 1h/23:59-Fallback.
+    if let Some(dur) = event
+        .property_value("DURATION")
+        .and_then(crate::dateutil::parse_ics_duration)
+    {
+        return dtstart_berlin + dur;
+    }
+
+    if all_day {
+        let naive = dtstart_berlin.date_naive().and_hms_opt(23, 59, 59).unwrap();
+        crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(naive))
+    } else {
+        dtstart_berlin + chrono::Duration::hours(1)
+    }
+}
+
+/// Titel-Fallback-Kette (SUMMARY, sonst Mitglieds-Initialen) -- identisch fuer
+/// Einzeltermine, Serien-Master und Overrides.
+fn resolve_title(event: &icalendar::Event, member_name: &str) -> String {
+    event
+        .get_summary()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::caldav::push::derive_initials(member_name))
+}
+
+/// Einzeltermin-Pfad (KEIN RRULE/RDATE, Pitfall 3: KEIN '#'-Suffix -- der
+/// Unique-Key aller Bestands-Einzeltermine bleibt die rohe UID). `cutoff` ist
+/// die untere Fenstergrenze (−7 Tage, D-02) -- Events davor werden
+/// uebersprungen.
+fn build_single_occurrence(
+    event: &icalendar::Event,
+    member_name: &str,
+    cutoff: chrono::DateTime<chrono_tz::Tz>,
+) -> Option<FeedOccurrence> {
+    let uid = event.get_uid()?.to_string();
+    let dtstart_dpt = event.get_start()?;
+    let all_day = matches!(dtstart_dpt, icalendar::DatePerhapsTime::Date(_));
+    let dtstart_berlin = to_berlin_datetime(dtstart_dpt);
+
+    if dtstart_berlin < cutoff {
+        return None;
+    }
+
+    let end_berlin = compute_end_berlin(event, dtstart_berlin, all_day);
+    let title = resolve_title(event, member_name);
+
+    Some(FeedOccurrence {
+        feed_uid: uid,
+        title,
+        start_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(dtstart_berlin)),
+        end_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(end_berlin)),
+        all_day,
+    })
+}
+
+/// Baut eine Override-Okkurrenz (D-05) aus einem RECURRENCE-ID-VEVENT: die
+/// RECURRENCE-ID dient NUR zur Schluessel-Bildung, die eigenen DTSTART/DTEND/
+/// SUMMARY-Werte des Overrides sind die tatsaechlich angezeigten. Liefert
+/// zusaetzlich die eigene All-Day-Eigenschaft (fuer den masterlosen
+/// Standalone-Fall).
+fn build_override_occurrence(
+    uid: &str,
+    over: &icalendar::Event,
+    member_name: &str,
+) -> Option<(crate::recurrence::Occurrence, bool)> {
+    let recurrence_id_dpt = over.get_recurrence_id()?;
+    let recurrence_id_cal = to_calendar_dt_lossy(recurrence_id_dpt);
+    let own_start_dpt = over.get_start()?;
+    let own_all_day = matches!(own_start_dpt, icalendar::DatePerhapsTime::Date(_));
+    let own_start = to_berlin_datetime(own_start_dpt);
+    let own_end = compute_end_berlin(over, own_start, own_all_day);
+    let title = resolve_title(over, member_name);
+    let occ =
+        crate::recurrence::override_occurrence(uid, &recurrence_id_cal, own_start, own_end, title);
+    Some((occ, own_all_day))
+}
+
+/// Reiht eine fertige Okkurrenz ein, sofern der Feed-`filter_mode` sie nicht
+/// ausschliesst (`"all_day"` filtert Zeit-Termine heraus).
+fn push_occurrence(occurrences: &mut Vec<FeedOccurrence>, filter_mode: &str, occ: FeedOccurrence) {
+    if filter_mode == "all_day" && !occ.all_day {
+        return;
+    }
+    occurrences.push(occ);
+}
+
+fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> FeedOccurrence {
+    FeedOccurrence {
+        feed_uid: occ.key,
+        title: occ.title,
+        start_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(occ.start)),
+        end_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(occ.end)),
+        all_day,
+    }
+}
+
+/// ICS-Parsing -> UID-Gruppierung (Pattern 3) -> RRULE/RDATE-Expansion
+/// (FEED-02) -> Override-Merge (D-05) -> `FeedOccurrence`-Mapping. Netzwerk-
+/// und DB-frei (Testnaht, 03-05-PLAN.md Task 2e) -- der HTTP-Fetch bleibt
+/// alleiniger Job von `sync_member_feed_inner`.
+///
+/// D-06 (fail-closed): eine unparsebare/nicht unterstuetzte RRULE ueberspringt
+/// NUR ihre eigene Serie (mit deutscher Warnung in `warnings`) -- der Rest des
+/// Feeds laeuft weiter, niemals Panic, niemals stiller Drop. `window_start`
+/// ist zugleich die untere Fenstergrenze (−7 Tage) UND der bestehende
+/// Einzeltermin-Cutoff (D-02: beides ist dieselbe Grenze).
+fn map_calendar_to_occurrences(
+    calendar: &icalendar::Calendar,
+    member_name: &str,
+    filter_mode: &str,
+    window_start: chrono::DateTime<chrono_tz::Tz>,
+    window_end: chrono::DateTime<chrono_tz::Tz>,
+) -> (Vec<FeedOccurrence>, Vec<String>) {
+    use icalendar::CalendarComponent;
+
+    struct EventGroup<'a> {
+        master: Option<&'a icalendar::Event>,
+        overrides: Vec<&'a icalendar::Event>,
+    }
+
+    // Pass 1 (Pattern 3, B2): nach UID gruppieren -- Overrides (RECURRENCE-ID)
+    // koennen im ICS VOR ihrem Master stehen, Reihenfolge ist nicht garantiert.
+    let mut groups: std::collections::HashMap<String, EventGroup<'_>> =
+        std::collections::HashMap::new();
+    let mut group_order: Vec<String> = Vec::new();
+
+    for component in &calendar.components {
+        let CalendarComponent::Event(event) = component else {
+            continue;
+        };
+        if let Some(icalendar::EventStatus::Cancelled) = event.get_status() {
+            continue;
+        }
+        let Some(uid) = event.get_uid() else {
+            continue;
+        };
+        let uid = uid.to_string();
+        if !groups.contains_key(&uid) {
+            group_order.push(uid.clone());
+        }
+        let group = groups.entry(uid).or_insert_with(|| EventGroup {
+            master: None,
+            overrides: Vec::new(),
+        });
+        if event.get_recurrence_id().is_some() {
+            group.overrides.push(event);
+        } else {
+            group.master = Some(event);
+        }
+    }
+
+    let mut occurrences: Vec<FeedOccurrence> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Pass 2: pro UID-Gruppe verarbeiten.
+    for uid in &group_order {
+        let group = groups
+            .get(uid)
+            .expect("Gruppe existiert fuer jede UID aus group_order");
+
+        let Some(master) = group.master else {
+            // Override(s) ohne zugehoerigen Master -- je Standalone-Eintrag
+            // (D-05-Leitmotiv: Belegt-Zeiten muessen exakt stimmen).
+            for &over in &group.overrides {
+                if let Some((occ, own_all_day)) = build_override_occurrence(uid, over, member_name)
+                {
+                    push_occurrence(
+                        &mut occurrences,
+                        filter_mode,
+                        occurrence_from_series(occ, own_all_day),
+                    );
+                }
+            }
+            continue;
+        };
+
+        let has_rrule = master.property_value("RRULE").is_some();
+        let has_rdate = master.multi_properties().get("RDATE").is_some();
+
+        if !has_rrule && !has_rdate {
+            // Bestehender Einzeltermin-Pfad, UNVERAENDERT.
+            if let Some(occ) = build_single_occurrence(master, member_name, window_start) {
+                push_occurrence(&mut occurrences, filter_mode, occ);
+            }
+            continue;
+        }
+
+        // Serien-Pfad (RRULE ODER RDATE, B13).
+        let Some(dtstart_dpt) = master.get_start() else {
+            continue;
+        };
+        let all_day = matches!(dtstart_dpt, icalendar::DatePerhapsTime::Date(_));
+        let dtstart_cal = to_calendar_dt_lossy(dtstart_dpt);
+        let default_tzid = match &dtstart_cal {
+            icalendar::CalendarDateTime::WithTimezone { tzid, .. } => Some(tzid.as_str()),
+            _ => None,
+        };
+        let dtstart_berlin = crate::recurrence::cal_dt_to_berlin(&dtstart_cal);
+        let master_end_berlin = compute_end_berlin(master, dtstart_berlin, all_day);
+        let duration = master_end_berlin - dtstart_berlin;
+        let summary = resolve_title(master, member_name);
+
+        let exdates = crate::recurrence::extract_multi_datetimes(master, "EXDATE", default_tzid);
+        let rdates = crate::recurrence::extract_multi_datetimes(master, "RDATE", default_tzid);
+
+        let (dates, limited) = if has_rrule {
+            let rrule_value = master
+                .property_value("RRULE")
+                .expect("has_rrule wurde soeben geprueft");
+            match crate::recurrence::build_rruleset(dtstart_berlin, rrule_value, &exdates, &rdates)
+            {
+                Ok(set) => crate::recurrence::expand(set, window_start, window_end),
+                Err(e) => {
+                    log::warn!("Feed-Serie '{}' (UID {}) uebersprungen: {}", summary, uid, e);
+                    warnings.push(format!(
+                        "Serie '{}' uebersprungen: Wiederholungsregel nicht unterstuetzt",
+                        summary
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            crate::recurrence::expand_rdate_only(
+                dtstart_berlin,
+                &rdates,
+                &exdates,
+                window_start,
+                window_end,
+            )
+        };
+
+        if limited {
+            warnings.push(format!("Serie '{}' auf 365 Termine begrenzt", summary));
+        }
+
+        let master_occurrences: Vec<crate::recurrence::Occurrence> = dates
+            .into_iter()
+            .map(|start| {
+                crate::recurrence::master_occurrence(uid, start, duration, summary.clone())
+            })
+            .collect();
+
+        let override_occurrences: Vec<crate::recurrence::Occurrence> = group
+            .overrides
+            .iter()
+            .filter_map(|&over| build_override_occurrence(uid, over, member_name))
+            .map(|(occ, _own_all_day)| occ)
+            .collect();
+
+        let merged = crate::recurrence::merge_overrides(master_occurrences, override_occurrences);
+        for occ in merged {
+            push_occurrence(&mut occurrences, filter_mode, occurrence_from_series(occ, all_day));
+        }
+    }
+
+    (occurrences, warnings)
+}
+
 pub(crate) async fn sync_member_feed_inner(
     db: &sqlx::SqlitePool,
     feed: &FeedRow,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<(usize, Vec<String>), String> {
     use chrono::Utc;
-    use icalendar::{Calendar, CalendarComponent};
+    use icalendar::Calendar;
 
     // Normalize webcal:// → https://
     let normalized_url = normalize_feed_url(&feed.url);
 
-    // SSRF guard (K-6): only public HTTPS hosts — reject loopback/metadata/intranet.
-    crate::net_safety::validate_public_feed_url(&normalized_url).await?;
-
-    // Build a redirect-aware, SSRF-guarded client.
-    let client = crate::net_safety::build_guarded_client()?;
-
-    // Fetch the feed
-    let response = client
-        .get(&normalized_url)
-        .header("User-Agent", "BandCal/1.0")
-        .send()
-        .await
-        .map_err(|e| format!("Feed-Abruf fehlgeschlagen: {}", e))?;
+    // FEED-03/05: SSRF-gepinnter Fetch mit Per-Hop-Re-Validierung, Timeout +
+    // einmaligem Retry -- ersetzt die fruehere Kombination aus separater
+    // Host-Validierung + wiederverwendetem Redirect-Client + client.get
+    // (Abschluss FEED-03/FEED-05, zweite Call-Site in feeds.rs).
+    let response = crate::net_safety::fetch_feed_pinned(&normalized_url, None).await?;
 
     if !response.status().is_success() {
         return Err(format!(
@@ -157,106 +448,21 @@ pub(crate) async fn sync_member_feed_inner(
         .parse()
         .map_err(|_| "Ungultiges ICS-Format".to_string())?;
 
-    // Cutoff: events whose DTSTART is more than 7 days in the past are skipped
-    let cutoff = (Utc::now() - chrono::Duration::days(7))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
+    // D-02: rollendes Fenster fuer die RRULE/RDATE-Expansion -- untere Grenze
+    // deckt sich mit dem bestehenden 7-Tage-Cutoff des Einzeltermin-Pfads.
+    let now_berlin = Utc::now().with_timezone(&chrono_tz::Europe::Berlin);
+    let window_start = now_berlin - chrono::Duration::days(7);
+    let window_end = now_berlin
+        .checked_add_months(chrono::Months::new(12))
+        .unwrap_or_else(|| now_berlin + chrono::Duration::days(366));
 
-    let mut occurrences: Vec<FeedOccurrence> = Vec::new();
-
-    for component in &calendar.components {
-        if let CalendarComponent::Event(event) = component {
-            // Skip CANCELLED events
-            if let Some(icalendar::EventStatus::Cancelled) = event.get_status() {
-                continue;
-            }
-
-            // Get UID
-            let uid = match event.get_uid() {
-                Some(u) => u.to_string(),
-                None => continue, // skip events without UID
-            };
-
-            // Get DTSTART
-            let dtstart = match event.get_start() {
-                Some(s) => s,
-                None => continue, // skip events without DTSTART
-            };
-
-            // Detect all-day
-            let all_day = matches!(dtstart, icalendar::DatePerhapsTime::Date(_));
-
-            // Apply filter_mode: if 'all_day', skip timed events
-            if feed.filter_mode == "all_day" && !all_day {
-                continue;
-            }
-
-            // Skip events >7 days in the past (compare UTC string lexicographically)
-            let start_utc = date_perhaps_time_to_utc(dtstart.clone(), false);
-            if start_utc < cutoff {
-                continue;
-            }
-
-            // Get DTEND (or compute default)
-            let end_utc = match event.get_end() {
-                Some(e) => date_perhaps_time_to_utc(e, true),
-                None => {
-                    if all_day {
-                        // All-day: store same day at 23:59:59
-                        // Z suffix = Berlin local time (project convention), no timezone conversion
-                        if let icalendar::DatePerhapsTime::Date(d) = dtstart.clone() {
-                            use chrono::Datelike;
-                            format!("{}-{:02}-{:02}T23:59:59.000Z", d.year(), d.month(), d.day())
-                        } else {
-                            start_utc.clone()
-                        }
-                    } else {
-                        // Timed: end = start + 1 hour
-                        use chrono::DateTime;
-                        // M-6: on an unparseable DTSTART, skip this event with a
-                        // warning instead of fabricating a 1970 end. The old
-                        // 1970-01-01 fallback produced a blocker whose end was
-                        // decades before its (future) start — a corrupt row that
-                        // had already passed the >7-days-past cutoff on start_utc.
-                        match DateTime::parse_from_rfc3339(&start_utc) {
-                            Ok(s) => (s + chrono::Duration::hours(1))
-                                .to_utc()
-                                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                                .to_string(),
-                            Err(e) => {
-                                log::warn!(
-                                    "Feed-Blocker uebersprungen: ungueltiges DTSTART '{}' (UID {}): {}",
-                                    start_utc,
-                                    uid,
-                                    e
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                }
-            };
-
-            // Titel aus ICS-SUMMARY; Fallback auf Mitglieds-Initialen wenn SUMMARY fehlt/leer
-            let title = event
-                .get_summary()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| crate::caldav::push::derive_initials(&feed.member_name));
-
-            // Defense-in-depth: normalize datetimes before DB write
-            let start_utc = normalize_datetime_to_canonical(&start_utc);
-            let end_utc = normalize_datetime_to_canonical(&end_utc);
-
-            occurrences.push(FeedOccurrence {
-                feed_uid: uid,
-                title,
-                start_at: start_utc,
-                end_at: end_utc,
-                all_day,
-            });
-        }
-    }
+    let (occurrences, warnings) = map_calendar_to_occurrences(
+        &calendar,
+        &feed.member_name,
+        &feed.filter_mode,
+        window_start,
+        window_end,
+    );
 
     // Generation-Token fuer diesen Sync-Lauf -- traegt jede upserted Zeile
     // (last_seen_sync) und ist die Grundlage sowohl fuer das Generation-Delete
@@ -279,7 +485,7 @@ pub(crate) async fn sync_member_feed_inner(
     .await
     .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds: {}", e))?;
 
-    Ok(upsert_count)
+    Ok((upsert_count, warnings))
 }
 
 /// Persist one sync run's parsed occurrences for a single feed (FEED-01/04).
@@ -500,7 +706,11 @@ pub(crate) async fn sync_all_feeds_inner(
 
         let result = sync_member_feed_inner(db, feed).await;
         let (success, error_msg) = match &result {
-            Ok(count) => {
+            // Ruecklieferung ist seit Task 2 (usize, Vec<String>) -- die
+            // Warnungen selbst werden erst in Task 3 in SyncResult
+            // durchgereicht (feed_warnings), hier nur destrukturiert, damit
+            // der Aufrufer weiter kompiliert.
+            Ok((count, _warnings)) => {
                 succeeded += 1;
                 log::info!(
                     "Feed-Sync erfolgreich fuer {}: {} Blocker",
@@ -1318,6 +1528,198 @@ mod tests {
             assert!(result.cancelled, "cancel flag must propagate to result");
             assert_eq!(result.succeeded, 0, "no feed should be processed");
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // FEED-02 (Task 2): ICS-Parse -> Gruppierung -> Expansion ->
+    // FeedOccurrence-Mapping ueber `map_calendar_to_occurrences` -- bewusst
+    // netzwerk-/DB-frei (03-05-PLAN.md Task 2e), die Fixture-basierten
+    // Einzelfaelle selbst sind bereits in recurrence.rs Task 1 getestet.
+    // -----------------------------------------------------------------------
+
+    fn wide_window() -> (
+        chrono::DateTime<chrono_tz::Tz>,
+        chrono::DateTime<chrono_tz::Tz>,
+    ) {
+        use chrono::TimeZone;
+        let start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2020, 1, 1, 0, 0, 0)
+            .unwrap();
+        let end = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2030, 1, 1, 0, 0, 0)
+            .unwrap();
+        (start, end)
+    }
+
+    /// Einzeltermin (weder RRULE noch RDATE) behaelt `feed_uid = uid` OHNE
+    /// '#'-Suffix (Pitfall 3) -- der Unique-Key aller Bestands-Einzeltermine
+    /// darf nicht brechen.
+    #[test]
+    fn map_calendar_single_event_keeps_uid_without_suffix() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:single-event@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260602T180000\r\n\
+DTEND;TZID=Europe/Berlin:20260602T190000\r\n\
+SUMMARY:Einzeltermin\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let calendar: icalendar::Calendar = ics.parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+
+        assert!(warnings.is_empty());
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].feed_uid, "single-event@test");
+        assert!(!occurrences[0].feed_uid.contains('#'));
+        assert_eq!(occurrences[0].start_at, "2026-06-02T18:00:00.000Z");
+        assert_eq!(occurrences[0].end_at, "2026-06-02T19:00:00.000Z");
+    }
+
+    /// RRULE-Serie + RECURRENCE-ID-Override (D-05) ueber den vollen
+    /// blockers.rs-Pfad: Serien-Okkurrenzen tragen `<UID>#<DATE>`, der
+    /// verschobene Termin ersetzt seine Original-Okkurrenz exakt einmal.
+    #[test]
+    fn map_calendar_rrule_override_produces_suffixed_keys() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-tuesday@test\r\n\
+DTSTART:20260602T160000Z\r\n\
+DTEND:20260602T170000Z\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=5\r\n\
+SUMMARY:Bandprobe\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:weekly-tuesday@test\r\n\
+RECURRENCE-ID:20260609T160000Z\r\n\
+DTSTART:20260610T170000Z\r\n\
+DTEND:20260610T180000Z\r\n\
+SUMMARY:Bandprobe (verschoben auf Mittwoch)\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let calendar: icalendar::Calendar = ics.parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+
+        assert!(warnings.is_empty());
+        assert_eq!(occurrences.len(), 5, "Override ERSETZT, erzeugt keine 6. Zeile");
+        assert!(
+            occurrences.iter().all(|o| o.feed_uid.contains('#')),
+            "Serien-Okkurrenzen tragen den '#'-Suffix"
+        );
+        assert!(
+            !occurrences
+                .iter()
+                .any(|o| o.start_at == "2026-06-09T18:00:00.000Z"),
+            "Original-Okkurrenz vom 9.6. muss verdraengt sein"
+        );
+        let shifted = occurrences
+            .iter()
+            .find(|o| o.start_at == "2026-06-10T19:00:00.000Z")
+            .expect("verschobene Okkurrenz nicht gefunden");
+        assert_eq!(shifted.end_at, "2026-06-10T20:00:00.000Z");
+        assert_eq!(shifted.title, "Bandprobe (verschoben auf Mittwoch)");
+        assert_eq!(
+            shifted.feed_uid,
+            "weekly-tuesday@test#2026-06-09T18:00:00.000Z"
+        );
+    }
+
+    /// RDATE-only-Serie (B13, Gegencheck): DTSTART + 2 RDATEs OHNE RRULE
+    /// erzeugt 3 Okkurrenzen, alle mit '#'-Suffix (es IST eine Serie).
+    #[test]
+    fn map_calendar_rdate_only_produces_suffixed_keys() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:rdate-only@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260602T180000\r\n\
+DTEND;TZID=Europe/Berlin:20260602T190000\r\n\
+RDATE;TZID=Europe/Berlin:20260609T180000,20260616T180000\r\n\
+SUMMARY:Sonderprobe\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let calendar: icalendar::Calendar = ics.parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+
+        assert!(warnings.is_empty());
+        assert_eq!(occurrences.len(), 3, "DTSTART + 2 RDATEs, kein stiller Drop (B13)");
+        assert!(occurrences.iter().all(|o| o.feed_uid.contains('#')));
+    }
+
+    /// Eine unparsebare RRULE bricht den GESAMTEN Feed-Lauf NICHT ab (D-06):
+    /// die gueltige Serie liefert weiterhin Okkurrenzen, die kaputte Serie
+    /// erzeugt genau eine Warnung statt eines Panics/Abbruchs.
+    #[test]
+    fn map_calendar_invalid_rrule_does_not_abort_feed() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:broken-rrule@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260602T180000\r\n\
+DTEND;TZID=Europe/Berlin:20260602T190000\r\n\
+RRULE:FREQ=BOGUS\r\n\
+SUMMARY:Kaputte Serie\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:valid-rrule@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260603T180000\r\n\
+DTEND;TZID=Europe/Berlin:20260603T190000\r\n\
+RRULE:FREQ=WEEKLY;COUNT=2\r\n\
+SUMMARY:Gueltige Serie\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let calendar: icalendar::Calendar = ics.parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Kaputte Serie"));
+        assert_eq!(
+            occurrences.len(),
+            2,
+            "die gueltige Serie muss trotz der kaputten Nachbar-Serie ihre 2 Okkurrenzen liefern"
+        );
+        assert!(occurrences.iter().all(|o| o.feed_uid.starts_with("valid-rrule@test#")));
+    }
+
+    /// FEED-06: DTSTART+DURATION (PT2H) OHNE DTEND ergibt Ende = Start + 2h --
+    /// greift VOR dem bisherigen 1h-Fallback.
+    #[test]
+    fn map_calendar_duration_branch_before_fallback() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:duration-event@test\r\n\
+DTSTART;TZID=Europe/Berlin:20260602T180000\r\n\
+DURATION:PT2H\r\n\
+SUMMARY:Langes Konzert\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let calendar: icalendar::Calendar = ics.parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+
+        assert!(warnings.is_empty());
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].start_at, "2026-06-02T18:00:00.000Z");
+        assert_eq!(
+            occurrences[0].end_at, "2026-06-02T20:00:00.000Z",
+            "DURATION PT2H muss VOR dem 1h-Fallback greifen"
+        );
     }
 
     // -----------------------------------------------------------------------
