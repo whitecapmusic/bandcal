@@ -20,6 +20,77 @@ pub fn normalize_datetime_to_canonical(s: &str) -> String {
     s.to_string()
 }
 
+/// Format a Berlin-localized `chrono_tz` DateTime as the app-wide Pseudo-UTC string.
+///
+/// Projekt-Idiom "Pseudo-UTC": Berliner WALLCLOCK-Zeit + `.000Z`-Suffix, KEINE
+/// UTC-Konvertierung (exakt das Idiom der Utc-/Floating-Arme in
+/// `date_perhaps_time_to_utc`). Aufrufer-Kontrakt: `dt` MUSS bereits in
+/// Europe/Berlin liegen (Ergebnis von `resolve_tzid_to_berlin` bzw.
+/// `.with_timezone(&chrono_tz::Europe::Berlin)`) — diese Funktion konvertiert
+/// selbst NICHT nach UTC (das wuerde 20:00 Berlin faelschlich zu 18:00Z machen).
+pub fn format_berlin_pseudo_utc(dt: chrono::DateTime<chrono_tz::Tz>) -> String {
+    format!("{}.000Z", dt.format("%Y-%m-%dT%H:%M:%S"))
+}
+
+/// Resolve a `TZID` + naive local datetime (as found in an ICS `DTSTART;TZID=...`
+/// value) to an equivalent `chrono_tz::Europe::Berlin` DateTime.
+///
+/// Zentrale, gemeinsam genutzte TZID-Auflösung fuer CAL-07 (iCloud-Import,
+/// `date_perhaps_time_to_utc`) UND FEED-02 (RRULE-DTSTART/EXDATE/RDATE,
+/// Plan 03-05) — per Lock in 03-CONTEXT.md dieselbe Funktion, nicht zwei
+/// Implementierungen.
+///
+/// - Unbekannte `tzid` (z.B. ein Windows-Zeitzonenname aus Outlook/Exchange wie
+///   "W. Europe Standard Time" statt eines IANA-Namens) faellt auf eine
+///   Wallclock-als-Berlin-Interpretation zurueck + `log::warn` (kein Panic,
+///   keine Mapping-Tabelle in v0.4).
+/// - DST-Overlap (Herbst, `LocalResult::Ambiguous`): deterministisch die
+///   FRUEHESTE Interpretation waehlen + `log::warn`.
+/// - DST-Gap (Fruehjahr, `LocalResult::None`): Fallback auf UTC-Interpretation
+///   der naiven Zeit + `log::warn`.
+pub fn resolve_tzid_to_berlin(
+    tzid: &str,
+    naive: chrono::NaiveDateTime,
+) -> chrono::DateTime<chrono_tz::Tz> {
+    use chrono::{LocalResult, TimeZone};
+
+    let berlin = chrono_tz::Europe::Berlin;
+
+    let Ok(source_tz) = tzid.parse::<chrono_tz::Tz>() else {
+        log::warn!(
+            "Unbekannte TZID '{}' -- Fallback auf Berlin-Wallclock (evtl. Windows-Zeitzonenname \
+             statt IANA-Name, z.B. Outlook 'W. Europe Standard Time')",
+            tzid
+        );
+        return berlin
+            .from_local_datetime(&naive)
+            .single()
+            .unwrap_or_else(|| berlin.from_utc_datetime(&naive));
+    };
+
+    match source_tz.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => dt.with_timezone(&berlin),
+        LocalResult::Ambiguous(earliest, _latest) => {
+            log::warn!(
+                "Mehrdeutige Ortszeit {} in TZID {} (DST-Ueberlappung) -- verwende fruehere \
+                 Interpretation",
+                naive,
+                tzid
+            );
+            earliest.with_timezone(&berlin)
+        }
+        LocalResult::None => {
+            log::warn!(
+                "Nicht existierende Ortszeit {} in TZID {} (DST-Luecke) -- Fallback auf \
+                 UTC-Interpretation",
+                naive,
+                tzid
+            );
+            chrono::Utc.from_utc_datetime(&naive).with_timezone(&berlin)
+        }
+    }
+}
+
 /// Convert an icalendar `DatePerhapsTime` to a UTC ISO 8601 / RFC 3339 string.
 ///
 /// - `VALUE=DATE` (all-day): store as local midnight without timezone conversion
@@ -27,7 +98,8 @@ pub fn normalize_datetime_to_canonical(s: &str) -> String {
 ///   - end: subtract 1 day (exclusive DTEND per RFC 5545), store as `YYYY-MM-DDT23:59:59.000Z`
 /// - `CalendarDateTime::Utc`: convert to Berlin local, store as pseudo-UTC
 /// - `CalendarDateTime::Floating`: treat as Berlin local wall-clock (no conversion)
-/// - `CalendarDateTime::WithTimezone`: treat as Berlin local wall-clock (icalendar crate limitation)
+/// - `CalendarDateTime::WithTimezone`: resolve tzid via `resolve_tzid_to_berlin` (CAL-07),
+///   then format via `format_berlin_pseudo_utc` — unknown tzid falls back to Berlin wall-clock
 pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -> String {
     use chrono_tz::Europe::Berlin;
     use icalendar::CalendarDateTime;
@@ -55,9 +127,10 @@ pub fn date_perhaps_time_to_utc(dpt: icalendar::DatePerhapsTime, is_end: bool) -
             CalendarDateTime::Floating(naive_dt) => {
                 format!("{}.000Z", naive_dt.format("%Y-%m-%dT%H:%M:%S"))
             }
-            // WithTimezone: treat as Berlin local wall-clock (icalendar crate limitation)
-            CalendarDateTime::WithTimezone { date_time, tzid: _ } => {
-                format!("{}.000Z", date_time.format("%Y-%m-%dT%H:%M:%S"))
+            // WithTimezone: resolve the source tzid into Europe/Berlin (CAL-07),
+            // then format via the shared Berlin-Pseudo-UTC formatter.
+            CalendarDateTime::WithTimezone { date_time, tzid } => {
+                format_berlin_pseudo_utc(resolve_tzid_to_berlin(&tzid, date_time))
             }
         },
     }
@@ -199,6 +272,84 @@ mod tests {
         let dpt = DatePerhapsTime::DateTime(CalendarDateTime::Floating(naive));
         let result = date_perhaps_time_to_utc(dpt, false);
         assert_eq!(result, "2026-10-25T02:30:00.000Z");
+    }
+
+    #[test]
+    fn tzid_foreign_zone_converts_correctly() {
+        // AUD-023-Originalszenario: DTSTART;TZID=America/New_York:20260601T190000
+        // 19:00 EDT (UTC-4) = 23:00 UTC = 01:00 CEST (UTC+2) am Folgetag.
+        let naive = NaiveDate::from_ymd_opt(2026, 6, 1)
+            .unwrap()
+            .and_hms_opt(19, 0, 0)
+            .unwrap();
+        let dpt = DatePerhapsTime::DateTime(CalendarDateTime::WithTimezone {
+            date_time: naive,
+            tzid: "America/New_York".to_string(),
+        });
+        let result = date_perhaps_time_to_utc(dpt, false);
+        assert_eq!(result, "2026-06-02T01:00:00.000Z");
+    }
+
+    #[test]
+    fn tzid_unknown_falls_back_to_wallclock() {
+        // "W. Europe Standard Time" is a Windows tzid (Outlook/Exchange), not IANA --
+        // chrono_tz::Tz::from_str fails -- must fall back to Berlin wall-clock, not panic.
+        let naive = NaiveDate::from_ymd_opt(2026, 6, 1)
+            .unwrap()
+            .and_hms_opt(19, 0, 0)
+            .unwrap();
+        let dpt = DatePerhapsTime::DateTime(CalendarDateTime::WithTimezone {
+            date_time: naive,
+            tzid: "W. Europe Standard Time".to_string(),
+        });
+        let result = date_perhaps_time_to_utc(dpt, false);
+        assert_eq!(result, "2026-06-01T19:00:00.000Z");
+    }
+
+    #[test]
+    fn format_berlin_pseudo_utc_keeps_wallclock() {
+        // A fallacious UTC conversion would turn 20:00 Berlin into 18:00Z -- this
+        // test asserts the Pseudo-UTC formatter keeps the wall-clock time as-is (B1).
+        let dt = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2026, 6, 1, 20, 0, 0)
+            .unwrap();
+        let result = format_berlin_pseudo_utc(dt);
+        assert_eq!(result, "2026-06-01T20:00:00.000Z");
+    }
+
+    #[test]
+    fn resolve_tzid_to_berlin_dst_gap_falls_back_to_utc() {
+        // 2026-03-29 02:30 does not exist in Europe/Berlin (clocks jump 02:00 -> 03:00).
+        // resolve_tzid_to_berlin falls back to a UTC interpretation of the naive time.
+        let naive = NaiveDate::from_ymd_opt(2026, 3, 29)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap();
+        let result = resolve_tzid_to_berlin("Europe/Berlin", naive);
+        let expected = Utc
+            .from_utc_datetime(&naive)
+            .with_timezone(&chrono_tz::Europe::Berlin);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn resolve_tzid_to_berlin_dst_overlap_picks_earliest() {
+        // 2026-10-25 02:30 exists TWICE in Europe/Berlin (clocks fall back 03:00 -> 02:00).
+        // resolve_tzid_to_berlin deterministically picks the EARLIEST interpretation
+        // (CEST / UTC+2), per the CONTEXT.md A4 lock.
+        let naive = NaiveDate::from_ymd_opt(2026, 10, 25)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap();
+        let result = resolve_tzid_to_berlin("Europe/Berlin", naive);
+        let earliest = chrono_tz::Europe::Berlin
+            .from_local_datetime(&naive)
+            .earliest()
+            .expect("ambiguous local time must have an earliest interpretation");
+        assert_eq!(result, earliest);
+        // Sanity: earliest interpretation of the fall-back hour is still CEST (UTC+2).
+        use chrono::Offset;
+        assert_eq!(result.offset().fix().local_minus_utc(), 2 * 3600);
     }
 
     /// BE-ERR-04 / D-13 (Phase 15): A Berlin-wallclock-as-UTC ".000Z" string
