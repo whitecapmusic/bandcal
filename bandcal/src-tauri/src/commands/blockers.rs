@@ -1214,10 +1214,70 @@ fn expand_blocker_instances(
     Ok(instances)
 }
 
+/// BLOCK-02/BLOCK-04 (fail-closed): gemeinsame Zeit-Validierung fuer
+/// `create_blocker` UND `update_blocker`, aufgerufen NACH
+/// `normalize_datetime_to_canonical` und VOR jedem DB-Write/
+/// `expand_blocker_instances`-Aufruf. `normalize_datetime_to_canonical`
+/// liefert bei einem Parse-Fehler den Input unveraendert zurueck (best-
+/// effort Fallback, siehe dateutil.rs) -- der erneute, STRENGE Parse hier
+/// gegen das kanonische Format faengt genau diesen Fall fail-closed ab,
+/// statt eine unparsebare Zeit still in die DB durchzureichen (BLOCK-04).
+/// BLOCK-02: `end_at <= start_at` wird per lexikografischem String-Vergleich
+/// geprueft -- nach der Kanonisierung (`%Y-%m-%dT%H:%M:%S%.3fZ`) sortiert das
+/// korrekt (gleicher Trick wie in conflicts.rs).
+fn validate_blocker_times(start_at: &str, end_at: &str) -> Result<()> {
+    for (label, value) in [("Startzeit", start_at), ("Endzeit", end_at)] {
+        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.3fZ").map_err(|_| {
+            AppError::Other(format!(
+                "Ungueltiges Datum/Uhrzeit-Format: '{}' ({})",
+                value, label
+            ))
+        })?;
+    }
+
+    if end_at <= start_at {
+        return Err(AppError::Other(
+            "Endzeit muss nach der Startzeit liegen".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_blocker(
     state: State<'_, AppState>,
+    member_ids: Vec<i64>,
+    title: String,
+    note: Option<String>,
+    manager_notes: Option<String>,
+    start_at: String,
+    end_at: String,
+    all_day: bool,
+    recurrence_pattern: Option<RecurrencePattern>,
+    recurrence_end: Option<RecurrenceEnd>,
+) -> Result<i64> {
+    create_blocker_inner(
+        &state.db,
+        member_ids,
+        title,
+        note,
+        manager_notes,
+        start_at,
+        end_at,
+        all_day,
+        recurrence_pattern,
+        recurrence_end,
+    )
+    .await
+}
+
+/// Tx-Kern von `create_blocker`, extrahiert fuer Testbarkeit ohne Tauri-
+/// `State`-Wrapper (etabliertes `_inner`-Muster).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_blocker_inner(
+    pool: &sqlx::SqlitePool,
     member_ids: Vec<i64>,
     title: String,
     note: Option<String>,
@@ -1250,6 +1310,9 @@ pub async fn create_blocker(
     let start_at = normalize_datetime_to_canonical(&start_at);
     let end_at = normalize_datetime_to_canonical(&end_at);
 
+    // BLOCK-02/BLOCK-04: fail-closed VOR jedem DB-Write/expand_blocker_instances.
+    validate_blocker_times(&start_at, &end_at)?;
+
     let mut total_inserted: i64 = 0;
 
     // Determine date instances to create (pure expansion — see expand_blocker_instances)
@@ -1269,7 +1332,7 @@ pub async fn create_blocker(
     };
 
     // Insert one row per member x per instance (wrapped in transaction for atomicity)
-    let mut tx = state.db.begin().await?;
+    let mut tx = pool.begin().await?;
 
     for member_id in &member_ids {
         for (s, e) in &instances {
@@ -1357,6 +1420,9 @@ pub async fn update_blocker(
     // Normalize datetimes to canonical .000Z format
     let start_at = normalize_datetime_to_canonical(&start_at);
     let end_at = normalize_datetime_to_canonical(&end_at);
+
+    // BLOCK-02/BLOCK-04: fail-closed VOR dem DB-Write.
+    validate_blocker_times(&start_at, &end_at)?;
 
     let rows_affected = sqlx::query(
         "UPDATE blockers SET title = ?, note = ?, manager_notes = ?, start_at = ?, end_at = ?, all_day = ? \
@@ -3119,5 +3185,81 @@ END:VCALENDAR\r\n";
             "non-canonical timed input must fail closed, got {:?}",
             r
         );
+    }
+
+    /// BLOCK-02: `end_at <= start_at` wird abgelehnt (Backend), positive
+    /// Gegenprobe `end_at > start_at` bleibt Ok.
+    #[test]
+    fn create_blocker_rejects_end_before_start() {
+        let start = "2026-03-01T19:00:00.000Z";
+        let end_before = "2026-03-01T18:00:00.000Z";
+        let err = validate_blocker_times(start, end_before).expect_err("end < start must error");
+        assert!(
+            err.to_string().contains("Endzeit"),
+            "unexpected error message: {}",
+            err
+        );
+
+        let err_equal = validate_blocker_times(start, start).expect_err("end == start must error");
+        assert!(err_equal.to_string().contains("Endzeit"));
+
+        let end_after = "2026-03-01T20:00:00.000Z";
+        assert!(
+            validate_blocker_times(start, end_after).is_ok(),
+            "end > start must be accepted"
+        );
+    }
+
+    /// BLOCK-04: unparsebare Datetimes werden fail-closed abgelehnt statt
+    /// still durchgereicht.
+    #[test]
+    fn create_blocker_rejects_unparseable_datetime() {
+        let valid_end = "2026-03-01T20:00:00.000Z";
+        for bad in ["2026-13-45T99:99:99.000Z", "kein-datum", ""] {
+            let err = validate_blocker_times(bad, valid_end).unwrap_err().to_string();
+            assert!(
+                err.contains("Ungueltiges"),
+                "unexpected error message for '{}': {}",
+                bad,
+                err
+            );
+        }
+    }
+
+    /// Zusaetzlicher DB-Level-Test (nicht Namens-verbindlich, "zusaetzlich"
+    /// im Plan): ein Validierungsfehler in create_blocker_inner darf KEINE
+    /// Zeile schreiben.
+    #[test]
+    fn create_blocker_validation_error_writes_no_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+
+            let result = create_blocker_inner(
+                &pool,
+                vec![1],
+                "Invalid".to_string(),
+                None,
+                None,
+                "2026-03-01T19:00:00.000Z".to_string(),
+                "2026-03-01T18:00:00.000Z".to_string(), // end < start
+                false,
+                None,
+                None,
+            )
+            .await;
+            assert!(result.is_err(), "end < start must be rejected");
+
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(count, 0, "Validierungsfehler darf keine Zeile schreiben");
+        });
     }
 }
