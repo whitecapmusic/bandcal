@@ -71,6 +71,14 @@ pub struct SyncCaldavResponse {
     /// `deletion_detection_suspended`). `None` on a normal run.
     #[serde(default)]
     pub sync_warning: Option<String>,
+    /// CAL-08 (AUD-025, non-fatal): Pull-Events ohne Kuerzel-Match werden
+    /// uebersprungen (kein Zufallsmitglied, kein Band-Blocker) und landen HIER,
+    /// NICHT in `errors` -- ein Skip ueber `errors` wuerde `compute_success`
+    /// (D-12) bei jedem Sync mit einem fremden iCloud-Termin ohne "+"-Kuerzel
+    /// kippen (Gegencheck B8). Weiterleitung nach `FullSyncResult.icloud_warnings`
+    /// folgt in Plan 03-05, Anzeige in Plan 03-07.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -169,6 +177,7 @@ pub async fn sync_caldav_inner(
             errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
             cancelled: false,
             sync_warning: None,
+            warnings: Vec::new(),
         });
     }
 
@@ -252,6 +261,7 @@ pub async fn sync_caldav_inner(
             errors,
             cancelled: true,
             sync_warning,
+            warnings: Vec::new(),
         });
     }
 
@@ -270,6 +280,7 @@ pub async fn sync_caldav_inner(
                 errors,
                 cancelled: true,
                 sync_warning,
+                warnings: Vec::new(),
             });
         }
 
@@ -392,6 +403,7 @@ pub async fn sync_caldav_inner(
             errors,
             cancelled: true,
             sync_warning,
+            warnings: Vec::new(),
         });
     }
 
@@ -431,6 +443,7 @@ pub async fn sync_caldav_inner(
                             errors,
                             cancelled: true,
                             sync_warning,
+                            warnings: Vec::new(),
                         });
                     }
                     if !fetched_uid_set.contains(caldav_uid.as_str()) {
@@ -805,6 +818,7 @@ pub async fn sync_caldav_inner(
         errors,
         cancelled: false,
         sync_warning,
+        warnings: Vec::new(),
     })
 }
 
@@ -1207,6 +1221,30 @@ pub(crate) const CALDAV_BLOCKER_UPSERT_SQL: &str = "INSERT INTO blockers \
        title=excluded.title, start_at=excluded.start_at, \
        end_at=excluded.end_at, all_day=excluded.all_day";
 
+/// CAL-08 (AUD-025, B10): reine, testbare Kuerzel-Match-Funktion, extrahiert
+/// 1:1 aus `sync_caldav_blockers_inner`'s bisheriger Inline-Logik. Parst das
+/// SUMMARY-Feld eines Pull-Events ("FK + JL" -> ["FK", "JL"]) und loest jedes
+/// Kuerzel gegen `initials_map` auf. KEINE Verhaltensaenderung am Matching
+/// selbst -- nur die Extraktion macht die Logik ohne DB/Netzwerk testbar.
+fn match_blocker_members(
+    summary: &str,
+    initials_map: &std::collections::HashMap<String, Vec<i64>>,
+) -> Vec<i64> {
+    let parsed_initials: Vec<String> = summary
+        .split('+')
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut target_member_ids: Vec<i64> = parsed_initials
+        .iter()
+        .flat_map(|init| initials_map.get(init).into_iter().flatten().copied())
+        .collect();
+    target_member_ids.sort_unstable();
+    target_member_ids.dedup();
+    target_member_ids
+}
+
 /// Upsert-Helper fuer den caldav-Blocker-Pull, extrahiert aus
 /// `sync_caldav_blockers_inner`'s Insert-Loop (B1). Semantik ansonsten
 /// UNVERAENDERT (CAL-08-Skip-Logik kommt in Plan 03-04).
@@ -1327,8 +1365,6 @@ pub async fn sync_caldav_blockers_inner(
         let initials = crate::caldav::push::derive_initials(&name);
         initials_map.entry(initials).or_default().push(id);
     }
-    let first_member_id = member_rows.first().map(|r| r.get::<i64, _>("id"));
-
     // Log warning for any initials collisions
     for (initials, ids) in &initials_map {
         if ids.len() > 1 {
@@ -1368,6 +1404,7 @@ pub async fn sync_caldav_blockers_inner(
 
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut was_cancelled = false;
 
     // Upsert each fetched event as a blocker for MATCHED members (by initials)
@@ -1389,31 +1426,20 @@ pub async fn sync_caldav_blockers_inner(
         }
         let all_day_val: i64 = if event.all_day { 1 } else { 0 };
 
-        // Parse initials from SUMMARY: "FK + JL" -> ["FK", "JL"]
-        let parsed_initials: Vec<String> = event
-            .title
-            .split('+')
-            .map(|s| s.trim().to_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        // B10: Kuerzel-Match als reine, testbare Funktion.
+        let target_member_ids: Vec<i64> = match_blocker_members(&event.title, &initials_map);
 
-        // Resolve to member_ids
-        let mut target_member_ids: Vec<i64> = parsed_initials
-            .iter()
-            .flat_map(|init| initials_map.get(init).into_iter().flatten().copied())
-            .collect();
-        target_member_ids.sort_unstable();
-        target_member_ids.dedup();
-
-        // Fallback: if no initials matched, assign to first active member
+        // CAL-08 (AUD-025): kein Kuerzel-Match -> Event UEBERSPRINGEN (kein
+        // Zufallsmitglied, kein Band-Blocker). Der Skip landet als deutsche
+        // Warnung im nicht-fatalen `warnings`-Kanal (B8) -- NICHT in `errors`,
+        // sonst wuerde `compute_success` bei jedem fremden iCloud-Termin ohne
+        // "+"-Kuerzel kippen (D-12-Regression, siehe Struct-Doc oben).
         if target_member_ids.is_empty() {
-            if let Some(fallback_id) = first_member_id {
-                log::warn!(
-                    "CalDAV Blocker-Sync: Keine Mitglied-Zuordnung fuer SUMMARY '{}', verwende erstes aktives Mitglied",
-                    event.title
-                );
-                target_member_ids.push(fallback_id);
-            }
+            warnings.push(format!(
+                "Blocker '{}' konnte keinem Mitglied zugeordnet werden (kein Kuerzel-Match) — uebersprungen",
+                event.title
+            ));
+            continue;
         }
 
         // Defense-in-depth: normalize datetimes before DB write
@@ -1493,6 +1519,7 @@ pub async fn sync_caldav_blockers_inner(
         errors,
         cancelled: was_cancelled,
         sync_warning,
+        warnings,
     })
 }
 
@@ -2908,6 +2935,32 @@ mod tests {
             !deletion_detection_suspended(0, 0),
             "an empty REPORT (raw_count=0) must not suspend deletion-detection"
         );
+    }
+
+    /// CAL-08 (AUD-025, B10): `match_blocker_members` ist eine reine Funktion --
+    /// ohne passendes Kuerzel liefert sie einen leeren Vec (kein Zufallsmitglied,
+    /// kein Band-Blocker), mit passendem Kuerzel die korrekten, deduplizierten
+    /// IDs, und ein Kuerzel mit mehreren Mitgliedern liefert BEIDE IDs.
+    #[test]
+    fn blocker_pull_skips_unmatched_events() {
+        let mut initials_map: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
+        initials_map.insert("FK".to_string(), vec![1]);
+        initials_map.insert("JL".to_string(), vec![2]);
+        initials_map.insert("AB".to_string(), vec![3, 4]);
+
+        // Kein Kuerzel-Match ("Zahnarzt" enthaelt kein bekanntes Kuerzel) -> leer.
+        assert_eq!(match_blocker_members("Zahnarzt", &initials_map), Vec::<i64>::new());
+
+        // Positiv-Gegenprobe: "FK + JL" matcht beide Mitglieder.
+        let mut matched = match_blocker_members("FK + JL", &initials_map);
+        matched.sort_unstable();
+        assert_eq!(matched, vec![1, 2]);
+
+        // Mehrfach-Mitglieder-Fall: ein Kuerzel, zwei IDs -> beide.
+        let mut multi = match_blocker_members("AB", &initials_map);
+        multi.sort_unstable();
+        assert_eq!(multi, vec![3, 4]);
     }
 
     // ----- DB-backed regression tests for the cancel-flow / iCloud cluster -----
