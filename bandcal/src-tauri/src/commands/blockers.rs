@@ -105,6 +105,12 @@ pub(crate) struct FeedRow {
     pub(crate) url: String,
     pub(crate) filter_mode: String,
     pub(crate) member_name: String,
+    /// FEED-11/D-04 (Plan 03-06): gespeicherte Conditional-GET-Header aus dem
+    /// letzten erfolgreichen 200-Sync -- gehen als If-None-Match/If-Modified-
+    /// Since in den naechsten Fetch. Spalten existieren seit Migration 03-01
+    /// (Schritt 11), werden ab hier erstmals gelesen/geschrieben.
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
 }
 
 /// One parsed occurrence from a member's ICS feed, ready to persist.
@@ -433,8 +439,27 @@ pub(crate) async fn sync_member_feed_inner(
     // FEED-03/05: SSRF-gepinnter Fetch mit Per-Hop-Re-Validierung, Timeout +
     // einmaligem Retry -- ersetzt die fruehere Kombination aus separater
     // Host-Validierung + wiederverwendetem Redirect-Client + client.get
-    // (Abschluss FEED-03/FEED-05, zweite Call-Site in feeds.rs).
-    let response = crate::net_safety::fetch_feed_pinned(&normalized_url, None).await?;
+    // (Abschluss FEED-03/FEED-05, zweite Call-Site in feeds.rs). FEED-11/D-04:
+    // gespeicherte ETag/Last-Modified-Werte werden als Conditional-GET-Header
+    // mitgeschickt.
+    let response = crate::net_safety::fetch_feed_pinned(
+        &normalized_url,
+        Some(crate::net_safety::ConditionalHeaders {
+            etag: feed.etag.clone(),
+            last_modified: feed.last_modified.clone(),
+        }),
+    )
+    .await?;
+
+    // FEED-11/D-04: 304 ist KEIN 0-Events-Fall (Open Question 3) -- kein
+    // Parse, kein Upsert, kein Delete, kein Zero-Events-Guard. Nur
+    // last_synced_at wird angefasst; die gespeicherten etag/last_modified-
+    // Werte bleiben unveraendert (der Server hat ja bestaetigt, dass sie noch
+    // aktuell sind).
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        handle_not_modified(db, feed.id).await?;
+        return Ok((0, vec![]));
+    }
 
     if !response.status().is_success() {
         return Err(format!(
@@ -442,6 +467,21 @@ pub(crate) async fn sync_member_feed_inner(
             response.status()
         ));
     }
+
+    // Response-Header VOR dem body-Konsum sichern (read_body_capped nimmt die
+    // Response als Wert) -- fehlt ein Header, wird spaeter explizit NULL
+    // gesetzt (sonst wuerde ein Server, der ETags abschafft, hier ewig einen
+    // alten Wert weiterschleppen).
+    let new_etag = response
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let new_last_modified = response
+        .headers()
+        .get("last-modified")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
 
     let body = crate::caldav::client::read_body_capped(
         response,
@@ -478,20 +518,39 @@ pub(crate) async fn sync_member_feed_inner(
         persist_feed_occurrences(db, feed.member_id, feed.id, &occurrences, &sync_generation)
             .await?;
 
-    // Update member_feeds row: last_synced_at, event_count, last_error = NULL.
-    // WHERE id = ? statt des fruegeren fragilen URL-Matches (member_id, url) --
-    // die id ist jetzt ueberall ueber FeedRow.id verfuegbar.
+    // Update member_feeds row: last_synced_at, event_count, last_error = NULL,
+    // etag/last_modified (FEED-11/D-04). WHERE id = ? statt des fruegeren
+    // fragilen URL-Matches (member_id, url) -- die id ist jetzt ueberall ueber
+    // FeedRow.id verfuegbar.
     sqlx::query(
-        "UPDATE member_feeds SET last_synced_at = datetime('now'), event_count = ?, last_error = NULL \
-         WHERE id = ?"
+        "UPDATE member_feeds SET last_synced_at = datetime('now'), event_count = ?, last_error = NULL, \
+         etag = ?, last_modified = ? WHERE id = ?"
     )
     .bind(upsert_count as i64)
+    .bind(&new_etag)
+    .bind(&new_last_modified)
     .bind(feed.id)
     .execute(db)
     .await
     .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds: {}", e))?;
 
     Ok((upsert_count, warnings))
+}
+
+/// FEED-11/D-04: 304-Handling-Pfad, extrahiert als eigener Helper fuer
+/// Testbarkeit ohne HTTP-Mock. Ruehrt AUSSCHLIESSLICH `last_synced_at` an --
+/// keine Blocker-Zeile, kein Generation-Delete, kein etag/last_modified
+/// (die gespeicherten Werte bleiben gueltig, der Server hat sie ja bestaetigt).
+async fn handle_not_modified(
+    pool: &sqlx::SqlitePool,
+    feed_id: i64,
+) -> std::result::Result<(), String> {
+    sqlx::query("UPDATE member_feeds SET last_synced_at = datetime('now') WHERE id = ?")
+        .bind(feed_id)
+        .execute(pool)
+        .await
+        .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds (304): {}", e))?;
+    Ok(())
 }
 
 /// Persist one sync run's parsed occurrences for a single feed (FEED-01/04).
@@ -536,6 +595,15 @@ pub(crate) async fn sync_member_feed_inner(
 /// "kein Sync-Pfad fasst NULL-Zeilen an" (der member-scoped Orphan-Sweep in
 /// `sync_all_feeds_inner` ist die dokumentierte Ausnahme fuer Mitglieder ohne
 /// jede member_feeds-Zeile).
+///
+/// TRANSAKTIONAL (FEED-11/D-04, Plan 03-06): Upsert-Loop, Zero-Events-Guard-
+/// Pruefung, Generation-Delete UND ersatz-gedeckter Legacy-Cleanup laufen
+/// gemeinsam ueber `&mut *tx` -- entweder committen alle zusammen oder KEINER
+/// (Drop ohne Commit rollt automatisch zurueck). Ein Fehler mitten im Ablauf
+/// (z.B. ein bereits erfolgreich upserteter Occurrence, gefolgt von einem
+/// scheiternden) hinterlaesst damit garantiert keinen Teilzustand mehr --
+/// die vormals dokumentierte Luecke ("bis Plan 03-06 eine Transaktion legt,
+/// laeuft Upsert -> Legacy-Delete ungeschuetzt") ist damit geschlossen.
 pub(crate) async fn persist_feed_occurrences(
     pool: &sqlx::SqlitePool,
     member_id: i64,
@@ -543,6 +611,11 @@ pub(crate) async fn persist_feed_occurrences(
     occurrences: &[FeedOccurrence],
     sync_generation: &str,
 ) -> std::result::Result<usize, String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("DB-Fehler beim Transaktionsstart: {}", e))?;
+
     let mut upsert_count: usize = 0;
 
     for occ in occurrences {
@@ -562,7 +635,7 @@ pub(crate) async fn persist_feed_occurrences(
         .bind(&occ.end_at)
         .bind(if occ.all_day { 1i64 } else { 0i64 })
         .bind(sync_generation)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             let msg = e.to_string();
@@ -591,7 +664,7 @@ pub(crate) async fn persist_feed_occurrences(
         let existing_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_id = ? AND source = 'feed'")
                 .bind(feed_id)
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| format!("DB-Fehler: {}", e))?;
 
@@ -613,7 +686,7 @@ pub(crate) async fn persist_feed_occurrences(
         )
         .bind(feed_id)
         .bind(sync_generation)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("DB-Fehler beim Löschen: {}", e))?;
 
@@ -627,10 +700,14 @@ pub(crate) async fn persist_feed_occurrences(
         .bind(member_id)
         .bind(feed_id)
         .bind(sync_generation)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("DB-Fehler beim Legacy-Cleanup: {}", e))?;
     }
+
+    tx.commit()
+        .await
+        .map_err(|e| format!("DB-Fehler beim Transaktions-Commit: {}", e))?;
 
     Ok(upsert_count)
 }
@@ -679,7 +756,8 @@ pub(crate) async fn sync_all_feeds_inner(
     // CDAV-02 / D-14 (Phase 15): inactive members are filtered out at query time.
     // Per D-15 already-imported feed blockers stay in the DB (no active cleanup).
     let rows = sqlx::query(
-        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
+        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, \
+         m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
          WHERE mf.enabled = 1 AND m.active = 1",
@@ -695,6 +773,8 @@ pub(crate) async fn sync_all_feeds_inner(
             url: r.get("url"),
             filter_mode: r.get("filter_mode"),
             member_name: r.get("member_name"),
+            etag: r.get("etag"),
+            last_modified: r.get("last_modified"),
         })
         .collect();
 
@@ -889,7 +969,8 @@ pub async fn sync_single_member_feed(
     // does not pick individual members there. If this proves wrong in practice, add
     // `AND m.active = 1` here too — the change is trivial.
     let rows = sqlx::query(
-        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
+        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, \
+         m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
          WHERE mf.enabled = 1 AND mf.member_id = ?",
@@ -906,6 +987,8 @@ pub async fn sync_single_member_feed(
             url: r.get("url"),
             filter_mode: r.get("filter_mode"),
             member_name: r.get("member_name"),
+            etag: r.get("etag"),
+            last_modified: r.get("last_modified"),
         })
         .collect();
 
@@ -2455,6 +2538,156 @@ END:VCALENDAR\r\n";
                     .await
                     .expect("count fresh remaining");
             assert_eq!(fresh_remaining, 1100);
+        });
+    }
+
+    /// FEED-11/D-04 (Wave 0): der 304-Zweig ruehrt AUSSCHLIESSLICH
+    /// last_synced_at an -- Feed + 3 Blocker seeden, Helper aufrufen, alle
+    /// 3 Blocker bleiben unveraendert und etag/last_modified werden NICHT
+    /// angefasst (der Server hat sie ja bestaetigt).
+    #[test]
+    fn conditional_get_304_preserves_blockers() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled, etag, last_modified) VALUES \
+                 (10, 1, 'https://feed.test/a.ics', 1, 'W/\"old-etag\"', 'Mon, 01 Jan 2026 00:00:00 GMT')",
+            )
+            .execute(&pool)
+            .await
+            .expect("feed");
+            for i in 0..3 {
+                sqlx::query(
+                    "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title, last_seen_sync) \
+                     VALUES (1, 10, ?, 'feed', '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z', 'Block', 'gen-old')",
+                )
+                .bind(format!("uid-{}", i))
+                .execute(&pool)
+                .await
+                .expect("seed blocker");
+            }
+
+            handle_not_modified(&pool, 10).await.expect("304-Handling");
+
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_id = 10")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(count, 3, "304 darf keine Blocker-Zeile anfassen");
+
+            let row = sqlx::query(
+                "SELECT etag, last_modified, last_synced_at FROM member_feeds WHERE id = 10",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("member_feeds row");
+            let etag: Option<String> = row.get("etag");
+            let last_modified: Option<String> = row.get("last_modified");
+            let last_synced_at: Option<String> = row.get("last_synced_at");
+            assert_eq!(
+                etag.as_deref(),
+                Some("W/\"old-etag\""),
+                "304 darf etag nicht anfassen"
+            );
+            assert_eq!(
+                last_modified.as_deref(),
+                Some("Mon, 01 Jan 2026 00:00:00 GMT"),
+                "304 darf last_modified nicht anfassen"
+            );
+            assert!(last_synced_at.is_some(), "last_synced_at muss gesetzt werden");
+        });
+    }
+
+    /// D-04 (Runde-6-Gegencheck: war Acceptance-Kriterium ohne Namen/
+    /// VALIDATION-Zeile). Simuliert per Test-Trigger einen echten
+    /// Constraint-Fehler (RAISE ABORT surfacet in SQLite als
+    /// SQLITE_CONSTRAINT_TRIGGER) auf der ZWEITEN von zwei Occurrences --
+    /// ohne die Transaktion aus Task 1(b) waere die erste Occurrence zu
+    /// diesem Zeitpunkt bereits committet. Zusaetzlich ein Vorbestand mit
+    /// AELTERER Generation, den das Generation-Delete regulaer entfernen
+    /// wuerde, KAEME die Funktion so weit -- bleibt er stehen, ist das der
+    /// Beweis, dass auch die Delete-Phase nie committet wurde.
+    #[test]
+    fn persist_feed_occurrences_rolls_back_on_midway_error() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("feed");
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title, last_seen_sync) \
+                 VALUES (1, 10, 'uid-old', 'feed', '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z', 'Old', 'gen-old')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed old row");
+
+            sqlx::query(
+                "CREATE TRIGGER poison_feed_uid BEFORE INSERT ON blockers \
+                 WHEN NEW.feed_uid = 'uid-poison' \
+                 BEGIN SELECT RAISE(ABORT, 'test poison trigger'); END;",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let occurrences = vec![
+                FeedOccurrence {
+                    feed_uid: "uid-new-1".to_string(),
+                    title: "New1".to_string(),
+                    start_at: "2026-06-02T00:00:00.000Z".to_string(),
+                    end_at: "2026-06-02T23:59:59.000Z".to_string(),
+                    all_day: true,
+                },
+                FeedOccurrence {
+                    feed_uid: "uid-poison".to_string(),
+                    title: "Poison".to_string(),
+                    start_at: "2026-06-03T00:00:00.000Z".to_string(),
+                    end_at: "2026-06-03T23:59:59.000Z".to_string(),
+                    all_day: true,
+                },
+            ];
+
+            let result = persist_feed_occurrences(&pool, 1, 10, &occurrences, "gen-new").await;
+            assert!(
+                result.is_err(),
+                "die Poison-Occurrence muss die Funktion fehlschlagen lassen"
+            );
+
+            let new1_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-new-1'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count new1");
+            assert_eq!(
+                new1_count, 0,
+                "die vor dem Fehler erfolgreich upsertete Occurrence muss durch den Rollback wieder verschwinden"
+            );
+
+            let old_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-old'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count old");
+            assert_eq!(
+                old_count, 1,
+                "das Generation-Delete darf die alte Zeile nicht angefasst haben (nie committet)"
+            );
         });
     }
 
