@@ -2,7 +2,6 @@ use crate::{
     db::AppState,
     error::{AppError, Result},
 };
-use std::sync::atomic::Ordering;
 use tauri::State;
 
 /// Mirrors the `member_feeds` table schema.
@@ -93,6 +92,21 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
 }
 
 /// Add a feed URL for a member. Returns the new feed row id.
+///
+/// FEED-07 (AUD-058): serverseitige Validierung VOR dem INSERT
+/// (Defense-in-Depth, unabhaengig vom Frontend):
+/// 1. URL via `feed_url::normalize_feed_url` normalisieren und die
+///    NORMALISIERTE URL speichern -- dieselbe Regel, mit der die Migration
+///    (Plan 03-01 Task 2, Schritt a.2) den Bestand normalisiert hat.
+///    Duplikat-Vorabcheck und UNIQUE-Index arbeiten dadurch auf einer
+///    konsistenten URL-Form (Revision A4).
+/// 2. Syntax-Check via `feed_url::https_host`: liefert er `None` (kein
+///    https-Schema oder leerer Host -- deckt auch die leere URL fuer
+///    Neuzugaenge ab), deutscher Fehler.
+/// 3. Limit 5 Feeds pro Mitglied.
+/// 4. Duplikat-Vorabcheck auf der normalisierten URL; der
+///    `UNIQUE(member_id, url)`-Index (Migration 20260722000017) bleibt als
+///    DB-Backstop (`sqlx::Error` -> `AppError::Db`).
 #[tauri::command]
 pub async fn add_member_feed(
     state: State<'_, AppState>,
@@ -100,13 +114,55 @@ pub async fn add_member_feed(
     url: String,
     label: String,
 ) -> Result<i64> {
-    log::info!("Feed hinzugefuegt fuer Member {}: {}", member_id, url);
+    add_member_feed_inner(&state.db, member_id, url, label).await
+}
+
+pub(crate) async fn add_member_feed_inner(
+    pool: &sqlx::SqlitePool,
+    member_id: i64,
+    url: String,
+    label: String,
+) -> Result<i64> {
+    let normalized = crate::feed_url::normalize_feed_url(&url);
+
+    if crate::feed_url::https_host(&normalized).is_none() {
+        return Err(AppError::Other(
+            "Ungueltige Feed-URL: erwartet eine https://-URL mit gueltigem Host".to_string(),
+        ));
+    }
+
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds WHERE member_id = ?")
+            .bind(member_id)
+            .fetch_one(pool)
+            .await?;
+    if existing_count >= 5 {
+        return Err(AppError::Other("Maximal 5 Feeds pro Mitglied".to_string()));
+    }
+
+    let dup_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds WHERE member_id = ? AND url = ?")
+            .bind(member_id)
+            .bind(&normalized)
+            .fetch_one(pool)
+            .await?;
+    if dup_count > 0 {
+        return Err(AppError::Other(
+            "Dieser Feed ist fuer dieses Mitglied bereits hinterlegt".to_string(),
+        ));
+    }
+
+    log::info!(
+        "Feed hinzugefuegt fuer Member {}: {}",
+        member_id,
+        normalized
+    );
 
     let result = sqlx::query("INSERT INTO member_feeds (member_id, url, label) VALUES (?, ?, ?)")
         .bind(member_id)
-        .bind(&url)
+        .bind(&normalized)
         .bind(&label)
-        .execute(&state.db)
+        .execute(pool)
         .await?;
 
     Ok(result.last_insert_rowid())
@@ -148,123 +204,95 @@ pub async fn toggle_member_feed(
 }
 
 /// Delete a feed by id and clean up its imported blockers.
-/// After deletion, re-syncs remaining feeds for the member to restore their blockers.
+///
+/// FEED-01-Teil / Phantom-Fix Teil 1 (Runde 5, User-freigegeben): der fruehere
+/// Post-Commit-Re-Sync-Loop ist ERSATZLOS ENTFERNT. Seit der gezielten
+/// `feed_id = ?`-Loeschung (statt des fruegeren member-weiten Wipes
+/// `WHERE member_id = ? AND source = 'feed'`) werden Sibling-Feed-Blocker nie
+/// mehr angetastet -- es gibt nichts wiederherzustellen. Damit entfaellt auch
+/// die Phase-2-Sonderbehandlung (`try_begin_cancellable`-Serialisierung) an
+/// dieser Stelle.
 #[tauri::command]
 pub async fn delete_member_feed(state: State<'_, AppState>, feed_id: i64) -> Result<()> {
-    use sqlx::Row;
+    delete_member_feed_inner(&state.db, feed_id).await
+}
 
-    log::info!("Feed geloescht: {}, re-sync verbleibender Feeds", feed_id);
+/// Tx-Kern von `delete_member_feed`, extrahiert fuer Testbarkeit ohne
+/// Tauri-`State`-Wrapper (etabliertes `_inner`-Muster, siehe `add_member_feed_inner`).
+pub(crate) async fn delete_member_feed_inner(pool: &sqlx::SqlitePool, feed_id: i64) -> Result<()> {
+    log::info!("Feed geloescht: {}", feed_id);
 
-    // H-4: the destructive part — deleting the feed row and wiping this member's
-    // feed-sourced blockers — must be atomic. Previously both DELETEs ran
-    // directly on the pool, so a failure after the first left an inconsistent
-    // state (feed gone but its blockers orphaned). Wrap the member lookup, both
-    // DELETEs, and the remaining-feeds read in a single transaction so the
-    // remaining-feeds snapshot already excludes the just-deleted feed.
-    let mut tx = state.db.begin().await?;
+    // H-4: bleibt eine einzige Transaktion (deterministische Loesch-
+    // Reihenfolge, kein halb-geloeschter Zwischenzustand bei Fehlern).
+    let mut tx = pool.begin().await?;
 
-    // Find the member_id before deleting so we can clean up orphaned blockers.
+    // 1. member_id-Lookup (bestehend) -- die Variable bleibt LEBENDIG: sie
+    // traegt jetzt den Backfill in Schritt 4.
     let member_id: Option<i64> =
         sqlx::query_scalar("SELECT member_id FROM member_feeds WHERE id = ?")
             .bind(feed_id)
             .fetch_optional(&mut *tx)
             .await?;
 
-    // Delete the feed row.
+    // 2. Gezielter Blocker-Delete NUR fuer DIESEN Feed (ersetzt den fruegeren
+    // member-weiten Wipe). Konservierte Legacy-NULL-Zeilen des Mitglieds
+    // bleiben per SQL-Semantik unberuehrt -- `feed_id = ?` matcht NULL nie.
+    // Der `ON DELETE CASCADE`-FK ist AKTIV (Befund 3, FK=ON per sqlx-Default)
+    // und wuerde beim folgenden Zeilen-Delete ebenfalls greifen; der
+    // explizite Delete VOR dem Zeilen-Delete bleibt als PRIMAERER,
+    // deterministischer und selbstdokumentierender Mechanismus bestehen
+    // (robust auch gegen Verbindungen/Fixtures mit abweichendem PRAGMA) --
+    // NICHT als einziger Mechanismus.
+    sqlx::query("DELETE FROM blockers WHERE feed_id = ?")
+        .bind(feed_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 3. Feed-Zeile loeschen -- REIHENFOLGE-UMSTELLUNG (Teil 6a): HIERHER
+    // verschoben, hinter den Blocker-Delete. Stuende sie davor, haette die
+    // aktive Kaskade die Blocker bereits geloescht und Schritt 2 waere ein
+    // No-Op gewesen.
     sqlx::query("DELETE FROM member_feeds WHERE id = ?")
         .bind(feed_id)
         .execute(&mut *tx)
         .await?;
 
-    let remaining_feeds: Vec<super::blockers::FeedRow> = if let Some(mid) = member_id {
-        // Remove ALL feed-sourced blockers for this member (we'll restore from
-        // the remaining feeds below).
-        sqlx::query("DELETE FROM blockers WHERE member_id = ? AND source = 'feed'")
-            .bind(mid)
-            .execute(&mut *tx)
-            .await?;
-
-        // Query remaining enabled feeds for this member (within the tx → excludes
-        // the deleted feed).
-        let rows = sqlx::query(
-            "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, m.name as member_name \
-             FROM member_feeds mf \
-             JOIN members m ON m.id = mf.member_id \
-             WHERE mf.enabled = 1 AND mf.member_id = ?",
+    // 4. Phantom-Fix Teil 1 (Runde 5): reduziert sich das Mitglied auf genau
+    // EINEN verbleibenden Feed, bekommen dessen vorher mehrdeutige
+    // Legacy-NULL-Zeilen eine eindeutige Herkunft -- sie werden ab dem
+    // naechsten Sync regulaer per Generation-Delete/Upsert abgebaut. Ohne
+    // diesen Schritt blieben 100% der Blocker eines geloeschten Feeds
+    // PERMANENT als Phantome (kein Re-Sync-Loop mehr, kein Zero-Feed-Sweep,
+    // dauerhafte Falschkonflikte in conflicts.rs). BEWUSSTE ENTSCHEIDUNG
+    // (Runde-6-Gegencheck): der COUNT(*) unterscheidet NICHT nach `enabled` --
+    // bleibt genau ein DEAKTIVIERTER Feed uebrig, werden die Legacy-Zeilen
+    // trotzdem an ihn gebunden, obwohl er nie synct. Das ist konsistent zum
+    // Migrations-Backfill (Plan 03-01 Task 2, Schritt a.5: ein einzelner
+    // disabled Feed ist trotzdem die EINDEUTIGE Herkunft) und immer noch
+    // besser als NULL, weil die aktive Kaskade die Zeilen beim spaeteren
+    // Loeschen dieses Feeds mit abraeumt. Der `NOT EXISTS`-Kollisions-Guard
+    // ist PFLICHT (anders als beim Migrations-Backfill): zur Laufzeit koennen
+    // unter dem verbleibenden Feed bereits frische Zeilen mit derselben
+    // `feed_uid` existieren -- ohne Guard verletzte das UPDATE den
+    // `(feed_id, feed_uid)`-Unique-Index und die GESAMTE Loesch-Transaktion
+    // schluege fehl. Die vom Guard ausgenommenen Zeilen sind exakt die, die
+    // der ersatz-gedeckte Cleanup beim naechsten Sync ohnehin abraeumt (UID
+    // nachweislich wieder da).
+    if let Some(mid) = member_id {
+        sqlx::query(
+            "UPDATE blockers SET feed_id = (SELECT mf.id FROM member_feeds mf WHERE mf.member_id = blockers.member_id) \
+             WHERE source = 'feed' AND feed_id IS NULL AND member_id = ? \
+             AND (SELECT COUNT(*) FROM member_feeds mf2 WHERE mf2.member_id = blockers.member_id) = 1 \
+             AND NOT EXISTS (SELECT 1 FROM blockers b2 WHERE b2.feed_uid = blockers.feed_uid \
+               AND b2.feed_id = (SELECT mf.id FROM member_feeds mf WHERE mf.member_id = blockers.member_id))",
         )
         .bind(mid)
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await?;
+    }
 
-        rows.into_iter()
-            .map(|r| super::blockers::FeedRow {
-                id: r.get("id"),
-                member_id: r.get("member_id"),
-                url: r.get("url"),
-                filter_mode: r.get("filter_mode"),
-                member_name: r.get("member_name"),
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    // Commit the deletion before re-syncing. `sync_member_feed_inner` hits the
-    // network and does its own pool writes, so it cannot share this tx; and a
-    // partial re-sync (some feeds restored, one failing) must NOT roll back the
-    // already-correct deletion.
+    // 5. Commit.
     tx.commit().await?;
-
-    // Re-sync each remaining feed sequentially to restore their blockers
-    // (best-effort, post-commit). H-4: re-sync failures were previously only
-    // `log::warn!`-ed while the command returned Ok(()), silently leaving the
-    // member with missing blockers. Aggregate failures and surface them.
-    //
-    // SYNC-05/W3-Ruling: das Loeschen selbst (oben) bleibt guard-frei, damit es
-    // auch waehrend eines laufenden Voll-Syncs funktioniert. NUR der Post-Commit-
-    // Re-Sync-Loop wird gegen einen laufenden Sync serialisiert (AUD-021) --
-    // laeuft bereits ein Sync, wird der Re-Sync komplett uebersprungen statt
-    // interleaved gegen dieselben blockers-Zeilen zu schreiben; die Sperrtermine
-    // werden beim naechsten Sync ohnehin wiederhergestellt.
-    let mut resync_errors: Vec<String> = Vec::new();
-    match state.try_begin_cancellable() {
-        Some(_guard) => {
-            for feed in &remaining_feeds {
-                // Cancel-Check pro Feed (Idiom aus blockers.rs sync_all_feeds_inner).
-                if state.sync_cancel.load(Ordering::SeqCst) {
-                    log::info!("Re-sync nach Feed-Loeschung abgebrochen durch Benutzer");
-                    break;
-                }
-                match super::blockers::sync_member_feed_inner(&state.db, feed).await {
-                    Ok(count) => log::info!(
-                        "Re-sync Feed {}: {} Blocker wiederhergestellt",
-                        feed.url,
-                        count
-                    ),
-                    Err(e) => {
-                        log::warn!("Re-sync Feed {} fehlgeschlagen: {}", feed.url, e);
-                        resync_errors.push(format!("{}: {}", feed.url, e));
-                    }
-                }
-            }
-        }
-        None => {
-            if !remaining_feeds.is_empty() {
-                log::info!(
-                    "Feed geloescht, Re-Sync uebersprungen -- es laeuft bereits ein Sync (Sperrtermine werden beim naechsten Sync wiederhergestellt)"
-                );
-            }
-        }
-    }
-
-    if !resync_errors.is_empty() {
-        return Err(AppError::Other(format!(
-            "Feed gelöscht, aber {} verbleibende(r) Feed(s) konnten nicht wiederhergestellt \
-             werden — möglicherweise fehlen Sperrtermine: {}",
-            resync_errors.len(),
-            resync_errors.join("; ")
-        )));
-    }
 
     Ok(())
 }
@@ -300,6 +328,7 @@ pub async fn update_member_feed_filter(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::Row;
 
@@ -323,8 +352,10 @@ mod tests {
         tauri::async_runtime::block_on(fut)
     }
 
-    /// Seed one member, two enabled feeds, two feed-sourced blockers (one per
-    /// feed), and one manual blocker. Returns (member_id, feed1_id, feed2_id).
+    /// Seed one member, two enabled feeds, two feed_id-belegte Feed-Blocker
+    /// (einer pro Feed), und ein manueller Blocker. Returns (member_id,
+    /// feed1_id, feed2_id). Erweitert (Plan 03-01 Task 3) um `feed_id` --
+    /// Vorbedingung fuer FEED-01-Tests.
     async fn seed_member_with_two_feeds(pool: &sqlx::SqlitePool) -> (i64, i64, i64) {
         sqlx::query(
             "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
@@ -340,12 +371,12 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert feeds");
-        // Two feed-sourced blockers + one manual blocker for the same member.
+        // Two feed-sourced blockers (feed_id-belegt) + one manual blocker.
         sqlx::query(
-            "INSERT INTO blockers (member_id, start_at, end_at, title, source, feed_uid) VALUES \
-             (1, '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z', 'Feed1 Blocker', 'feed', 'uid-feed1'), \
-             (1, '2026-06-02T00:00:00.000Z', '2026-06-02T23:59:59.000Z', 'Feed2 Blocker', 'feed', 'uid-feed2'), \
-             (1, '2026-06-03T00:00:00.000Z', '2026-06-03T23:59:59.000Z', 'Manual Blocker', 'manual', NULL)",
+            "INSERT INTO blockers (member_id, feed_id, start_at, end_at, title, source, feed_uid) VALUES \
+             (1, 10, '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z', 'Feed1 Blocker', 'feed', 'uid-feed1'), \
+             (1, 20, '2026-06-02T00:00:00.000Z', '2026-06-02T23:59:59.000Z', 'Feed2 Blocker', 'feed', 'uid-feed2'), \
+             (1, NULL, '2026-06-03T00:00:00.000Z', '2026-06-03T23:59:59.000Z', 'Manual Blocker', 'manual', NULL)",
         )
         .execute(pool)
         .await
@@ -360,19 +391,19 @@ mod tests {
             .expect("count query")
     }
 
-    /// H-4: the destructive part of `delete_member_feed` (delete feed row +
-    /// wipe member's feed-sourced blockers + read remaining feeds) runs in a
-    /// single committed transaction. After commit: the deleted feed is gone,
-    /// the other feed remains, ALL feed-sourced blockers are wiped (to be
-    /// restored by re-sync), the manual blocker is untouched, and the
-    /// remaining-feeds snapshot excludes the deleted feed.
+    /// H-4 + Reihenfolge-Umstellung Teil 6a: der Blocker-Delete laeuft jetzt
+    /// gezielt ueber `feed_id` und VOR dem Feed-Zeilen-Delete. Nach Commit:
+    /// der geloeschte Feed ist weg, der andere bleibt, NUR feed1's Blocker
+    /// sind weg (Sibling-Schutz fuer feed2), der manuelle Blocker ist
+    /// unangetastet, und die remaining-feeds-Momentaufnahme schliesst den
+    /// geloeschten Feed aus.
     #[test]
     fn delete_feed_tx_commits_atomic_and_scopes_blockers() {
         block_on(async {
             let pool = setup_pool().await;
             let (mid, feed1, _feed2) = seed_member_with_two_feeds(&pool).await;
 
-            // Replicate the committed-tx portion of delete_member_feed for feed1.
+            // Replicate the committed-tx portion of delete_member_feed_inner for feed1.
             let mut tx = pool.begin().await.expect("begin");
             let member_id: Option<i64> =
                 sqlx::query_scalar("SELECT member_id FROM member_feeds WHERE id = ?")
@@ -382,16 +413,16 @@ mod tests {
                     .expect("select member_id");
             assert_eq!(member_id, Some(mid));
 
+            sqlx::query("DELETE FROM blockers WHERE feed_id = ?")
+                .bind(feed1)
+                .execute(&mut *tx)
+                .await
+                .expect("delete feed1 blockers");
             sqlx::query("DELETE FROM member_feeds WHERE id = ?")
                 .bind(feed1)
                 .execute(&mut *tx)
                 .await
                 .expect("delete feed row");
-            sqlx::query("DELETE FROM blockers WHERE member_id = ? AND source = 'feed'")
-                .bind(mid)
-                .execute(&mut *tx)
-                .await
-                .expect("delete feed blockers");
 
             let remaining: Vec<i64> = sqlx::query(
                 "SELECT mf.id FROM member_feeds mf JOIN members m ON m.id = mf.member_id \
@@ -424,9 +455,14 @@ mod tests {
                 "other feed must remain"
             );
             assert_eq!(
-                count(&pool, "SELECT COUNT(*) FROM blockers WHERE source = 'feed'").await,
+                count(&pool, "SELECT COUNT(*) FROM blockers WHERE feed_id = 10").await,
                 0,
-                "all feed-sourced blockers wiped (restored later by re-sync)"
+                "feed1's blocker must be gone"
+            );
+            assert_eq!(
+                count(&pool, "SELECT COUNT(*) FROM blockers WHERE feed_id = 20").await,
+                1,
+                "sibling feed2's blocker must remain untouched (Sibling-Schutz)"
             );
             assert_eq!(
                 count(
@@ -447,19 +483,19 @@ mod tests {
     fn delete_feed_tx_rolls_back_cleanly() {
         block_on(async {
             let pool = setup_pool().await;
-            let (mid, feed1, _feed2) = seed_member_with_two_feeds(&pool).await;
+            let (_mid, feed1, _feed2) = seed_member_with_two_feeds(&pool).await;
 
             let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("DELETE FROM blockers WHERE feed_id = ?")
+                .bind(feed1)
+                .execute(&mut *tx)
+                .await
+                .expect("delete feed1 blockers");
             sqlx::query("DELETE FROM member_feeds WHERE id = ?")
                 .bind(feed1)
                 .execute(&mut *tx)
                 .await
                 .expect("delete feed row");
-            sqlx::query("DELETE FROM blockers WHERE member_id = ? AND source = 'feed'")
-                .bind(mid)
-                .execute(&mut *tx)
-                .await
-                .expect("delete feed blockers");
             // Abort instead of commit.
             tx.rollback().await.expect("rollback");
 
@@ -476,6 +512,249 @@ mod tests {
                 count(&pool, "SELECT COUNT(*) FROM blockers WHERE source = 'feed'").await,
                 2,
                 "rollback must restore both feed-sourced blockers"
+            );
+        });
+    }
+
+    // -------------------------------------------------------------------
+    // FEED-07: add_member_feed_inner serverseitige Validierung
+    // -------------------------------------------------------------------
+
+    async fn seed_active_member(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query("INSERT INTO members (id, name, email, active) VALUES (?, 'M', 'm@test.local', 1)")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("insert member");
+    }
+
+    #[test]
+    fn add_member_feed_rejects_over_limit() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+
+            for i in 0..5 {
+                add_member_feed_inner(
+                    &pool,
+                    1,
+                    format!("https://feed{}.test/a.ics", i),
+                    String::new(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("feed {} must be accepted: {}", i, e));
+            }
+
+            let result =
+                add_member_feed_inner(&pool, 1, "https://feed5.test/a.ics".to_string(), String::new())
+                    .await;
+            let err = result.expect_err("6. Feed muss abgelehnt werden");
+            assert!(
+                err.to_string().contains("Maximal 5"),
+                "Fehlermeldung muss das Limit nennen: {}",
+                err
+            );
+        });
+    }
+
+    #[test]
+    fn add_member_feed_rejects_duplicate_url_in_both_forms() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+
+            add_member_feed_inner(&pool, 1, "https://dup.test/a.ics".to_string(), String::new())
+                .await
+                .expect("erster Insert muss klappen");
+
+            // Form 1: exakt gleiche URL.
+            let err_exact = add_member_feed_inner(
+                &pool,
+                1,
+                "https://dup.test/a.ics".to_string(),
+                String::new(),
+            )
+            .await
+            .expect_err("exaktes Duplikat muss abgelehnt werden");
+            assert!(err_exact.to_string().contains("bereits hinterlegt"));
+
+            // Form 2 (Revision A4): webcal://-Variante einer bereits als
+            // https:// hinterlegten URL -- Duplikatpruefung arbeitet auf der
+            // normalisierten Form.
+            let err_normalized = add_member_feed_inner(
+                &pool,
+                1,
+                "webcal://dup.test/a.ics".to_string(),
+                String::new(),
+            )
+            .await
+            .expect_err("normalisiertes Duplikat muss abgelehnt werden");
+            assert!(err_normalized.to_string().contains("bereits hinterlegt"));
+        });
+    }
+
+    #[test]
+    fn add_member_feed_normalization_persists() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+
+            let feed_id = add_member_feed_inner(
+                &pool,
+                1,
+                "Webcal://norm.test/a.ics".to_string(),
+                String::new(),
+            )
+            .await
+            .expect("Insert mit webcal-Variante muss klappen");
+
+            let url: String = sqlx::query_scalar("SELECT url FROM member_feeds WHERE id = ?")
+                .bind(feed_id)
+                .fetch_one(&pool)
+                .await
+                .expect("select url");
+            assert_eq!(url, "https://norm.test/a.ics", "gespeicherte URL muss normalisiert sein");
+        });
+    }
+
+    #[test]
+    fn add_member_feed_rejects_invalid_syntax() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+
+            for bad_url in ["http://plain.test/a.ics", "", "https:///no-host", "kein-schema"] {
+                let result =
+                    add_member_feed_inner(&pool, 1, bad_url.to_string(), String::new()).await;
+                assert!(result.is_err(), "'{}' muss abgelehnt werden", bad_url);
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------
+    // Phantom-Fix Teil 1 (Runde 5): delete_member_feed_inner mit
+    // Legacy-Backfill.
+    // -------------------------------------------------------------------
+
+    /// Mitglied mit Feeds 10+20 (feed_id-belegte Blocker je Feed) + ZWEI
+    /// Legacy-NULL-Zeilen (feed_uid 'L1', 'L2') + eine frische Feed-20-Zeile
+    /// mit feed_uid 'L2' (Kollisions-Probe). Feed 10 loeschen -> Feed-20-
+    /// Blocker existieren unveraendert (Sibling-Schutz), Legacy 'L1' traegt
+    /// jetzt feed_id=20 (Backfill), Legacy 'L2' bleibt feed_id IS NULL
+    /// (Kollisions-Guard -- wird beim naechsten Sync ersatz-gedeckt
+    /// abgeraeumt), und die Feed-10-Blocker sind weg.
+    #[test]
+    fn delete_feed_backfills_legacy_null_to_last_remaining_feed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES \
+                 (10, 1, 'https://feed-one.test/a.ics', 1), (20, 1, 'https://feed-two.test/b.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("feeds");
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) VALUES \
+                 (1, 10, 'uid-feed10', 'feed', '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z', 'Feed10 Blocker'), \
+                 (1, 20, 'uid-feed20', 'feed', '2026-06-02T00:00:00.000Z', '2026-06-02T23:59:59.000Z', 'Feed20 Blocker'), \
+                 (1, NULL, 'L1', 'feed', '2026-06-03T00:00:00.000Z', '2026-06-03T23:59:59.000Z', 'Legacy L1'), \
+                 (1, NULL, 'L2', 'feed', '2026-06-04T00:00:00.000Z', '2026-06-04T23:59:59.000Z', 'Legacy L2'), \
+                 (1, 20, 'L2', 'feed', '2026-06-05T00:00:00.000Z', '2026-06-05T23:59:59.000Z', 'Frisch unter Feed 20')",
+            )
+            .execute(&pool)
+            .await
+            .expect("blockers");
+
+            delete_member_feed_inner(&pool, 10)
+                .await
+                .expect("delete feed 10");
+
+            // Sibling-Schutz: Feed 20s ORIGINALE Zeilen (uid-feed20 + die
+            // schon vorher unter Feed 20 liegende frische L2-Zeile) bleiben
+            // unveraendert -- unabhaengig vom gleich folgenden L1-Backfill,
+            // der feed_id=20 als DRITTE Zeile hinzufuegt.
+            let feed20_original_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM blockers WHERE feed_id = 20 AND feed_uid IN ('uid-feed20', 'L2')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("feed20 original count");
+            assert_eq!(
+                feed20_original_count, 2,
+                "Feed 20 traegt weiterhin seine originale + die frische L2-Zeile (Sibling-Schutz)"
+            );
+
+            let l1_feed_id: Option<i64> = sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'L1'")
+                .fetch_one(&pool)
+                .await
+                .expect("l1");
+            assert_eq!(l1_feed_id, Some(20), "Legacy L1 muss auf den letzten verbleibenden Feed backfilled werden");
+
+            let l2_null_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM blockers WHERE feed_uid = 'L2' AND feed_id IS NULL",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("l2 null count");
+            assert_eq!(
+                l2_null_count, 1,
+                "Kollisions-Guard darf die bereits unter Feed 20 existierende feed_uid 'L2' nicht ueberschreiben"
+            );
+
+            let feed10_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'uid-feed10'")
+                .fetch_one(&pool)
+                .await
+                .expect("feed10 count");
+            assert_eq!(feed10_count, 0, "Feed-10-Blocker muessen weg sein");
+        });
+    }
+
+    /// Mitglied mit DREI Feeds (10, 20, 30) + einer Legacy-NULL-Zeile; Feed 10
+    /// loeschen -> es bleiben 2 Feeds, die NULL-Zeile bleibt UNVERAENDERT NULL
+    /// (Backfill greift nur bei genau EINEM Rest-Feed -- Mehrdeutigkeit bleibt
+    /// Mehrdeutigkeit, kein Raten).
+    #[test]
+    fn delete_feed_keeps_null_rows_when_multiple_feeds_remain() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) VALUES \
+                 (10, 1, 'https://feed-one.test/a.ics', 1), \
+                 (20, 1, 'https://feed-two.test/b.ics', 1), \
+                 (30, 1, 'https://feed-three.test/c.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("feeds");
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) VALUES \
+                 (1, 10, 'uid-feed10', 'feed', '2026-06-01T00:00:00.000Z', '2026-06-01T23:59:59.000Z', 'Feed10 Blocker'), \
+                 (1, NULL, 'L1', 'feed', '2026-06-02T00:00:00.000Z', '2026-06-02T23:59:59.000Z', 'Legacy L1')",
+            )
+            .execute(&pool)
+            .await
+            .expect("blockers");
+
+            delete_member_feed_inner(&pool, 10)
+                .await
+                .expect("delete feed 10");
+
+            let remaining_feeds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds WHERE member_id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("remaining feeds");
+            assert_eq!(remaining_feeds, 2, "es muessen genau 2 Feeds uebrig bleiben");
+
+            let l1_feed_id: Option<i64> = sqlx::query_scalar("SELECT feed_id FROM blockers WHERE feed_uid = 'L1'")
+                .fetch_one(&pool)
+                .await
+                .expect("l1");
+            assert_eq!(
+                l1_feed_id, None,
+                "bei mehr als einem Rest-Feed bleibt die Legacy-Zeile unveraendert NULL (kein Raten)"
             );
         });
     }
