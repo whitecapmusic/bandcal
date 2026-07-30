@@ -374,6 +374,12 @@ fn map_calendar_to_occurrences(
             _ => None,
         };
         let dtstart_berlin = crate::recurrence::cal_dt_to_berlin(&dtstart_cal);
+        // HI-01: der RRULE-Anker MUSS seine Quellzone behalten -- RFC 5545
+        // §3.8.5.3 berechnet das Recurrence-Set in der DTSTART-Zone. Derselbe
+        // Zeitpunkt wie `dtstart_berlin`, nur mit der Zone des Feeds. Alles
+        // Weitere (Dauer, Fensterlogik, Ausgabe) bleibt Berlin -- `expand`
+        // dreht die Ergebnis-Okkurrenzen ohnehin zurueck.
+        let dtstart_anchor = crate::recurrence::cal_dt_in_source_zone(&dtstart_cal);
         let master_end_berlin = compute_end_berlin(master, dtstart_berlin, all_day);
         let duration = master_end_berlin - dtstart_berlin;
         let summary = resolve_title(master, member_name);
@@ -385,7 +391,7 @@ fn map_calendar_to_occurrences(
             let rrule_value = master
                 .property_value("RRULE")
                 .expect("has_rrule wurde soeben geprueft");
-            match crate::recurrence::build_rruleset(dtstart_berlin, rrule_value, &exdates, &rdates)
+            match crate::recurrence::build_rruleset(dtstart_anchor, rrule_value, &exdates, &rdates)
             {
                 Ok(set) => crate::recurrence::expand(set, window_start, window_end),
                 Err(e) => {

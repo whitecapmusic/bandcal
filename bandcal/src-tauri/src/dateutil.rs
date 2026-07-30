@@ -52,6 +52,34 @@ pub fn resolve_tzid_to_berlin(
     tzid: &str,
     naive: chrono::NaiveDateTime,
 ) -> chrono::DateTime<chrono_tz::Tz> {
+    resolve_tzid_in_source_zone(tzid, naive).with_timezone(&chrono_tz::Europe::Berlin)
+}
+
+/// Wie [`resolve_tzid_to_berlin`], gibt den Zeitpunkt aber in seiner
+/// QUELLZEITZONE zurueck statt ihn nach Berlin zu drehen (HI-01).
+///
+/// Beide Funktionen liefern denselben absoluten Zeitpunkt -- der Unterschied ist
+/// nur, welche Zone er traegt. Genau darauf kommt es bei der RRULE-Expansion an:
+/// RFC 5545 §3.8.5.3 berechnet das Recurrence-Set in der DTSTART-Zone. Wird der
+/// Anker vorher nach Berlin gedreht, expandiert `rrule` gegen die BERLINER
+/// Wanduhr. Folgen:
+///   - `DTSTART:...Z` + `RRULE` (die UTC-Form, die Google ausgibt und die dieses
+///     Projekt selbst als Regelfall fuehrt): ab dem letzten Oktober-Sonntag
+///     liegen alle Instanzen eine Stunde zu spaet, weil die Berliner Wanduhr
+///     konstant gehalten wird statt des UTC-Offsets.
+///   - `BYDAY=MO` mit einer Zone, deren Berlin-Umrechnung die Datumsgrenze
+///     ueberschreitet (z.B. `America/New_York` abends): Instanzen am falschen Tag.
+///   - In beiden Faellen treffen die RECURRENCE-ID-Overrides die verschobenen
+///     Master-Okkurrenzen nicht mehr -- der Termin erscheint doppelt.
+///
+/// Die Fallback-Semantik ist absichtlich identisch: eine unbekannte TZID
+/// (Windows-Name wie "W. Europe Standard Time") wird weiterhin als
+/// Berlin-Wallclock gelesen. Fuer deutsche Outlook-Feeds ist das die richtige
+/// Interpretation, und sie darf sich durch HI-01 nicht aendern.
+pub fn resolve_tzid_in_source_zone(
+    tzid: &str,
+    naive: chrono::NaiveDateTime,
+) -> chrono::DateTime<chrono_tz::Tz> {
     use chrono::{LocalResult, TimeZone};
 
     let berlin = chrono_tz::Europe::Berlin;
@@ -69,7 +97,7 @@ pub fn resolve_tzid_to_berlin(
     };
 
     match source_tz.from_local_datetime(&naive) {
-        LocalResult::Single(dt) => dt.with_timezone(&berlin),
+        LocalResult::Single(dt) => dt,
         LocalResult::Ambiguous(earliest, _latest) => {
             log::warn!(
                 "Mehrdeutige Ortszeit {} in TZID {} (DST-Ueberlappung) -- verwende fruehere \
@@ -77,7 +105,7 @@ pub fn resolve_tzid_to_berlin(
                 naive,
                 tzid
             );
-            earliest.with_timezone(&berlin)
+            earliest
         }
         LocalResult::None => {
             log::warn!(
@@ -86,7 +114,9 @@ pub fn resolve_tzid_to_berlin(
                 naive,
                 tzid
             );
-            chrono::Utc.from_utc_datetime(&naive).with_timezone(&berlin)
+            chrono::Utc
+                .from_utc_datetime(&naive)
+                .with_timezone(&chrono_tz::UTC)
         }
     }
 }

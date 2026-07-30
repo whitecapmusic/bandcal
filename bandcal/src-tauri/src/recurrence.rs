@@ -17,7 +17,7 @@ use chrono_tz::Tz as ChronoTz;
 use rrule::{RRule, RRuleSet, Tz as RRuleTz, Unvalidated};
 use std::str::FromStr;
 
-use crate::dateutil::{format_berlin_pseudo_utc, resolve_tzid_to_berlin};
+use crate::dateutil::{format_berlin_pseudo_utc, resolve_tzid_in_source_zone};
 
 /// D-02: Instanz-Sicherung knapp ueber 366 -- `.all(367)` liefert `limited`,
 /// sobald das Cap greift (BLOCK-08-Meldelogik, dieselbe wie der manuelle
@@ -31,19 +31,32 @@ const INSTANCE_CAP: u16 = 367;
 /// B4: Utc- und Floating-Arm sind explizit behandelt, nicht nur der
 /// TZID-Arm.
 pub(crate) fn cal_dt_to_berlin(cal_dt: &icalendar::CalendarDateTime) -> DateTime<ChronoTz> {
+    cal_dt_in_source_zone(cal_dt).with_timezone(&chrono_tz::Europe::Berlin)
+}
+
+/// Wie [`cal_dt_to_berlin`], behaelt aber die QUELLZONE des Werts (HI-01).
+/// Derselbe absolute Zeitpunkt, nur mit der Zone, in der der Feed ihn notiert
+/// hat.
+///
+/// Ausschliesslich fuer den DTSTART-ANKER von [`build_rruleset`] gedacht: nur
+/// dort entscheidet die Zone ueber die ERZEUGTE MENGE (RFC 5545 §3.8.5.3 --
+/// das Recurrence-Set wird in der DTSTART-Zone berechnet). Fuer alles andere
+/// bleibt [`cal_dt_to_berlin`] richtig, weil dort nur der Zeitpunkt zaehlt.
+/// Die Ergebnis-Okkurrenzen dreht [`expand`] ohnehin wieder nach Berlin.
+pub(crate) fn cal_dt_in_source_zone(cal_dt: &icalendar::CalendarDateTime) -> DateTime<ChronoTz> {
     use icalendar::CalendarDateTime;
     match cal_dt {
-        // TZID-Arm: naive Wallclock in der Quellzone aufloesen.
+        // TZID-Arm: naive Wallclock in der Quellzone aufloesen -- und in ihr bleiben.
         CalendarDateTime::WithTimezone { date_time, tzid } => {
-            resolve_tzid_to_berlin(tzid, *date_time)
+            resolve_tzid_in_source_zone(tzid, *date_time)
         }
-        // Utc-Arm (B4): "...Z"-Werte -- naive UTC-Zeit + tzid "UTC" ("UTC" ist
-        // ein gueltiger IANA-Name in chrono-tz; from_local_datetime ist dort
-        // immer Single, nie Ambiguous/Gap).
-        CalendarDateTime::Utc(dt) => resolve_tzid_to_berlin("UTC", dt.naive_utc()),
+        // Utc-Arm (B4): "...Z"-Werte bleiben in UTC. Das ist der praktisch
+        // wichtigste Fall von HI-01 -- eine UTC-verankerte Serie muss gegen die
+        // UTC-Wanduhr expandieren, sonst driftet sie am DST-Wechsel.
+        CalendarDateTime::Utc(dt) => resolve_tzid_in_source_zone("UTC", dt.naive_utc()),
         // Floating-Arm (B4): projektweit Berlin-Wallclock (bestehende
         // Konvention der Floating-Behandlung in date_perhaps_time_to_utc).
-        CalendarDateTime::Floating(naive) => resolve_tzid_to_berlin("Europe/Berlin", *naive),
+        CalendarDateTime::Floating(naive) => resolve_tzid_in_source_zone("Europe/Berlin", *naive),
     }
 }
 
@@ -410,6 +423,40 @@ END:VCALENDAR\r\n";
         "END:VCALENDAR\r\n"
     );
 
+    /// HI-01: UTC-verankerte Wochenserie ueber den Oktober-DST-Wechsel.
+    /// `DTSTART:...Z` ist die Form, die Google ausgibt und die dieses Projekt
+    /// selbst als Regelfall fuehrt. Wird der Anker vor der Expansion nach
+    /// Berlin gedreht, haelt rrule die BERLINER Wanduhr konstant und alle
+    /// Instanzen nach dem letzten Oktober-Sonntag liegen eine Stunde zu spaet.
+    const ICS_UTC_ANCHOR_ACROSS_DST: &str = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:utc-anchor@test\r\n",
+        "DTSTART:20261013T160000Z\r\n",
+        "DTEND:20261013T170000Z\r\n",
+        "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=4\r\n",
+        "SUMMARY:UTC-Serie\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+    /// HI-01: `BYDAY=MO` in einer Zone, deren Berlin-Umrechnung die
+    /// Datumsgrenze ueberschreitet (NY-Abendtermin = Berliner Folgetag).
+    /// Der Anker muss in New York bleiben, sonst erzeugt rrule Berliner
+    /// Montage -- in New York waeren das Sonntage.
+    const ICS_NEW_YORK_MONDAY: &str = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:ny-monday@test\r\n",
+        "DTSTART;TZID=America/New_York:20260601T190000\r\n",
+        "DTEND;TZID=America/New_York:20260601T200000\r\n",
+        "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3\r\n",
+        "SUMMARY:NY-Probe\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+
     /// FEED-02 RECURRENCE-ID-Override-Testfall (Google-Stil, UTC-Zeiten, A2 --
     /// Pflicht-Fixture). DTSTART/RECURRENCE-ID stehen in der "...Z"-UTC-Form --
     /// die Aufloesung laeuft ueber den Utc-Arm von `cal_dt_to_berlin` (B4).
@@ -476,7 +523,9 @@ END:VCALENDAR\r\n";
     }
 
     fn expand_master(event: &icalendar::Event) -> (Vec<DateTime<ChronoTz>>, bool) {
-        let dtstart = cal_dt_to_berlin(&to_calendar_dt(event.get_start().unwrap()));
+        // HI-01: identisch zur Produktion -- der Anker behaelt seine
+        // Quellzone, nur die Ergebnisse werden nach Berlin gedreht.
+        let dtstart = cal_dt_in_source_zone(&to_calendar_dt(event.get_start().unwrap()));
         let rrule_value = event.property_value("RRULE").unwrap();
         let exdates = extract_multi_datetimes(event, "EXDATE", None);
         let rdates = extract_multi_datetimes(event, "RDATE", None);
@@ -820,5 +869,67 @@ END:VCALENDAR\r\n";
             with_ny, without,
             "eine default-TZID darf einen zonenlosen DATE-Wert nicht verschieben"
         );
+    }
+
+    // HI-01, praktisch wichtigster Fall: eine UTC-verankerte Serie darf am
+    // DST-Wechsel NICHT driften. Vor dem Fix lagen alle Instanzen ab dem
+    // letzten Oktober-Sonntag eine Stunde zu spaet.
+    #[test]
+    fn utc_anchored_series_keeps_utc_wallclock_across_dst() {
+        let calendar: Calendar = ICS_UTC_ANCHOR_ACROSS_DST.parse().unwrap();
+        let event = first_event(&calendar);
+        let (dates, _limited) = expand_master(event);
+
+        assert_eq!(dates.len(), 4, "COUNT=4");
+        for d in &dates {
+            let utc = d.with_timezone(&chrono::Utc);
+            assert_eq!(
+                utc.time(),
+                chrono::NaiveTime::from_hms_opt(16, 0, 0).unwrap(),
+                "die UTC-Wanduhr des Ankers muss ueber den DST-Wechsel konstant bleiben, \
+                 abweichende Instanz: {}",
+                d
+            );
+        }
+    }
+
+    // HI-01: BYDAY muss gegen die Quellzone ausgewertet werden. In New York
+    // sind das Montage; nach Berlin gedreht faellt der 19:00-Termin auf den
+    // Folgetag, ein Berlin-Anker wuerde daraus NY-Sonntage machen.
+    #[test]
+    fn byday_is_evaluated_in_source_zone_not_berlin() {
+        use chrono::Datelike;
+
+        let calendar: Calendar = ICS_NEW_YORK_MONDAY.parse().unwrap();
+        let event = first_event(&calendar);
+        let (dates, _limited) = expand_master(event);
+
+        assert_eq!(dates.len(), 3, "COUNT=3");
+        for d in &dates {
+            let ny = d.with_timezone(&chrono_tz::America::New_York);
+            assert_eq!(
+                ny.weekday(),
+                chrono::Weekday::Mon,
+                "BYDAY=MO muss in America/New_York Montage liefern, bekam {} ({})",
+                ny,
+                ny.weekday()
+            );
+        }
+    }
+
+    // Regressionsschutz fuer den Outlook-Fallback: eine unbekannte TZID
+    // (Windows-Name statt IANA) muss weiterhin als Berlin-Wallclock gelesen
+    // werden. Fuer deutsche Exchange-Feeds ist das die richtige Deutung, und
+    // HI-01 darf sie nicht veraendern.
+    #[test]
+    fn unknown_tzid_still_falls_back_to_berlin_wallclock() {
+        let naive = chrono::NaiveDate::from_ymd_opt(2026, 6, 2)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap();
+
+        let anchored = resolve_tzid_in_source_zone("W. Europe Standard Time", naive);
+        assert_eq!(anchored.timezone(), chrono_tz::Europe::Berlin);
+        assert_eq!(anchored.naive_local(), naive, "Wallclock bleibt erhalten");
     }
 }
