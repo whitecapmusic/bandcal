@@ -36,9 +36,12 @@ pub fn format_berlin_pseudo_utc(dt: chrono::DateTime<chrono_tz::Tz>) -> String {
 /// value) to an equivalent `chrono_tz::Europe::Berlin` DateTime.
 ///
 /// Zentrale, gemeinsam genutzte TZID-Auflösung fuer CAL-07 (iCloud-Import,
-/// `date_perhaps_time_to_utc`) UND FEED-02 (RRULE-DTSTART/EXDATE/RDATE,
-/// Plan 03-05) — per Lock in 03-CONTEXT.md dieselbe Funktion, nicht zwei
-/// Implementierungen.
+/// `date_perhaps_time_to_utc`) UND FEED-02 (EXDATE/RDATE, Plan 03-05) — per
+/// Lock in 03-CONTEXT.md dieselbe Funktion, nicht zwei Implementierungen.
+///
+/// NICHT fuer den RRULE-DTSTART: dessen Anker braucht die Quellzone, siehe
+/// [`resolve_tzid_in_source_zone`] (HI-01). Beide teilen sich denselben Kern,
+/// diese hier dreht das Ergebnis nur zusaetzlich nach Berlin.
 ///
 /// - Unbekannte `tzid` (z.B. ein Windows-Zeitzonenname aus Outlook/Exchange wie
 ///   "W. Europe Standard Time" statt eines IANA-Namens) faellt auf eine
@@ -108,6 +111,23 @@ pub fn resolve_tzid_in_source_zone(
             earliest
         }
         LocalResult::None => {
+            // DST-Luecke (Fruehjahr): die Wanduhrzeit existiert an diesem Tag
+            // nicht. Bewusst beibehaltene Entscheidung aus Plan 03-02:
+            // UTC-Interpretation der naiven Zeit, abgesichert durch
+            // `resolve_tzid_to_berlin_dst_gap_falls_back_to_utc`.
+            //
+            // BEKANNTE EINSCHRAENKUNG (Gegencheck 2026-07-30, LOW): als
+            // RRULE-ANKER traegt das Ergebnis dadurch `chrono_tz::UTC` statt
+            // der Quellzone -- eine Serie mit Luecken-DTSTART expandiert also
+            // gegen die UTC-Wanduhr und wertet ihr BYDAY gegen UTC aus. Das
+            // ist dieselbe Fehlerklasse, die HI-01 beseitigt, nur im Fallback.
+            //
+            // NICHT geaendert, weil der Input RFC-widrig ist (der DTSTART muss
+            // exakt in die 02:00-03:00-Luecke des Umstellungssonntags fallen),
+            // ganztaegige Serien ausgeschlossen sind (Mitternacht liegt nie in
+            // der Luecke) und weder die UTC- noch eine verschobene Deutung
+            // nachweislich "richtig" ist. Wer das aendert, muss den obigen Test
+            // und die Kontraktzeile oben mitziehen.
             log::warn!(
                 "Nicht existierende Ortszeit {} in TZID {} (DST-Luecke) -- Fallback auf \
                  UTC-Interpretation",

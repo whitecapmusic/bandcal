@@ -1,6 +1,14 @@
 //! RRULE/RDATE/EXDATE/RECURRENCE-ID-Expansion (FEED-02), DST-sicher ueber die
-//! gemeinsame `resolve_tzid_to_berlin`-Funktion aus `dateutil.rs` (CAL-07-Lock,
-//! Plan 03-02). Netzwerk- und DB-frei -- reine Datentransformation, konsumiert
+//! gemeinsame TZID-Aufloesung aus `dateutil.rs` (CAL-07-Lock, Plan 03-02).
+//!
+//! ACHTUNG beim DTSTART-ANKER (HI-01): dafuer ist `resolve_tzid_in_source_zone`
+//! bzw. [`cal_dt_in_source_zone`] zustaendig, NICHT die Berlin-Variante. RFC 5545
+//! §3.8.5.3 berechnet das Recurrence-Set in der DTSTART-Zone; wer den Anker
+//! vorher nach Berlin dreht, expandiert gegen die falsche Wanduhr (UTC-verankerte
+//! Serien driften dann jeden Winter um eine Stunde). Ueberall SONST ist die
+//! Berlin-Variante richtig, weil dort nur der Zeitpunkt zaehlt.
+//!
+//! Netzwerk- und DB-frei -- reine Datentransformation, konsumiert
 //! von `commands::blockers::sync_member_feed_inner` (Plan 03-05 Task 2).
 //!
 //! Oeffentliche Signaturen (alle `pub(crate)`) nehmen/liefern
@@ -61,9 +69,14 @@ pub(crate) fn cal_dt_in_source_zone(cal_dt: &icalendar::CalendarDateTime) -> Dat
 }
 
 /// Baut ein `RRuleSet` aus den rohen ICS-Werten eines Master-VEVENTs.
-/// Schnittstelle nach aussen: `chrono_tz`-DateTimes (Ergebnis von
-/// `cal_dt_to_berlin`/`resolve_tzid_to_berlin`); der `rrule::Tz`-Wrapper bleibt
-/// modul-intern (B4). Parse-/Validierungsfehler sind ein typisiertes `Err`
+///
+/// `dtstart` MUSS in der QUELLZONE kommen ([`cal_dt_in_source_zone`], HI-01) --
+/// seine Zone bestimmt, gegen welche Wanduhr `rrule` expandiert. `exdates` und
+/// `rdates` duerfen in beliebiger Zone kommen: die Crate reduziert sie auf
+/// Unix-Timestamps (`rruleset_iter.rs`), der Abgleich ist also absolut.
+///
+/// Schnittstelle nach aussen: `chrono_tz`-DateTimes; der `rrule::Tz`-Wrapper
+/// bleibt modul-intern (B4). Parse-/Validierungsfehler sind ein typisiertes `Err`
 /// (kein Panic -- das IST der D-06-Mechanismus: der Aufrufer ueberspringt die
 /// Serie und meldet eine Warnung).
 pub(crate) fn build_rruleset(
@@ -158,6 +171,7 @@ pub(crate) fn extract_multi_datetimes(
     event: &icalendar::Event,
     key: &str,
     default_tzid: Option<&str>,
+    master_is_all_day: bool,
 ) -> Vec<DateTime<ChronoTz>> {
     use chrono::{NaiveTime, TimeZone};
     use icalendar::Component;
@@ -184,7 +198,7 @@ pub(crate) fn extract_multi_datetimes(
                         continue;
                     }
                 }
-            } else if !raw.contains('T') {
+            } else if !raw.contains('T') && master_is_all_day {
                 // HI-03: die DATUMS-Form `EXDATE;VALUE=DATE:20260609`. Das ist die
                 // Standardausgabe von Google Calendar und Outlook fuer GANZTAEGIGE
                 // Serien und fiel vorher durch alle drei DateTime-Zweige auf
@@ -212,6 +226,27 @@ pub(crate) fn extract_multi_datetimes(
                         continue;
                     }
                 }
+            } else if !raw.contains('T') {
+                // Datumsform auf einer GETIMTEN Serie -- ein Typ-Mismatch, den
+                // malformte Feeds real produzieren. Bewusst NICHT verarbeitet
+                // (Gegencheck P1): die Master-Okkurrenzen liegen zu einer
+                // Uhrzeit, ein Mitternachtswert traefe entweder gar nichts
+                // (harmlos) oder -- wenn eine Okkurrenz zufaellig auf Berliner
+                // Mitternacht faellt, z.B. New York 18:00 EDT oder UTC 23:00 im
+                // Winter -- die FALSCHE Instanz. Letzteres loescht eine echte
+                // Belegung und laesst das Mitglied faelschlich FREI aussehen,
+                // also die unsichere Richtung des Phasen-Leitmotivs.
+                //
+                // Vor dem Datums-Zweig passierte hier gar nichts; die Warnung
+                // ist der eigentliche Fortschritt: der Mismatch ist jetzt
+                // sichtbar, statt still zu verpuffen.
+                log::warn!(
+                    "{} in Datumsform ({:?}) bei einer Serie MIT Uhrzeit -- uebersprungen. \
+                     Der Feed mischt DATE- und DATE-TIME-Werte; eine Zuordnung waere geraten.",
+                    key,
+                    raw
+                );
+                continue;
             } else if let Some(tz) = own_tzid.or(default_tzid) {
                 match chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S") {
                     Ok(naive) => icalendar::CalendarDateTime::WithTimezone {
@@ -457,6 +492,22 @@ END:VCALENDAR\r\n";
         "END:VCALENDAR\r\n"
     );
 
+    /// Gegencheck P1: NY 18:00 EDT == Berlin 00:00 des Folgetags. Ein
+    /// `EXDATE;VALUE=DATE` traefe hier eine echte Okkurrenz -- die falsche.
+    const ICS_NY_MIDNIGHT_BERLIN_WITH_DATE_EXDATE: &str = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:ny-midnight@test\r\n",
+        "DTSTART;TZID=America/New_York:20260601T180000\r\n",
+        "DTEND;TZID=America/New_York:20260601T190000\r\n",
+        "RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3\r\n",
+        "EXDATE;VALUE=DATE:20260609\r\n",
+        "SUMMARY:NY-Mitternachtsfalle\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+
     /// FEED-02 RECURRENCE-ID-Override-Testfall (Google-Stil, UTC-Zeiten, A2 --
     /// Pflicht-Fixture). DTSTART/RECURRENCE-ID stehen in der "...Z"-UTC-Form --
     /// die Aufloesung laeuft ueber den Utc-Arm von `cal_dt_to_berlin` (B4).
@@ -527,8 +578,12 @@ END:VCALENDAR\r\n";
         // Quellzone, nur die Ergebnisse werden nach Berlin gedreht.
         let dtstart = cal_dt_in_source_zone(&to_calendar_dt(event.get_start().unwrap()));
         let rrule_value = event.property_value("RRULE").unwrap();
-        let exdates = extract_multi_datetimes(event, "EXDATE", None);
-        let rdates = extract_multi_datetimes(event, "RDATE", None);
+        let all_day = matches!(
+            event.get_start().unwrap(),
+            icalendar::DatePerhapsTime::Date(_)
+        );
+        let exdates = extract_multi_datetimes(event, "EXDATE", None, all_day);
+        let rdates = extract_multi_datetimes(event, "RDATE", None, all_day);
         let set = build_rruleset(dtstart, rrule_value, &exdates, &rdates).unwrap();
         let (window_start, window_end) = wide_window();
         expand(set, window_start, window_end)
@@ -681,7 +736,7 @@ END:VCALENDAR\r\n";
             event.property_value("RRULE").is_none(),
             "Fixture darf KEIN RRULE tragen (B13-Testfall)"
         );
-        let rdates = extract_multi_datetimes(event, "RDATE", None);
+        let rdates = extract_multi_datetimes(event, "RDATE", None, false);
         assert_eq!(rdates.len(), 2);
 
         let (window_start, window_end) = wide_window();
@@ -769,7 +824,7 @@ END:VCALENDAR\r\n";
         let calendar: Calendar = ICS_ALLDAY_EXDATE_VALUE_DATE.parse().unwrap();
         let event = first_event(&calendar);
 
-        let exdates = extract_multi_datetimes(event, "EXDATE", None);
+        let exdates = extract_multi_datetimes(event, "EXDATE", None, true);
         assert_eq!(
             exdates.len(),
             1,
@@ -807,7 +862,7 @@ END:VCALENDAR\r\n";
         let calendar: Calendar = ICS_ALLDAY_RDATE_VALUE_DATE.parse().unwrap();
         let event = first_event(&calendar);
 
-        let rdates = extract_multi_datetimes(event, "RDATE", None);
+        let rdates = extract_multi_datetimes(event, "RDATE", None, true);
         assert_eq!(rdates.len(), 1, "die VALUE=DATE-Form muss geparst werden");
 
         let dtstart = cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(
@@ -841,7 +896,7 @@ END:VCALENDAR\r\n";
     fn value_date_maps_to_berlin_midnight() {
         let calendar: Calendar = ICS_ALLDAY_EXDATE_VALUE_DATE.parse().unwrap();
         let event = first_event(&calendar);
-        let exdates = extract_multi_datetimes(event, "EXDATE", None);
+        let exdates = extract_multi_datetimes(event, "EXDATE", None, true);
 
         let got = exdates[0];
         assert_eq!(
@@ -863,8 +918,8 @@ END:VCALENDAR\r\n";
         let calendar: Calendar = ICS_ALLDAY_EXDATE_VALUE_DATE.parse().unwrap();
         let event = first_event(&calendar);
 
-        let with_ny = extract_multi_datetimes(event, "EXDATE", Some("America/New_York"));
-        let without = extract_multi_datetimes(event, "EXDATE", None);
+        let with_ny = extract_multi_datetimes(event, "EXDATE", Some("America/New_York"), true);
+        let without = extract_multi_datetimes(event, "EXDATE", None, true);
         assert_eq!(
             with_ny, without,
             "eine default-TZID darf einen zonenlosen DATE-Wert nicht verschieben"
@@ -931,5 +986,30 @@ END:VCALENDAR\r\n";
         let anchored = resolve_tzid_in_source_zone("W. Europe Standard Time", naive);
         assert_eq!(anchored.timezone(), chrono_tz::Europe::Berlin);
         assert_eq!(anchored.naive_local(), naive, "Wallclock bleibt erhalten");
+    }
+
+    // Gegencheck P1: der Datums-Zweig darf bei einer GETIMTEN Serie NICHT
+    // greifen. Faellt eine Okkurrenz zufaellig auf Berliner Mitternacht (hier
+    // New York 18:00 EDT), wuerde ein Datums-EXDATE sonst die falsche Instanz
+    // loeschen -- eine echte Belegung verschwaende und das Mitglied erschiene
+    // faelschlich FREI. Vor dem HI-03-Fix passierte hier nichts; der Fix hatte
+    // daraus kurzzeitig einen Fehler in der UNSICHEREN Richtung gemacht.
+    #[test]
+    fn value_date_is_ignored_on_a_timed_series() {
+        let calendar: Calendar = ICS_NY_MIDNIGHT_BERLIN_WITH_DATE_EXDATE.parse().unwrap();
+        let event = first_event(&calendar);
+
+        let exdates = extract_multi_datetimes(event, "EXDATE", None, false);
+        assert!(
+            exdates.is_empty(),
+            "eine Datumsform auf einer getimten Serie darf nicht verarbeitet werden"
+        );
+
+        let (dates, _limited) = expand_master(event);
+        assert_eq!(
+            dates.len(),
+            3,
+            "alle drei Instanzen bleiben -- lieber faelschlich belegt als faelschlich frei"
+        );
     }
 }

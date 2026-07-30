@@ -119,13 +119,19 @@ pub(crate) struct FeedRow {
     /// (Schritt 11), werden ab hier erstmals gelesen/geschrieben.
     pub(crate) etag: Option<String>,
     pub(crate) last_modified: Option<String>,
-    /// HI-02 A: Zeitpunkt des letzten Syncs -- entscheidet, ob der
-    /// Conditional-GET-Zustand noch verwendet werden darf (siehe
-    /// [`conditional_headers_for`]).
-    pub(crate) last_synced_at: Option<String>,
+    /// HI-02 A: Zeitpunkt des letzten VOLLABRUFS (HTTP 200), NICHT des letzten
+    /// Sync-Kontakts. Entscheidet, ob der Conditional-GET-Zustand noch
+    /// verwendet werden darf (siehe [`conditional_headers_for`]).
+    ///
+    /// Bewusst NICHT `last_synced_at`: das setzt der 304-Pfad
+    /// ([`handle_not_modified`]) bei jedem Kontakt neu. Eine Altersregel, die
+    /// dagegen misst, setzt genau die Uhr zurueck, die sie beobachten will --
+    /// erste Fassung dieses Fixes hatte exakt diesen Fehler und feuerte im
+    /// Normalbetrieb nie (400 Tage taeglicher Sync = 0 Vollabrufe).
+    pub(crate) last_full_fetch_at: Option<String>,
 }
 
-/// HI-02 A: Nach wie vielen Tagen ohne Vollabruf der gespeicherte
+/// HI-02 A: Nach wie vielen Tagen ohne VOLLABRUF der gespeicherte
 /// Conditional-GET-Zustand verworfen wird.
 ///
 /// Das Expansionsfenster (−7 Tage … +12 Monate, D-02) ist RELATIV zu „heute",
@@ -141,12 +147,14 @@ pub(crate) struct FeedRow {
 const CONDITIONAL_GET_MAX_AGE_DAYS: i64 = 7;
 
 /// HI-02 A: liefert die Conditional-GET-Header nur, solange der letzte
-/// Vollabruf nicht laenger als [`CONDITIONAL_GET_MAX_AGE_DAYS`] her ist.
+/// VOLLABRUF nicht laenger als [`CONDITIONAL_GET_MAX_AGE_DAYS`] her ist.
 ///
 /// `None` erzwingt einen Vollabruf (200 statt 304) und damit eine frische
-/// Expansion mit aktuellem Fenster. Ein fehlender oder unparsebarer
-/// `last_synced_at` gilt als „zu alt" -- fail-open Richtung Vollabruf, weil ein
-/// unnoetiger Download harmlos ist, ein eingefrorenes Fenster aber nicht.
+/// Expansion mit aktuellem Fenster. Ein fehlendes oder unparsebares
+/// `last_full_fetch_at` gilt als „zu alt" -- fail-open Richtung Vollabruf, weil
+/// ein unnoetiger Download harmlos ist, ein eingefrorenes Fenster aber nicht.
+/// Genau darueber laeuft auch die Migration: Bestandszeilen ohne Wert holen
+/// einmalig voll ab.
 pub(crate) fn conditional_headers_for(
     feed: &FeedRow,
     now: chrono::DateTime<chrono::Utc>,
@@ -155,7 +163,7 @@ pub(crate) fn conditional_headers_for(
         return None;
     }
 
-    let last = feed.last_synced_at.as_deref()?;
+    let last = feed.last_full_fetch_at.as_deref()?;
     // `datetime('now')` in SQLite schreibt "YYYY-MM-DD HH:MM:SS" (UTC, ohne Zone).
     let parsed = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M:%S")
         .or_else(|_| chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%dT%H:%M:%S"))
@@ -441,8 +449,10 @@ fn map_calendar_to_occurrences(
         let duration = master_end_berlin - dtstart_berlin;
         let summary = resolve_title(master, member_name);
 
-        let exdates = crate::recurrence::extract_multi_datetimes(master, "EXDATE", default_tzid);
-        let rdates = crate::recurrence::extract_multi_datetimes(master, "RDATE", default_tzid);
+        let exdates =
+            crate::recurrence::extract_multi_datetimes(master, "EXDATE", default_tzid, all_day);
+        let rdates =
+            crate::recurrence::extract_multi_datetimes(master, "RDATE", default_tzid, all_day);
 
         let (dates, limited) = if has_rrule {
             let rrule_value = master
@@ -613,7 +623,7 @@ pub(crate) async fn sync_member_feed_inner(
     // fragilen URL-Matches (member_id, url) -- die id ist jetzt ueberall ueber
     // FeedRow.id verfuegbar.
     sqlx::query(
-        "UPDATE member_feeds SET last_synced_at = datetime('now'), event_count = ?, last_error = NULL, \
+        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?, last_error = NULL, \
          etag = ?, last_modified = ? WHERE id = ?"
     )
     .bind(upsert_count as i64)
@@ -631,6 +641,12 @@ pub(crate) async fn sync_member_feed_inner(
 /// Testbarkeit ohne HTTP-Mock. Ruehrt AUSSCHLIESSLICH `last_synced_at` an --
 /// keine Blocker-Zeile, kein Generation-Delete, kein etag/last_modified
 /// (die gespeicherten Werte bleiben gueltig, der Server hat sie ja bestaetigt).
+///
+/// HI-02 A: `last_full_fetch_at` darf hier NIEMALS angefasst werden. Sonst
+/// setzt jeder 304 die Uhr zurueck, an der die Alters-Invalidierung misst, und
+/// der Conditional-GET-Zustand veraltet nie -- das Expansionsfenster friert
+/// dauerhaft ein. Genau diesen Fehler hatte die erste Fassung des Fixes.
+/// Abgesichert durch `age_check_survives_a_304_round_trip`.
 async fn handle_not_modified(
     pool: &sqlx::SqlitePool,
     feed_id: i64,
@@ -847,7 +863,7 @@ pub(crate) async fn sync_all_feeds_inner(
     // CDAV-02 / D-14 (Phase 15): inactive members are filtered out at query time.
     // Per D-15 already-imported feed blockers stay in the DB (no active cleanup).
     let rows = sqlx::query(
-        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_synced_at, \
+        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_full_fetch_at, \
          m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
@@ -866,7 +882,7 @@ pub(crate) async fn sync_all_feeds_inner(
             member_name: r.get("member_name"),
             etag: r.get("etag"),
             last_modified: r.get("last_modified"),
-            last_synced_at: r.get("last_synced_at"),
+            last_full_fetch_at: r.get("last_full_fetch_at"),
         })
         .collect();
 
@@ -1061,7 +1077,7 @@ pub async fn sync_single_member_feed(
     // does not pick individual members there. If this proves wrong in practice, add
     // `AND m.active = 1` here too — the change is trivial.
     let rows = sqlx::query(
-        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_synced_at, \
+        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_full_fetch_at, \
          m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
@@ -1081,7 +1097,7 @@ pub async fn sync_single_member_feed(
             member_name: r.get("member_name"),
             etag: r.get("etag"),
             last_modified: r.get("last_modified"),
-            last_synced_at: r.get("last_synced_at"),
+            last_full_fetch_at: r.get("last_full_fetch_at"),
         })
         .collect();
 
@@ -3940,7 +3956,7 @@ END:VCALENDAR\r\n";
     // HI-02 A: Alters-Invalidierung des Conditional-GET-Zustands
     // -------------------------------------------------------------------
 
-    fn feed_row_with(etag: Option<&str>, last_synced_at: Option<&str>) -> FeedRow {
+    fn feed_row_with(etag: Option<&str>, last_full_fetch_at: Option<&str>) -> FeedRow {
         FeedRow {
             id: 10,
             member_id: 1,
@@ -3949,7 +3965,7 @@ END:VCALENDAR\r\n";
             member_name: "Testmitglied".to_string(),
             etag: etag.map(str::to_string),
             last_modified: None,
-            last_synced_at: last_synced_at.map(str::to_string),
+            last_full_fetch_at: last_full_fetch_at.map(str::to_string),
         }
     }
 
@@ -4031,5 +4047,90 @@ END:VCALENDAR\r\n";
             .is_none(),
             "weder etag noch last_modified -> keine Header"
         );
+    }
+
+    // HI-02 A, Regressionstest fuer den Fehler der ERSTEN Fassung dieses Fixes:
+    // damals mass die Altersregel `last_synced_at`, das der 304-Pfad selbst auf
+    // jetzt setzt -- jeder 304 machte den Zustand wieder "frisch", die Grenze
+    // wurde nie erreicht (empirisch 0 Vollabrufe in 400 Tagen taeglichem Sync).
+    //
+    // Die damaligen Tests waren gruen, weil sie `conditional_headers_for`
+    // ISOLIERT mit handgesetzten Zeitstempeln pruefen und den Wert nie durch
+    // `handle_not_modified` zurueckschickten. Genau dieselbe Naht-Luecke, die
+    // schon CR-01 durchgelassen hatte: von beiden Seiten getestet, in der Mitte
+    // durchtrennt. Dieser Test schliesst den Kreis ueber die echte DB.
+    #[test]
+    fn age_check_survives_a_304_round_trip() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (1, 'M', 'm@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, label, etag, last_synced_at, \
+                 last_full_fetch_at) \
+                 VALUES (10, 1, 'https://feed.test/a.ics', 'F', '\"abc\"', \
+                 datetime('now','-30 days'), datetime('now','-30 days'))",
+            )
+            .execute(&pool)
+            .await
+            .expect("feed");
+
+            async fn load(pool: &sqlx::SqlitePool) -> FeedRow {
+                let r = sqlx::query(
+                    "SELECT id, member_id, url, filter_mode, etag, last_modified, \
+                     last_full_fetch_at FROM member_feeds WHERE id = 10",
+                )
+                .fetch_one(pool)
+                .await
+                .expect("feed laden");
+                FeedRow {
+                    id: r.get("id"),
+                    member_id: r.get("member_id"),
+                    url: r.get("url"),
+                    filter_mode: r.get("filter_mode"),
+                    member_name: "M".to_string(),
+                    etag: r.get("etag"),
+                    last_modified: r.get("last_modified"),
+                    last_full_fetch_at: r.get("last_full_fetch_at"),
+                }
+            }
+
+            let now = chrono::Utc::now();
+
+            assert!(
+                conditional_headers_for(&load(&pool).await, now).is_none(),
+                "Vorbedingung: 30 Tage alt -> Vollabruf muss erzwungen werden"
+            );
+
+            // DER entscheidende Schritt: ein 304 laeuft durch.
+            handle_not_modified(&pool, 10).await.expect("304-Pfad");
+
+            assert!(
+                conditional_headers_for(&load(&pool).await, now).is_none(),
+                "ein 304 darf die Altersuhr NICHT zuruecksetzen -- sonst erreicht die \
+                 Grenze nie und das Expansionsfenster friert dauerhaft ein"
+            );
+
+            // Gegenprobe: `last_synced_at` wurde vom 304 sehr wohl aktualisiert
+            // (die UI-Anzeige "Letzter Sync" und D-12 haengen daran).
+            let synced: String =
+                sqlx::query_scalar("SELECT last_synced_at FROM member_feeds WHERE id = 10")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("last_synced_at");
+            let full: String =
+                sqlx::query_scalar("SELECT last_full_fetch_at FROM member_feeds WHERE id = 10")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("last_full_fetch_at");
+            assert_ne!(
+                synced, full,
+                "der 304 aktualisiert last_synced_at, aber NICHT last_full_fetch_at"
+            );
+        });
     }
 }
