@@ -295,9 +295,30 @@ pub(crate) async fn delete_member_feed_inner(pool: &sqlx::SqlitePool, feed_id: i
 /// branches on `== "all_day"`; an unknown value would silently downgrade the
 /// filter to "no-op" on the next sync. update_setting's SEC-05 whitelist does
 /// not cover this column, so this command owns the gate.
+///
+/// HI-02 B: der Wechsel MUSS `etag`/`last_modified` mit zuruecksetzen. Der
+/// Filter greift erst bei der VERARBEITUNG (`push_occurrence`), nicht beim
+/// Fetch -- ohne Reset antwortet der Server beim naechsten Sync mit 304, es
+/// wird nichts neu verarbeitet, und die unter dem alten Filter geschriebenen
+/// Blocker-Zeilen bleiben unveraendert stehen. `all_day` -> `all` hiesse dann:
+/// getimte Termine werden nie nachgeliefert und das Mitglied erscheint
+/// faelschlich FREI -- die unsichere Seite des Phasen-Leitmotivs, und still.
+/// (Vor dem CR-01-Fix fiel das nicht auf, weil ein 304 damals noch mit einem
+/// harten Fehler endete.)
+///
+/// Dieselbe Pflicht gilt fuer JEDEN kuenftigen Schalter, der beeinflusst, wie
+/// ein unveraenderter Feed-Body verarbeitet wird.
 #[tauri::command]
 pub async fn update_member_feed_filter(
     state: State<'_, AppState>,
+    feed_id: i64,
+    filter_mode: String,
+) -> Result<()> {
+    update_member_feed_filter_inner(&state.db, feed_id, filter_mode).await
+}
+
+pub(crate) async fn update_member_feed_filter_inner(
+    pool: &sqlx::SqlitePool,
     feed_id: i64,
     filter_mode: String,
 ) -> Result<()> {
@@ -309,11 +330,13 @@ pub async fn update_member_feed_filter(
         )));
     }
 
-    sqlx::query("UPDATE member_feeds SET filter_mode = ? WHERE id = ?")
-        .bind(&filter_mode)
-        .bind(feed_id)
-        .execute(&state.db)
-        .await?;
+    sqlx::query(
+        "UPDATE member_feeds SET filter_mode = ?, etag = NULL, last_modified = NULL WHERE id = ?",
+    )
+    .bind(&filter_mode)
+    .bind(feed_id)
+    .execute(pool)
+    .await?;
 
     Ok(())
 }
@@ -778,6 +801,100 @@ mod tests {
                 l1_feed_id, None,
                 "bei mehr als einem Rest-Feed bleibt die Legacy-Zeile unveraendert NULL (kein Raten)"
             );
+        });
+    }
+
+    // HI-02 B: ein Filterwechsel MUSS etag/last_modified verwerfen. Sonst
+    // antwortet der Server beim naechsten Sync mit 304, es wird nichts neu
+    // verarbeitet, und die unter dem ALTEN Filter geschriebenen Blocker bleiben
+    // stehen -- bei 'all_day' -> 'all' fehlen dann die getimten Termine und das
+    // Mitglied erscheint faelschlich FREI. Seit dem CR-01-Fix scheitert das
+    // nicht mehr sichtbar, sondern still; deshalb dieser Test.
+    #[test]
+    fn filter_change_clears_conditional_get_state() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+
+            let feed_id = add_member_feed_inner(
+                &pool,
+                1,
+                "https://feed.test/a.ics".to_string(),
+                "F".to_string(),
+            )
+            .await
+            .expect("feed anlegen");
+
+            sqlx::query(
+                "UPDATE member_feeds SET filter_mode = 'all_day', etag = '\"abc123\"',                  last_modified = 'Wed, 21 Oct 2026 07:28:00 GMT' WHERE id = ?",
+            )
+            .bind(feed_id)
+            .execute(&pool)
+            .await
+            .expect("conditional-get-Zustand setzen");
+
+            update_member_feed_filter_inner(&pool, feed_id, "all".to_string())
+                .await
+                .expect("filter umstellen");
+
+            let row = sqlx::query(
+                "SELECT filter_mode, etag, last_modified FROM member_feeds WHERE id = ?",
+            )
+            .bind(feed_id)
+            .fetch_one(&pool)
+            .await
+            .expect("feed lesen");
+
+            assert_eq!(row.get::<String, _>("filter_mode"), "all");
+            assert_eq!(
+                row.get::<Option<String>, _>("etag"),
+                None,
+                "etag muss verworfen werden, sonst liefert der naechste Sync 304"
+            );
+            assert_eq!(
+                row.get::<Option<String>, _>("last_modified"),
+                None,
+                "last_modified muss ebenfalls verworfen werden"
+            );
+        });
+    }
+
+    // Gegenprobe: ein ungueltiger Wert wird abgelehnt UND darf den
+    // Conditional-GET-Zustand nicht anfassen (sonst kostet jede Fehleingabe
+    // einen unnoetigen Vollabruf).
+    #[test]
+    fn rejected_filter_value_leaves_conditional_get_state_intact() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+
+            let feed_id = add_member_feed_inner(
+                &pool,
+                1,
+                "https://feed.test/b.ics".to_string(),
+                "F".to_string(),
+            )
+            .await
+            .expect("feed anlegen");
+
+            sqlx::query("UPDATE member_feeds SET etag = '\"keep-me\"' WHERE id = ?")
+                .bind(feed_id)
+                .execute(&pool)
+                .await
+                .expect("etag setzen");
+
+            let err = update_member_feed_filter_inner(&pool, feed_id, "bogus".to_string())
+                .await
+                .expect_err("ungueltiger filter_mode muss abgelehnt werden");
+            assert!(err.to_string().contains("Ungueltiger filter_mode"));
+
+            let etag: Option<String> =
+                sqlx::query_scalar("SELECT etag FROM member_feeds WHERE id = ?")
+                    .bind(feed_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("etag lesen");
+            assert_eq!(etag.as_deref(), Some("\"keep-me\""));
         });
     }
 }
