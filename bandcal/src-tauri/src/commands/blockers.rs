@@ -119,6 +119,63 @@ pub(crate) struct FeedRow {
     /// (Schritt 11), werden ab hier erstmals gelesen/geschrieben.
     pub(crate) etag: Option<String>,
     pub(crate) last_modified: Option<String>,
+    /// HI-02 A: Zeitpunkt des letzten Syncs -- entscheidet, ob der
+    /// Conditional-GET-Zustand noch verwendet werden darf (siehe
+    /// [`conditional_headers_for`]).
+    pub(crate) last_synced_at: Option<String>,
+}
+
+/// HI-02 A: Nach wie vielen Tagen ohne Vollabruf der gespeicherte
+/// Conditional-GET-Zustand verworfen wird.
+///
+/// Das Expansionsfenster (−7 Tage … +12 Monate, D-02) ist RELATIV zu „heute",
+/// wird bei einem 304 aber nie neu berechnet -- der Feed-Body kommt ja gar
+/// nicht erst an. Bei einem inhaltlich stabilen Feed (und ein RRULE-Master ist
+/// genau der byte-stabile Fall) wandert das Fenster damit weiter, ohne dass am
+/// rechten Rand je neue Serien-Instanzen nachgezogen werden. Sichtbar wird das
+/// erst bei Planung mit rund einem Jahr Vorlauf -- also genau dann, wenn es
+/// weh tut (Festival-/Gig-Vorlauf).
+///
+/// Sieben Tage kosten hoechstens einen Vollabruf pro Feed und Woche und halten
+/// den Fensterrand hoechstens eine Woche hinter der Realitaet.
+const CONDITIONAL_GET_MAX_AGE_DAYS: i64 = 7;
+
+/// HI-02 A: liefert die Conditional-GET-Header nur, solange der letzte
+/// Vollabruf nicht laenger als [`CONDITIONAL_GET_MAX_AGE_DAYS`] her ist.
+///
+/// `None` erzwingt einen Vollabruf (200 statt 304) und damit eine frische
+/// Expansion mit aktuellem Fenster. Ein fehlender oder unparsebarer
+/// `last_synced_at` gilt als „zu alt" -- fail-open Richtung Vollabruf, weil ein
+/// unnoetiger Download harmlos ist, ein eingefrorenes Fenster aber nicht.
+pub(crate) fn conditional_headers_for(
+    feed: &FeedRow,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<crate::net_safety::ConditionalHeaders> {
+    if feed.etag.is_none() && feed.last_modified.is_none() {
+        return None;
+    }
+
+    let last = feed.last_synced_at.as_deref()?;
+    // `datetime('now')` in SQLite schreibt "YYYY-MM-DD HH:MM:SS" (UTC, ohne Zone).
+    let parsed = chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(last, "%Y-%m-%dT%H:%M:%S"))
+        .ok()?;
+    let age = now.naive_utc() - parsed;
+
+    if age > chrono::Duration::days(CONDITIONAL_GET_MAX_AGE_DAYS) {
+        log::info!(
+            "Feed {}: Conditional-GET-Zustand ist {} Tage alt -- erzwinge Vollabruf, damit das \
+             Expansionsfenster nachwaechst (HI-02 A)",
+            feed.id,
+            age.num_days()
+        );
+        return None;
+    }
+
+    Some(crate::net_safety::ConditionalHeaders {
+        etag: feed.etag.clone(),
+        last_modified: feed.last_modified.clone(),
+    })
 }
 
 /// One parsed occurrence from a member's ICS feed, ready to persist.
@@ -465,12 +522,12 @@ pub(crate) async fn sync_member_feed_inner(
     // (Abschluss FEED-03/FEED-05, zweite Call-Site in feeds.rs). FEED-11/D-04:
     // gespeicherte ETag/Last-Modified-Werte werden als Conditional-GET-Header
     // mitgeschickt.
+    // HI-02 A: der gespeicherte Conditional-GET-Zustand wird nach
+    // CONDITIONAL_GET_MAX_AGE_DAYS verworfen, sonst friert ein inhaltlich
+    // stabiler Feed das rollende Expansionsfenster dauerhaft ein.
     let response = crate::net_safety::fetch_feed_pinned(
         &normalized_url,
-        Some(crate::net_safety::ConditionalHeaders {
-            etag: feed.etag.clone(),
-            last_modified: feed.last_modified.clone(),
-        }),
+        conditional_headers_for(feed, Utc::now()),
     )
     .await?;
 
@@ -790,7 +847,7 @@ pub(crate) async fn sync_all_feeds_inner(
     // CDAV-02 / D-14 (Phase 15): inactive members are filtered out at query time.
     // Per D-15 already-imported feed blockers stay in the DB (no active cleanup).
     let rows = sqlx::query(
-        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, \
+        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_synced_at, \
          m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
@@ -809,6 +866,7 @@ pub(crate) async fn sync_all_feeds_inner(
             member_name: r.get("member_name"),
             etag: r.get("etag"),
             last_modified: r.get("last_modified"),
+            last_synced_at: r.get("last_synced_at"),
         })
         .collect();
 
@@ -1003,7 +1061,7 @@ pub async fn sync_single_member_feed(
     // does not pick individual members there. If this proves wrong in practice, add
     // `AND m.active = 1` here too — the change is trivial.
     let rows = sqlx::query(
-        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, \
+        "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_synced_at, \
          m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
@@ -1023,6 +1081,7 @@ pub async fn sync_single_member_feed(
             member_name: r.get("member_name"),
             etag: r.get("etag"),
             last_modified: r.get("last_modified"),
+            last_synced_at: r.get("last_synced_at"),
         })
         .collect();
 
@@ -3875,5 +3934,102 @@ END:VCALENDAR\r\n";
                 "caldav-Zeile muss deletable=0 sein"
             );
         });
+    }
+
+    // -------------------------------------------------------------------
+    // HI-02 A: Alters-Invalidierung des Conditional-GET-Zustands
+    // -------------------------------------------------------------------
+
+    fn feed_row_with(etag: Option<&str>, last_synced_at: Option<&str>) -> FeedRow {
+        FeedRow {
+            id: 10,
+            member_id: 1,
+            url: "https://feed.test/a.ics".to_string(),
+            filter_mode: "all".to_string(),
+            member_name: "Testmitglied".to_string(),
+            etag: etag.map(str::to_string),
+            last_modified: None,
+            last_synced_at: last_synced_at.map(str::to_string),
+        }
+    }
+
+    fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+        use chrono::TimeZone;
+        chrono::Utc.from_utc_datetime(
+            &chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap(),
+        )
+    }
+
+    // Frischer Zustand -> Conditional GET greift, der Server darf mit 304
+    // antworten. Das ist der Normalfall und muss erhalten bleiben.
+    #[test]
+    fn conditional_headers_kept_while_state_is_fresh() {
+        let feed = feed_row_with(Some("\"abc\""), Some("2026-07-30 09:00:00"));
+        let headers = conditional_headers_for(&feed, at("2026-08-02 09:00:00"));
+        assert!(
+            headers.is_some(),
+            "3 Tage alt -- der Conditional GET muss weiter genutzt werden"
+        );
+        assert_eq!(headers.unwrap().etag.as_deref(), Some("\"abc\""));
+    }
+
+    // Ueber der Altersgrenze -> Header werden verworfen, der naechste Sync holt
+    // den Feed voll ab und expandiert mit frischem Fenster (der eigentliche
+    // HI-02-A-Fix).
+    #[test]
+    fn conditional_headers_dropped_once_state_is_stale() {
+        let feed = feed_row_with(Some("\"abc\""), Some("2026-07-01 09:00:00"));
+        assert!(
+            conditional_headers_for(&feed, at("2026-07-30 09:00:00")).is_none(),
+            "29 Tage alt -- es MUSS ein Vollabruf erzwungen werden, sonst waechst \
+             das Expansionsfenster nie nach"
+        );
+    }
+
+    // Genau an der Grenze noch gueltig -- die Regel ist ">", nicht ">=", damit
+    // ein taeglicher Sync nicht am Stichtag zufaellig kippt.
+    #[test]
+    fn conditional_headers_survive_exactly_at_the_age_limit() {
+        let feed = feed_row_with(Some("\"abc\""), Some("2026-07-23 09:00:00"));
+        assert!(
+            conditional_headers_for(&feed, at("2026-07-30 09:00:00")).is_some(),
+            "exakt 7 Tage sind noch innerhalb der Grenze"
+        );
+    }
+
+    // Unbekanntes/fehlendes last_synced_at -> fail-open Richtung Vollabruf.
+    // Ein unnoetiger Download ist harmlos, ein eingefrorenes Fenster nicht.
+    #[test]
+    fn missing_or_unparseable_last_sync_forces_full_fetch() {
+        assert!(
+            conditional_headers_for(
+                &feed_row_with(Some("\"abc\""), None),
+                at("2026-07-30 09:00:00")
+            )
+            .is_none(),
+            "ohne last_synced_at darf kein Conditional GET riskiert werden"
+        );
+        assert!(
+            conditional_headers_for(
+                &feed_row_with(Some("\"abc\""), Some("kaputt")),
+                at("2026-07-30 09:00:00")
+            )
+            .is_none(),
+            "unparsebarer Zeitstempel ebenso"
+        );
+    }
+
+    // Ohne gespeicherten Zustand gibt es nichts mitzuschicken -- und es darf
+    // auch keine leere ConditionalHeaders-Struktur rausgehen.
+    #[test]
+    fn no_stored_state_means_no_conditional_headers() {
+        assert!(
+            conditional_headers_for(
+                &feed_row_with(None, Some("2026-07-30 09:00:00")),
+                at("2026-07-30 09:30:00")
+            )
+            .is_none(),
+            "weder etag noch last_modified -> keine Header"
+        );
     }
 }
