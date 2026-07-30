@@ -146,7 +146,7 @@ pub(crate) fn extract_multi_datetimes(
     key: &str,
     default_tzid: Option<&str>,
 ) -> Vec<DateTime<ChronoTz>> {
-    use chrono::TimeZone;
+    use chrono::{NaiveTime, TimeZone};
     use icalendar::Component;
 
     let Some(properties) = event.multi_properties().get(key) else {
@@ -166,7 +166,38 @@ pub(crate) fn extract_multi_datetimes(
                     Ok(naive) => {
                         icalendar::CalendarDateTime::Utc(chrono::Utc.from_utc_datetime(&naive))
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        log::warn!("{} mit unparsebarem UTC-Wert uebersprungen: {:?}", key, raw);
+                        continue;
+                    }
+                }
+            } else if !raw.contains('T') {
+                // HI-03: die DATUMS-Form `EXDATE;VALUE=DATE:20260609`. Das ist die
+                // Standardausgabe von Google Calendar und Outlook fuer GANZTAEGIGE
+                // Serien und fiel vorher durch alle drei DateTime-Zweige auf
+                // `continue` -- still, ohne Warnung. Folge: eine geloeschte Instanz
+                // tauchte trotzdem als Blocker auf (EXDATE), und bei RDATE fehlte
+                // umgekehrt eine Zusatz-Okkurrenz, das Mitglied erschien also
+                // faelschlich FREI. Verletzte D-05 ("EXDATE/gestrichene Instanzen
+                // werden entfernt"), nicht D-06 (das regelt nur unparsebare RRULEs).
+                //
+                // Ein DATE ist per RFC 5545 zonenlos, eine etwaige TZID wird darum
+                // bewusst ignoriert. Mitternacht als `Floating` -- exakt wie
+                // `blockers.rs::to_calendar_dt_lossy` es fuer den DTSTART einer
+                // ganztaegigen Serie tut. Nur so treffen die Schluessel: die
+                // Master-Okkurrenz entsteht aus demselben Floating-Mitternacht-Wert.
+                match chrono::NaiveDate::parse_from_str(raw, "%Y%m%d") {
+                    Ok(date) => {
+                        icalendar::CalendarDateTime::Floating(date.and_time(NaiveTime::MIN))
+                    }
+                    Err(_) => {
+                        log::warn!(
+                            "{} mit unparsebarem Datumswert uebersprungen: {:?}",
+                            key,
+                            raw
+                        );
+                        continue;
+                    }
                 }
             } else if let Some(tz) = own_tzid.or(default_tzid) {
                 match chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S") {
@@ -174,12 +205,18 @@ pub(crate) fn extract_multi_datetimes(
                         date_time: naive,
                         tzid: tz.to_string(),
                     },
-                    Err(_) => continue,
+                    Err(_) => {
+                        log::warn!("{} mit unparsebarem Zeitwert uebersprungen: {:?}", key, raw);
+                        continue;
+                    }
                 }
             } else {
                 match chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S") {
                     Ok(naive) => icalendar::CalendarDateTime::Floating(naive),
-                    Err(_) => continue,
+                    Err(_) => {
+                        log::warn!("{} mit unparsebarem Zeitwert uebersprungen: {:?}", key, raw);
+                        continue;
+                    }
                 }
             };
             out.push(cal_dt_to_berlin(&cal_dt));
@@ -337,6 +374,41 @@ RDATE;TZID=Europe/Berlin:20260609T180000,20260616T180000\r\n\
 SUMMARY:Sonderprobe\r\n\
 END:VEVENT\r\n\
 END:VCALENDAR\r\n";
+
+    /// HI-03: ganztaegige Wochenserie mit `EXDATE;VALUE=DATE` -- die Standardform,
+    /// die Google Calendar und Outlook fuer geloeschte Einzeltermine ganztaegiger
+    /// Serien ausgeben. DTSTART traegt hier ebenfalls VALUE=DATE (kein TZID, per
+    /// RFC 5545 zonenlos).
+    const ICS_ALLDAY_EXDATE_VALUE_DATE: &str = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:allday-exdate@test\r\n",
+        "DTSTART;VALUE=DATE:20260602\r\n",
+        "DTEND;VALUE=DATE:20260603\r\n",
+        "RRULE:FREQ=WEEKLY;COUNT=4\r\n",
+        "EXDATE;VALUE=DATE:20260609\r\n",
+        "SUMMARY:Ganztagsprobe\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+
+    /// HI-03, der gefaehrlichere Zwilling: dieselbe Datumsform bei RDATE. Ein
+    /// stiller Drop laesst hier eine Okkurrenz FEHLEN -- das Mitglied erscheint
+    /// faelschlich FREI, die unsichere Richtung des Phasen-Leitmotivs.
+    const ICS_ALLDAY_RDATE_VALUE_DATE: &str = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:allday-rdate@test\r\n",
+        "DTSTART;VALUE=DATE:20260602\r\n",
+        "DTEND;VALUE=DATE:20260603\r\n",
+        "RRULE:FREQ=WEEKLY;COUNT=2\r\n",
+        "RDATE;VALUE=DATE:20260701\r\n",
+        "SUMMARY:Ganztags-Sonderprobe\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
 
     /// FEED-02 RECURRENCE-ID-Override-Testfall (Google-Stil, UTC-Zeiten, A2 --
     /// Pflicht-Fixture). DTSTART/RECURRENCE-ID stehen in der "...Z"-UTC-Form --
@@ -637,6 +709,116 @@ END:VCALENDAR\r\n";
         assert_eq!(
             format_berlin_pseudo_utc(cal_dt_to_berlin(&floating)),
             "2026-06-02T18:00:00.000Z"
+        );
+    }
+
+    // HI-03: `EXDATE;VALUE=DATE` muss die Instanz wirklich entfernen. Vorher fiel
+    // die Datumsform durch alle DateTime-Zweige auf `continue` -- still, und die
+    // geloeschte Instanz blieb als Blocker stehen (D-05-Verstoss).
+    #[test]
+    fn exdate_value_date_removes_occurrence_of_all_day_series() {
+        let calendar: Calendar = ICS_ALLDAY_EXDATE_VALUE_DATE.parse().unwrap();
+        let event = first_event(&calendar);
+
+        let exdates = extract_multi_datetimes(event, "EXDATE", None);
+        assert_eq!(
+            exdates.len(),
+            1,
+            "die VALUE=DATE-Form muss geparst werden, nicht still verworfen"
+        );
+
+        let dtstart = cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 2)
+                .unwrap()
+                .and_time(chrono::NaiveTime::MIN),
+        ));
+        let set = build_rruleset(
+            dtstart,
+            event.property_value("RRULE").unwrap(),
+            &exdates,
+            &[],
+        )
+        .unwrap();
+        let (window_start, window_end) = wide_window();
+        let (dates, _limited) = expand(set, window_start, window_end);
+
+        assert_eq!(dates.len(), 3, "COUNT=4 minus eine gestrichene Instanz");
+        assert!(
+            !dates
+                .iter()
+                .any(|d| d.date_naive() == chrono::NaiveDate::from_ymd_opt(2026, 6, 9).unwrap()),
+            "der 09.06. ist per EXDATE gestrichen und darf nicht als Blocker erscheinen"
+        );
+    }
+
+    // HI-03, gefaehrlichere Richtung: ein still verworfenes `RDATE;VALUE=DATE`
+    // laesst eine Okkurrenz FEHLEN -- das Mitglied erschiene faelschlich FREI.
+    #[test]
+    fn rdate_value_date_adds_occurrence_of_all_day_series() {
+        let calendar: Calendar = ICS_ALLDAY_RDATE_VALUE_DATE.parse().unwrap();
+        let event = first_event(&calendar);
+
+        let rdates = extract_multi_datetimes(event, "RDATE", None);
+        assert_eq!(rdates.len(), 1, "die VALUE=DATE-Form muss geparst werden");
+
+        let dtstart = cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 2)
+                .unwrap()
+                .and_time(chrono::NaiveTime::MIN),
+        ));
+        let set = build_rruleset(
+            dtstart,
+            event.property_value("RRULE").unwrap(),
+            &[],
+            &rdates,
+        )
+        .unwrap();
+        let (window_start, window_end) = wide_window();
+        let (dates, _limited) = expand(set, window_start, window_end);
+
+        assert_eq!(dates.len(), 3, "COUNT=2 plus eine RDATE-Zusatzinstanz");
+        assert!(
+            dates
+                .iter()
+                .any(|d| d.date_naive() == chrono::NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+            "der 01.07. kommt per RDATE dazu -- fehlt er, gilt das Mitglied faelschlich als frei"
+        );
+    }
+
+    // Die Datumsform muss auf Berliner Mitternacht abbilden -- exakt wie
+    // `blockers.rs::to_calendar_dt_lossy` den DTSTART einer ganztaegigen Serie
+    // konvertiert. Nur dann treffen EXDATE-Schluessel die Master-Okkurrenzen.
+    #[test]
+    fn value_date_maps_to_berlin_midnight() {
+        let calendar: Calendar = ICS_ALLDAY_EXDATE_VALUE_DATE.parse().unwrap();
+        let event = first_event(&calendar);
+        let exdates = extract_multi_datetimes(event, "EXDATE", None);
+
+        let got = exdates[0];
+        assert_eq!(
+            got.date_naive(),
+            chrono::NaiveDate::from_ymd_opt(2026, 6, 9).unwrap()
+        );
+        assert_eq!(
+            got.time(),
+            chrono::NaiveTime::MIN,
+            "ein DATE ist zonenlos und wird auf Mitternacht abgebildet"
+        );
+    }
+
+    // Eine gesetzte TZID darf die Datumsform NICHT verschieben (RFC 5545: ein
+    // DATE ist zonenlos). Sonst laege die Instanz je nach Feed-Zone einen Tag
+    // daneben und der EXDATE-Schluessel traefe nicht mehr.
+    #[test]
+    fn value_date_ignores_tzid() {
+        let calendar: Calendar = ICS_ALLDAY_EXDATE_VALUE_DATE.parse().unwrap();
+        let event = first_event(&calendar);
+
+        let with_ny = extract_multi_datetimes(event, "EXDATE", Some("America/New_York"));
+        let without = extract_multi_datetimes(event, "EXDATE", None);
+        assert_eq!(
+            with_ny, without,
+            "eine default-TZID darf einen zonenlosen DATE-Wert nicht verschieben"
         );
     }
 }
