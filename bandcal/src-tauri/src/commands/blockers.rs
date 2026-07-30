@@ -474,6 +474,16 @@ pub(crate) async fn sync_member_feed_inner(
     // Werte bleiben unveraendert (der Server hat ja bestaetigt, dass sie noch
     // aktuell sind).
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        // Bewusst INFO, nicht DEBUG: ob der Conditional GET greift, war bis
+        // hierher im Betrieb voellig unbeobachtbar -- der Zweig loggte nichts,
+        // und ein 304 sieht in der UI wie ein Sync ohne Aenderungen aus. Genau
+        // deshalb blieb CR-01 (304 wurde als Redirect fehlklassifiziert und
+        // endete in einem harten Fehler) so lange unentdeckt. Diese Zeile ist
+        // die Abnahmebedingung von FEED-11/D-04.
+        log::info!(
+            "Feed {} unveraendert (HTTP 304) -- nur last_synced_at aktualisiert, Blocker bleiben unangetastet",
+            feed.id
+        );
         handle_not_modified(db, feed.id).await?;
         return Ok((0, vec![]));
     }
