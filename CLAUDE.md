@@ -1,7 +1,5 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
-
 ## Project Overview
 
 BandCal is a **Tauri 2.0 desktop app** for managing band schedules — events, member availability (blockers), ICS email invitations, and CalDAV/iCloud calendar sync. The UI is entirely in **German**. Targets Windows and macOS.
@@ -32,9 +30,18 @@ npm run tauri build
 
 # Rust-only type check (faster feedback)
 cd src-tauri && cargo check
+
+# Lint (ESLint)
+npm run lint
+
+# Format all files / check formatting (Prettier)
+npm run format
+npm run format:check
 ```
 
-Tests: Vitest on the frontend (`cd bandcal && npm run test`, config in `bandcal/vitest.config.ts` — covers hooks/lib) and Rust unit tests on the backend (`cd bandcal/src-tauri && cargo test`). Coverage is partial; remaining validation is manual.
+A Husky pre-commit hook (`prepare` script, `.husky/` in `bandcal/`) runs `lint-staged`: Prettier on `*.{ts,tsx,css,json}` plus `eslint --fix --max-warnings 0` on `*.{ts,tsx}`.
+
+Tests: Vitest on the frontend (`cd bandcal && npm run test`, config in `bandcal/vitest.config.ts` — covers hooks/lib) and Rust unit tests on the backend (`cd bandcal/src-tauri && cargo test`). Coverage is partial; remaining validation is manual. For QA, tests, and regression checks use the `qa-bandcal` skill.
 
 ## Architecture
 
@@ -48,7 +55,7 @@ React (TypeScript)  ──invoke()──>  Tauri Commands (Rust)  ──>  SQLit
 
 **Routing:** `createHashRouter` (React Router v7). HashRouter is required — Tauri's custom protocol breaks HTML5 history API. Routes: `/`, `/members`, `/events`, `/calendar`, `/blockers`, `/settings`. All wrapped in `AppShell` layout.
 
-**Styling:** Tailwind CSS v4 (CSS-first, no `tailwind.config.js`). Design tokens defined as CSS variables in `src/index.css`. shadcn/ui components (New York variant) in `src/components/ui/`. Path alias: `@/` → `./src/`. **No `'use client'` directives** in `components/ui/*.tsx` — those are Next.js Server-Components scaffolding artefacts and have no effect in a Vite + Tauri SPA. The shadcn CLI emits them; strip on copy-in. (Cleaned up in 50-FEB15.)
+**Styling:** Tailwind CSS v4 (CSS-first, no `tailwind.config.js`). Design tokens defined as CSS variables in `src/index.css`. shadcn/ui components (New York variant) in `src/components/ui/`. Path alias: `@/` → `./src/`. **No `'use client'` directives** in `components/ui/*.tsx` — those are Next.js Server-Components scaffolding artefacts and have no effect in a Vite + Tauri SPA. The shadcn CLI emits them; strip on copy-in.
 
 **Rust backend:** 8 command modules in `src-tauri/src/commands/`. Each receives `State<'_, AppState>` containing `SqlitePool` + `Arc<AtomicBool>` (sync cancellation). Error handling via `AppError` enum (thiserror + serde::Serialize). Uses runtime `sqlx::query()` — no compile-time macros, no DATABASE_URL needed.
 
