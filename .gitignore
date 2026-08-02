@@ -8,11 +8,18 @@
 # IDE workspace settings
 .vscode/
 
-# SQLite working databases at repo root (dev runtime artefacts)
-/bandcal.sqlite
-/bandcal.sqlite-shm
-/bandcal.sqlite-wal
-/bandcal-backup.sqlite*
+# SQLite working databases at repo root (dev runtime artefacts).
+# Bewusst als Catch-all: Sicherungen entstehen ad hoc unter wechselnden Namen
+# (bandcal.pre-0.4.bak.sqlite, bandcal.SAFETY-*.sqlite) und enthalten ECHTE
+# Mitglieds-/Termindaten. Das Repo ist veroeffentlicht -- ein `git add -A`
+# darf sie niemals erfassen.
+/*.sqlite
+/*.sqlite-shm
+/*.sqlite-wal
+
+# Ad-hoc Sicherungskopien von Arbeitsdateien
+/*.bak
+/*.bak.*
 
 # Logs
 /bandcal.log
