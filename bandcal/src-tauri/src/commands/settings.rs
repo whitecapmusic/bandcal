@@ -120,9 +120,14 @@ pub struct Settings {
 /// Renderer-facing settings DTO (M-15).
 ///
 /// Mirrors `Settings` but NEVER carries the plaintext SMTP / CalDAV passwords to
-/// the frontend. Instead it exposes `smtp_password_set` / `caldav_password_set`
-/// booleans so the UI can show "a password is stored" without ever holding the
+/// the frontend. Instead it exposes `smtp_password_state` / `caldav_password_state`
+/// so the UI can show whether a password is stored without ever holding the
 /// secret. The actual value is fetched on demand via `reveal_password` (eye-click).
+/// D-10: a raw ciphertext that cannot be decrypted on this machine (e.g. a
+/// shared NAS database written by a different Windows user) is a THIRD state,
+/// not a boolean -- `unset`/`set` alone cannot distinguish "no password" from
+/// "a password exists but isn't readable here", and conflating the two would
+/// let the UI silently gate a save/test action that is bound to fail.
 /// Field names stay snake_case (no rename) to match the existing TS `Settings`.
 #[derive(Debug, serde::Serialize)]
 pub struct SettingsPublic {
@@ -134,7 +139,7 @@ pub struct SettingsPublic {
     pub smtp_host: String,
     pub smtp_port: i64,
     pub smtp_user: String,
-    pub smtp_password_set: bool,
+    pub smtp_password_state: crate::crypto::PasswordState,
     pub smtp_encryption: String,
     pub smtp_last_test_at: Option<String>,
     pub smtp_last_test_ok: i64,
@@ -142,7 +147,7 @@ pub struct SettingsPublic {
     pub band_name: String,
     pub caldav_url: String,
     pub caldav_username: String,
-    pub caldav_password_set: bool,
+    pub caldav_password_state: crate::crypto::PasswordState,
     pub caldav_calendar_path: String,
     pub caldav_calendar_name: String,
     pub caldav_server_url: String,
@@ -160,8 +165,8 @@ pub struct SettingsPublic {
 impl From<Settings> for SettingsPublic {
     fn from(s: Settings) -> Self {
         SettingsPublic {
-            smtp_password_set: !s.smtp_password.is_empty(),
-            caldav_password_set: !s.caldav_password.is_empty(),
+            smtp_password_state: crate::crypto::password_state(&s.smtp_password),
+            caldav_password_state: crate::crypto::password_state(&s.caldav_password),
             id: s.id,
             theme: s.theme,
             timezone: s.timezone,
@@ -1561,17 +1566,23 @@ mod tests {
     fn settings_public_never_serializes_plaintext_passwords() {
         block_on(async {
             let pool = mem_pool().await;
+            let smtp_ct = crate::crypto::encrypt_secret("smtp-secret").expect("encrypt");
             sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = '' WHERE id = 1")
-                .bind("smtp-secret")
+                .bind(&smtp_ct)
                 .execute(&pool)
                 .await
                 .expect("set smtp password");
 
             let public: SettingsPublic = get_settings_inner(&pool).await.expect("settings").into();
-            assert!(public.smtp_password_set, "non-empty smtp password -> set");
-            assert!(
-                !public.caldav_password_set,
-                "empty caldav password -> not set"
+            assert_eq!(
+                public.smtp_password_state,
+                crate::crypto::PasswordState::Set,
+                "non-empty smtp password -> set"
+            );
+            assert_eq!(
+                public.caldav_password_state,
+                crate::crypto::PasswordState::Unset,
+                "empty caldav password -> unset"
             );
 
             let json = serde_json::to_string(&public).expect("serialize");
@@ -1585,8 +1596,32 @@ mod tests {
                 "no plaintext password keys may be present: {}",
                 json
             );
-            assert!(json.contains("\"smtp_password_set\":true"));
-            assert!(json.contains("\"caldav_password_set\":false"));
+            assert!(json.contains("\"smtp_password_state\":\"set\""));
+            assert!(json.contains("\"caldav_password_state\":\"unset\""));
+        });
+    }
+
+    #[test]
+    fn settings_public_reports_unreadable_state() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let corrupt = format!("{}not-valid-base64!!!", crate::crypto::ENC_PREFIX);
+            sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = '' WHERE id = 1")
+                .bind(&corrupt)
+                .execute(&pool)
+                .await
+                .expect("set corrupt smtp_password");
+
+            let public: SettingsPublic = get_settings_inner(&pool).await.expect("settings").into();
+            let json = serde_json::to_string(&public).expect("serialize");
+
+            assert!(json.contains("\"smtp_password_state\":\"unreadable\""));
+            assert!(json.contains("\"caldav_password_state\":\"unset\""));
+            assert!(
+                !json.contains(&corrupt),
+                "the raw ciphertext must never be serialized to the renderer: {}",
+                json
+            );
         });
     }
 
