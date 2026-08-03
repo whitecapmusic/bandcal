@@ -1,6 +1,7 @@
 pub mod caldav;
 mod commands;
 pub mod config;
+mod crypto;
 pub mod dateutil;
 mod db;
 mod error;

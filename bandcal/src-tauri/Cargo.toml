@@ -40,6 +40,11 @@ base64 = "0.22"
 log = "0.4"
 fern = { version = "0.7", features = ["colored"] }
 rrule = "0.14.0"
+windows = { version = "0.61", features = [
+    "Win32_Security_Cryptography",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
 
 [lints.clippy]
 all = "deny"
