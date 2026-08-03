@@ -8,6 +8,8 @@ const DB_PATH_ADOPTED_FROM_KEY = 'bandcal:dbPathAdoptedFrom';
 
 export function DatabasePathSection() {
   const [dbPath, setDbPath] = useState('');
+  const [dbIsNetwork, setDbIsNetwork] = useState(false);
+  const [dbIsCustom, setDbIsCustom] = useState(false);
   const [isChanging, setIsChanging] = useState(false);
   const [resetOpen, setResetOpen] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
@@ -20,7 +22,11 @@ export function DatabasePathSection() {
   useEffect(() => {
     api
       .getDbPath()
-      .then(setDbPath)
+      .then((info) => {
+        setDbPath(info.path);
+        setDbIsNetwork(info.isNetwork);
+        setDbIsCustom(info.isCustom);
+      })
       .catch(() => {});
   }, []);
 
@@ -35,10 +41,37 @@ export function DatabasePathSection() {
     }
   }, []);
 
-  const isNetworkPath = dbPath.startsWith('\\\\') || dbPath.startsWith('//');
+  // D-21 (erste Stelle): ein Pfadwechsel kann den Warntoast nicht direkt
+  // zeigen -- bei Erfolg startet die App neu, bevor eine Meldung sichtbar
+  // wäre. Der Marker aus handleChange/handleAdoptExisting/
+  // handleOverwriteExisting überlebt den Neustart; hier wird er nach dem
+  // Neustart ausgewertet und in jedem Fall entfernt, damit er nicht bis zum
+  // übernächsten Start liegen bleibt. Keine zweite Bestätigung -- die Wahl
+  // bleibt frei, der NAS-Sharing-Fall ist ein gewollter Flow.
+  useEffect(() => {
+    const changed = localStorage.getItem('bandcal:dbPathChanged');
+    if (!changed) return;
+    localStorage.removeItem('bandcal:dbPathChanged');
+    api
+      .getDbPath()
+      .then((info) => {
+        if (info.isNetwork) {
+          toast.warning(
+            'Netzlaufwerk erkannt — SQLite über SMB/NFS ist nicht vollständig zuverlässig.',
+            {
+              description:
+                'Der Speicherort wird trotzdem übernommen. Greifen Sie nicht gleichzeitig von mehreren Rechnern zu.',
+              duration: 10000,
+            },
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   async function handleChange() {
     setIsChanging(true);
+    localStorage.setItem('bandcal:dbPathChanged', '1');
     try {
       // PERS-06: null means either applied directly (app restarts, this call
       // never actually resolves in that case) or a self-copy no-op (D-05,
@@ -50,6 +83,7 @@ export function DatabasePathSection() {
       }
       setIsChanging(false);
     } catch (err) {
+      localStorage.removeItem('bandcal:dbPathChanged');
       const msg = typeof err === 'string' ? err : String(err);
       if (!msg.includes('Abgebrochen')) {
         toast.error(`Speicherort ändern fehlgeschlagen: ${msg}`);
@@ -64,11 +98,13 @@ export function DatabasePathSection() {
     // D-04: persist the OLD path before applying -- the app restarts, so a
     // toast now would be lost; this survives the restart via localStorage.
     localStorage.setItem(DB_PATH_ADOPTED_FROM_KEY, dbPath);
+    localStorage.setItem('bandcal:dbPathChanged', '1');
     try {
       // This call will not resolve on success -- app restarts
       await api.applyDbPathChange(conflictFolder, 'adopt');
     } catch (err) {
       localStorage.removeItem(DB_PATH_ADOPTED_FROM_KEY);
+      localStorage.removeItem('bandcal:dbPathChanged');
       const msg = typeof err === 'string' ? err : String(err);
       toast.error(`Übernehmen fehlgeschlagen: ${msg}`);
       setIsApplyingConflict(false);
@@ -78,10 +114,12 @@ export function DatabasePathSection() {
   async function handleOverwriteExisting() {
     if (!conflictFolder) return;
     setIsApplyingConflict(true);
+    localStorage.setItem('bandcal:dbPathChanged', '1');
     try {
       // This call will not resolve on success -- app restarts
       await api.applyDbPathChange(conflictFolder, 'overwrite');
     } catch (err) {
+      localStorage.removeItem('bandcal:dbPathChanged');
       const msg = typeof err === 'string' ? err : String(err);
       toast.error(`Überschreiben fehlgeschlagen: ${msg}`);
       setIsApplyingConflict(false);
@@ -101,14 +139,6 @@ export function DatabasePathSection() {
     }
   }
 
-  // Detect if current path is custom (not the default app_data_dir)
-  // Heuristic: default path contains "BandCal" in AppData/Roaming or Library/Application Support
-  const isDefaultPath =
-    dbPath.includes('BandCal') &&
-    (dbPath.includes('AppData') ||
-      dbPath.includes('Application Support') ||
-      dbPath.includes('app.bandcal'));
-
   return (
     <>
       <section>
@@ -126,13 +156,16 @@ export function DatabasePathSection() {
             </div>
           </div>
 
-          {/* Network path warning */}
-          {isNetworkPath && (
+          {/* Network path warning -- D-22: dbIsNetwork is sourced from the
+              backend flag (same origin as db.rs's journal-mode decision),
+              not a local string heuristic */}
+          {dbIsNetwork && (
             <div className="flex gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3">
               <Info size={16} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
               <p className="text-xs text-amber-700 dark:text-amber-300">
-                Netzwerk-Speicherort: WAL-Modus ist deaktiviert für bessere Kompatibilität. Nicht
-                gleichzeitig von mehreren Rechnern zugreifen.
+                Netzlaufwerk erkannt — SQLite über SMB/NFS ist nicht vollständig zuverlässig.
+                WAL-Modus ist deshalb deaktiviert. Greifen Sie nicht gleichzeitig von mehreren
+                Rechnern auf die Datenbank zu.
               </p>
             </div>
           )}
@@ -161,7 +194,7 @@ export function DatabasePathSection() {
           </div>
 
           {/* Reset link -- only shown if NOT on default path */}
-          {!isDefaultPath && dbPath && (
+          {dbIsCustom && dbPath && (
             <div className="flex items-center gap-2">
               <button
                 type="button"

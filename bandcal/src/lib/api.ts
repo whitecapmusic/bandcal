@@ -359,6 +359,20 @@ export interface StartupStatus {
   credentialsUnreadable: boolean;
 }
 
+/**
+ * D-22: mirrors `commands::settings::DbPathInfo` (camelCase serde). The
+ * network flag comes from the backend (`GetDriveTypeW`/UNC via
+ * `is_network_path`), applied to the same parent directory the journal-mode
+ * decision in `db.rs` already uses -- the frontend must not re-derive this
+ * via a string heuristic (mapped drive letters like `Z:\...` would never
+ * match one).
+ */
+export interface DbPathInfo {
+  path: string;
+  isNetwork: boolean;
+  isCustom: boolean;
+}
+
 export interface EventConflict {
   eventId: number;
   memberId: number;
@@ -489,10 +503,18 @@ export const api = {
   updateSetting: (key: SettingKey, value: string) => invoke<void>('update_setting', { key, value }),
   sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
-  factoryReset: () => invoke('factory_reset'),
+  /** D-15: `deleteCustomDb` ist Default AUS; nur bei `true` wird eine
+   *  Custom-DB mitgelöscht (Rust-Parameter `delete_custom_db`, camelCase
+   *  Tauri-Auto-Konvertierung).
+   *  D-17: Der Command kehrt mit `Ok` zurück und startet nicht mehr selbst
+   *  neu -- der Aufrufer muss danach `restartApp()` rufen, auch im
+   *  Fehlerfall (D-20a, der Pool ist ab Rückkehr geschlossen). */
+  factoryReset: (deleteCustomDb: boolean) => invoke<void>('factory_reset', { deleteCustomDb }),
   exportDatabase: () => invoke<string>('export_database'),
   importDatabase: () => invoke('import_database'),
-  getDbPath: () => invoke<string>('get_db_path'),
+  /** D-22: das Netzlaufwerk-Flag kommt aus dem Backend (`GetDriveTypeW`/UNC),
+   *  damit das Frontend nicht per String-Heuristik rät. */
+  getDbPath: () => invoke<DbPathInfo>('get_db_path'),
   // PERS-06: returns null on success (change applied, app restarts) or a
   // structured conflict { folder } if the target already has a bandcal.sqlite
   // -- the caller must then resolve it via applyDbPathChange(folder, action)
