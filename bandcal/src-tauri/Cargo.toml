@@ -44,6 +44,7 @@ windows = { version = "0.61", features = [
     "Win32_Security_Cryptography",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_WindowsProgramming",
 ] }
 rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
 

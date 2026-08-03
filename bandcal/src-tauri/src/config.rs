@@ -12,24 +12,238 @@ pub fn config_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join(CONFIG_FILENAME)
 }
 
+/// Dünner Wrapper um `read_config_checked` für Aufrufer, die den D-06-
+/// Unterschied zwischen "fehlt" und "unparsebar" nicht brauchen. Bleibt
+/// erhalten, damit bestehende Call-Sites unveraendert kompilieren; der
+/// einzige neue Aufrufer des vollen `ConfigReadResult`-Wegs ist `setup_db`.
 pub fn read_config(app_data_dir: &Path) -> DbConfig {
-    let path = config_path(app_data_dir);
-    match std::fs::read_to_string(&path) {
-        Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
-        Err(_) => DbConfig::default(),
+    match read_config_checked(app_data_dir) {
+        ConfigReadResult::Parsed(c) => c,
+        ConfigReadResult::Missing | ConfigReadResult::Corrupt { .. } => DbConfig::default(),
     }
 }
 
-pub fn write_config(app_data_dir: &Path, config: &DbConfig) -> std::io::Result<()> {
-    std::fs::create_dir_all(app_data_dir)?;
-    let json = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
-    std::fs::write(config_path(app_data_dir), json)
+/// PERS-09/D-06: unterscheidet "Datei fehlt" (stiller Normalfall beim
+/// Erststart) von "Datei vorhanden, aber unparsebar" (Fehlerfall, der einen
+/// Dialog ausloest -- siehe `db.rs::setup_db`/`StartupError::CorruptConfig`).
+#[derive(Debug)]
+pub enum ConfigReadResult {
+    Missing,
+    Parsed(DbConfig),
+    Corrupt {
+        corrupt_path: PathBuf,
+        reason: String,
+    },
 }
 
-/// Detect if a path is a network/UNC path.
-/// On Windows: starts with `\\` (UNC) or `//`.
-/// Conservative: only detect UNC paths (\\server\share).
+/// Liest `bandcal-config.json` und legt eine unparsebare Datei als
+/// `bandcal-config.json.corrupt-<timestamp>` beiseite (D-06), statt sie
+/// stillschweigend zu ignorieren oder zu ueberschreiben.
+pub fn read_config_checked(app_data_dir: &Path) -> ConfigReadResult {
+    let path = config_path(app_data_dir);
+    match std::fs::read_to_string(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigReadResult::Missing,
+        Err(e) => ConfigReadResult::Corrupt {
+            corrupt_path: path,
+            reason: e.to_string(),
+        },
+        Ok(json) => match serde_json::from_str::<DbConfig>(&json) {
+            Ok(cfg) => ConfigReadResult::Parsed(cfg),
+            Err(parse_err) => {
+                let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                let corrupt_path = path.with_extension(format!("json.corrupt-{}", ts));
+                if let Err(rename_err) = std::fs::rename(&path, &corrupt_path) {
+                    log::error!(
+                        "Kaputte Config konnte nicht umbenannt werden: {} (Pfad: {})",
+                        rename_err,
+                        path.display()
+                    );
+                }
+                ConfigReadResult::Corrupt {
+                    corrupt_path,
+                    reason: parse_err.to_string(),
+                }
+            }
+        },
+    }
+}
+
+/// PERS-09/D-07: schreibt `bandcal-config.json` atomar (tmp + `sync_all()` +
+/// `fs::rename`), damit ein Stromausfall/Prozessabbruch mitten im Schreiben
+/// nie eine halb geschriebene Config hinterlaesst (folgt dem in `db.rs`
+/// bereits etablierten Praeprae-0.4-Backup-Muster, geht mit `sync_all()`
+/// bewusst darueber hinaus -- Pitfall 5 aus 04-RESEARCH.md).
+pub fn write_config(app_data_dir: &Path, config: &DbConfig) -> std::io::Result<()> {
+    std::fs::create_dir_all(app_data_dir)?;
+    let final_path = config_path(app_data_dir);
+    let tmp_path = final_path.with_extension("json.part");
+    let json = serde_json::to_string_pretty(config).map_err(std::io::Error::other)?;
+
+    // Eventuelle Leiche eines vorherigen abgebrochenen Schreibversuchs
+    // entfernen, bevor neu geschrieben wird.
+    let _ = std::fs::remove_file(&tmp_path);
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// Detect if a path is a network/UNC path or a mapped network drive letter.
+///
+/// Zwei Zweige (D-21):
+/// 1. UNC-Fast-Path (`\\server\share` oder `//server/share`) -- unveraendert
+///    seit Phase 1, bewusst nicht angefasst (produktiv erprobt).
+/// 2. Gemappte Laufwerksbuchstaben (`Z:\...`) via `GetDriveTypeW`/`DRIVE_REMOTE`
+///    -- die reine String-Heuristik erkennt diese nicht, weil ein gemapptes
+///    Laufwerk syntaktisch wie ein lokales aussieht.
 pub fn is_network_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
-    s.starts_with("\\\\") || s.starts_with("//")
+    if s.starts_with("\\\\") || s.starts_with("//") {
+        return true;
+    }
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+
+    // Root-Form erzwingen: "Z:\Band\..." -> "Z:\" (dokumentierte, robusteste
+    // Form fuer GetDriveTypeW -- siehe 04-RESEARCH.md Pattern 3, Assumptions
+    // Log A2). Alles andere (relative Pfade, unbekanntes Format) gilt
+    // konservativ als "kein Netzwerkpfad".
+    let root = match s.chars().nth(1) {
+        Some(':') => format!("{}:\\", &s[0..1]),
+        _ => return false,
+    };
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    drive_type == DRIVE_REMOTE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("bandcal-cfg-test-{}-{}", tag, uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn write_config_is_atomic() {
+        let dir = temp_dir("atomic");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let cfg1 = DbConfig {
+            db_path: Some("C:\\first.sqlite".to_string()),
+        };
+        write_config(&dir, &cfg1).expect("first write");
+
+        let tmp_path = config_path(&dir).with_extension("json.part");
+        assert!(
+            !tmp_path.exists(),
+            ".json.part darf nach dem Schreiben nicht mehr existieren"
+        );
+
+        let written = std::fs::read_to_string(config_path(&dir)).expect("read config");
+        let parsed: DbConfig = serde_json::from_str(&written).expect("valid json");
+        assert_eq!(parsed.db_path.as_deref(), Some("C:\\first.sqlite"));
+
+        // Zweiter Schreibvorgang mit anderem Wert: Zieldatei darf danach
+        // ausschliesslich den neuen Wert enthalten, kein Rest des alten.
+        let cfg2 = DbConfig {
+            db_path: Some("C:\\second.sqlite".to_string()),
+        };
+        write_config(&dir, &cfg2).expect("second write");
+        assert!(!tmp_path.exists());
+
+        let written2 = std::fs::read_to_string(config_path(&dir)).expect("read config 2");
+        assert!(!written2.contains("first.sqlite"));
+        let parsed2: DbConfig = serde_json::from_str(&written2).expect("valid json 2");
+        assert_eq!(parsed2.db_path.as_deref(), Some("C:\\second.sqlite"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_config_distinguishes_missing_from_corrupt() {
+        // Missing: leeres Temp-Verzeichnis.
+        let missing_dir = temp_dir("missing");
+        std::fs::create_dir_all(&missing_dir).expect("create temp dir");
+        assert!(matches!(
+            read_config_checked(&missing_dir),
+            ConfigReadResult::Missing
+        ));
+        let _ = std::fs::remove_dir_all(&missing_dir);
+
+        // Corrupt: Datei mit unparsebarem Inhalt.
+        let corrupt_dir = temp_dir("corrupt");
+        std::fs::create_dir_all(&corrupt_dir).expect("create temp dir");
+        std::fs::write(config_path(&corrupt_dir), "{ das ist kein json")
+            .expect("write garbage config");
+        match read_config_checked(&corrupt_dir) {
+            ConfigReadResult::Corrupt { corrupt_path, .. } => {
+                assert!(
+                    corrupt_path.exists(),
+                    "beiseitegelegte Datei muss existieren"
+                );
+                assert!(
+                    !config_path(&corrupt_dir).exists(),
+                    "Originalname darf nicht mehr existieren"
+                );
+
+                let entries: Vec<_> = std::fs::read_dir(&corrupt_dir)
+                    .expect("read dir")
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .filter(|n| n.starts_with("bandcal-config.json.corrupt-"))
+                    .collect();
+                assert_eq!(
+                    entries.len(),
+                    1,
+                    "genau eine .corrupt-Datei erwartet: {:?}",
+                    entries
+                );
+            }
+            other => panic!("erwartete Corrupt, bekam: {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&corrupt_dir);
+
+        // Parsed: gueltige Config.
+        let parsed_dir = temp_dir("parsed");
+        std::fs::create_dir_all(&parsed_dir).expect("create temp dir");
+        let cfg = DbConfig {
+            db_path: Some("D:\\band.sqlite".to_string()),
+        };
+        write_config(&parsed_dir, &cfg).expect("write config");
+        match read_config_checked(&parsed_dir) {
+            ConfigReadResult::Parsed(c) => {
+                assert_eq!(c.db_path.as_deref(), Some("D:\\band.sqlite"));
+            }
+            other => panic!("erwartete Parsed, bekam: {:?}", other),
+        }
+        let _ = std::fs::remove_dir_all(&parsed_dir);
+    }
+
+    #[test]
+    fn is_network_path_detects_unc_prefix() {
+        assert!(is_network_path(Path::new("\\\\nas\\band")));
+        assert!(is_network_path(Path::new("//nas/band")));
+    }
+
+    #[test]
+    fn is_network_path_rejects_relative_and_local_paths() {
+        assert!(!is_network_path(Path::new(".\\daten")));
+        // Sofern C: auf dem Testrechner kein Netzlaufwerk ist (dokumentierter
+        // Normalfall in CI/Dev-Umgebungen).
+        assert!(!is_network_path(Path::new("C:\\Users")));
+    }
 }
