@@ -10,6 +10,11 @@ export function FactoryResetSection() {
   const [isResetting, setIsResetting] = useState(false);
   const [counts, setCounts] = useState<ResetCounts | null>(null);
   const [countsError, setCountsError] = useState<string | null>(null);
+  // D-15: only offered when a custom DB path is actually configured -- a
+  // failed lookup is not a blocker, the checkbox is simply not offered
+  // (conservative: nothing extra gets deleted without a known path).
+  const [customDbPath, setCustomDbPath] = useState<string | null>(null);
+  const [deleteCustomDb, setDeleteCustomDb] = useState(false);
 
   // Fetch counts whenever dialog opens; reset state on close
   useEffect(() => {
@@ -17,6 +22,8 @@ export function FactoryResetSection() {
       setConfirmText('');
       setCounts(null);
       setCountsError(null);
+      setDeleteCustomDb(false);
+      setCustomDbPath(null);
 
       api
         .getResetCounts()
@@ -24,6 +31,13 @@ export function FactoryResetSection() {
         .catch((err) =>
           setCountsError(typeof err === 'string' ? err : 'Zähler konnten nicht geladen werden.'),
         );
+
+      api
+        .getDbPath()
+        .then((info) => {
+          if (info.isCustom) setCustomDbPath(info.path);
+        })
+        .catch(() => {});
     }
   }, [open]);
 
@@ -36,15 +50,31 @@ export function FactoryResetSection() {
   async function handleReset() {
     setIsResetting(true);
     try {
-      // Clear theme cache and any other localStorage keys before restart
+      // D-17/PERS-11 (AUD-067-Korrektur): der Backend-Call laeuft ZUERST --
+      // localStorage.clear() darf nicht mehr vorher laufen, sonst ueberlebt
+      // ein fehlgeschlagener Reset nicht mehr in der Oberflaeche erkennbar.
+      await api.factoryReset(deleteCustomDb);
+      // Erfolgsfall: erst jetzt Theme-Cache und alle anderen localStorage-Keys
+      // leeren, danach der separate Neustart-Call (D-17).
       localStorage.clear();
-      // This call will never resolve on success — the process restarts
-      await api.factoryReset();
+      await api.restartApp();
     } catch (err) {
-      toast.error(`Reset fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
+      const msg = typeof err === 'string' ? err : String(err);
+      toast.error(`Reset fehlgeschlagen: ${msg}`, {
         duration: Infinity,
       });
-      setIsResetting(false);
+      if (msg.includes('Es wurden keine Daten gelöscht')) {
+        // D-16: Abbruch, nichts geloescht -- kein Neustart, der Nutzer soll
+        // die Meldung lesen koennen, Dialog bleibt offen.
+        setIsResetting(false);
+        return;
+      }
+      // D-20a: jeder andere Fehler laeuft NACH `factory_reset` zurueck --
+      // der Pool ist ab dessen Rueckkehr in jedem Fall geschlossen, die App
+      // darf nicht mit totem Pool weiterlaufen. Diese Kopplung ist
+      // beabsichtigt und darf bei einem spaeteren Refactoring nicht wieder
+      // getrennt werden.
+      void api.restartApp();
     }
   }
 
@@ -100,6 +130,12 @@ export function FactoryResetSection() {
                 <Loader2 size={40} className="text-red-400 animate-spin" />
                 <p className="text-sm text-muted-foreground text-center">
                   Daten werden gelöscht...
+                  {!deleteCustomDb && customDbPath && (
+                    <>
+                      <br />
+                      Die Datenbank unter „{customDbPath}" bleibt erhalten.
+                    </>
+                  )}
                   <br />
                   App wird neu gestartet
                 </p>
@@ -155,6 +191,37 @@ export function FactoryResetSection() {
                     </ul>
                   )}
                 </div>
+
+                {/* Custom-DB checkbox -- D-15: amber, not red, the option is
+                    not the dangerous part, the reset is. Default AUS: ohne
+                    Klick bleibt erhalten, was am Custom-Pfad liegt (siehe
+                    Ladetext unten, der genau das sagt). */}
+                {customDbPath && (
+                  <div className="mt-4 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3">
+                    <label htmlFor="delete-custom-db-checkbox" className="flex items-start gap-3">
+                      <input
+                        id="delete-custom-db-checkbox"
+                        type="checkbox"
+                        checked={deleteCustomDb}
+                        onChange={(e) => setDeleteCustomDb(e.target.checked)}
+                        aria-describedby="delete-custom-db-explainer"
+                        className="h-4 w-4 rounded border-border text-primary focus:ring-primary accent-primary mt-0.5"
+                      />
+                      <span className="text-sm text-foreground">
+                        Datenbank unter „
+                        <span className="font-mono text-xs break-all">{customDbPath}</span>"
+                        ebenfalls löschen
+                      </span>
+                    </label>
+                    <p
+                      id="delete-custom-db-explainer"
+                      className="text-xs text-muted-foreground ml-7"
+                    >
+                      Standardmäßig bleibt die Datei erhalten — sie kann auch von einem anderen
+                      Bandmitglied genutzt werden.
+                    </p>
+                  </div>
+                )}
 
                 {/* Typed confirmation input */}
                 <div className="mt-4 space-y-1.5">
