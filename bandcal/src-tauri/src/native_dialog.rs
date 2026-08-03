@@ -11,9 +11,11 @@
 //! ausschließlich für blockierende, plugin-unabhängige Fehlerdialoge vor
 //! bzw. unabhängig von der Plugin-Registrierung zuständig.
 
-// Die Dialog-/Aufruf-Funktionen dieses Moduls werden erst in Plan 04-02
-// (Startup-Fehlerpfad in lib.rs) bzw. Plan 04-04 (D-19-Not-Neustart)
-// verdrahtet -- bis dahin sind sie ausserhalb der eigenen Tests ungenutzt.
+// show_variant_a/b/c + open_path_best_effort + log_file_path sind seit Plan
+// 04-02 (Task T3, Startup-Fehlerschleife in lib.rs) an einer echten
+// Aufrufstelle verdrahtet. show_variant_d/body_variant_d (D-19-Not-Neustart)
+// bleiben bis Plan 04-04 ungenutzt -- das Modul behaelt den Allow deshalb
+// vorerst als Ganzes.
 #![allow(dead_code)]
 
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};

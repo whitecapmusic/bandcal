@@ -23,17 +23,10 @@ pub struct AppState {
     /// Nutzer im Startdialog "Mit Standard-Datenbank arbeiten" gewaehlt hat),
     /// steht hier der urspruenglich gewuenschte Pfad -- Quelle fuer das
     /// Fallback-Banner (`commands::startup::get_startup_status`).
-    ///
-    /// Feld wird erst in Task 04-02-T3 (`commands::startup::get_startup_status`)
-    /// gelesen -- `#[allow(dead_code)]` bis dahin (gleiche Begruendung wie
-    /// `crypto.rs`/`native_dialog.rs` in Plan 04-01).
-    #[allow(dead_code)]
     pub startup_fallback_from: Option<PathBuf>,
     /// Vorbereitung fuer D-14 (Plan 04-04): wird hier bereits angelegt und mit
-    /// `false` initialisiert, damit die AppState-Struktur nicht ein zweites
-    /// Mal in Wave 3 angefasst werden muss. Erst Plan 04-04 setzt dieses Flag
-    /// aktiv; Task 04-02-T3 liest es bereits fuer `get_startup_status`.
-    #[allow(dead_code)]
+    /// `false` initialisiert. `commands::startup::get_startup_status` liest es
+    /// bereits; Plan 04-04 ist der erste Aufrufer, der es aktiv auf `true` setzt.
     pub credentials_unreadable: Arc<AtomicBool>,
 }
 
@@ -79,13 +72,7 @@ impl AppState {
 /// `lib.rs::run()` zurueckgibt. Mappen 1:1 auf die Dialogvarianten A/B/C aus
 /// `04-UI-SPEC.md` S1. Verlaesst nie die Prozessgrenze -- kein `thiserror`,
 /// keine Serialisierung noetig.
-///
-/// Die Varianten-Felder werden erst in Task 04-02-T3 gelesen (Dialogschleife
-/// in `lib.rs` -- `native_dialog::show_variant_a/b/c` konsumiert `message`/
-/// `db_path`/`requested`/`corrupt_path`/`reason`); der `#[derive(Debug)]`
-/// allein zaehlt fuer clippys dead-code-Analyse nicht als Lesezugriff.
 #[derive(Debug)]
-#[allow(dead_code)]
 pub enum StartupError {
     /// Variante A: Datenbank-/Migrationsfehler.
     Database { message: String, db_path: PathBuf },

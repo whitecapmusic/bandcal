@@ -12,7 +12,8 @@ mod native_dialog;
 mod net_safety;
 pub mod recurrence;
 
-use db::{setup_db, AppState};
+use db::{setup_db, AppState, StartupError};
+use native_dialog::StartupChoice;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::Manager;
@@ -27,20 +28,80 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(|app| {
-            // Initialize the SQLite database asynchronously within Tauri's async runtime.
-            //
-            // ZWISCHENSTAND (Task 04-02-T2): setup_db liefert jetzt Result<SetupOutcome,
-            // StartupError> statt zu paniken (PERS-03) -- die eigentliche Startdialog-
-            // Fehlerschleife (native_dialog::show_variant_a/b/c, D-01..D-06) wird erst in
-            // Task 04-02-T3 verdrahtet. Bis dahin bleibt der Fehlerpfad ein kontrolliertes
-            // log::error! + panic!, damit die Datenbank-Initialisierung selbst bereits
-            // panic-frei ist (die sechs expect/panic!-Stellen aus db.rs sind restlos
-            // entfernt), auch wenn der Produktionspfad zum Dialog noch fehlt.
-            let outcome = match tauri::async_runtime::block_on(setup_db(app, false)) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    log::error!("Datenbank-Initialisierung fehlgeschlagen: {:?}", e);
-                    panic!("Datenbank-Initialisierung fehlgeschlagen: {:?}", e);
+            // PERS-03/D-01..D-06: setup_db liefert Result<SetupOutcome, StartupError>
+            // statt zu paniken. Bei Err zeigt diese Schleife den blockierenden nativen
+            // Startdialog (native_dialog::show_variant_a/b/c) -- EIN Dialog-Pfad bedient
+            // alle drei Fehlerarten mit unterschiedlichem Text/Buttons (D-01). "Log
+            // öffnen"/"Ordner öffnen"/"Erneut versuchen" sind nicht-terminal: die
+            // Schleife läuft danach erneut, statt die App nach einem Blick ins Log
+            // stumm zu beenden (Schleifenpflicht, 04-UI-SPEC.md S1).
+            let mut force_default = false;
+            let outcome = loop {
+                match tauri::async_runtime::block_on(setup_db(app, force_default)) {
+                    Ok(outcome) => break outcome,
+                    Err(StartupError::Database { message, db_path }) => {
+                        log::error!(
+                            "Datenbank-Fehler beim Start: {} (Pfad: {})",
+                            message,
+                            db_path.display()
+                        );
+                        let log_path = native_dialog::log_file_path();
+                        match native_dialog::show_variant_a(&log_path, &db_path) {
+                            StartupChoice::LogOeffnen => {
+                                native_dialog::open_path_best_effort(&log_path);
+                                continue;
+                            }
+                            StartupChoice::OrdnerOeffnen => {
+                                native_dialog::open_path_best_effort(
+                                    log_path.parent().unwrap_or(&log_path),
+                                );
+                                continue;
+                            }
+                            // "Beenden" oder Fenster-X/ESC -- D-02: der Dialog meldet
+                            // und hilft, er repariert nicht. force_default bleibt hier
+                            // bewusst unveraendert: ein DB-/Migrationsfehler wird nicht
+                            // durch einen anderen Speicherort behoben.
+                            _ => std::process::exit(1),
+                        }
+                    }
+                    Err(StartupError::UnreachablePath { requested }) => {
+                        log::error!(
+                            "Benutzerdefinierter Datenbank-Pfad beim Start nicht erreichbar: {}",
+                            requested.display()
+                        );
+                        let log_path = native_dialog::log_file_path();
+                        match native_dialog::show_variant_b(&requested, &log_path) {
+                            // D-03: "Erneut versuchen" wiederholt die Pfadpruefung --
+                            // force_default bleibt false, die Config wurde nie
+                            // angefasst.
+                            StartupChoice::ErneutVersuchen => continue,
+                            // D-04: gilt nur fuer diesen Prozess; die Config behaelt
+                            // den Custom-Pfad.
+                            StartupChoice::StandardDb => {
+                                force_default = true;
+                                continue;
+                            }
+                            _ => std::process::exit(1),
+                        }
+                    }
+                    Err(StartupError::CorruptConfig {
+                        corrupt_path,
+                        reason,
+                    }) => {
+                        log::error!(
+                            "Konfigurationsdatei beim Start unparsebar: {} ({})",
+                            corrupt_path.display(),
+                            reason
+                        );
+                        let log_path = native_dialog::log_file_path();
+                        match native_dialog::show_variant_c(&corrupt_path, &log_path) {
+                            StartupChoice::StandardVerwenden => {
+                                force_default = true;
+                                continue;
+                            }
+                            _ => std::process::exit(1),
+                        }
+                    }
                 }
             };
 
@@ -136,6 +197,7 @@ pub fn run() {
             commands::caldav::push_events_to_caldav,
             commands::caldav::sync_caldav_blockers,
             commands::sync::full_sync,
+            commands::startup::get_startup_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
