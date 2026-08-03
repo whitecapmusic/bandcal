@@ -1052,6 +1052,90 @@ async fn validate_import_source(source: &std::path::Path, expected_version: i64)
     }
 }
 
+/// PERS-10/D-23/D-24: filename prefix for automatic import backups. Also the
+/// allow-list anchor for `backup_timestamp_suffix` -- the rotation logic in
+/// `rotate_import_backups` must NEVER delete anything that doesn't match
+/// this exact scheme.
+pub(crate) const BACKUP_PREFIX: &str = "bandcal.sqlite.bak-";
+
+/// PERS-10/D-24: number of automatic import backups kept in `app_data_dir`.
+pub(crate) const BACKUP_KEEP: usize = 3;
+
+/// D-24/T-04-28: returns the timestamp suffix of `file_name` ONLY if it
+/// starts with `BACKUP_PREFIX` and the remainder is EXACTLY the generated
+/// shape `%Y%m%d-%H%M%S` (15 bytes: 8 ASCII digits, `-`, 6 ASCII digits).
+/// This strictness is the actual security boundary of the rotation: it is
+/// the allow-list that guarantees `rotate_import_backups` can never match
+/// (and therefore never delete) `bandcal.sqlite`, `bandcal.sqlite-wal`,
+/// `bandcal-config.json`, or any other unrelated file in `app_data_dir`.
+pub(crate) fn backup_timestamp_suffix(file_name: &str) -> Option<&str> {
+    let suffix = file_name.strip_prefix(BACKUP_PREFIX)?;
+    let bytes = suffix.as_bytes();
+    if bytes.len() != 15 {
+        return None;
+    }
+    let all_digits = |s: &[u8]| s.iter().all(|b| b.is_ascii_digit());
+    if !all_digits(&bytes[0..8]) || bytes[8] != b'-' || !all_digits(&bytes[9..15]) {
+        return None;
+    }
+    Some(suffix)
+}
+
+/// D-24: scans `data_dir` for automatic import backups, sorted DESCENDING by
+/// timestamp suffix (newest first). The suffix format is fixed-width, so
+/// lexicographic sorting is identical to chronological sorting and does not
+/// depend on filesystem timestamps. A missing `data_dir` is not an error --
+/// returns an empty vector (nothing to rotate yet).
+pub(crate) fn collect_backup_files(
+    data_dir: &std::path::Path,
+) -> std::io::Result<Vec<(std::path::PathBuf, String, u64)>> {
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if let Some(suffix) = backup_timestamp_suffix(&file_name) {
+            let len = entry.metadata()?.len();
+            files.push((entry.path(), suffix.to_string(), len));
+        }
+    }
+
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(files)
+}
+
+/// D-24: keeps the newest `keep` automatic backups in `data_dir`, deletes the
+/// rest. A failed deletion of an OLD backup is logged only, never propagated
+/// -- a leftover stale backup is harmless (the data is intact at both
+/// places), whereas aborting the import over an undeletable old file would
+/// block the user for no reason. The hard-abort from D-24 applies to
+/// CREATING the backup, not to this cleanup step.
+pub(crate) fn rotate_import_backups(
+    data_dir: &std::path::Path,
+    keep: usize,
+) -> std::io::Result<()> {
+    let files = collect_backup_files(data_dir)?;
+    for (path, _, _) in files.into_iter().skip(keep) {
+        if let Err(e) = std::fs::remove_file(&path) {
+            log::warn!(
+                "Alte Sicherung konnte nicht geloescht werden: {} ({})",
+                path.display(),
+                e
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Import a SQLite database backup from a user-chosen file, replacing the current database.
 ///
 /// Validates the import file is a valid BandCal database, backs up the current DB
@@ -1110,16 +1194,59 @@ pub async fn import_database(
     // fingerprint the schema against _sqlx_migrations.
     validate_import_source(&source, expected_version).await?;
 
+    // D-23: the automatic backup always lives in data_dir, never next to a
+    // custom db_path -- it must land on a guaranteed-reachable local disk
+    // (useful precisely when a custom/network path is the problem), and the
+    // shared band folder must not fill up with DB copies containing member
+    // emails and enc:v1: credentials.
+    let backup_path = data_dir.join(format!(
+        "{}{}",
+        BACKUP_PREFIX,
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+
+    // VACUUM INTO fails if the destination file already exists (Landmine
+    // L-5, same guard as export_database) -- two imports within the same
+    // second would otherwise collide.
+    if backup_path.exists() {
+        std::fs::remove_file(&backup_path).map_err(|e| {
+            AppError::Other(format!(
+                "Vorhandene Sicherungsdatei konnte nicht entfernt werden: {}",
+                e
+            ))
+        })?;
+    }
+
+    // D-18/D-24: this backup MUST run against the still-open pool, BEFORE
+    // state.db.close() below -- a `VACUUM INTO` failure here returns a
+    // clean `Err` with the pool still open, so the command aborts cleanly
+    // without needing a restart. A raw `std::fs::copy` of the live file
+    // (the previous behaviour, silently swallowed via `let _ =`) could tear
+    // across un-checkpointed WAL frames and produce an OLDER snapshot than
+    // what is about to be replaced; `VACUUM INTO` gives a transactionally
+    // consistent snapshot instead (same PERS-01 pattern as
+    // export_database). This also finally makes good on the promise
+    // BackupSection.tsx already makes to the user ("Eine Sicherung der
+    // aktuellen Datenbank wird automatisch erstellt.") -- a failed backup
+    // now aborts the import instead of silently vanishing.
+    sqlx::query("VACUUM INTO ?")
+        .bind(backup_path.to_string_lossy().to_string())
+        .execute(&state.db)
+        .await
+        .map_err(|e| {
+            AppError::Other(format!(
+                "Sicherung der aktuellen Datenbank fehlgeschlagen: {} -- Import abgebrochen",
+                e
+            ))
+        })?;
+    log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
+
+    // D-24: rotate AFTER creating the new backup, so exactly the last
+    // BACKUP_KEEP backups (including the one just created) remain.
+    let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
+
     // Close current DB pool (releases WAL locks on Windows)
     state.db.close().await;
-
-    // Backup current DB with timestamp
-    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let backup_path = data_dir.join(format!("bandcal.sqlite.bak-{}", timestamp));
-    if db_path.exists() {
-        let _ = std::fs::copy(&db_path, &backup_path);
-        log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
-    }
 
     // Copy import file over current DB
     std::fs::copy(&source, &db_path)
@@ -2019,6 +2146,137 @@ mod tests {
             !local.is_network,
             "a local temp path must report is_network == false"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // PERS-10/D-23/D-24: import backup naming scheme + rotation.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn backup_timestamp_suffix_accepts_only_the_generated_shape() {
+        assert_eq!(
+            backup_timestamp_suffix("bandcal.sqlite.bak-20260802-143700"),
+            Some("20260802-143700")
+        );
+
+        assert_eq!(backup_timestamp_suffix("bandcal.sqlite"), None);
+        assert_eq!(backup_timestamp_suffix("bandcal.sqlite-wal"), None);
+        assert_eq!(backup_timestamp_suffix("bandcal.sqlite.bak-"), None);
+        assert_eq!(
+            backup_timestamp_suffix("bandcal.sqlite.bak-2026-08-02"),
+            None
+        );
+        assert_eq!(
+            backup_timestamp_suffix("bandcal.sqlite.bak-20260802-1437"),
+            None,
+            "too short must be rejected"
+        );
+        assert_eq!(
+            backup_timestamp_suffix("bandcal.sqlite.bak-abcdefgh-143700"),
+            None,
+            "non-digit date part must be rejected"
+        );
+        assert_eq!(
+            backup_timestamp_suffix("bandcal.sqlite.bak-20260802-143700.old"),
+            None,
+            "trailing extra suffix must be rejected"
+        );
+    }
+
+    #[test]
+    fn collect_backup_files_sorts_newest_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_collect_backups_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        // Mixed creation order -- sorting must not depend on it.
+        std::fs::write(dir.join(format!("{}20260801-100002", BACKUP_PREFIX)), b"b")
+            .expect("write b");
+        std::fs::write(dir.join(format!("{}20260801-100003", BACKUP_PREFIX)), b"c")
+            .expect("write c");
+        std::fs::write(dir.join(format!("{}20260801-100001", BACKUP_PREFIX)), b"a")
+            .expect("write a");
+
+        let files = collect_backup_files(&dir).expect("collect");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].1, "20260801-100003");
+        assert_eq!(files[1].1, "20260801-100002");
+        assert_eq!(files[2].1, "20260801-100001");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_import_backups_keeps_all_when_below_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_rotate_below_limit_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let a = dir.join(format!("{}20260801-100001", BACKUP_PREFIX));
+        let b = dir.join(format!("{}20260801-100002", BACKUP_PREFIX));
+        std::fs::write(&a, b"a").expect("write a");
+        std::fs::write(&b, b"b").expect("write b");
+
+        rotate_import_backups(&dir, 3).expect("rotate");
+
+        assert!(a.exists(), "below the limit, nothing must be deleted");
+        assert!(b.exists(), "below the limit, nothing must be deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_database_rotates_backups_keeps_last_three() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_rotate_keeps_three_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let backups: Vec<std::path::PathBuf> = (1..=5)
+            .map(|n| dir.join(format!("{}20260801-10000{}", BACKUP_PREFIX, n)))
+            .collect();
+        for p in &backups {
+            std::fs::write(p, b"backup").expect("write backup");
+        }
+
+        // Foreign files that must NEVER be touched by rotation -- the core
+        // assertion (T-04-28): the strict allow-list in
+        // backup_timestamp_suffix must keep the rotation from ever
+        // operating on the live database or unrelated files.
+        let live_db = dir.join("bandcal.sqlite");
+        let live_wal = dir.join("bandcal.sqlite-wal");
+        let config = dir.join("bandcal-config.json");
+        std::fs::write(&live_db, b"live").expect("write live db");
+        std::fs::write(&live_wal, b"wal").expect("write live wal");
+        std::fs::write(&config, b"{}").expect("write config");
+
+        rotate_import_backups(&dir, BACKUP_KEEP).expect("rotate");
+
+        assert!(!backups[0].exists(), "-100001 must be rotated away");
+        assert!(!backups[1].exists(), "-100002 must be rotated away");
+        assert!(backups[2].exists(), "-100003 must remain");
+        assert!(backups[3].exists(), "-100004 must remain");
+        assert!(backups[4].exists(), "-100005 must remain");
+
+        assert!(
+            live_db.exists(),
+            "rotation must never touch the live database"
+        );
+        assert!(
+            live_wal.exists(),
+            "rotation must never touch the live -wal file"
+        );
+        assert!(
+            config.exists(),
+            "rotation must never touch bandcal-config.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---------------------------------------------------------------------
