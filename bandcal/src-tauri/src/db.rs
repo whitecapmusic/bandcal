@@ -1,4 +1,4 @@
-use sqlx::{sqlite::SqliteConnectOptions, Pool, Sqlite, SqlitePool};
+use sqlx::{sqlite::SqliteConnectOptions, Pool, Row, Sqlite, SqlitePool};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -94,6 +94,87 @@ pub struct SetupOutcome {
     /// ("Mit Standard-Datenbank arbeiten") mit der Standard-Datenbank statt
     /// dem eigentlich konfigurierten Custom-Pfad laeuft.
     pub fallback_from: Option<PathBuf>,
+    /// D-10/D-14: `true`, wenn der Startup-Sweep (`encrypt_plaintext_credentials`)
+    /// mindestens einen `enc:v1:`-Wert gefunden hat, der auf diesem Rechner nicht
+    /// entschluesselbar war (anderer Windows-Benutzer/Rechner). Speist
+    /// `AppState.credentials_unreadable` fuer die einmalige Post-Import-Meldung.
+    pub credentials_unreadable: bool,
+}
+
+/// D-11: Idempotenter, transaktionaler Startup-Sweep -- verschluesselt jeden
+/// Klartext-Rest in `smtp_password`/`caldav_password` nach den sqlx-
+/// Migrationen (nicht als SQL-Migration moeglich, da DPAPI kein `.sql` kennt).
+/// Greift auch fuer importierte Alt-DBs, deren `_sqlx_migrations`-Stand
+/// bereits aktuell ist -- eine reine Migration wuerde diese Alt-DBs uebersehen.
+///
+/// Laeuft in EINER Transaktion fuer beide Spalten (D-11: transaktional), damit
+/// ein Absturz mittendrin nicht eine Spalte verschluesselt und die andere im
+/// Klartext zurueck laesst. Leerstrings werden NIE verschluesselt (D-11a).
+///
+/// Rueckgabewert `true`, wenn mindestens ein bereits vorhandener `enc:v1:`-Wert
+/// auf diesem Rechner NICHT entschluesselbar war (D-10/D-14-Signal). Dieser
+/// Erkennungszweig schreibt UNTER KEINEN UMSTAENDEN -- kein `UPDATE`, kein
+/// Leeren -- der Ciphertext bleibt unangetastet (D-10: auf einer geteilten
+/// NAS-DB wuerde ein Ueberschreiben die Zugangsdaten des anderen
+/// Bandmitglieds zerstoeren).
+pub(crate) async fn encrypt_plaintext_credentials(db: &SqlitePool) -> Result<bool, sqlx::Error> {
+    let mut tx = db.begin().await?;
+
+    let row = sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
+        .fetch_one(&mut *tx)
+        .await?;
+    let smtp: String = row.get("smtp_password");
+    let caldav: String = row.get("caldav_password");
+
+    // D-11: idempotent per Praefix-Check -- leer oder bereits "enc:v1:" -> skip.
+    // D-11a: is_empty() ist Pflicht -- sonst meldet die UI nach einem
+    // CalDAV-Disconnect faelschlich "Passwort hinterlegt", und der Sweep waere
+    // gegenueber dem Disconnect-Pfad nicht mehr idempotent.
+    let needs_smtp = !smtp.is_empty() && !smtp.starts_with(crate::crypto::ENC_PREFIX);
+    let needs_caldav = !caldav.is_empty() && !caldav.starts_with(crate::crypto::ENC_PREFIX);
+
+    if needs_smtp || needs_caldav {
+        let new_smtp = if needs_smtp {
+            crate::crypto::encrypt_secret(&smtp).map_err(|_e| {
+                sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
+            })?
+        } else {
+            smtp.clone()
+        };
+        let new_caldav = if needs_caldav {
+            crate::crypto::encrypt_secret(&caldav).map_err(|_e| {
+                sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
+            })?
+        } else {
+            caldav.clone()
+        };
+        sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
+            .bind(new_smtp)
+            .bind(new_caldav)
+            .execute(&mut *tx)
+            .await?;
+        log::info!("Zugangsdaten-Sweep: Klartext-Passwoerter nachverschluesselt");
+    }
+
+    // D-10/D-14-Erkennung, GETRENNT vom Schreibpfad: fuer jede Spalte, die
+    // bereits mit dem Praefix beginnt (also NICHT im obigen Zweig behandelt
+    // wurde), probeweise entschluesseln. Schlaegt das fehl, wird nur das
+    // Rueckgabeflag gesetzt und geloggt -- niemals geschrieben.
+    let mut unreadable = false;
+    for (column, value) in [("smtp_password", &smtp), ("caldav_password", &caldav)] {
+        if value.starts_with(crate::crypto::ENC_PREFIX)
+            && crate::crypto::decrypt_secret(value).is_err()
+        {
+            unreadable = true;
+            log::warn!(
+                "Zugangsdaten-Sweep: {} ist auf diesem Rechner nicht lesbar -- Wert bleibt unveraendert",
+                column
+            );
+        }
+    }
+
+    tx.commit().await?;
+    Ok(unreadable)
 }
 
 /// Reine, `App`-freie Pfad-/Config-Aufloesung (PERS-03/PERS-05/PERS-09).
@@ -176,7 +257,7 @@ pub(crate) fn resolve_db_target(
 pub(crate) async fn open_and_migrate(
     db_path: &Path,
     is_network: bool,
-) -> Result<SqlitePool, StartupError> {
+) -> Result<(SqlitePool, bool), StartupError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| StartupError::Database {
             message: format!("Datenbank-Verzeichnis konnte nicht angelegt werden: {}", e),
@@ -320,7 +401,17 @@ pub(crate) async fn open_and_migrate(
 
     log::info!("Migrationen ausgefuehrt");
 
-    Ok(db)
+    // D-11: Startup-Sweep NACH den Migrationen -- greift damit auch fuer eine
+    // importierte Alt-DB, deren `_sqlx_migrations`-Stand bereits aktuell ist.
+    let credentials_unreadable = encrypt_plaintext_credentials(&db).await.map_err(|e| {
+        log::error!("Zugangsdaten-Sweep fehlgeschlagen: {}", e);
+        StartupError::Database {
+            message: format!("Zugangsdaten-Sweep fehlgeschlagen: {}", e),
+            db_path: db_path.to_path_buf(),
+        }
+    })?;
+
+    Ok((db, credentials_unreadable))
 }
 
 /// Initialize the SQLite database for the application.
@@ -353,12 +444,13 @@ pub async fn setup_db(app: &App, force_default: bool) -> Result<SetupOutcome, St
     })?;
 
     let (db_path, is_network, fallback_from) = resolve_db_target(&app_data_dir, force_default)?;
-    let pool = open_and_migrate(&db_path, is_network).await?;
+    let (pool, credentials_unreadable) = open_and_migrate(&db_path, is_network).await?;
 
     Ok(SetupOutcome {
         pool,
         db_path,
         fallback_from,
+        credentials_unreadable,
     })
 }
 
@@ -588,5 +680,165 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- CRED-01/D-11: Startup-Sweep `encrypt_plaintext_credentials` -----
+
+    async fn mem_pool() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    /// D-11: ein zweiter Sweep-Lauf aendert nichts an bereits verschluesselten
+    /// Werten (kein Doppelverschluesseln) und meldet weiterhin `false`.
+    #[test]
+    fn credential_sweep_is_idempotent() {
+        block_on(async {
+            let pool = mem_pool().await;
+            sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
+                .bind("klartext-smtp")
+                .bind("klartext-caldav")
+                .execute(&pool)
+                .await
+                .expect("seed plaintext");
+
+            let first = encrypt_plaintext_credentials(&pool)
+                .await
+                .expect("erster Sweep");
+            assert!(
+                !first,
+                "erster Sweep darf keinen unreadable-Fund melden (frisch verschluesselt)"
+            );
+
+            let row =
+                sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read after first sweep");
+            let smtp_after_first: String = row.get("smtp_password");
+            let caldav_after_first: String = row.get("caldav_password");
+            assert!(smtp_after_first.starts_with(crate::crypto::ENC_PREFIX));
+            assert!(caldav_after_first.starts_with(crate::crypto::ENC_PREFIX));
+
+            let second = encrypt_plaintext_credentials(&pool)
+                .await
+                .expect("zweiter Sweep");
+            assert!(!second);
+
+            let row2 =
+                sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read after second sweep");
+            let smtp_after_second: String = row2.get("smtp_password");
+            let caldav_after_second: String = row2.get("caldav_password");
+
+            assert_eq!(
+                smtp_after_first, smtp_after_second,
+                "zweiter Sweep darf den Ciphertext nicht veraendern (keine Doppelverschluesselung)"
+            );
+            assert_eq!(
+                caldav_after_first, caldav_after_second,
+                "zweiter Sweep darf den Ciphertext nicht veraendern (keine Doppelverschluesselung)"
+            );
+        });
+    }
+
+    /// D-11a: ein Leerstring bleibt exakt `''` -- kein `enc:v1:`-Praefix,
+    /// sonst wuerde die UI nach einem CalDAV-Disconnect faelschlich
+    /// "Passwort hinterlegt" melden und der Sweep waere gegenueber dem
+    /// Disconnect-Pfad nicht mehr idempotent.
+    #[test]
+    fn credential_sweep_skips_empty_strings() {
+        block_on(async {
+            let pool = mem_pool().await;
+            sqlx::query("UPDATE settings SET smtp_password = '', caldav_password = ? WHERE id = 1")
+                .bind("klartext")
+                .execute(&pool)
+                .await
+                .expect("seed");
+
+            encrypt_plaintext_credentials(&pool).await.expect("sweep");
+
+            let row =
+                sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read");
+            let smtp: String = row.get("smtp_password");
+            let caldav: String = row.get("caldav_password");
+            assert_eq!(
+                smtp, "",
+                "Leerstring darf NIE verschluesselt werden (D-11a)"
+            );
+            assert!(caldav.starts_with(crate::crypto::ENC_PREFIX));
+        });
+    }
+
+    /// D-10: ein nicht entschluesselbarer `enc:v1:`-Wert wird gemeldet
+    /// (Rueckgabe `true`), der Ciphertext bleibt aber byteweise unveraendert
+    /// -- niemals ueberschrieben oder geleert.
+    #[test]
+    fn credential_sweep_flags_unreadable_values() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let corrupt = format!("{}not-valid-base64!!!", crate::crypto::ENC_PREFIX);
+            sqlx::query("UPDATE settings SET smtp_password = '', caldav_password = ? WHERE id = 1")
+                .bind(&corrupt)
+                .execute(&pool)
+                .await
+                .expect("seed corrupt ciphertext");
+
+            let result = encrypt_plaintext_credentials(&pool).await.expect("sweep");
+            assert!(
+                result,
+                "nicht entschluesselbarer Wert muss gemeldet werden (D-10/D-14)"
+            );
+
+            let row = sqlx::query("SELECT caldav_password FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read");
+            let caldav: String = row.get("caldav_password");
+            assert_eq!(
+                caldav, corrupt,
+                "Ciphertext darf NIE angefasst werden, auch wenn er nicht lesbar ist (D-10)"
+            );
+        });
+    }
+
+    /// D-11: beide Spalten werden in EINER Transaktion verschluesselt -- nach
+    /// dem Sweep tragen BEIDE den Praefix (Nachweis gegen einen Teilzustand).
+    #[test]
+    fn credential_sweep_encrypts_both_columns_in_one_transaction() {
+        block_on(async {
+            let pool = mem_pool().await;
+            sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
+                .bind("smtp-klartext")
+                .bind("caldav-klartext")
+                .execute(&pool)
+                .await
+                .expect("seed");
+
+            encrypt_plaintext_credentials(&pool).await.expect("sweep");
+
+            let row =
+                sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read");
+            let smtp: String = row.get("smtp_password");
+            let caldav: String = row.get("caldav_password");
+            assert!(smtp.starts_with(crate::crypto::ENC_PREFIX));
+            assert!(caldav.starts_with(crate::crypto::ENC_PREFIX));
+        });
     }
 }

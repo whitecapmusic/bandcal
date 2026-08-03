@@ -41,6 +41,16 @@ pub async fn get_startup_status(state: State<'_, AppState>) -> Result<StartupSta
     ))
 }
 
+/// D-14: quittiert die einmalige Post-Import-Meldung ueber nicht lesbare
+/// Zugangsdaten. Setzt ausschliesslich das In-Memory-Flag zurueck -- KEIN
+/// `localStorage`-Marker (04-UI-SPEC.md S5): ohne Quittung erscheint die
+/// Meldung beim naechsten Start erneut (sichere Seite).
+#[tauri::command]
+pub async fn ack_credential_warning(state: State<'_, AppState>) -> Result<()> {
+    state.credentials_unreadable.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

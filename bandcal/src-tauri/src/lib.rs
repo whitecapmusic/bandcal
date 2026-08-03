@@ -112,7 +112,7 @@ pub fn run() {
                 sync_cancel: Arc::new(AtomicBool::new(false)),
                 sync_lock: Arc::new(tokio::sync::Mutex::new(())),
                 startup_fallback_from: outcome.fallback_from,
-                credentials_unreadable: Arc::new(AtomicBool::new(false)),
+                credentials_unreadable: Arc::new(AtomicBool::new(outcome.credentials_unreadable)),
             });
 
             log::info!("Tauri-Setup abgeschlossen, Datenbank initialisiert");
@@ -198,6 +198,7 @@ pub fn run() {
             commands::caldav::sync_caldav_blockers,
             commands::sync::full_sync,
             commands::startup::get_startup_status,
+            commands::startup::ack_credential_warning,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
