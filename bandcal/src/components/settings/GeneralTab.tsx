@@ -1,5 +1,6 @@
 import { Sun, Moon, Upload, Trash2 } from 'lucide-react';
 import { useRef, useState, useEffect } from 'react';
+import { toast } from 'sonner';
 import { Settings, api } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
 import { SettingsField } from './SettingsField';
@@ -12,6 +13,13 @@ interface GeneralTabProps {
   settings: Settings;
   refresh: () => void;
 }
+
+// CRED-02: client-side counterpart to the server-side 5 MB limit
+// (upload_band_logo, Plan 04-03) -- rejects an oversized file before the
+// FileReader/base64 round-trip inflates it ~33% over the IPC boundary. The
+// server-side check remains the authoritative one; this only saves the
+// wasted work for the common case.
+const MAX_LOGO_BYTES = 5 * 1024 * 1024;
 
 export function GeneralTab({ settings, refresh }: GeneralTabProps) {
   const { theme, toggle } = useTheme();
@@ -32,6 +40,11 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
   function handleLogoUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_LOGO_BYTES) {
+      toast.error('Logo-Upload: Die Datei ist zu groß (max. 5 MB).');
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
       const dataUrl = reader.result as string;

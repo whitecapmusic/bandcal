@@ -41,7 +41,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   const [smtpEncryption, setSmtpEncryption] = useState(settings.smtp_encryption);
   // Track user/password to determine if test button should be enabled.
   // M-15: the plaintext password is no longer sent with settings; start empty
-  // and rely on settings.smtp_password_set to know a secret is already stored.
+  // and rely on settings.smtp_password_state to know a secret is already stored.
   const [smtpUserLocal, setSmtpUserLocal] = useState(settings.smtp_user);
   const [smtpPasswordLocal, setSmtpPasswordLocal] = useState('');
 
@@ -76,9 +76,10 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     smtpHost.trim() !== '' &&
     smtpPort.trim() !== '' &&
     smtpUserLocal.trim() !== '' &&
-    // M-15: a stored password (smtp_password_set) counts — send_test_email reads
-    // the secret from the DB, so the user need not re-type it just to test.
-    (settings.smtp_password_set || smtpPasswordLocal.trim() !== '') &&
+    // M-15: a stored password (smtp_password_state === 'set') counts —
+    // send_test_email reads the secret from the DB, so the user need not
+    // re-type it just to test. D-10: 'unreadable' does NOT count.
+    (settings.smtp_password_state === 'set' || smtpPasswordLocal.trim() !== '') &&
     recipientEmail.trim() !== '';
 
   // Format last test date
@@ -298,7 +299,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             placeholder="App-Passwort oder SMTP-Passwort"
             onValueChange={setSmtpPasswordLocal}
             revealKey="smtp_password"
-            isSet={settings.smtp_password_set}
+            state={settings.smtp_password_state}
           />
 
           {/* App-Passwort Hinweis */}
@@ -393,12 +394,18 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
           )}
 
           {/* Hint when button is disabled */}
-          {!canTest && (
-            <p className="text-xs text-muted-foreground">
-              Alle SMTP-Felder (Host, Port, Benutzer, Passwort) und ein Empfanger mussen ausgefullt
-              sein.
-            </p>
-          )}
+          {!canTest &&
+            (settings.smtp_password_state === 'unreadable' && smtpPasswordLocal.trim() === '' ? (
+              <p className="text-xs text-muted-foreground">
+                Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. Bitte neu
+                eingeben, um eine Test-E-Mail zu senden.
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Alle SMTP-Felder (Host, Port, Benutzer, Passwort) und ein Empfanger mussen
+                ausgefullt sein.
+              </p>
+            ))}
         </div>
       </section>
     </div>
