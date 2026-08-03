@@ -1136,6 +1136,59 @@ pub(crate) fn rotate_import_backups(
     Ok(())
 }
 
+/// D-18/D-23/D-24/D-25: shared "snapshot the current DB via VACUUM INTO"
+/// step, used by both `import_database` and `restore_backup` instead of
+/// duplicating the block a second time. MUST run against the STILL OPEN
+/// pool (before `state.db.close()`). Returns the path of the just-created
+/// backup on success; the caller is responsible for its own log message
+/// (the two call sites want different wording) and for calling
+/// `rotate_import_backups` afterwards.
+pub(crate) async fn snapshot_current_db(
+    pool: &sqlx::SqlitePool,
+    data_dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    // D-23: the automatic backup always lives in data_dir, never next to a
+    // custom db_path -- it must land on a guaranteed-reachable local disk
+    // (useful precisely when a custom/network path is the problem), and the
+    // shared band folder must not fill up with DB copies containing member
+    // emails and enc:v1: credentials.
+    let backup_path = data_dir.join(format!(
+        "{}{}",
+        BACKUP_PREFIX,
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+
+    // VACUUM INTO fails if the destination file already exists (Landmine
+    // L-5, same guard as export_database) -- two snapshots within the same
+    // second would otherwise collide.
+    if backup_path.exists() {
+        std::fs::remove_file(&backup_path).map_err(|e| {
+            AppError::Other(format!(
+                "Vorhandene Sicherungsdatei konnte nicht entfernt werden: {}",
+                e
+            ))
+        })?;
+    }
+
+    // A raw `std::fs::copy` of the live file could tear across
+    // un-checkpointed WAL frames and produce an OLDER snapshot than what is
+    // about to be replaced; `VACUUM INTO` gives a transactionally
+    // consistent snapshot instead (same PERS-01 pattern as
+    // export_database).
+    sqlx::query("VACUUM INTO ?")
+        .bind(backup_path.to_string_lossy().to_string())
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            AppError::Other(format!(
+                "Sicherung der aktuellen Datenbank fehlgeschlagen: {}",
+                e
+            ))
+        })?;
+
+    Ok(backup_path)
+}
+
 /// Import a SQLite database backup from a user-chosen file, replacing the current database.
 ///
 /// Validates the import file is a valid BandCal database, backs up the current DB
@@ -1194,51 +1247,17 @@ pub async fn import_database(
     // fingerprint the schema against _sqlx_migrations.
     validate_import_source(&source, expected_version).await?;
 
-    // D-23: the automatic backup always lives in data_dir, never next to a
-    // custom db_path -- it must land on a guaranteed-reachable local disk
-    // (useful precisely when a custom/network path is the problem), and the
-    // shared band folder must not fill up with DB copies containing member
-    // emails and enc:v1: credentials.
-    let backup_path = data_dir.join(format!(
-        "{}{}",
-        BACKUP_PREFIX,
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
-    ));
-
-    // VACUUM INTO fails if the destination file already exists (Landmine
-    // L-5, same guard as export_database) -- two imports within the same
-    // second would otherwise collide.
-    if backup_path.exists() {
-        std::fs::remove_file(&backup_path).map_err(|e| {
-            AppError::Other(format!(
-                "Vorhandene Sicherungsdatei konnte nicht entfernt werden: {}",
-                e
-            ))
-        })?;
-    }
-
-    // D-18/D-24: this backup MUST run against the still-open pool, BEFORE
-    // state.db.close() below -- a `VACUUM INTO` failure here returns a
-    // clean `Err` with the pool still open, so the command aborts cleanly
-    // without needing a restart. A raw `std::fs::copy` of the live file
-    // (the previous behaviour, silently swallowed via `let _ =`) could tear
-    // across un-checkpointed WAL frames and produce an OLDER snapshot than
-    // what is about to be replaced; `VACUUM INTO` gives a transactionally
-    // consistent snapshot instead (same PERS-01 pattern as
-    // export_database). This also finally makes good on the promise
-    // BackupSection.tsx already makes to the user ("Eine Sicherung der
-    // aktuellen Datenbank wird automatisch erstellt.") -- a failed backup
-    // now aborts the import instead of silently vanishing.
-    sqlx::query("VACUUM INTO ?")
-        .bind(backup_path.to_string_lossy().to_string())
-        .execute(&state.db)
+    // D-18/D-23/D-24/D-25: shared "snapshot the current DB via VACUUM INTO"
+    // step (also used by `restore_backup`, Plan 04-08) -- runs against the
+    // STILL OPEN pool, BEFORE state.db.close() below. A failure here
+    // returns a clean `Err` with the pool still open, so the command aborts
+    // cleanly without needing a restart. This also finally makes good on
+    // the promise BackupSection.tsx already makes to the user ("Eine
+    // Sicherung der aktuellen Datenbank wird automatisch erstellt.") -- a
+    // failed backup now aborts the import instead of silently vanishing.
+    let backup_path = snapshot_current_db(&state.db, &data_dir)
         .await
-        .map_err(|e| {
-            AppError::Other(format!(
-                "Sicherung der aktuellen Datenbank fehlgeschlagen: {} -- Import abgebrochen",
-                e
-            ))
-        })?;
+        .map_err(|e| AppError::Other(format!("{} -- Import abgebrochen", e)))?;
     log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
 
     // D-24: rotate AFTER creating the new backup, so exactly the last
@@ -1676,6 +1695,191 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
     state.db.close().await;
 
     log::info!("Datenbank-Speicherort zurückgesetzt auf Standard");
+
+    app_handle.restart();
+}
+
+// ---------------------------------------------------------------------
+// PERS-10/D-25 (Plan 04-08): backup listing + restore. The commands make
+// the automatic import backups from Plan 04-07 (BACKUP_PREFIX/BACKUP_KEEP/
+// collect_backup_files) abfragbar (list_backups) and wiederherstellbar
+// (restore_backup).
+// ---------------------------------------------------------------------
+
+/// T-04-29: allow-list for `restore_backup`'s path parameter, which comes
+/// from the WebView. `true` only if `candidate` is a DIRECT child of
+/// `data_dir` (no subdirectory escape) AND its file name matches EXACTLY
+/// the generated backup scheme via `backup_timestamp_suffix` -- the same
+/// allow-list anchor the rotation logic uses. Runs on the RAW path, before
+/// any canonicalization; symlink rejection remains `validate_import_source`'s
+/// job (it uses `symlink_metadata`).
+// TEMP (removed in Plan 04-08 Task 2, same pattern as Plan 04-07 Task 1):
+// `restore_backup` -- the only caller -- is not yet wired into
+// `generate_handler!` in this commit (Task 2 registers it alongside
+// `list_backups`), so this would otherwise be flagged dead_code.
+#[allow(dead_code)]
+pub(crate) fn is_managed_backup_path(
+    candidate: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> bool {
+    if candidate.parent() != Some(data_dir) {
+        return false;
+    }
+    match candidate.file_name().and_then(|n| n.to_str()) {
+        Some(name) => backup_timestamp_suffix(name).is_some(),
+        None => false,
+    }
+}
+
+/// D-25: derives a display timestamp for a backup entry from its
+/// `backup_timestamp_suffix` (`%Y%m%d-%H%M%S`). The suffix was written via
+/// `chrono::Local::now().format(...)` -- so it is parsed as LOCAL time here
+/// and converted to UTC, returned as RFC3339 with a `Z` suffix (project
+/// convention, see CLAUDE.md). During a DST fall-back the same wall-clock
+/// time occurs twice; the EARLIEST interpretation (`LocalResult::Ambiguous`'s
+/// first value) is used -- an hour's discrepancy is acceptable for a pure
+/// display value.
+// TEMP (removed in Plan 04-08 Task 2): see `is_managed_backup_path` above --
+// no caller is wired into `generate_handler!` yet in this commit.
+#[allow(dead_code)]
+pub(crate) fn backup_created_at_utc(suffix: &str) -> Option<String> {
+    use chrono::{LocalResult, TimeZone};
+
+    let naive = chrono::NaiveDateTime::parse_from_str(suffix, "%Y%m%d-%H%M%S").ok()?;
+    let local = match chrono::Local.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => dt,
+        LocalResult::Ambiguous(earliest, _latest) => earliest,
+        LocalResult::None => return None,
+    };
+    Some(
+        local
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
+/// D-25: restores the running database from one of the automatic import
+/// backups. Shares EVERY security-relevant property with `import_database`:
+/// the source must pass `validate_import_source` (symlink rejection, schema
+/// fingerprint, `v <= expected`) -- PLUS an additional allow-list on the raw
+/// path parameter itself, because it comes from the WebView
+/// (`is_managed_backup_path`, T-04-29).
+///
+/// Before touching anything, the current DB is snapshotted the same way
+/// `import_database` does (D-18/D-24) -- a mistaken restore is therefore
+/// reversible. The source is copied to a `.part` sibling BEFORE the
+/// snapshot/rotation below runs (T-04-32): rotation could otherwise delete
+/// the source file itself if it happens to be exactly the 4th-newest
+/// backup, so the source must already be safely copied out by the time
+/// rotation runs.
+// TEMP (removed in Plan 04-08 Task 2): not yet registered in
+// `generate_handler!` in this commit -- Task 2 registers it alongside
+// `list_backups`.
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn restore_backup(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<()> {
+    use tauri::Manager;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+
+    let source = std::path::PathBuf::from(&path);
+    if !is_managed_backup_path(&source, &data_dir) {
+        return Err(AppError::Other(
+            "Ungueltige Sicherungsdatei -- nur automatische Sicherungen im Anwendungsordner koennen wiederhergestellt werden"
+                .to_string(),
+        ));
+    }
+
+    if !source.exists() {
+        return Err(AppError::Other("Sicherung nicht gefunden".to_string()));
+    }
+
+    // H-7 pattern (see import_database): read the running DB's migration
+    // version BEFORE closing it, so the mandatory schema check below can
+    // fingerprint the backup against the schema this build expects.
+    let expected_version: i64 =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&state.db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+
+    // D-25: mandatory -- the restore goes THROUGH the same validation as
+    // import_database, not around it.
+    validate_import_source(&source, expected_version).await?;
+
+    // T-04-32: copy the source out to a `.part` sibling BEFORE the
+    // snapshot/rotation below runs -- see the doc comment above.
+    let part = part_path_for(&state.db_path);
+    let _ = std::fs::remove_file(&part);
+    std::fs::copy(&source, &part)
+        .map_err(|e| AppError::Other(format!("Wiederherstellung fehlgeschlagen: {}", e)))?;
+
+    // D-25: snapshot the CURRENT state before overwriting it -- a mistaken
+    // restore is reversible. A failure here must not leave the `.part` copy
+    // above behind as a leftover.
+    let backup_path = match snapshot_current_db(&state.db, &data_dir).await {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    log::info!(
+        "Aktueller Stand vor Wiederherstellung gesichert: {}",
+        backup_path.display()
+    );
+
+    let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
+
+    // Close current DB pool (releases WAL locks on Windows).
+    state.db.close().await;
+
+    // D-18/D-20a: from here on, only the atomic rename and best-effort
+    // WAL/SHM cleanup remain -- any failure MUST restart instead of
+    // returning Err (the pool is already dead).
+    if let Err(post_close_err) = promote_part_file(&part, &state.db_path) {
+        let message = match classify_path_change_result(Err(post_close_err)) {
+            PathChangeOutcome::MustRestart { message } => message,
+            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+        };
+        restart_after_post_close_failure(&app_handle, &message);
+    }
+
+    // Remove WAL/SHM files for a clean start -- siblings of state.db_path.
+    let wal_path = {
+        let mut p = state.db_path.clone();
+        let file_name = p
+            .file_name()
+            .map(|n| format!("{}-wal", n.to_string_lossy()))
+            .unwrap_or_else(|| "bandcal.sqlite-wal".to_string());
+        p.set_file_name(file_name);
+        p
+    };
+    let shm_path = {
+        let mut p = state.db_path.clone();
+        let file_name = p
+            .file_name()
+            .map(|n| format!("{}-shm", n.to_string_lossy()))
+            .unwrap_or_else(|| "bandcal.sqlite-shm".to_string());
+        p.set_file_name(file_name);
+        p
+    };
+    let _ = std::fs::remove_file(&wal_path);
+    let _ = std::fs::remove_file(&shm_path);
+
+    log::info!(
+        "Datenbank aus Sicherung wiederhergestellt: {}",
+        source.display()
+    );
 
     app_handle.restart();
 }
@@ -2628,5 +2832,71 @@ mod tests {
             "log must never contain the ciphertext: {:?}",
             *logs
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // PERS-10/D-25 (Plan 04-08): backup listing + restore path allow-list.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn restore_backup_rejects_paths_outside_app_data_dir() {
+        let data_dir = std::path::Path::new(r"C:\Users\test\AppData\Roaming\bandcal");
+
+        assert!(
+            !is_managed_backup_path(
+                std::path::Path::new(r"C:\Users\Public\evil.sqlite"),
+                data_dir
+            ),
+            "a path entirely outside data_dir must be rejected"
+        );
+
+        let in_subdir = data_dir
+            .join("subdir")
+            .join(format!("{}20260801-100000", BACKUP_PREFIX));
+        assert!(
+            !is_managed_backup_path(&in_subdir, data_dir),
+            "a path in a SUBDIRECTORY of data_dir must be rejected, not just outside it"
+        );
+
+        let wrong_name = data_dir.join("bandcal.sqlite");
+        assert!(
+            !is_managed_backup_path(&wrong_name, data_dir),
+            "the right directory but the wrong file name must be rejected"
+        );
+
+        let valid = data_dir.join(format!("{}20260801-100000", BACKUP_PREFIX));
+        assert!(
+            is_managed_backup_path(&valid, data_dir),
+            "a correctly-named backup directly under data_dir must be accepted"
+        );
+    }
+
+    #[test]
+    fn backup_created_at_utc_roundtrips_to_the_local_suffix() {
+        let suffix = "20260802-143700";
+        let result = backup_created_at_utc(suffix).expect("a well-formed suffix must parse");
+
+        assert!(
+            result.ends_with('Z'),
+            "must be a UTC RFC3339 string with a Z suffix, got: {}",
+            result
+        );
+
+        let parsed: chrono::DateTime<chrono::Utc> =
+            result.parse().expect("result must parse as RFC3339");
+        let local = parsed.with_timezone(&chrono::Local);
+        assert_eq!(
+            local.format("%Y%m%d-%H%M%S").to_string(),
+            suffix,
+            "round-tripping through chrono::Local must reproduce the original suffix, \
+             independent of the test machine's time zone"
+        );
+    }
+
+    #[test]
+    fn backup_created_at_utc_rejects_malformed_suffix() {
+        assert_eq!(backup_created_at_utc("2026-08-02"), None);
+        assert_eq!(backup_created_at_utc("abcdefgh-143700"), None);
+        assert_eq!(backup_created_at_utc(""), None);
     }
 }
