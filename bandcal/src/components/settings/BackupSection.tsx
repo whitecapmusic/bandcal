@@ -3,7 +3,8 @@ import { AlertDialog } from 'radix-ui';
 import { Database, Download, Upload, Loader2, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
-import type { BackupList } from '@/lib/api';
+import type { BackupEntry, BackupList } from '@/lib/api';
+import { showApiError } from '@/lib/errors';
 
 function formatBackupDate(createdAt: string): string {
   return new Date(createdAt).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
@@ -23,6 +24,10 @@ export function BackupSection() {
   const [backups, setBackups] = useState<BackupList | null>(null);
   const [backupsError, setBackupsError] = useState<string | null>(null);
   const [isLoadingBackups, setIsLoadingBackups] = useState(true);
+
+  // D-25: which row's restore was clicked (drives the confirmation dialog).
+  const [restoreTarget, setRestoreTarget] = useState<BackupEntry | null>(null);
+  const [isRestoring, setIsRestoring] = useState(false);
 
   async function loadBackups() {
     setIsLoadingBackups(true);
@@ -86,6 +91,27 @@ export function BackupSection() {
     setOpen(val);
   }
 
+  async function handleRestore() {
+    if (!restoreTarget) return;
+    setIsRestoring(true);
+    try {
+      // This call will never resolve on success -- the app restarts.
+      // Always the path of the clicked row, never one reconstructed from
+      // date or index (T-04-36).
+      await api.restoreBackup(restoreTarget.path);
+    } catch (err) {
+      showApiError(err, 'Wiederherstellen fehlgeschlagen');
+      setIsRestoring(false);
+      setRestoreTarget(null);
+    }
+  }
+
+  function handleRestoreOpenChange(val: boolean) {
+    // Prevent closing while restore is running
+    if (isRestoring) return;
+    setRestoreTarget(val ? restoreTarget : null);
+  }
+
   return (
     <>
       <section>
@@ -106,7 +132,7 @@ export function BackupSection() {
             <button
               type="button"
               onClick={() => void handleExport()}
-              disabled={isExporting}
+              disabled={isExporting || isImporting || isRestoring}
               className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-card hover:bg-secondary transition-colors text-sm font-medium text-foreground disabled:opacity-50"
             >
               {isExporting ? (
@@ -129,7 +155,8 @@ export function BackupSection() {
             <button
               type="button"
               onClick={() => setOpen(true)}
-              className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-card hover:bg-secondary transition-colors text-sm font-medium text-foreground"
+              disabled={isImporting || isRestoring}
+              className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-card hover:bg-secondary transition-colors text-sm font-medium text-foreground disabled:opacity-50"
             >
               <Upload size={15} />
               Wiederherstellen
@@ -213,6 +240,8 @@ export function BackupSection() {
                       </div>
                       <button
                         type="button"
+                        onClick={() => setRestoreTarget(entry)}
+                        disabled={isImporting || isRestoring}
                         aria-label={`Sicherung vom ${datum} wiederherstellen`}
                         className="shrink-0 px-3 py-1.5 rounded-md border border-border bg-card hover:bg-secondary text-sm font-medium disabled:opacity-50"
                       >
@@ -280,6 +309,71 @@ export function BackupSection() {
                     <button
                       type="button"
                       onClick={() => void handleImport()}
+                      className="px-4 py-2 rounded-md bg-red-600 text-white text-sm font-medium hover:bg-red-700 transition-colors flex items-center gap-2"
+                    >
+                      Wiederherstellen
+                    </button>
+                  </AlertDialog.Action>
+                </div>
+              </>
+            )}
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+
+      {/* Restore confirmation dialog (D-25) -- always the clicked row's path */}
+      <AlertDialog.Root open={restoreTarget !== null} onOpenChange={handleRestoreOpenChange}>
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
+          <AlertDialog.Content
+            className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[460px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
+            aria-describedby="restore-backup-description"
+          >
+            {isRestoring ? (
+              <div className="flex flex-col items-center justify-center py-8 gap-4">
+                <Loader2 size={40} className="text-primary animate-spin" />
+                <p className="text-sm text-muted-foreground text-center">
+                  Sicherung wird wiederhergestellt...
+                  <br />
+                  App wird neu gestartet
+                </p>
+              </div>
+            ) : (
+              <>
+                <AlertDialog.Title className="text-base font-semibold mb-1">
+                  Sicherung wiederherstellen?
+                </AlertDialog.Title>
+
+                <AlertDialog.Description
+                  id="restore-backup-description"
+                  className="text-sm text-muted-foreground mt-2"
+                >
+                  Die aktuelle Datenbank wird durch die Sicherung vom{' '}
+                  {restoreTarget ? formatBackupDate(restoreTarget.createdAt) : ''} ersetzt. Die App
+                  wird danach automatisch neu gestartet.
+                </AlertDialog.Description>
+
+                <div className="mt-4 rounded-md border border-border bg-muted/30 px-4 py-3">
+                  <p className="text-xs text-muted-foreground">
+                    {
+                      'Vom aktuellen Stand wird vorher eine Sicherung angelegt — der Schritt ist umkehrbar.'
+                    }
+                  </p>
+                </div>
+
+                <div className="mt-5 flex justify-end gap-2">
+                  <AlertDialog.Cancel asChild>
+                    <button
+                      type="button"
+                      className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+                    >
+                      Abbrechen
+                    </button>
+                  </AlertDialog.Cancel>
+                  <AlertDialog.Action asChild>
+                    <button
+                      type="button"
+                      onClick={() => void handleRestore()}
                       className="px-4 py-2 rounded-md bg-red-600 text-white text-sm font-medium hover:bg-red-700 transition-colors flex items-center gap-2"
                     >
                       Wiederherstellen
