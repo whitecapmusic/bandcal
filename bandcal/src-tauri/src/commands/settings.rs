@@ -1317,33 +1317,55 @@ pub async fn import_database(
     app_handle.restart();
 }
 
-/// D-22: `get_db_path`'s return value -- carries `is_network` alongside the
-/// path so the frontend no longer guesses via string heuristics
-/// (`DatabasePathSection.tsx` previously used `startsWith('\\\\')`).
+/// D-22/D-23 (Plan 04-08): `get_db_path`'s return value -- carries
+/// `is_network` alongside the path so the frontend no longer guesses via
+/// string heuristics (`DatabasePathSection.tsx` previously used
+/// `startsWith('\\\\')`). `is_custom` was added in Plan 04-08 so
+/// `list_backups`/D-23's "why do backups live in app_data_dir, not next to
+/// my custom DB" explanation can reuse the exact same derivation
+/// (`is_custom_db_path`) that this struct already carries. The TS contract
+/// for `getDbPath` is intentionally left unchanged here -- it is updated
+/// together with its single consumer in Plan 04-10.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DbPathInfo {
     pub path: String,
     pub is_network: bool,
+    pub is_custom: bool,
 }
 
 /// D-22: pure derivation, extracted so it is testable without
 /// `AppHandle`/`State`. `is_network_path` is applied to the PARENT
 /// directory, exactly like `db.rs`'s journal-mode selection -- so the
 /// backend's own decision and this UI-facing flag are guaranteed to come
-/// from the same source.
-pub(crate) fn build_db_path_info(db_path: &std::path::Path) -> DbPathInfo {
+/// from the same source. `data_dir` was added (Plan 04-08) purely to derive
+/// `is_custom` via the existing `is_custom_db_path` helper.
+pub(crate) fn build_db_path_info(
+    db_path: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> DbPathInfo {
     DbPathInfo {
         path: db_path.to_string_lossy().to_string(),
         is_network: crate::config::is_network_path(db_path.parent().unwrap_or(db_path)),
+        is_custom: is_custom_db_path(db_path, data_dir),
     }
 }
 
 /// Returns the current database file path and whether it lives on a
-/// network location (D-22).
+/// network location (D-22) / at a custom location (Plan 04-08).
 #[tauri::command]
-pub async fn get_db_path(state: State<'_, AppState>) -> Result<DbPathInfo> {
-    Ok(build_db_path_info(&state.db_path))
+pub async fn get_db_path(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DbPathInfo> {
+    use tauri::Manager;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+
+    Ok(build_db_path_info(&state.db_path, &data_dir))
 }
 
 /// PERS-06 (D-03): returned by `change_db_path` when the chosen target folder
@@ -1713,11 +1735,6 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
 /// allow-list anchor the rotation logic uses. Runs on the RAW path, before
 /// any canonicalization; symlink rejection remains `validate_import_source`'s
 /// job (it uses `symlink_metadata`).
-// TEMP (removed in Plan 04-08 Task 2, same pattern as Plan 04-07 Task 1):
-// `restore_backup` -- the only caller -- is not yet wired into
-// `generate_handler!` in this commit (Task 2 registers it alongside
-// `list_backups`), so this would otherwise be flagged dead_code.
-#[allow(dead_code)]
 pub(crate) fn is_managed_backup_path(
     candidate: &std::path::Path,
     data_dir: &std::path::Path,
@@ -1739,9 +1756,6 @@ pub(crate) fn is_managed_backup_path(
 /// time occurs twice; the EARLIEST interpretation (`LocalResult::Ambiguous`'s
 /// first value) is used -- an hour's discrepancy is acceptable for a pure
 /// display value.
-// TEMP (removed in Plan 04-08 Task 2): see `is_managed_backup_path` above --
-// no caller is wired into `generate_handler!` yet in this commit.
-#[allow(dead_code)]
 pub(crate) fn backup_created_at_utc(suffix: &str) -> Option<String> {
     use chrono::{LocalResult, TimeZone};
 
@@ -1772,10 +1786,6 @@ pub(crate) fn backup_created_at_utc(suffix: &str) -> Option<String> {
 /// the source file itself if it happens to be exactly the 4th-newest
 /// backup, so the source must already be safely copied out by the time
 /// rotation runs.
-// TEMP (removed in Plan 04-08 Task 2): not yet registered in
-// `generate_handler!` in this commit -- Task 2 registers it alongside
-// `list_backups`.
-#[allow(dead_code)]
 #[tauri::command]
 pub async fn restore_backup(
     app_handle: tauri::AppHandle,
@@ -1882,6 +1892,76 @@ pub async fn restore_backup(
     );
 
     app_handle.restart();
+}
+
+/// PERS-10/D-23/D-25: a single entry in the automatic-backup list shown to
+/// the user.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntry {
+    pub path: String,
+    pub created_at: String,
+    pub size_bytes: u64,
+}
+
+/// D-23: `directory`/`db_is_custom` travel alongside `entries` in the SAME
+/// response so the UI's "why do backups live in app_data_dir, not next to
+/// my custom DB" explanation (UI-SPEC S4) can never drift out of sync with
+/// the list itself -- a second command correlating two responses could go
+/// stale.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupList {
+    pub directory: String,
+    pub db_is_custom: bool,
+    pub entries: Vec<BackupEntry>,
+}
+
+/// D-23/D-25: pure derivation of `list_backups`'s payload, extracted so it
+/// is testable without an `AppHandle`. The `take(BACKUP_KEEP)` limit lives
+/// HERE (not just in the frontend) so the UI and the rotation logic always
+/// agree on the same number, from the same source.
+pub(crate) fn build_backup_list(
+    data_dir: &std::path::Path,
+    db_is_custom: bool,
+) -> Result<BackupList> {
+    let files = collect_backup_files(data_dir)
+        .map_err(|e| AppError::Other(format!("Sicherungen konnten nicht gelesen werden: {}", e)))?;
+
+    let entries = files
+        .into_iter()
+        .take(BACKUP_KEEP)
+        .map(|(path, suffix, len)| BackupEntry {
+            path: path.to_string_lossy().to_string(),
+            created_at: backup_created_at_utc(&suffix).unwrap_or_default(),
+            size_bytes: len,
+        })
+        .collect();
+
+    Ok(BackupList {
+        directory: data_dir.to_string_lossy().to_string(),
+        db_is_custom,
+        entries,
+    })
+}
+
+/// PERS-10/D-23/D-25: lists the newest automatic import backups (at most
+/// `BACKUP_KEEP`), plus whether the running DB currently lives at a custom
+/// path. Purely read-only -- never touches the pool.
+#[tauri::command]
+pub async fn list_backups(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BackupList> {
+    use tauri::Manager;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+
+    let db_is_custom = is_custom_db_path(&state.db_path, &data_dir);
+    build_backup_list(&data_dir, db_is_custom)
 }
 
 #[cfg(test)]
@@ -2583,14 +2663,38 @@ mod tests {
 
     #[test]
     fn get_db_path_reports_network_flag_for_unc_path() {
-        let unc = build_db_path_info(std::path::Path::new(r"\\nas\band\bandcal.sqlite"));
+        let data_dir = std::env::temp_dir();
+
+        let unc = build_db_path_info(
+            std::path::Path::new(r"\\nas\band\bandcal.sqlite"),
+            &data_dir,
+        );
         assert!(unc.is_network, "UNC path must report is_network == true");
 
         let local_path = std::env::temp_dir().join("bandcal_test_local_db.sqlite");
-        let local = build_db_path_info(&local_path);
+        let local = build_db_path_info(&local_path, &data_dir);
         assert!(
             !local.is_network,
             "a local temp path must report is_network == false"
+        );
+    }
+
+    #[test]
+    fn get_db_path_reports_custom_flag_relative_to_data_dir() {
+        let data_dir = std::env::temp_dir().join("bandcal_test_get_db_path_custom");
+
+        let default_path = data_dir.join("bandcal.sqlite");
+        let default_info = build_db_path_info(&default_path, &data_dir);
+        assert!(
+            !default_info.is_custom,
+            "the default location must report is_custom == false"
+        );
+
+        let custom_path = data_dir.join("custom-folder").join("bandcal.sqlite");
+        let custom_info = build_db_path_info(&custom_path, &data_dir);
+        assert!(
+            custom_info.is_custom,
+            "a path outside data_dir/bandcal.sqlite must report is_custom == true"
         );
     }
 
@@ -2898,5 +3002,38 @@ mod tests {
         assert_eq!(backup_created_at_utc("2026-08-02"), None);
         assert_eq!(backup_created_at_utc("abcdefgh-143700"), None);
         assert_eq!(backup_created_at_utc(""), None);
+    }
+
+    #[test]
+    fn list_backups_returns_at_most_three_newest_first() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_list_backups_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let sizes = [10u64, 20, 30, 40, 50];
+        for (n, size) in sizes.iter().enumerate() {
+            let path = dir.join(format!("{}20260801-10000{}", BACKUP_PREFIX, n + 1));
+            std::fs::write(&path, vec![0u8; *size as usize]).expect("write backup");
+        }
+
+        let list = build_backup_list(&dir, true).expect("build_backup_list");
+
+        assert_eq!(list.directory, dir.to_string_lossy().to_string());
+        assert!(list.db_is_custom, "db_is_custom must be passed through");
+        assert_eq!(list.entries.len(), 3, "at most BACKUP_KEEP entries");
+
+        // Newest first (matches collect_backup_files's sort order).
+        assert_eq!(list.entries[0].size_bytes, 50);
+        assert_eq!(list.entries[1].size_bytes, 40);
+        assert_eq!(list.entries[2].size_bytes, 30);
+
+        assert!(
+            list.entries.iter().all(|e| !e.created_at.is_empty()),
+            "every entry must carry a non-empty created_at derived from its suffix"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

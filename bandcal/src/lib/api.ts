@@ -330,6 +330,35 @@ export interface ResetCounts {
   eventSendLog: number;
 }
 
+/**
+ * PERS-10/D-23/D-25: a single automatic import backup.
+ * `createdAt` is a UTC ISO string (`Z` suffix) -- use `new Date(createdAt)`,
+ * never slice/parse the string manually.
+ */
+export interface BackupEntry {
+  path: string;
+  createdAt: string;
+  sizeBytes: number;
+}
+
+/**
+ * D-23: `directory`/`dbIsCustom` travel alongside `entries` in the same
+ * response so the "why do backups live here, not next to my custom DB"
+ * explanation can never drift out of sync with the list itself.
+ */
+export interface BackupList {
+  directory: string;
+  dbIsCustom: boolean;
+  entries: BackupEntry[];
+}
+
+/** D-01/D-05: startup fallback/credential state surfaced by `get_startup_status`. */
+export interface StartupStatus {
+  fallbackActive: boolean;
+  requestedPath: string | null;
+  credentialsUnreadable: boolean;
+}
+
 export interface EventConflict {
   eventId: number;
   memberId: number;
@@ -472,6 +501,22 @@ export const api = {
   applyDbPathChange: (folder: string, action: 'adopt' | 'overwrite') =>
     invoke<void>('apply_db_path_change', { folder, action }),
   resetDbPath: () => invoke('reset_db_path'),
+  /** PERS-10/D-23/D-25: at most 3 newest automatic import backups, plus
+   *  where they live and whether the running DB is at a custom path. */
+  listBackups: () => invoke<BackupList>('list_backups'),
+  /** D-25: restores the running DB from one of the automatic backups --
+   *  goes through the same validation as importDatabase and backs up the
+   *  current state first (reversible). `path` must be one of the paths
+   *  returned by listBackups. */
+  restoreBackup: (path: string) => invoke<void>('restore_backup', { path }),
+  /** D-17: der Neustart ist ein eigener Command, damit das Frontend
+   *  localStorage erst nach einem erfolgreichen Backend-Call leeren kann
+   *  (PERS-11). */
+  restartApp: () => invoke<void>('restart_app'),
+  getStartupStatus: () => invoke<StartupStatus>('get_startup_status'),
+  /** D-14: quittiert das Backend-Einmal-Flag; ohne Quittung erscheint die
+   *  Meldung beim naechsten Start erneut. */
+  ackCredentialWarning: () => invoke<void>('ack_credential_warning'),
   uploadBandLogo: (data: string) => invoke('upload_band_logo', { data }),
   getBandLogo: () => invoke<string | null>('get_band_logo'),
   removeBandLogo: () => invoke('remove_band_logo'),

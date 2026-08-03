@@ -186,6 +186,8 @@ pub fn run() {
             commands::settings::change_db_path,
             commands::settings::apply_db_path_change,
             commands::settings::reset_db_path,
+            commands::settings::list_backups,
+            commands::settings::restore_backup,
             commands::caldav::test_caldav_connection,
             commands::caldav::select_caldav_calendar,
             commands::caldav::select_caldav_blocker_calendar,
