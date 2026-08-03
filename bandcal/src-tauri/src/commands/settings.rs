@@ -47,6 +47,115 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
     })
 }
 
+/// D-16/D-20a: distinguishes "nothing was deleted yet" (the custom DB delete
+/// failed -- safe to abort and return `Err` to the frontend) from "the pool
+/// is already closed and deletion partially happened" (deleting
+/// `app_data_dir` failed -- this must NEVER surface as `Err`; see
+/// `classify_reset_result`, which forces a restart instead).
+///
+/// TEMPORARY (removed in Task 04-05-T2): `classify_reset_result` is the only
+/// reader of both variants' fields and lands in the next task's commit --
+/// until then, both fields are write-only and would otherwise trip
+/// `dead_code` under `cargo clippy -- -D warnings`.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum FactoryResetFsError {
+    CustomDbDeleteFailed {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    AppDataDirDeleteFailed {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// Reine Hilfsfunktion (analog `is_self_copy`): `true`, wenn `db_path` NICHT
+/// die Standard-Datenbank unter `data_dir` ist.
+///
+/// TEMPORARY: `#[allow(dead_code)]` until Task 04-05-T2 wires this into the
+/// `factory_reset` command -- currently only exercised directly by unit
+/// tests below.
+#[allow(dead_code)]
+pub(crate) fn is_custom_db_path(db_path: &std::path::Path, data_dir: &std::path::Path) -> bool {
+    db_path != data_dir.join("bandcal.sqlite")
+}
+
+/// D-15/D-16: performs the actual filesystem work of a factory reset,
+/// separated from the Tauri command so it is testable without an
+/// `AppHandle` and without a real process restart.
+///
+/// Order is the whole point of D-16: if `custom_db` is set, it is deleted
+/// FIRST (+ best-effort `-wal`/`-shm` siblings); only if that succeeds is
+/// `data_dir` removed. A failure deleting the custom DB aborts before
+/// `data_dir` is touched at all -- "aborts, having deleted nothing".
+///
+/// Pitfall 4: `SqlitePool::close()` cannot itself fail, but does not
+/// guarantee immediate handle release on Windows. A `PermissionDenied`/
+/// `Other` error here is an EXPECTED outcome of a sharing violation, not a
+/// bug -- deliberately no retry/sleep loop (that would mask a connection
+/// that is genuinely still open).
+///
+/// TEMPORARY: `#[allow(dead_code)]` until Task 04-05-T2 wires this into the
+/// `factory_reset` command -- currently only exercised directly by unit
+/// tests below.
+#[allow(dead_code)]
+pub(crate) fn perform_factory_reset_fs(
+    data_dir: &std::path::Path,
+    custom_db: Option<&std::path::Path>,
+) -> std::result::Result<(), FactoryResetFsError> {
+    if let Some(custom_db) = custom_db {
+        match std::fs::remove_file(custom_db) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Already gone -- not a failure (D-16).
+            }
+            Err(source) => {
+                return Err(FactoryResetFsError::CustomDbDeleteFailed {
+                    path: custom_db.to_path_buf(),
+                    source,
+                });
+            }
+        }
+
+        // Best-effort WAL/SHM siblings -- same filename-suffix pattern as
+        // `import_database` above (NOT `with_extension`: the file ends in
+        // `.sqlite`, the correct sibling is `bandcal.sqlite-wal`). Failures
+        // here are logged only, never propagated.
+        for suffix in ["-wal", "-shm"] {
+            let sibling = {
+                let mut p = custom_db.to_path_buf();
+                let file_name = p
+                    .file_name()
+                    .map(|n| format!("{}{}", n.to_string_lossy(), suffix))
+                    .unwrap_or_else(|| format!("bandcal.sqlite{}", suffix));
+                p.set_file_name(file_name);
+                p
+            };
+            if let Err(e) = std::fs::remove_file(&sibling) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "Factory-Reset: Nebendatei konnte nicht geloescht werden: {} ({})",
+                        sibling.display(),
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    if data_dir.exists() {
+        std::fs::remove_dir_all(data_dir).map_err(|source| {
+            FactoryResetFsError::AppDataDirDeleteFailed {
+                path: data_dir.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
 /// Performs a full factory reset: closes the DB pool, deletes the entire app
 /// data directory (DB file + any other files), and restarts the app.
 ///
@@ -56,6 +165,10 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
 /// IMPORTANT: `app_handle.restart()` has return type `!` (never) — the OS
 /// kills the current process and launches a new instance. Code after it is
 /// unreachable, so no `Ok(())` is needed.
+///
+/// TEMPORARY (rewritten in Task 04-05-T2): this is still the pre-D-15/D-16/
+/// D-17 signature/body -- `perform_factory_reset_fs`/`is_custom_db_path`
+/// above are not wired to a command yet, only unit-tested directly.
 #[tauri::command]
 pub async fn factory_reset(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
     log::warn!("Factory-Reset durchgefuehrt!");
@@ -1659,6 +1772,129 @@ mod tests {
         let b = std::path::PathBuf::from("D:/other/bandcal.sqlite");
         assert!(!is_self_copy(&a, &b));
     }
+
+    // ---------------------------------------------------------------------
+    // PERS-02/PERS-04/PERS-11: factory reset filesystem seam (D-15/D-16/
+    // D-17/D-18/D-20a).
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn is_custom_db_path_recognises_default_location() {
+        let data_dir = std::path::PathBuf::from(r"C:\Users\Test\AppData\Roaming\bandcal");
+        let default_db = data_dir.join("bandcal.sqlite");
+        assert!(
+            !is_custom_db_path(&default_db, &data_dir),
+            "the default location must not be classified as a custom DB"
+        );
+
+        let custom = std::path::PathBuf::from(r"\\nas\band\bandcal.sqlite");
+        assert!(
+            is_custom_db_path(&custom, &data_dir),
+            "a UNC path must be classified as a custom DB"
+        );
+    }
+
+    #[test]
+    fn factory_reset_deletes_custom_db_before_app_data_dir() {
+        let data_dir =
+            std::env::temp_dir().join(format!("bandcal_test_reset_data_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+        std::fs::write(data_dir.join("marker.txt"), b"x").expect("write marker");
+
+        let custom_dir = std::env::temp_dir().join(format!(
+            "bandcal_test_reset_custom_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&custom_dir).expect("create custom dir");
+        let custom_db = custom_dir.join("bandcal.sqlite");
+        std::fs::write(&custom_db, b"db").expect("write custom db");
+        let wal = custom_dir.join("bandcal.sqlite-wal");
+        let shm = custom_dir.join("bandcal.sqlite-shm");
+        std::fs::write(&wal, b"wal").expect("write wal");
+        std::fs::write(&shm, b"shm").expect("write shm");
+
+        let result = perform_factory_reset_fs(&data_dir, Some(&custom_db));
+
+        assert!(result.is_ok(), "expected Ok, got {:?}", result.err());
+        assert!(!custom_db.exists(), "custom DB must be deleted");
+        assert!(!wal.exists(), "-wal sibling must be deleted");
+        assert!(!shm.exists(), "-shm sibling must be deleted");
+        assert!(!data_dir.exists(), "data_dir must be deleted");
+
+        let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn factory_reset_aborts_on_custom_db_delete_failure() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "bandcal_test_reset_abort_data_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+        std::fs::write(data_dir.join("marker.txt"), b"x").expect("write marker");
+
+        let custom_dir = std::env::temp_dir().join(format!(
+            "bandcal_test_reset_abort_custom_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&custom_dir).expect("create custom dir");
+        // A directory at the "custom db" path makes `remove_file` fail
+        // reliably on Windows -- models the Pitfall-4 sharing-violation
+        // failure mode without a sleep/retry workaround.
+        let custom_db = custom_dir.join("bandcal.sqlite");
+        std::fs::create_dir_all(&custom_db).expect("create dir at custom db path");
+
+        let result = perform_factory_reset_fs(&data_dir, Some(&custom_db));
+
+        match result {
+            Err(FactoryResetFsError::CustomDbDeleteFailed { path, .. }) => {
+                assert_eq!(path, custom_db);
+            }
+            other => panic!("expected CustomDbDeleteFailed, got {:?}", other),
+        }
+
+        // D-16 core assertion: nothing else was touched on abort.
+        assert!(data_dir.exists(), "data_dir must be untouched on abort");
+        assert!(data_dir.join("marker.txt").exists());
+        assert!(custom_db.exists(), "custom db path must be untouched");
+
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn factory_reset_without_custom_flag_keeps_custom_db() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "bandcal_test_reset_nocustom_data_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&data_dir).expect("create data_dir");
+        std::fs::write(data_dir.join("marker.txt"), b"x").expect("write marker");
+
+        let custom_dir = std::env::temp_dir().join(format!(
+            "bandcal_test_reset_nocustom_custom_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&custom_dir).expect("create custom dir");
+        let custom_db = custom_dir.join("bandcal.sqlite");
+        std::fs::write(&custom_db, b"db").expect("write custom db");
+
+        let result = perform_factory_reset_fs(&data_dir, None);
+
+        assert!(result.is_ok(), "expected Ok, got {:?}", result.err());
+        assert!(!data_dir.exists(), "data_dir must still be deleted");
+        assert!(
+            custom_db.exists(),
+            "D-15: without the flag, the custom DB stays untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    // NOTE: factory_reset_classifies_post_close_failure_as_must_restart and
+    // get_db_path_reports_network_flag_for_unc_path are added in Task
+    // 04-05-T2 (they exercise classify_reset_result/build_db_path_info,
+    // which land in that task's commit).
 
     // ---------------------------------------------------------------------
     // CRED-02: server-side logo size limit.
