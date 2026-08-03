@@ -27,15 +27,31 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(|app| {
-            // Initialize the SQLite database asynchronously within Tauri's async runtime
-            let (db, db_path) = tauri::async_runtime::block_on(setup_db(app));
+            // Initialize the SQLite database asynchronously within Tauri's async runtime.
+            //
+            // ZWISCHENSTAND (Task 04-02-T2): setup_db liefert jetzt Result<SetupOutcome,
+            // StartupError> statt zu paniken (PERS-03) -- die eigentliche Startdialog-
+            // Fehlerschleife (native_dialog::show_variant_a/b/c, D-01..D-06) wird erst in
+            // Task 04-02-T3 verdrahtet. Bis dahin bleibt der Fehlerpfad ein kontrolliertes
+            // log::error! + panic!, damit die Datenbank-Initialisierung selbst bereits
+            // panic-frei ist (die sechs expect/panic!-Stellen aus db.rs sind restlos
+            // entfernt), auch wenn der Produktionspfad zum Dialog noch fehlt.
+            let outcome = match tauri::async_runtime::block_on(setup_db(app, false)) {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    log::error!("Datenbank-Initialisierung fehlgeschlagen: {:?}", e);
+                    panic!("Datenbank-Initialisierung fehlgeschlagen: {:?}", e);
+                }
+            };
 
             // Register the database pool in Tauri's managed state so all commands can access it
             app.manage(AppState {
-                db,
-                db_path,
+                db: outcome.pool,
+                db_path: outcome.db_path,
                 sync_cancel: Arc::new(AtomicBool::new(false)),
                 sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+                startup_fallback_from: outcome.fallback_from,
+                credentials_unreadable: Arc::new(AtomicBool::new(false)),
             });
 
             log::info!("Tauri-Setup abgeschlossen, Datenbank initialisiert");

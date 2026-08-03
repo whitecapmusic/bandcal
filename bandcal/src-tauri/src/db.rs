@@ -1,5 +1,5 @@
 use sqlx::{sqlite::SqliteConnectOptions, Pool, Sqlite, SqlitePool};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +18,23 @@ pub struct AppState {
     /// Commands sich nicht gegenseitig das Cancel-Flag zurücksetzen (M06).
     /// Wird für die gesamte Dauer einer Operation gehalten.
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+    /// D-05: Ist die App im Standard-Fallback gestartet (weil der in
+    /// `bandcal-config.json` hinterlegte Custom-Pfad unerreichbar war und der
+    /// Nutzer im Startdialog "Mit Standard-Datenbank arbeiten" gewaehlt hat),
+    /// steht hier der urspruenglich gewuenschte Pfad -- Quelle fuer das
+    /// Fallback-Banner (`commands::startup::get_startup_status`).
+    ///
+    /// Feld wird erst in Task 04-02-T3 (`commands::startup::get_startup_status`)
+    /// gelesen -- `#[allow(dead_code)]` bis dahin (gleiche Begruendung wie
+    /// `crypto.rs`/`native_dialog.rs` in Plan 04-01).
+    #[allow(dead_code)]
+    pub startup_fallback_from: Option<PathBuf>,
+    /// Vorbereitung fuer D-14 (Plan 04-04): wird hier bereits angelegt und mit
+    /// `false` initialisiert, damit die AppState-Struktur nicht ein zweites
+    /// Mal in Wave 3 angefasst werden muss. Erst Plan 04-04 setzt dieses Flag
+    /// aktiv; Task 04-02-T3 liest es bereits fuer `get_startup_status`.
+    #[allow(dead_code)]
+    pub credentials_unreadable: Arc<AtomicBool>,
 }
 
 /// Version-Literal der feed_id-Migration (Phase 3) -- MUSS mit dem echten
@@ -58,150 +75,126 @@ impl AppState {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
+/// PERS-03: Die drei unterscheidbaren Startfehlerarten, die `setup_db` an
+/// `lib.rs::run()` zurueckgibt. Mappen 1:1 auf die Dialogvarianten A/B/C aus
+/// `04-UI-SPEC.md` S1. Verlaesst nie die Prozessgrenze -- kein `thiserror`,
+/// keine Serialisierung noetig.
+///
+/// Die Varianten-Felder werden erst in Task 04-02-T3 gelesen (Dialogschleife
+/// in `lib.rs` -- `native_dialog::show_variant_a/b/c` konsumiert `message`/
+/// `db_path`/`requested`/`corrupt_path`/`reason`); der `#[derive(Debug)]`
+/// allein zaehlt fuer clippys dead-code-Analyse nicht als Lesezugriff.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub enum StartupError {
+    /// Variante A: Datenbank-/Migrationsfehler.
+    Database { message: String, db_path: PathBuf },
+    /// Variante B: der in der Config hinterlegte Custom-Pfad ist nicht
+    /// erreichbar (Verzeichnis existiert nicht/nicht gemountet).
+    UnreachablePath { requested: PathBuf },
+    /// Variante C: `bandcal-config.json` ist vorhanden, aber unparsebar.
+    CorruptConfig {
+        corrupt_path: PathBuf,
+        reason: String,
+    },
+}
 
-    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        tauri::async_runtime::block_on(fut)
-    }
+/// Erfolgreiches Ergebnis von `setup_db`.
+pub struct SetupOutcome {
+    pub pool: SqlitePool,
+    pub db_path: PathBuf,
+    /// D-04/D-05: `Some(gewuenschter_pfad)`, wenn die App auf Nutzerwunsch
+    /// ("Mit Standard-Datenbank arbeiten") mit der Standard-Datenbank statt
+    /// dem eigentlich konfigurierten Custom-Pfad laeuft.
+    pub fallback_from: Option<PathBuf>,
+}
 
-    async fn build_state() -> AppState {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-
-        AppState {
-            db: pool,
-            db_path: PathBuf::from("test.sqlite"),
-            sync_cancel: Arc::new(AtomicBool::new(false)),
-            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+/// Reine, `App`-freie Pfad-/Config-Aufloesung (PERS-03/PERS-05/PERS-09).
+///
+/// Liefert `(db_path, is_network, fallback_from)` oder einen der drei
+/// `StartupError`-Faelle. Enthaelt KEINE Dateisystem-/DB-Oeffnungslogik --
+/// das erledigt `open_and_migrate`. Die Trennung existiert ausschliesslich,
+/// damit beide Funktionen ohne `tauri::App` unit-testbar sind.
+pub(crate) fn resolve_db_target(
+    app_data_dir: &Path,
+    force_default: bool,
+) -> Result<(PathBuf, bool, Option<PathBuf>), StartupError> {
+    let cfg = match crate::config::read_config_checked(app_data_dir) {
+        crate::config::ConfigReadResult::Parsed(c) => c,
+        crate::config::ConfigReadResult::Missing => crate::config::DbConfig::default(),
+        crate::config::ConfigReadResult::Corrupt {
+            corrupt_path,
+            reason,
+        } => {
+            // D-06: Hat der Nutzer im Dialog bereits "Standard verwenden"
+            // gewaehlt (force_default), wird eine kaputte Config wie eine
+            // fehlende behandelt -- kein zweiter Fehler fuer dieselbe Ursache.
+            if force_default {
+                log::warn!(
+                    "Kaputte Config wird nach Nutzerwahl 'Standard verwenden' ignoriert: {}",
+                    corrupt_path.display()
+                );
+                crate::config::DbConfig::default()
+            } else {
+                return Err(StartupError::CorruptConfig {
+                    corrupt_path,
+                    reason,
+                });
+            }
         }
+    };
+
+    if force_default {
+        // D-04: der Custom-Pfad wird gar nicht erst geprueft; die Config
+        // bleibt unangetastet, nur der laufende Prozess weicht ab.
+        let fallback_from = cfg.db_path.map(PathBuf::from);
+        return Ok((app_data_dir.join("bandcal.sqlite"), false, fallback_from));
     }
 
-    /// Test 1 (Kollision): ein gehaltener Guard laesst einen zweiten
-    /// try_begin_cancellable-Aufruf sofort mit None scheitern -- kein .await,
-    /// kein Blockieren.
-    #[test]
-    fn try_begin_cancellable_rejects_when_locked() {
-        block_on(async {
-            let state = build_state().await;
-            let _held = state.try_begin_cancellable().expect("erster Guard frei");
-            assert!(
-                state.try_begin_cancellable().is_none(),
-                "zweiter Versuch muss sofort None liefern"
-            );
-        });
-    }
+    match cfg.db_path {
+        Some(ref custom) => {
+            let custom_path = PathBuf::from(custom);
+            let custom_dir = custom_path.parent().unwrap_or_else(|| Path::new("."));
 
-    /// Test 2 (Pitfall 5, Flag-Erhalt): ein abgelehnter try_begin_cancellable-
-    /// Aufruf darf das Cancel-Flag eines laufenden (bereits auf true gesetzten)
-    /// Syncs nicht zuruecksetzen.
-    #[test]
-    fn try_begin_cancellable_preserves_cancel_flag_on_rejection() {
-        block_on(async {
-            let state = build_state().await;
-            let _held = state.try_begin_cancellable().expect("erster Guard frei");
-            state.sync_cancel.store(true, Ordering::SeqCst);
-
-            assert!(
-                state.try_begin_cancellable().is_none(),
-                "Lock ist belegt -- muss None liefern"
-            );
-            assert!(
-                state.sync_cancel.load(Ordering::SeqCst),
-                "abgelehnter Versuch darf das Cancel-Flag nicht zuruecksetzen"
-            );
-        });
-    }
-
-    /// Test 3 (Reset im Erfolgsfall): ist der Lock frei, resettet ein
-    /// erfolgreicher try_begin_cancellable-Aufruf das Cancel-Flag auf false.
-    #[test]
-    fn try_begin_cancellable_resets_flag_on_success() {
-        block_on(async {
-            let state = build_state().await;
-            state.sync_cancel.store(true, Ordering::SeqCst);
-
-            let guard = state.try_begin_cancellable();
-            assert!(guard.is_some(), "Lock ist frei -- muss Some liefern");
-            assert!(
-                !state.sync_cancel.load(Ordering::SeqCst),
-                "erfolgreicher Erwerb muss das Cancel-Flag zuruecksetzen"
-            );
-        });
-    }
-
-    /// Runde-6-Gegencheck: das Backup-Versions-Literal MUSS zum echten
-    /// Migrationsdateinamen passen -- sonst ist `already_migrated` dauerhaft
-    /// false und jeder Start ueberschreibt das Prae-0.4-Backup still mit
-    /// einem Post-Migrations-Stand (siehe Kommentar an PRE_04_MIGRATION_VERSION).
-    #[test]
-    fn pre_04_backup_version_matches_migration_file() {
-        // Beweist per include_str!, dass die Datei zu genau dieser Version
-        // existiert (Pfadtiefe relativ zu src/).
-        const _MIGRATION_FILE_EXISTS: &str =
-            include_str!("../migrations/20260722000017_feed_id_and_conditional_get.sql");
-        assert_eq!(PRE_04_MIGRATION_VERSION, 20260722000017);
+            if custom_dir.exists() {
+                let network = crate::config::is_network_path(custom_dir);
+                log::info!(
+                    "Verwende benutzerdefinierten Datenbank-Pfad: {} (Netzwerk: {})",
+                    custom_path.display(),
+                    network
+                );
+                Ok((custom_path, network, None))
+            } else {
+                log::warn!(
+                    "Benutzerdefinierter Datenbank-Pfad nicht erreichbar: {}",
+                    custom_path.display()
+                );
+                // D-03: KEIN Config-Reset mehr -- die Config bleibt exakt so,
+                // wie sie war. Der Aufrufer (lib.rs) zeigt den Startdialog
+                // (Variante B) und wiederholt die Pruefung bei "Erneut
+                // versuchen".
+                Err(StartupError::UnreachablePath {
+                    requested: custom_path,
+                })
+            }
+        }
+        None => Ok((app_data_dir.join("bandcal.sqlite"), false, None)),
     }
 }
 
-/// Initialize the SQLite database for the application.
-///
-/// - Reads `bandcal-config.json` from the app data directory for a custom DB path
-/// - If custom path is configured but inaccessible, falls back to default and resets config
-/// - Uses WAL journal mode by default; switches to DELETE for network/UNC paths
-/// - Runs all pending sqlx migrations from `./migrations/`
-///
-/// Returns both the `SqlitePool` and the resolved `PathBuf` for the database file.
-pub async fn setup_db(app: &App) -> (SqlitePool, PathBuf) {
-    let app_data_dir = app
-        .path()
-        .app_data_dir()
-        .expect("Failed to resolve app data directory");
-
-    std::fs::create_dir_all(&app_data_dir).expect("Failed to create app data directory");
-
-    // Read external config for custom DB path
-    let config = crate::config::read_config(&app_data_dir);
-
-    let (db_path, is_network) = if let Some(ref custom) = config.db_path {
-        let custom_path = PathBuf::from(custom);
-        let custom_dir = custom_path
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-
-        // Validate: directory must exist and be accessible
-        if custom_dir.exists() {
-            let network = crate::config::is_network_path(custom_dir);
-            log::info!(
-                "Verwende benutzerdefinierten Datenbank-Pfad: {} (Netzwerk: {})",
-                custom_path.display(),
-                network
-            );
-            (custom_path, network)
-        } else {
-            log::warn!(
-                "Benutzerdefinierter Datenbank-Pfad nicht erreichbar: {} -- Fallback auf Standard",
-                custom_path.display()
-            );
-            // Reset config to default
-            let reset_config = crate::config::DbConfig { db_path: None };
-            if let Err(e) = crate::config::write_config(&app_data_dir, &reset_config) {
-                log::error!("Config-Reset fehlgeschlagen: {}", e);
-            }
-            (app_data_dir.join("bandcal.sqlite"), false)
-        }
-    } else {
-        (app_data_dir.join("bandcal.sqlite"), false)
-    };
-
-    // Ensure the parent directory exists for the resolved path
+/// Oeffnet die SQLite-Datenbank am aufgeloesten Pfad, legt bei Bedarf das
+/// Praee-0.4-Backup an und fuehrt die sqlx-Migrationen aus. `App`-frei,
+/// asynchron -- separiert von `resolve_db_target`, damit beide Haelften
+/// unabhaengig unit-testbar sind.
+pub(crate) async fn open_and_migrate(
+    db_path: &Path,
+    is_network: bool,
+) -> Result<SqlitePool, StartupError> {
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent).expect("Failed to create database directory");
+        std::fs::create_dir_all(parent).map_err(|e| StartupError::Database {
+            message: format!("Datenbank-Verzeichnis konnte nicht angelegt werden: {}", e),
+            db_path: parent.to_path_buf(),
+        })?;
     }
 
     let journal_mode = if is_network {
@@ -215,18 +208,26 @@ pub async fn setup_db(app: &App) -> (SqlitePool, PathBuf) {
     // Datei sonst an und der Check waere immer true.
     let db_existed = db_path.exists();
 
-    let options = SqliteConnectOptions::from_str(&format!(
-        "sqlite:{}",
-        db_path.to_str().expect("Path contains invalid UTF-8")
-    ))
-    .expect("Failed to parse SQLite connection string")
-    .create_if_missing(true)
-    .journal_mode(journal_mode);
+    let db_path_str = db_path.to_str().ok_or_else(|| StartupError::Database {
+        message: "Datenbankpfad enthaelt ungueltige UTF-8-Zeichen".to_string(),
+        db_path: db_path.to_path_buf(),
+    })?;
 
-    let db = SqlitePool::connect_with(options).await.unwrap_or_else(|e| {
+    let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", db_path_str))
+        .map_err(|e| StartupError::Database {
+            message: format!("Verbindungsstring konnte nicht geparst werden: {}", e),
+            db_path: db_path.to_path_buf(),
+        })?
+        .create_if_missing(true)
+        .journal_mode(journal_mode);
+
+    let db = SqlitePool::connect_with(options).await.map_err(|e| {
         log::error!("Datenbank-Verbindung fehlgeschlagen: {}", e);
-        panic!("Failed to open SQLite database: {}", e);
-    });
+        StartupError::Database {
+            message: format!("Datenbank-Verbindung fehlgeschlagen: {}", e),
+            db_path: db_path.to_path_buf(),
+        }
+    })?;
 
     log::info!("Datenbank initialisiert: {}", db_path.display());
 
@@ -322,15 +323,283 @@ pub async fn setup_db(app: &App) -> (SqlitePool, PathBuf) {
         }
     }
 
-    sqlx::migrate!("./migrations")
-        .run(&db)
-        .await
-        .unwrap_or_else(|e| {
-            log::error!("Datenbank-Migrationen fehlgeschlagen: {}", e);
-            panic!("Failed to run database migrations: {}", e);
-        });
+    sqlx::migrate!("./migrations").run(&db).await.map_err(|e| {
+        log::error!("Datenbank-Migrationen fehlgeschlagen: {}", e);
+        StartupError::Database {
+            message: format!("Datenbank-Migrationen fehlgeschlagen: {}", e),
+            db_path: db_path.to_path_buf(),
+        }
+    })?;
 
     log::info!("Migrationen ausgefuehrt");
 
-    (db, db_path)
+    Ok(db)
+}
+
+/// Initialize the SQLite database for the application.
+///
+/// - Reads `bandcal-config.json` from the app data directory for a custom DB path
+/// - Ein unerreichbarer Custom-Pfad setzt die Config NIE zurueck (D-03) --
+///   stattdessen liefert diese Funktion `Err(StartupError::UnreachablePath)`,
+///   und der Aufrufer (`lib.rs`) zeigt den Startdialog.
+/// - `force_default == true` (D-04): der Custom-Pfad wird nicht geprueft, die
+///   Standard-DB wird direkt verwendet; `SetupOutcome::fallback_from` traegt
+///   den eigentlich gewuenschten Pfad fuer das Fallback-Banner (D-05).
+/// - Uses WAL journal mode by default; switches to DELETE for network/UNC paths
+/// - Runs all pending sqlx migrations from `./migrations/`
+///
+/// Gibt bei jedem der drei Startfehlerfaelle `Err(StartupError)` zurueck,
+/// statt zu paniken (PERS-03) -- kein einziger `expect`/`panic!` mehr in
+/// dieser Funktion oder ihren beiden Haelften.
+pub async fn setup_db(app: &App, force_default: bool) -> Result<SetupOutcome, StartupError> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| StartupError::Database {
+            message: format!("App-Datenverzeichnis konnte nicht aufgeloest werden: {}", e),
+            db_path: PathBuf::new(),
+        })?;
+
+    std::fs::create_dir_all(&app_data_dir).map_err(|e| StartupError::Database {
+        message: format!("App-Datenverzeichnis konnte nicht angelegt werden: {}", e),
+        db_path: app_data_dir.clone(),
+    })?;
+
+    let (db_path, is_network, fallback_from) = resolve_db_target(&app_data_dir, force_default)?;
+    let pool = open_and_migrate(&db_path, is_network).await?;
+
+    Ok(SetupOutcome {
+        pool,
+        db_path,
+        fallback_from,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    async fn build_state() -> AppState {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+
+        AppState {
+            db: pool,
+            db_path: PathBuf::from("test.sqlite"),
+            sync_cancel: Arc::new(AtomicBool::new(false)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_fallback_from: None,
+            credentials_unreadable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Test 1 (Kollision): ein gehaltener Guard laesst einen zweiten
+    /// try_begin_cancellable-Aufruf sofort mit None scheitern -- kein .await,
+    /// kein Blockieren.
+    #[test]
+    fn try_begin_cancellable_rejects_when_locked() {
+        block_on(async {
+            let state = build_state().await;
+            let _held = state.try_begin_cancellable().expect("erster Guard frei");
+            assert!(
+                state.try_begin_cancellable().is_none(),
+                "zweiter Versuch muss sofort None liefern"
+            );
+        });
+    }
+
+    /// Test 2 (Pitfall 5, Flag-Erhalt): ein abgelehnter try_begin_cancellable-
+    /// Aufruf darf das Cancel-Flag eines laufenden (bereits auf true gesetzten)
+    /// Syncs nicht zuruecksetzen.
+    #[test]
+    fn try_begin_cancellable_preserves_cancel_flag_on_rejection() {
+        block_on(async {
+            let state = build_state().await;
+            let _held = state.try_begin_cancellable().expect("erster Guard frei");
+            state.sync_cancel.store(true, Ordering::SeqCst);
+
+            assert!(
+                state.try_begin_cancellable().is_none(),
+                "Lock ist belegt -- muss None liefern"
+            );
+            assert!(
+                state.sync_cancel.load(Ordering::SeqCst),
+                "abgelehnter Versuch darf das Cancel-Flag nicht zuruecksetzen"
+            );
+        });
+    }
+
+    /// Test 3 (Reset im Erfolgsfall): ist der Lock frei, resettet ein
+    /// erfolgreicher try_begin_cancellable-Aufruf das Cancel-Flag auf false.
+    #[test]
+    fn try_begin_cancellable_resets_flag_on_success() {
+        block_on(async {
+            let state = build_state().await;
+            state.sync_cancel.store(true, Ordering::SeqCst);
+
+            let guard = state.try_begin_cancellable();
+            assert!(guard.is_some(), "Lock ist frei -- muss Some liefern");
+            assert!(
+                !state.sync_cancel.load(Ordering::SeqCst),
+                "erfolgreicher Erwerb muss das Cancel-Flag zuruecksetzen"
+            );
+        });
+    }
+
+    /// Runde-6-Gegencheck: das Backup-Versions-Literal MUSS zum echten
+    /// Migrationsdateinamen passen -- sonst ist `already_migrated` dauerhaft
+    /// false und jeder Start ueberschreibt das Prae-0.4-Backup still mit
+    /// einem Post-Migrations-Stand (siehe Kommentar an PRE_04_MIGRATION_VERSION).
+    #[test]
+    fn pre_04_backup_version_matches_migration_file() {
+        // Beweist per include_str!, dass die Datei zu genau dieser Version
+        // existiert (Pfadtiefe relativ zu src/).
+        const _MIGRATION_FILE_EXISTS: &str =
+            include_str!("../migrations/20260722000017_feed_id_and_conditional_get.sql");
+        assert_eq!(PRE_04_MIGRATION_VERSION, 20260722000017);
+    }
+
+    fn temp_db_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "bandcal_db_test_{}_{}.sqlite",
+            tag,
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    /// PERS-03: ein Migrationsfehler (hier: inkonsistente `_sqlx_migrations`-
+    /// Historie -- eine applizierte Version, die im `migrations/`-Verzeichnis
+    /// nicht existiert) darf `open_and_migrate` nicht paniken lassen, sondern
+    /// muss als `StartupError::Database` zurueckkommen. Reine Garbage-Bytes
+    /// (wie in `validate_import_rejects_non_database_file`) waeren hier
+    /// ungeeignet, weil sie schon beim Oeffnen scheitern, nicht erst bei der
+    /// Migration (04-PATTERNS.md "No Analog Found").
+    #[test]
+    fn setup_db_returns_err_on_corrupt_database() {
+        block_on(async {
+            let path = temp_db_path("corrupt_migrations");
+            let opts = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let pool = SqlitePool::connect_with(opts)
+                .await
+                .expect("create temp db");
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("run real migrations once");
+
+            // Applizierte Version, die es im migrations/-Verzeichnis nicht
+            // gibt -- macht die Historie inkonsistent (MigrateError::VersionMissing).
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+                 VALUES (?, 'bogus-test-migration', 1, x'00', 0)",
+            )
+            .bind(99999999999999i64)
+            .execute(&pool)
+            .await
+            .expect("insert bogus migration row");
+            pool.close().await;
+
+            let result = open_and_migrate(&path, false).await;
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+            assert!(
+                matches!(result, Err(StartupError::Database { .. })),
+                "erwartete StartupError::Database, bekam: {:?}",
+                result
+            );
+        });
+    }
+
+    /// D-03: ein unerreichbarer Custom-Pfad darf die Config NIEMALS anfassen.
+    #[test]
+    fn setup_db_preserves_config_on_unreachable_custom_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal-db-test-unreachable-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp app_data_dir");
+
+        let custom_path = "Z:\\bandcal-does-not-exist\\bandcal.sqlite";
+        crate::config::write_config(
+            &dir,
+            &crate::config::DbConfig {
+                db_path: Some(custom_path.to_string()),
+            },
+        )
+        .expect("write config");
+
+        let before =
+            std::fs::read_to_string(crate::config::config_path(&dir)).expect("read config before");
+
+        let result = resolve_db_target(&dir, false);
+        assert!(
+            matches!(result, Err(StartupError::UnreachablePath { .. })),
+            "erwartete UnreachablePath, bekam: {:?}",
+            result
+        );
+
+        let after =
+            std::fs::read_to_string(crate::config::config_path(&dir)).expect("read config after");
+        assert_eq!(
+            before, after,
+            "Config darf durch einen unerreichbaren Pfad NIE veraendert werden (D-03)"
+        );
+        assert!(
+            after.contains("bandcal-does-not-exist"),
+            "Custom-Pfad muss weiterhin in der Config stehen"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D-04/D-05: `force_default = true` liefert die Standard-DB und meldet
+    /// den urspruenglich gewuenschten Pfad als `fallback_from`, ohne die
+    /// Config anzufassen.
+    #[test]
+    fn resolve_db_target_with_force_default_reports_fallback_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal-db-test-force-default-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp app_data_dir");
+
+        let custom_path = "Z:\\bandcal-does-not-exist\\bandcal.sqlite";
+        crate::config::write_config(
+            &dir,
+            &crate::config::DbConfig {
+                db_path: Some(custom_path.to_string()),
+            },
+        )
+        .expect("write config");
+
+        let before =
+            std::fs::read_to_string(crate::config::config_path(&dir)).expect("read config before");
+
+        let result = resolve_db_target(&dir, true).expect("force_default muss Ok liefern");
+        let (db_path, _is_network, fallback_from) = result;
+
+        assert_eq!(db_path, dir.join("bandcal.sqlite"));
+        assert_eq!(fallback_from, Some(PathBuf::from(custom_path)));
+
+        let after =
+            std::fs::read_to_string(crate::config::config_path(&dir)).expect("read config after");
+        assert_eq!(
+            before, after,
+            "force_default darf die Config nicht veraendern"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

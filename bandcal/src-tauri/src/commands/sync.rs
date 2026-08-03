@@ -713,6 +713,8 @@ mod tests {
             db_path: std::path::PathBuf::from("test.sqlite"),
             sync_cancel: Arc::new(AtomicBool::new(false)),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_fallback_from: None,
+            credentials_unreadable: Arc::new(AtomicBool::new(false)),
         }
     }
 
