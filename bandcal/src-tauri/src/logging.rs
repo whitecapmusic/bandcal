@@ -16,7 +16,7 @@ const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
 /// Uses `std::env::current_exe()` to find the running executable,
 /// then resolves its parent directory.  Falls back to the current
 /// working directory if the exe path cannot be resolved (e.g. dev mode).
-fn log_directory() -> PathBuf {
+pub(crate) fn log_directory() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))

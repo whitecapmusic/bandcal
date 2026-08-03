@@ -8,6 +8,7 @@ mod error;
 pub mod feed_url;
 pub mod ics;
 mod logging;
+mod native_dialog;
 mod net_safety;
 pub mod recurrence;
 

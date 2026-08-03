@@ -242,6 +242,7 @@ dependencies = [
  "log",
  "quick-xml 0.37.5",
  "reqwest 0.12.28",
+ "rfd",
  "rrule",
  "serde",
  "serde_json",
