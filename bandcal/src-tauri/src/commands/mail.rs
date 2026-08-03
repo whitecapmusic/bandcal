@@ -857,7 +857,17 @@ pub(crate) fn build_mailer(
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, Tokio1Executor};
 
-    let creds = Credentials::new(settings.smtp_user.clone(), settings.smtp_password.clone());
+    // D-12: deckt alle vier build_mailer-Aufrufer ab (build_mailer_from_db,
+    // mail.rs:1065/:1686, sync.rs:536) -- nie einen automatischen Leerwert,
+    // derselbe Wortlaut wie smtp_password_for_send aus Plan 04-03.
+    let smtp_password = crate::crypto::decrypt_secret(&settings.smtp_password).map_err(|()| {
+        AppError::Other(
+            "Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. \
+             Bitte in den Einstellungen neu eingeben."
+                .to_string(),
+        )
+    })?;
+    let creds = Credentials::new(settings.smtp_user.clone(), smtp_password);
     let host = settings.smtp_host.trim().to_string();
     let port = settings.smtp_port as u16;
 

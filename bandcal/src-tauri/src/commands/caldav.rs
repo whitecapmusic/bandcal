@@ -168,7 +168,7 @@ pub async fn sync_caldav_inner(
     let server_url: String = row.get("caldav_server_url");
     let calendar_path: String = row.get("caldav_calendar_path");
     let username: String = row.get("caldav_username");
-    let password: String = row.get("caldav_password");
+    let raw_password: String = row.get("caldav_password");
 
     if server_url.is_empty() || calendar_path.is_empty() {
         return Ok(SyncCaldavResponse {
@@ -180,6 +180,27 @@ pub async fn sync_caldav_inner(
             warnings: Vec::new(),
         });
     }
+
+    // D-12/D-10: ein nicht entschluesselbares App-Passwort darf den Sync
+    // weder paniken lassen noch mit einem Leerpasswort weiterlaufen --
+    // dasselbe Teilergebnis-Muster wie der leere-URL-Fall oben.
+    let password = match crate::crypto::decrypt_secret(&raw_password) {
+        Ok(p) => p,
+        Err(()) => {
+            return Ok(SyncCaldavResponse {
+                synced: 0,
+                deleted: 0,
+                errors: vec![
+                    "Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar. \
+                     Bitte in den Einstellungen neu eingeben."
+                        .to_string(),
+                ],
+                cancelled: false,
+                sync_warning: None,
+                warnings: Vec::new(),
+            });
+        }
+    };
 
     // Calculate time range: 7 days ago to 1 year from now
     let now = chrono::Utc::now();
@@ -975,6 +996,39 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
 // Tauri Commands
 // ---------------------------------------------------------------------------
 
+/// D-12/Pitfall 6: die leicht uebersehene Schreibstelle, die direkt per
+/// `UPDATE` schreibt und damit an `update_setting` (settings.rs) vorbeilaeuft.
+/// Verschluesselt `password` VOR dem Binden -- ohne diese Extraktion wuerde
+/// jeder erfolgreiche Verbindungstest den Ciphertext wieder mit Klartext
+/// ueberschreiben und CRED-01 waere hier faktisch wirkungslos.
+pub(crate) async fn persist_caldav_connection(
+    db: &sqlx::SqlitePool,
+    calendar_home_url: &str,
+    principal_path: &str,
+    caldav_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    let encrypted = crate::crypto::encrypt_secret(password).map_err(|e| {
+        AppError::Other(format!(
+            "Passwort konnte nicht verschluesselt werden: {}",
+            e
+        ))
+    })?;
+    sqlx::query(
+        "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ?, \
+         caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
+    )
+    .bind(calendar_home_url)
+    .bind(principal_path)
+    .bind(caldav_url)
+    .bind(username)
+    .bind(&encrypted)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Test CalDAV connection: save credentials, discover calendars, return calendar list.
 #[tauri::command]
 pub async fn test_caldav_connection(
@@ -1007,16 +1061,14 @@ pub async fn test_caldav_connection(
     // a failed test never leaves a half-written settings row behind (L09 — discovery
     // metadata was previously persisted before list_calendars(), which violated the
     // M04 all-or-nothing contract on the credential triple).
-    sqlx::query(
-        "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ?, \
-         caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
+    persist_caldav_connection(
+        &state.db,
+        &discovery.calendar_home_url,
+        &discovery.principal_path,
+        &caldav_url,
+        &username,
+        &password,
     )
-    .bind(&discovery.calendar_home_url)
-    .bind(&discovery.principal_path)
-    .bind(&caldav_url)
-    .bind(&username)
-    .bind(&password)
-    .execute(&state.db)
     .await?;
 
     // Update test metadata
@@ -1160,6 +1212,10 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
         .await?;
 
     // Reset all CalDAV settings to defaults
+    // D-11a: bewusst kein encrypt_secret -- caldav_password bleibt ein reiner
+    // Leerstring (kein `enc:v1:<leer>`), sonst wuerde die Tri-State-Ableitung
+    // (`password_state`) faelschlich "set" statt "unset" melden und der
+    // Startup-Sweep waere gegenueber diesem Pfad nicht mehr idempotent.
     sqlx::query(
         "UPDATE settings SET \
          caldav_url = 'https://caldav.icloud.com', \
@@ -2061,11 +2117,22 @@ pub async fn read_caldav_push_settings(
         _ => row.get("caldav_calendar_path"),
     };
     let username: String = row.get("caldav_username");
-    let password: String = row.get("caldav_password");
+    let raw_password: String = row.get("caldav_password");
 
     if server_url.is_empty() || calendar_path.is_empty() {
         return Ok(None);
     }
+
+    // D-12/D-10: kein automatisches Leeren -- ein nicht entschluesselbares
+    // Passwort muss diese Funktion mit einem Fehler verlassen, nicht mit
+    // einem stillen Leerwert.
+    let password = crate::crypto::decrypt_secret(&raw_password).map_err(|()| {
+        AppError::Other(
+            "Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar. \
+             Bitte in den Einstellungen neu eingeben."
+                .to_string(),
+        )
+    })?;
 
     // Resolve calendar_path (absolute path like /12345/calendars/ABC/)
     // against just the origin of server_url to avoid path duplication.
@@ -3841,6 +3908,86 @@ mod tests {
                     "c".to_string(),
                     "d".to_string()
                 ]
+            );
+        });
+    }
+
+    // ----- CRED-01/D-12: persist_caldav_connection + Disconnect-Leerwert -----
+
+    /// D-12/Pitfall 6: `persist_caldav_connection` muss das Passwort VOR dem
+    /// `UPDATE` verschluesseln -- Rundlauf ueber den Produktionspfad (nicht
+    /// nur ueber crypto.rs direkt).
+    #[test]
+    fn test_caldav_connection_encrypts_before_persisting() {
+        block_on(async {
+            let pool = setup_pool().await;
+            persist_caldav_connection(
+                &pool,
+                "https://home",
+                "/principal",
+                "https://caldav.icloud.com",
+                "user@example.com",
+                "aaaa-bbbb-cccc-dddd",
+            )
+            .await
+            .expect("persist should succeed");
+
+            let row = sqlx::query("SELECT caldav_password FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read caldav_password");
+            let raw: String = row.get("caldav_password");
+            assert!(raw.starts_with(crate::crypto::ENC_PREFIX));
+            assert_ne!(raw, "aaaa-bbbb-cccc-dddd");
+
+            let decrypted = crate::crypto::decrypt_secret(&raw).expect("decrypt should succeed");
+            assert_eq!(decrypted, "aaaa-bbbb-cccc-dddd");
+        });
+    }
+
+    /// D-11a: der CalDAV-Disconnect-Reset setzt `caldav_password` weiterhin
+    /// auf einen reinen Leerstring OHNE `enc:v1:`-Praefix, auch wenn vorher
+    /// ein Ciphertext gespeichert war -- sonst wuerde `password_state`
+    /// faelschlich "set" statt "unset" melden.
+    #[test]
+    fn caldav_disconnect_stores_plain_empty_password() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "UPDATE settings SET caldav_password = 'enc:v1:c29tZS1jaXBoZXJ0ZXh0' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed encrypted password");
+
+            sqlx::query(
+                "UPDATE settings SET \
+                 caldav_url = 'https://caldav.icloud.com', \
+                 caldav_username = '', \
+                 caldav_password = '', \
+                 caldav_calendar_path = '', \
+                 caldav_calendar_name = '', \
+                 caldav_blocker_calendar_path = '', \
+                 caldav_blocker_calendar_name = '', \
+                 caldav_server_url = '', \
+                 caldav_principal_path = '', \
+                 caldav_last_test_at = NULL, \
+                 caldav_last_test_ok = 0, \
+                 caldav_connected = 0 \
+                 WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("disconnect reset");
+
+            let row = sqlx::query("SELECT caldav_password FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read");
+            let raw: String = row.get("caldav_password");
+            assert_eq!(
+                raw, "",
+                "Disconnect muss caldav_password auf reinen Leerstring setzen (D-11a)"
             );
         });
     }
