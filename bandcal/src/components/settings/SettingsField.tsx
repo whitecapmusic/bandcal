@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
-import { Check, Eye, EyeOff } from 'lucide-react';
+import { Check, Eye, EyeOff, TriangleAlert } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { api, type SettingKey } from '@/lib/api';
+import { api, type SettingKey, type PasswordState } from '@/lib/api';
 
 interface SettingsFieldProps {
   label: string;
@@ -15,13 +15,17 @@ interface SettingsFieldProps {
   onValueChange?: (value: string) => void;
   /**
    * M-15: for password fields whose plaintext is no longer sent with the
-   * settings payload. When `revealKey` is set and `isSet` is true, the eye
+   * settings payload. When `revealKey` is set and `state === 'set'`, the eye
    * toggle fetches the stored secret on demand via `api.revealPassword(revealKey)`
    * instead of just unmasking an empty field.
    */
   revealKey?: string;
-  /** Whether a secret is already stored (drives the "••••••••" placeholder hint). */
-  isSet?: boolean;
+  /**
+   * D-10: tri-state of the stored secret (drives the "••••••••" placeholder
+   * hint, the eye-toggle gate and the "nicht lesbar" warning). Default
+   * `'unset'` — plain text fields that never use this prop are unaffected.
+   */
+  state?: PasswordState;
 }
 
 export function SettingsField({
@@ -33,7 +37,7 @@ export function SettingsField({
   description,
   onValueChange,
   revealKey,
-  isSet = false,
+  state = 'unset',
 }: SettingsFieldProps) {
   const [localValue, setLocalValue] = useState(value);
   const [showPassword, setShowPassword] = useState(false);
@@ -91,10 +95,16 @@ export function SettingsField({
   }
 
   async function handleToggleShow() {
-    // M-15: reveal the stored secret on demand the first time the eye is opened
-    // on an untouched, already-set password field — the plaintext only crosses
-    // IPC here, on explicit user action.
-    if (!showPassword && revealKey && isSet && !revealed && localValue === '') {
+    // M-15/D-10: reveal the stored secret on demand the first time the eye is
+    // opened on an untouched, already-set password field — the plaintext only
+    // crosses IPC here, on explicit user action. Gated on state === 'set':
+    // an 'unreadable' value cannot be decrypted on this machine and the
+    // toggle is disabled below anyway (belt-and-suspenders). The gate is kept
+    // in a separate boolean (rather than inlined into the `if`) so TypeScript
+    // does not narrow `state` to the literal `'set'` for the rest of this
+    // function — the catch below still needs to distinguish 'unreadable'.
+    const canRevealNow = state === 'set';
+    if (!showPassword && revealKey && canRevealNow && !revealed && localValue === '') {
       setError(null);
       try {
         const secret = await api.revealPassword(revealKey);
@@ -106,7 +116,22 @@ export function SettingsField({
         // for an action (e.g. a connection test) fetch it via revealPassword too.
         lastSavedRef.current = secret;
       } catch (err) {
-        setError(typeof err === 'string' ? err : 'Passwort konnte nicht angezeigt werden');
+        // D-10: 'unreadable' has a specific, actionable cause -- name it
+        // instead of the generic message so the user does not suspect the
+        // wrong thing (e.g. a broken CalDAV connection). Cast back to the
+        // declared union: `canRevealNow` narrows `state` to the literal
+        // 'set' by this point (aliased-condition narrowing), but the reveal
+        // call is async -- the underlying value can only be 'unreadable' if
+        // decryption itself fails, which this branch must still be able to
+        // report accurately.
+        const currentState = state as PasswordState;
+        setError(
+          currentState === 'unreadable'
+            ? 'Passwort kann auf diesem Rechner nicht entschlüsselt werden — es wurde von einem anderen Windows-Benutzer oder auf einem anderen Rechner hinterlegt.'
+            : typeof err === 'string'
+              ? err
+              : 'Passwort konnte nicht angezeigt werden',
+        );
         return;
       }
     }
@@ -114,9 +139,14 @@ export function SettingsField({
   }
 
   const inputType = type === 'password' ? (showPassword ? 'text' : 'password') : type;
-  // Hint that a secret is stored even though its plaintext is not loaded (M-15).
+  // D-10: three-way placeholder -- 'unreadable' wins over the "already set"
+  // hint, since the stored value cannot be decrypted on this machine at all.
   const effectivePlaceholder =
-    type === 'password' && isSet && localValue === '' ? '••••••••' : placeholder;
+    type === 'password' && state === 'unreadable'
+      ? 'Nicht lesbar'
+      : type === 'password' && state === 'set' && localValue === ''
+        ? '••••••••'
+        : placeholder;
 
   return (
     <div ref={fieldRef} className="space-y-1.5">
@@ -131,6 +161,9 @@ export function SettingsField({
           placeholder={effectivePlaceholder}
           onChange={handleChange}
           onBlur={handleBlur}
+          aria-describedby={
+            state === 'unreadable' ? `field-${settingsKey}-unreadable-hint` : undefined
+          }
           className={[
             'pr-8',
             type === 'password' ? 'pr-16' : '',
@@ -144,7 +177,13 @@ export function SettingsField({
             type="button"
             tabIndex={-1}
             onClick={handleToggleShow}
-            className="absolute right-8 text-muted-foreground hover:text-foreground transition-colors"
+            disabled={state === 'unreadable'}
+            title={
+              state === 'unreadable'
+                ? 'Passwort kann auf diesem Rechner nicht entschlüsselt werden'
+                : undefined
+            }
+            className="absolute right-8 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-muted-foreground"
             aria-label={showPassword ? 'Passwort verbergen' : 'Passwort anzeigen'}
           >
             {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -159,6 +198,20 @@ export function SettingsField({
       </div>
       {description && (
         <p className="text-xs text-muted-foreground leading-relaxed">{description}</p>
+      )}
+      {/* D-10: 'unreadable' is a warning (amber), not an error (red) -- the app
+          keeps working, the stored value just can't be decrypted on this machine. */}
+      {state === 'unreadable' && (
+        <div
+          id={`field-${settingsKey}-unreadable-hint`}
+          className="flex gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2"
+        >
+          <TriangleAlert size={14} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <p className="text-xs text-amber-700 dark:text-amber-300">
+            Gespeichertes Passwort nicht lesbar — es wurde von einem anderen Windows-Benutzer oder
+            auf einem anderen Rechner hinterlegt. Neu eingeben, um es zu ersetzen.
+          </p>
+        </div>
       )}
       {error && <p className="text-xs text-red-400">{error}</p>}
     </div>

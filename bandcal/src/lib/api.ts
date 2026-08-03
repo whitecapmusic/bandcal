@@ -38,6 +38,16 @@ export type SettingKey =
   | 'enabled_event_types'
   | 'auto_send_mail_on_sync';
 
+/**
+ * D-10: tri-state for stored secrets. `'unset'` — nothing stored. `'set'` —
+ * a value is stored and decryptable on this machine. `'unreadable'` — a
+ * value is stored (`enc:v1:…` in the DB) but cannot be decrypted on this
+ * Windows account/machine (e.g. a shared NAS database written by another
+ * band member). An `'unreadable'` value is NEVER auto-overwritten or
+ * cleared by the UI — only a deliberate re-entry by the user replaces it.
+ */
+export type PasswordState = 'unset' | 'set' | 'unreadable';
+
 export interface Settings {
   id: number;
   theme: string;
@@ -48,8 +58,8 @@ export interface Settings {
   smtp_host: string;
   smtp_port: number;
   smtp_user: string;
-  /** M-15: whether an SMTP password is stored (plaintext is never sent; use revealPassword). */
-  smtp_password_set: boolean;
+  /** M-15/D-10: tri-state of the stored SMTP password (plaintext is never sent; use revealPassword). */
+  smtp_password_state: PasswordState;
   smtp_encryption: string;
   smtp_last_test_at: string | null;
   smtp_last_test_ok: number;
@@ -57,8 +67,8 @@ export interface Settings {
   // CalDAV / iCloud fields
   caldav_url: string;
   caldav_username: string;
-  /** M-15: whether a CalDAV password is stored (plaintext is never sent; use revealPassword). */
-  caldav_password_set: boolean;
+  /** M-15/D-10: tri-state of the stored CalDAV password (plaintext is never sent; use revealPassword). */
+  caldav_password_state: PasswordState;
   caldav_calendar_path: string;
   caldav_calendar_name: string;
   caldav_server_url: string;
