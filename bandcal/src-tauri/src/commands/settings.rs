@@ -1245,12 +1245,29 @@ pub async fn import_database(
     // BACKUP_KEEP backups (including the one just created) remain.
     let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
 
+    // D-18/D-20a: copy the EXTERNAL import source into a `.part` sibling of
+    // db_path BEFORE closing the pool -- a plain filesystem copy of a
+    // foreign file onto a sibling path of the still-running DB does not
+    // need the pool closed, so a failure here still returns a clean `Err`
+    // (nothing has been changed at db_path itself).
+    let import_part = part_path_for(&db_path);
+    let _ = std::fs::remove_file(&import_part);
+    std::fs::copy(&source, &import_part)
+        .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
+
     // Close current DB pool (releases WAL locks on Windows)
     state.db.close().await;
 
-    // Copy import file over current DB
-    std::fs::copy(&source, &db_path)
-        .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
+    // D-18/D-20a: from here on, only the atomic rename and best-effort
+    // WAL/SHM cleanup remain -- any failure MUST restart instead of
+    // returning Err (the pool is already dead).
+    if let Err(post_close_err) = promote_part_file(&import_part, &db_path) {
+        let message = match classify_path_change_result(Err(post_close_err)) {
+            PathChangeOutcome::MustRestart { message } => message,
+            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+        };
+        restart_after_post_close_failure(&app_handle, &message);
+    }
 
     // Remove WAL/SHM files for clean start -- siblings of db_path (state.db_path),
     // not hardcoded data_dir.join(...), so a custom DB location is respected.
@@ -1326,10 +1343,111 @@ fn is_self_copy(new_path: &std::path::Path, current_path: &std::path::Path) -> b
     new_path == current_path
 }
 
+/// D-18/D-20a: shared error type for any fallible step in `finish_db_path_change`
+/// / `import_database` that must run AFTER `state.db.close()`. There is
+/// structurally no path from a `PostCloseError` back to an `Err` return
+/// value of the command -- see `classify_path_change_result`, which forces a
+/// restart instead (`reset_db_path` no longer needs this: after this plan
+/// its only fallible steps run BEFORE `close()`).
+#[derive(Debug)]
+pub(crate) enum PostCloseError {
+    RenameFailed {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    ConfigWriteFailed {
+        message: String,
+    },
+}
+
+/// D-20a: pure classification of a `PostCloseError`, extracted so the
+/// restart-forcing branch is unit-testable without a real
+/// `app_handle.restart()` (return type `!`, ends the process). Mirrors
+/// `ResetOutcome`/`classify_reset_result` from `factory_reset` (Plan 04-05)
+/// -- same pattern, not a second one invented.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PathChangeOutcome {
+    Done,
+    MustRestart { message: String },
+}
+
+pub(crate) fn classify_path_change_result(
+    res: std::result::Result<(), PostCloseError>,
+) -> PathChangeOutcome {
+    match res {
+        Ok(()) => PathChangeOutcome::Done,
+        Err(PostCloseError::RenameFailed { path, source }) => PathChangeOutcome::MustRestart {
+            message: format!(
+                "Die Datenbank konnte nach dem Schließen des Datenbank-Pools nicht an ihren endgültigen Ort verschoben werden ({}): {}",
+                path.display(),
+                source
+            ),
+        },
+        Err(PostCloseError::ConfigWriteFailed { message }) => PathChangeOutcome::MustRestart {
+            message: format!(
+                "Die Konfiguration konnte nach dem Schließen des Datenbank-Pools nicht gespeichert werden: {}",
+                message
+            ),
+        },
+    }
+}
+
+/// D-19: shows the blocking Variant-D dialog (same infrastructure as D-01,
+/// no new marker mechanism), then force-restarts the process. Never
+/// returns -- once a `PostCloseError` occurs, the caller's normal
+/// `Err`-returning path is structurally unreachable (D-18/D-20a): the app
+/// must never keep running with a dead pool.
+pub(crate) fn restart_after_post_close_failure(app_handle: &tauri::AppHandle, message: &str) -> ! {
+    log::error!("{}", message);
+    crate::native_dialog::show_variant_d(message, &crate::native_dialog::log_file_path());
+    app_handle.restart();
+}
+
+/// D-18: appends `.part` to the file NAME, not the extension --
+/// `with_extension` would turn `bandcal.sqlite` into `bandcal.part`
+/// (dropping `.sqlite` entirely); the correct sibling is
+/// `bandcal.sqlite.part`. Same technique as the WAL/SHM sibling-path
+/// construction in `import_database`/`perform_factory_reset_fs`.
+pub(crate) fn part_path_for(target: &std::path::Path) -> std::path::PathBuf {
+    let mut p = target.to_path_buf();
+    let file_name = p
+        .file_name()
+        .map(|n| format!("{}.part", n.to_string_lossy()))
+        .unwrap_or_else(|| "bandcal.sqlite.part".to_string());
+    p.set_file_name(file_name);
+    p
+}
+
+/// D-18: promotes an already-written `.part` snapshot to `target` via an
+/// atomic rename. On failure, best-effort removes the `.part` leftover
+/// (same cleanup pattern as `db.rs`'s pre-0.4 backup block) and returns a
+/// `PostCloseError` -- deliberately no retry/sleep loop: per Pitfall 4, a
+/// sharing violation here is an EXPECTED outcome of Windows not releasing
+/// the pool's file handle immediately, not a bug to be masked.
+pub(crate) fn promote_part_file(
+    part_path: &std::path::Path,
+    target: &std::path::Path,
+) -> std::result::Result<(), PostCloseError> {
+    std::fs::rename(part_path, target).map_err(|source| {
+        let _ = std::fs::remove_file(part_path);
+        PostCloseError::RenameFailed {
+            path: target.to_path_buf(),
+            source,
+        }
+    })
+}
+
 /// Shared checkpoint/close/copy/write_config/restart flow. Used by both the
 /// non-conflict branch of `change_db_path` and the "overwrite" branch of
 /// `apply_db_path_change`, so the flow is implemented exactly once (no
 /// duplication of the Checkpoint/close/copy/write_config/restart block).
+///
+/// D-18/D-20a: every fallible step now runs BEFORE `state.db.close()` --
+/// `data_dir` resolution and the `VACUUM INTO` snapshot onto a `.part`
+/// sibling both return a clean `Err` with the pool still open. AFTER
+/// `close()`, only the atomic `promote_part_file` rename and the
+/// `write_config` call remain, and neither may ever surface as `Err`: a
+/// failure forces the Variant-D dialog + restart instead (D-18/D-19/D-20a).
 async fn finish_db_path_change(
     app_handle: &tauri::AppHandle,
     state: &AppState,
@@ -1337,34 +1455,68 @@ async fn finish_db_path_change(
 ) -> Result<()> {
     use tauri::Manager;
 
-    // Flush WAL before copying
-    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&state.db)
-        .await;
-
-    // Close pool (release locks)
-    state.db.close().await;
-
-    // Copy current DB to new location (skip WAL/SHM files)
-    let current_db = &state.db_path;
-    if current_db.exists() {
-        std::fs::copy(current_db, &new_db_path)
-            .map_err(|e| AppError::Other(format!("Kopieren fehlgeschlagen: {}", e)))?;
-    }
-
-    // Write config
+    // Fehlbar, pool still open -- clean Err on failure.
     let data_dir = app_handle
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
-    crate::config::write_config(
+    // Flush WAL before copying
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&state.db)
+        .await;
+
+    // D-18: transactionally consistent snapshot onto a `.part` sibling,
+    // against the STILL OPEN pool -- replaces the previous raw
+    // `std::fs::copy` that ran AFTER `close()`. Failure here returns a
+    // clean `Err` with the pool still open, nothing has been changed yet.
+    let part = part_path_for(&new_db_path);
+    let _ = std::fs::remove_file(&part);
+    sqlx::query("VACUUM INTO ?")
+        .bind(part.to_string_lossy().to_string())
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Other(format!("Kopieren fehlgeschlagen: {}", e)))?;
+
+    // Close pool (release locks). Everything from here on runs with a dead
+    // pool (D-18) -- only atomic renames, write_config and the restart
+    // remain.
+    state.db.close().await;
+
+    // The config is NOT written yet at this point -- a rename failure here
+    // means the app restarts with the OLD config, still pointing at the
+    // intact old database. No orphaned copy exists yet (the `.part` file is
+    // removed by `promote_part_file` itself on failure).
+    if let Err(post_close_err) = promote_part_file(&part, &new_db_path) {
+        let message = match classify_path_change_result(Err(post_close_err)) {
+            PathChangeOutcome::MustRestart { message } => message,
+            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+        };
+        restart_after_post_close_failure(app_handle, &message);
+    }
+
+    // Write config. The database is already at its new location (the
+    // rename above succeeded) -- if this fails, best-effort remove the
+    // just-promoted copy again before restarting: it is a pure copy of the
+    // still-intact old database, and leaving it here would be exactly the
+    // orphaned data copy on reported failure that this phase forbids
+    // (T-04-27). No `Err` return: D-20a applies from the moment
+    // `state.db.close()` ran above.
+    if let Err(write_err) = crate::config::write_config(
         &data_dir,
         &crate::config::DbConfig {
             db_path: Some(new_db_path.to_string_lossy().to_string()),
         },
-    )
-    .map_err(|e| AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e)))?;
+    ) {
+        let _ = std::fs::remove_file(&new_db_path);
+        let message = match classify_path_change_result(Err(PostCloseError::ConfigWriteFailed {
+            message: write_err.to_string(),
+        })) {
+            PathChangeOutcome::MustRestart { message } => message,
+            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+        };
+        restart_after_post_close_failure(app_handle, &message);
+    }
 
     log::info!("Datenbank-Speicherort geändert: {}", new_db_path.display());
 
@@ -1504,11 +1656,14 @@ pub async fn apply_db_path_change(
 /// Reset database path to default (app_data_dir).
 /// Writes config with db_path: None and restarts.
 /// Does NOT copy the DB back -- the default location still has the original.
+///
+/// D-18: both fallible steps (resolving `data_dir`, `write_config`) now run
+/// BEFORE `state.db.close()` -- a structural post-close failure case no
+/// longer exists here at all (unlike `finish_db_path_change`/
+/// `import_database`, there is no rename/copy to perform after the close).
 #[tauri::command]
 pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
     use tauri::Manager;
-
-    state.db.close().await;
 
     let data_dir = app_handle
         .path()
@@ -1517,6 +1672,8 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
 
     crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
         .map_err(|e| AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e)))?;
+
+    state.db.close().await;
 
     log::info!("Datenbank-Speicherort zurückgesetzt auf Standard");
 
@@ -1975,6 +2132,91 @@ mod tests {
         let a = std::path::PathBuf::from("C:/data/bandcal.sqlite");
         let b = std::path::PathBuf::from("D:/other/bandcal.sqlite");
         assert!(!is_self_copy(&a, &b));
+    }
+
+    // ---------------------------------------------------------------------
+    // PERS-04/D-18/D-20a: the three remaining db.close() sites
+    // (finish_db_path_change/import_database/reset_db_path) -- post-close
+    // failures must ALWAYS force a restart, never surface as Err.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn part_path_for_appends_to_file_name() {
+        let target = std::path::PathBuf::from(r"C:\data\bandcal.sqlite");
+        assert_eq!(
+            part_path_for(&target),
+            std::path::PathBuf::from(r"C:\data\bandcal.sqlite.part"),
+            "must append .part to the file NAME, not replace the extension"
+        );
+    }
+
+    #[test]
+    fn promote_part_file_removes_leftover_on_rename_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_promote_part_fail_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let part_path = dir.join("bandcal.sqlite.part");
+        std::fs::write(&part_path, b"snapshot").expect("write part file");
+
+        // A directory at the target path makes std::fs::rename fail
+        // reliably on Windows -- models the Pitfall-4 sharing-violation
+        // failure mode without a sleep/retry workaround.
+        let target = dir.join("target-is-a-dir");
+        std::fs::create_dir_all(&target).expect("create dir at target path");
+
+        let result = promote_part_file(&part_path, &target);
+
+        match result {
+            Err(PostCloseError::RenameFailed { .. }) => {}
+            other => panic!("expected RenameFailed, got {:?}", other),
+        }
+        assert!(
+            !part_path.exists(),
+            ".part leftover must be removed on rename failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_db_path_change_restarts_on_post_close_failure() {
+        let rename_err = PostCloseError::RenameFailed {
+            path: std::path::PathBuf::from(r"D:\band\bandcal.sqlite"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"),
+        };
+        match classify_path_change_result(Err(rename_err)) {
+            PathChangeOutcome::MustRestart { message } => {
+                assert!(
+                    message.contains(r"D:\band\bandcal.sqlite"),
+                    "message must contain the path: {}",
+                    message
+                );
+            }
+            other => panic!("expected MustRestart, got {:?}", other),
+        }
+
+        let config_err = PostCloseError::ConfigWriteFailed {
+            message: "Festplatte voll".to_string(),
+        };
+        match classify_path_change_result(Err(config_err)) {
+            PathChangeOutcome::MustRestart { message } => {
+                assert!(
+                    message.contains("Festplatte voll"),
+                    "message must contain the underlying error text: {}",
+                    message
+                );
+            }
+            other => panic!("expected MustRestart, got {:?}", other),
+        }
+
+        // Core assertion: there is no input that silently classifies as Done.
+        match classify_path_change_result(Ok(())) {
+            PathChangeOutcome::Done => {}
+            other => panic!("Ok(()) must classify as Done, got {:?}", other),
+        }
     }
 
     // ---------------------------------------------------------------------
