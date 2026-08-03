@@ -52,12 +52,6 @@ pub async fn get_reset_counts(state: State<'_, AppState>) -> Result<ResetCounts>
 /// is already closed and deletion partially happened" (deleting
 /// `app_data_dir` failed -- this must NEVER surface as `Err`; see
 /// `classify_reset_result`, which forces a restart instead).
-///
-/// TEMPORARY (removed in Task 04-05-T2): `classify_reset_result` is the only
-/// reader of both variants' fields and lands in the next task's commit --
-/// until then, both fields are write-only and would otherwise trip
-/// `dead_code` under `cargo clippy -- -D warnings`.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) enum FactoryResetFsError {
     CustomDbDeleteFailed {
@@ -72,11 +66,6 @@ pub(crate) enum FactoryResetFsError {
 
 /// Reine Hilfsfunktion (analog `is_self_copy`): `true`, wenn `db_path` NICHT
 /// die Standard-Datenbank unter `data_dir` ist.
-///
-/// TEMPORARY: `#[allow(dead_code)]` until Task 04-05-T2 wires this into the
-/// `factory_reset` command -- currently only exercised directly by unit
-/// tests below.
-#[allow(dead_code)]
 pub(crate) fn is_custom_db_path(db_path: &std::path::Path, data_dir: &std::path::Path) -> bool {
     db_path != data_dir.join("bandcal.sqlite")
 }
@@ -95,11 +84,6 @@ pub(crate) fn is_custom_db_path(db_path: &std::path::Path, data_dir: &std::path:
 /// `Other` error here is an EXPECTED outcome of a sharing violation, not a
 /// bug -- deliberately no retry/sleep loop (that would mask a connection
 /// that is genuinely still open).
-///
-/// TEMPORARY: `#[allow(dead_code)]` until Task 04-05-T2 wires this into the
-/// `factory_reset` command -- currently only exercised directly by unit
-/// tests below.
-#[allow(dead_code)]
 pub(crate) fn perform_factory_reset_fs(
     data_dir: &std::path::Path,
     custom_db: Option<&std::path::Path>,
@@ -156,22 +140,71 @@ pub(crate) fn perform_factory_reset_fs(
     Ok(())
 }
 
-/// Performs a full factory reset: closes the DB pool, deletes the entire app
-/// data directory (DB file + any other files), and restarts the app.
+/// D-20a: pure classification of `perform_factory_reset_fs`'s result --
+/// extracted so the restart-forcing branch is unit-testable without a real
+/// `app_handle.restart()` (return type `!`, ends the process).
+#[derive(Debug)]
+pub(crate) enum ResetOutcome {
+    Done,
+    AbortNothingDeleted { message: String },
+    MustRestart { message: String },
+}
+
+pub(crate) fn classify_reset_result(
+    res: std::result::Result<(), FactoryResetFsError>,
+) -> ResetOutcome {
+    match res {
+        Ok(()) => ResetOutcome::Done,
+        Err(FactoryResetFsError::CustomDbDeleteFailed { path, source }) => {
+            log::warn!(
+                "Factory-Reset: Custom-DB-Loeschung fehlgeschlagen: {} ({})",
+                path.display(),
+                source
+            );
+            ResetOutcome::AbortNothingDeleted {
+                message: format!(
+                    "Zurücksetzen abgebrochen: Die Datenbank unter „{}\" konnte nicht gelöscht werden. Es wurden keine Daten gelöscht.",
+                    path.display()
+                ),
+            }
+        }
+        Err(FactoryResetFsError::AppDataDirDeleteFailed { path, source }) => {
+            ResetOutcome::MustRestart {
+                message: format!(
+                    "Der App-Datenordner ({}) konnte nach dem Schließen des Datenbank-Pools nicht gelöscht werden: {}",
+                    path.display(),
+                    source
+                ),
+            }
+        }
+    }
+}
+
+/// Performs a full factory reset: closes the DB pool, deletes the custom DB
+/// (if `delete_custom_db` is set and applicable) and the entire app data
+/// directory, and returns `Ok(())` -- the restart itself lives in the
+/// separate `restart_app` command (D-17), so the frontend can only clear
+/// `localStorage` after a genuinely successful backend call (PERS-11/AUD-067).
 ///
-/// After restart the app initializes a fresh database via migrations, and the
-/// user lands on an empty dashboard — identical to a first-run experience.
-///
-/// IMPORTANT: `app_handle.restart()` has return type `!` (never) — the OS
-/// kills the current process and launches a new instance. Code after it is
-/// unreachable, so no `Ok(())` is needed.
-///
-/// TEMPORARY (rewritten in Task 04-05-T2): this is still the pre-D-15/D-16/
-/// D-17 signature/body -- `perform_factory_reset_fs`/`is_custom_db_path`
-/// above are not wired to a command yet, only unit-tested directly.
+/// D-20a: from the moment `state.db.close()` runs below, the pool is dead.
+/// If `perform_factory_reset_fs` fails with `AppDataDirDeleteFailed` (i.e.
+/// AFTER the pool is already closed), this function does NOT return `Err` --
+/// it shows the blocking Variant-D dialog and force-restarts the process
+/// itself (D-18/D-19/D-20): the app must never keep running with a dead
+/// pool. The one case that DOES return `Err` (`CustomDbDeleteFailed`) still
+/// leaves the pool closed -- the frontend (Plan 04-10) MUST restart even on
+/// this error path; that coupling is deliberate (D-20a) and must not be
+/// re-separated later.
 #[tauri::command]
-pub async fn factory_reset(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
-    log::warn!("Factory-Reset durchgefuehrt!");
+pub async fn factory_reset(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+    delete_custom_db: bool,
+) -> Result<()> {
+    log::warn!(
+        "Factory-Reset durchgefuehrt! (Custom-DB loeschen: {})",
+        delete_custom_db
+    );
 
     use tauri::Manager;
 
@@ -180,18 +213,39 @@ pub async fn factory_reset(app_handle: tauri::AppHandle, state: State<'_, AppSta
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
-    // Close the SQLite pool FIRST — releases WAL file locks on Windows
+    // D-15: without the checkbox, the custom DB stays untouched even if one
+    // is configured -- both conditions must hold.
+    let custom_db = if delete_custom_db && is_custom_db_path(&state.db_path, &data_dir) {
+        Some(state.db_path.clone())
+    } else {
+        None
+    };
+
+    // Close the SQLite pool FIRST -- releases WAL file locks on Windows.
+    // Everything from here on runs with a dead pool (D-18).
     state.db.close().await;
 
-    // Delete entire app data directory (DB + logs + cache + any other files)
-    if data_dir.exists() {
-        std::fs::remove_dir_all(&data_dir)
-            .map_err(|e| AppError::Other(format!("Datenlöschen fehlgeschlagen: {}", e)))?;
+    match classify_reset_result(perform_factory_reset_fs(&data_dir, custom_db.as_deref())) {
+        ResetOutcome::Done => Ok(()),
+        ResetOutcome::AbortNothingDeleted { message } => Err(AppError::Other(message)),
+        ResetOutcome::MustRestart { message } => {
+            log::error!(
+                "Factory-Reset: app_data_dir-Loeschung fehlgeschlagen nach close(): {}",
+                message
+            );
+            crate::native_dialog::show_variant_d(&message, &crate::native_dialog::log_file_path());
+            // Not-Neustart -- return type `!` coerces to `Result<()>`.
+            app_handle.restart();
+        }
     }
+}
 
-    // Restart the app — process plugin spawns new instance, current exits.
-    // This call does not return; the OS kills this process.
-    app_handle.restart();
+/// D-17: der Neustart wandert aus `factory_reset` heraus, damit das Frontend
+/// `localStorage` erst nach einem erfolgreichen Backend-Call leeren kann
+/// (PERS-11/AUD-067).
+#[tauri::command]
+pub async fn restart_app(app_handle: tauri::AppHandle) -> Result<()> {
+    app_handle.restart()
 }
 
 /// Mirrors the `settings` table schema exactly.
@@ -1100,10 +1154,33 @@ pub async fn import_database(
     app_handle.restart();
 }
 
-/// Returns the current database file path as a string.
+/// D-22: `get_db_path`'s return value -- carries `is_network` alongside the
+/// path so the frontend no longer guesses via string heuristics
+/// (`DatabasePathSection.tsx` previously used `startsWith('\\\\')`).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbPathInfo {
+    pub path: String,
+    pub is_network: bool,
+}
+
+/// D-22: pure derivation, extracted so it is testable without
+/// `AppHandle`/`State`. `is_network_path` is applied to the PARENT
+/// directory, exactly like `db.rs`'s journal-mode selection -- so the
+/// backend's own decision and this UI-facing flag are guaranteed to come
+/// from the same source.
+pub(crate) fn build_db_path_info(db_path: &std::path::Path) -> DbPathInfo {
+    DbPathInfo {
+        path: db_path.to_string_lossy().to_string(),
+        is_network: crate::config::is_network_path(db_path.parent().unwrap_or(db_path)),
+    }
+}
+
+/// Returns the current database file path and whether it lives on a
+/// network location (D-22).
 #[tauri::command]
-pub async fn get_db_path(state: State<'_, AppState>) -> Result<String> {
-    Ok(state.db_path.to_string_lossy().to_string())
+pub async fn get_db_path(state: State<'_, AppState>) -> Result<DbPathInfo> {
+    Ok(build_db_path_info(&state.db_path))
 }
 
 /// PERS-06 (D-03): returned by `change_db_path` when the chosen target folder
@@ -1891,10 +1968,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&custom_dir);
     }
 
-    // NOTE: factory_reset_classifies_post_close_failure_as_must_restart and
-    // get_db_path_reports_network_flag_for_unc_path are added in Task
-    // 04-05-T2 (they exercise classify_reset_result/build_db_path_info,
-    // which land in that task's commit).
+    #[test]
+    fn factory_reset_classifies_post_close_failure_as_must_restart() {
+        let custom_err = FactoryResetFsError::CustomDbDeleteFailed {
+            path: std::path::PathBuf::from(r"Z:\band\bandcal.sqlite"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"),
+        };
+        match classify_reset_result(Err(custom_err)) {
+            ResetOutcome::AbortNothingDeleted { message } => {
+                assert!(
+                    message.contains("Es wurden keine Daten gelöscht"),
+                    "message must state that nothing was deleted: {}",
+                    message
+                );
+                assert!(
+                    message.contains(r"Z:\band\bandcal.sqlite"),
+                    "message must contain the path: {}",
+                    message
+                );
+            }
+            other => panic!("expected AbortNothingDeleted, got {:?}", other),
+        }
+
+        let data_dir_err = FactoryResetFsError::AppDataDirDeleteFailed {
+            path: std::path::PathBuf::from(r"C:\Users\Test\AppData\Roaming\bandcal"),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "locked"),
+        };
+        match classify_reset_result(Err(data_dir_err)) {
+            ResetOutcome::MustRestart { .. } => {}
+            other => panic!(
+                "AppDataDirDeleteFailed must classify as MustRestart, never as Err/Done, got {:?}",
+                other
+            ),
+        }
+
+        match classify_reset_result(Ok(())) {
+            ResetOutcome::Done => {}
+            other => panic!("Ok(()) must classify as Done, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn get_db_path_reports_network_flag_for_unc_path() {
+        let unc = build_db_path_info(std::path::Path::new(r"\\nas\band\bandcal.sqlite"));
+        assert!(unc.is_network, "UNC path must report is_network == true");
+
+        let local_path = std::env::temp_dir().join("bandcal_test_local_db.sqlite");
+        let local = build_db_path_info(&local_path);
+        assert!(
+            !local.is_network,
+            "a local temp path must report is_network == false"
+        );
+    }
 
     // ---------------------------------------------------------------------
     // CRED-02: server-side logo size limit.

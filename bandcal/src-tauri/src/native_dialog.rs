@@ -14,9 +14,8 @@
 // show_variant_a/b/c + open_path_best_effort + log_file_path sind seit Plan
 // 04-02 (Task T3, Startup-Fehlerschleife in lib.rs) an einer echten
 // Aufrufstelle verdrahtet. show_variant_d/body_variant_d (D-19-Not-Neustart)
-// bleiben bis Plan 04-04 ungenutzt -- das Modul behaelt den Allow deshalb
-// vorerst als Ganzes.
-#![allow(dead_code)]
+// sind seit Plan 04-05 (Task T2) ueber factory_resets Not-Neustart-Zweig
+// (commands/settings.rs) verdrahtet -- kein Modul-weiter Allow mehr noetig.
 
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use std::path::{Path, PathBuf};
