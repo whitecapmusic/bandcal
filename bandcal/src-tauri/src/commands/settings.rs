@@ -230,16 +230,39 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<SettingsPublic> 
 /// user explicitly asks to see it, rather than on every settings load.
 #[tauri::command]
 pub async fn reveal_password(state: State<'_, AppState>, field: String) -> Result<String> {
-    let settings = get_settings_inner(&state.db).await?;
-    select_password_field(&settings, &field)
+    reveal_password_inner(&state.db, &field).await
 }
 
-/// Allow-list mapping from a password field name to its stored secret (M-15).
+/// `_inner` variant (project convention, see `update_setting_inner`) so the
+/// CRED-03 access-logging line is exercised by a unit test without a Tauri
+/// `State`. Logs the field name (never the value) BEFORE the lookup, so an
+/// access that subsequently fails is still recorded.
+pub(crate) async fn reveal_password_inner(db: &sqlx::SqlitePool, field: &str) -> Result<String> {
+    log::info!("Passwort-Zugriff angefordert: {}", field);
+    let settings = get_settings_inner(db).await?;
+    select_password_field(&settings, field)
+}
+
+/// Allow-list mapping from a password field name to its stored secret (D-12).
 /// Pure so the allow-list can be unit-tested without a Tauri `State`.
+/// CRED-01/D-10: the raw column is a DPAPI ciphertext (`enc:v1:<base64>`) --
+/// decrypt on the way out, and NEVER overwrite/clear a value that fails to
+/// decrypt (it may belong to a different Windows user/machine, e.g. a shared
+/// NAS database).
 fn select_password_field(settings: &Settings, field: &str) -> Result<String> {
     match field {
-        "smtp_password" => Ok(settings.smtp_password.clone()),
-        "caldav_password" => Ok(settings.caldav_password.clone()),
+        "smtp_password" => crate::crypto::decrypt_secret(&settings.smtp_password).map_err(|_| {
+            AppError::Other(
+                "Das gespeicherte Passwort ist auf diesem Rechner nicht lesbar — es wurde von einem anderen Windows-Benutzer oder auf einem anderen Rechner hinterlegt.".to_string(),
+            )
+        }),
+        "caldav_password" => {
+            crate::crypto::decrypt_secret(&settings.caldav_password).map_err(|_| {
+                AppError::Other(
+                    "Das gespeicherte Passwort ist auf diesem Rechner nicht lesbar — es wurde von einem anderen Windows-Benutzer oder auf einem anderen Rechner hinterlegt.".to_string(),
+                )
+            })
+        }
         other => Err(AppError::Other(format!(
             "Unbekanntes Passwort-Feld: '{}'",
             other
@@ -281,9 +304,37 @@ pub(crate) fn is_valid_email(email: &str) -> bool {
 /// are checked before persisting and return German error messages on failure.
 #[tauri::command]
 pub async fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<()> {
+    update_setting_inner(&state.db, &key, value).await
+}
+
+/// `_inner` variant (project convention, see `get_settings_inner`,
+/// `sync_caldav_inner`, `full_sync_inner`) so the write path is testable
+/// without a Tauri `State`.
+pub(crate) async fn update_setting_inner(
+    db: &sqlx::SqlitePool,
+    key: &str,
+    value: String,
+) -> Result<()> {
     log::info!("Einstellung geaendert: {}", key);
 
-    match key.as_str() {
+    match key {
+        // CRED-01/D-12: password fields MUST NOT go through the generic
+        // unvalidated-text arm below -- every save on this key must write a
+        // DPAPI ciphertext, never plaintext (RESEARCH.md Pitfall 6). D-11a:
+        // an empty value is passed straight through -- encrypt_secret("")
+        // returns "" unchanged, no caller-side special case needed.
+        "smtp_password" | "caldav_password" => {
+            let ciphertext = crate::crypto::encrypt_secret(&value).map_err(|e| {
+                AppError::Other(format!(
+                    "Passwort konnte nicht verschluesselt werden: {}",
+                    e
+                ))
+            })?;
+            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
+                .bind(&ciphertext)
+                .execute(db)
+                .await?;
+        }
         // Validated text fields — checked before persisting
         "theme" => {
             if value != "light" && value != "dark" {
@@ -294,7 +345,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET theme = ? WHERE id = 1")
                 .bind(&value)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -306,7 +357,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET organizer_email = ? WHERE id = 1")
                 .bind(&value)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -318,7 +369,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET smtp_host = ? WHERE id = 1")
                 .bind(&value)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -331,7 +382,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET smtp_encryption = ? WHERE id = 1")
                 .bind(&value)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -348,19 +399,19 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET caldav_url = ? WHERE id = 1")
                 .bind(&value)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
-        // Unvalidated text fields — value is stored as-is
+        // Unvalidated text fields — value is stored as-is. The two SMTP/
+        // CalDAV secret columns are handled in their own encrypting arm
+        // above (CRED-01/D-12) and must NOT appear in this list.
         "timezone"
         | "organizer_name"
         | "band_name"
         | "band_logo"
         | "smtp_user"
-        | "smtp_password"
         | "caldav_username"
-        | "caldav_password"
         | "caldav_calendar_path"
         | "caldav_calendar_name"
         | "caldav_server_url"
@@ -368,7 +419,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
         | "enabled_event_types" => {
             sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
                 .bind(&value)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -387,7 +438,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET smtp_port = ? WHERE id = 1")
                 .bind(port)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -402,7 +453,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET sidebar_collapsed = ? WHERE id = 1")
                 .bind(collapsed)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -417,7 +468,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query("UPDATE settings SET smtp_last_test_ok = ? WHERE id = 1")
                 .bind(ok)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -426,7 +477,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             let stored_value: Option<&str> = if value.is_empty() { None } else { Some(&value) };
             sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
                 .bind(stored_value)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -439,7 +490,7 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
             }
             sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
                 .bind(val)
-                .execute(&state.db)
+                .execute(db)
                 .await?;
         }
 
@@ -458,6 +509,28 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
     }
 
     Ok(())
+}
+
+/// CRED-01/D-12/D-10: the third D-12 read site in this file. `send_test_email`
+/// does NOT go through `mail.rs::build_mailer` -- it builds its own
+/// `lettre::Credentials` directly, so the decrypt-before-send fix has to live
+/// here, not in Plan 04-04. `raw` is the stored (possibly ciphertext) column
+/// value; this function decides empty/unreadable/ok and NEVER silently sends
+/// an empty password -- and never writes back to the column.
+pub(crate) fn smtp_password_for_send(raw: &str) -> Result<String> {
+    match crate::crypto::password_state(raw) {
+        crate::crypto::PasswordState::Unset => {
+            Err(AppError::Other("SMTP-Passwort ist erforderlich".to_string()))
+        }
+        crate::crypto::PasswordState::Unreadable => Err(AppError::Other(
+            "Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. Bitte in den Einstellungen neu eingeben.".to_string(),
+        )),
+        crate::crypto::PasswordState::Set => crate::crypto::decrypt_secret(raw).map_err(|_| {
+            AppError::Other(
+                "Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. Bitte in den Einstellungen neu eingeben.".to_string(),
+            )
+        }),
+    }
 }
 
 /// Send a test email using the SMTP settings stored in the database.
@@ -488,11 +561,10 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
             "SMTP-Benutzername ist erforderlich".to_string(),
         ));
     }
-    if settings.smtp_password.trim().is_empty() {
-        return Err(AppError::Other(
-            "SMTP-Passwort ist erforderlich".to_string(),
-        ));
-    }
+    // CRED-01/D-12/D-10: decrypt (or fail with a speaking German error)
+    // BEFORE building lettre::Credentials -- never send/compare the raw
+    // ciphertext, and never silently treat a ciphertext as "empty".
+    let password = smtp_password_for_send(&settings.smtp_password)?;
     if recipient.trim().is_empty() {
         return Err(AppError::Other(
             "Empfanger-E-Mail ist erforderlich".to_string(),
@@ -526,7 +598,7 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
                 .to_string(),
         )?;
 
-    let creds = Credentials::new(settings.smtp_user.clone(), settings.smtp_password.clone());
+    let creds = Credentials::new(settings.smtp_user.clone(), password);
 
     let host = settings.smtp_host.trim();
     let port = settings.smtp_port as u16;
@@ -1329,9 +1401,15 @@ mod tests {
     fn reveal_password_allow_list_only() {
         block_on(async {
             let pool = mem_pool().await;
+            // CRED-01/D-12: after the write path encrypts, the raw column is a
+            // DPAPI ciphertext -- this test now proves the full round-trip
+            // (encrypt on write, decrypt on read) instead of a plaintext
+            // passthrough (planned test regression, not a surprise finding).
+            let smtp_ct = crate::crypto::encrypt_secret("smtp-secret").expect("encrypt smtp");
+            let caldav_ct = crate::crypto::encrypt_secret("caldav-secret").expect("encrypt caldav");
             sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
-                .bind("smtp-secret")
-                .bind("caldav-secret")
+                .bind(&smtp_ct)
+                .bind(&caldav_ct)
                 .execute(&pool)
                 .await
                 .expect("set passwords");
@@ -1349,6 +1427,134 @@ mod tests {
             assert!(select_password_field(&settings, "organizer_email").is_err());
             assert!(select_password_field(&settings, "bogus").is_err());
         });
+    }
+
+    #[test]
+    fn update_setting_encrypts_password_fields() {
+        use sqlx::Row;
+        block_on(async {
+            let pool = mem_pool().await;
+
+            update_setting_inner(&pool, "smtp_password", "geheim".into())
+                .await
+                .expect("update smtp_password");
+            update_setting_inner(&pool, "caldav_password", "geheim".into())
+                .await
+                .expect("update caldav_password");
+            // Gegenprobe: the generic text-field arm must NOT have started
+            // encrypting non-password fields.
+            update_setting_inner(&pool, "band_name", "Testband".into())
+                .await
+                .expect("update band_name");
+
+            let row = sqlx::query(
+                "SELECT smtp_password, caldav_password, band_name FROM settings WHERE id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("fetch raw row");
+            let smtp_raw: String = row.get("smtp_password");
+            let caldav_raw: String = row.get("caldav_password");
+            let band_name_raw: String = row.get("band_name");
+
+            assert!(
+                smtp_raw.starts_with(crate::crypto::ENC_PREFIX),
+                "smtp_password must be stored as ciphertext: {}",
+                smtp_raw
+            );
+            assert_ne!(smtp_raw, "geheim");
+            assert!(
+                caldav_raw.starts_with(crate::crypto::ENC_PREFIX),
+                "caldav_password must be stored as ciphertext: {}",
+                caldav_raw
+            );
+            assert_ne!(caldav_raw, "geheim");
+            assert_eq!(
+                band_name_raw, "Testband",
+                "band_name must remain plaintext -- the generic arm must not encrypt it"
+            );
+        });
+    }
+
+    #[test]
+    fn update_setting_keeps_empty_password_empty() {
+        block_on(async {
+            let pool = mem_pool().await;
+
+            update_setting_inner(&pool, "caldav_password", "".into())
+                .await
+                .expect("update caldav_password to empty");
+
+            let raw: String =
+                sqlx::query_scalar("SELECT caldav_password FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("fetch raw column");
+
+            assert_eq!(
+                raw, "",
+                "an empty password value must stay exactly empty, never enc:v1: (D-11a)"
+            );
+        });
+    }
+
+    #[test]
+    fn select_password_field_reports_unreadable_value() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let corrupt = format!("{}not-valid-base64!!!", crate::crypto::ENC_PREFIX);
+            sqlx::query("UPDATE settings SET smtp_password = ? WHERE id = 1")
+                .bind(&corrupt)
+                .execute(&pool)
+                .await
+                .expect("set corrupt smtp_password");
+
+            let settings = get_settings_inner(&pool).await.expect("settings");
+            let result = select_password_field(&settings, "smtp_password");
+            assert!(result.is_err());
+            let msg = result.unwrap_err().to_string();
+            assert!(
+                msg.contains("nicht lesbar"),
+                "error message must explain unreadability: {}",
+                msg
+            );
+
+            // D-10: the ciphertext column must never be overwritten by a
+            // failed read.
+            let raw: String = sqlx::query_scalar("SELECT smtp_password FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch raw column");
+            assert_eq!(
+                raw, corrupt,
+                "a failed decrypt must never mutate the stored ciphertext"
+            );
+        });
+    }
+
+    #[test]
+    fn send_test_email_decrypts_stored_password() {
+        let ciphertext = crate::crypto::encrypt_secret("smtp-geheim").expect("encrypt");
+        assert_eq!(
+            smtp_password_for_send(&ciphertext).expect("decrypt should succeed"),
+            "smtp-geheim"
+        );
+
+        // An empty stored value is the "no password configured" case -- must
+        // still be rejected, even though the production value is normally a
+        // ciphertext.
+        assert!(smtp_password_for_send("").is_err());
+
+        // A corrupt ciphertext must report "nicht lesbar", never Ok("").
+        let corrupt = format!("{}not-valid-base64!!!", crate::crypto::ENC_PREFIX);
+        let result = smtp_password_for_send(&corrupt);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("nicht lesbar"),
+            "unreadable stored password must be reported, not silently emptied: {}",
+            msg
+        );
     }
 
     #[test]
