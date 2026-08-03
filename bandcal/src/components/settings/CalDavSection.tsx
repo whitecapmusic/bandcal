@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { AlertDialog } from 'radix-ui';
-import { Cloud, Check, Loader2, ExternalLink, Unplug, Upload } from 'lucide-react';
+import { Cloud, Check, Loader2, ExternalLink, Unplug, Upload, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type Settings, type CalendarInfo } from '@/lib/api';
@@ -36,7 +36,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
   // Local state for input fields (not-connected mode).
   // M-15: the plaintext password is no longer sent with settings; start empty
-  // and rely on settings.caldav_password_set (eye-click / handleTest reveal it).
+  // and rely on settings.caldav_password_state (eye-click / handleTest reveal it).
   const [caldavUrl, setCaldavUrl] = useState(settings.caldav_url || 'https://caldav.icloud.com');
   const [username, setUsername] = useState(settings.caldav_username);
   const [password, setPassword] = useState('');
@@ -94,7 +94,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     // M-15: if the user didn't type a new password but one is stored, fetch the
     // stored secret on demand rather than requiring a re-type.
     let pw = password;
-    if (!pw.trim() && settings.caldav_password_set) {
+    if (!pw.trim() && settings.caldav_password_state === 'set') {
       try {
         pw = await api.revealPassword('caldav_password');
       } catch {
@@ -179,6 +179,19 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   // ---- Connected: re-test to switch calendar ----
 
   async function handleRetest() {
+    // D-10: an 'unreadable' password cannot be decrypted on this machine --
+    // don't even attempt the reveal call, which would otherwise land in the
+    // generic catch below and let the user suspect a broken CalDAV connection
+    // instead of the actual cause (machine-bound encryption, e.g. a shared
+    // NAS database written by another Windows user).
+    if (settings.caldav_password_state === 'unreadable') {
+      toast.error(
+        'Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar. Bitte oben neu eingeben, um den Kalender zu wechseln.',
+        { duration: Infinity },
+      );
+      return;
+    }
+
     setIsTestingEventCal(true);
     setCalendars(null);
     setSelectedCalendar(null);
@@ -205,6 +218,16 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   // ---- Blocker calendar: load + select ----
 
   async function handleLoadBlockerCalendars() {
+    // D-10: same guard as handleRetest -- and crucially, don't open the
+    // picker at all in the 'unreadable' state (UI-SPEC S3, third bullet).
+    if (settings.caldav_password_state === 'unreadable') {
+      toast.error(
+        'Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar. Bitte oben neu eingeben, um Kalender für Sperrtermine zu laden.',
+        { duration: Infinity },
+      );
+      return;
+    }
+
     setIsTestingBlockerCal(true);
     setShowBlockerPicker(true);
     setSelectedBlockerCalendar(null);
@@ -297,12 +320,13 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     }
   }
 
-  // M-15: a stored password (caldav_password_set) counts — handleTest reveals it
-  // on demand, so the user need not re-type it just to test/connect.
+  // M-15: a stored password (caldav_password_state === 'set') counts —
+  // handleTest reveals it on demand, so the user need not re-type it just to
+  // test/connect. D-10: 'unreadable' does NOT count -- the reveal would fail.
   const canTest =
     caldavUrl.trim() !== '' &&
     username.trim() !== '' &&
-    (password.trim() !== '' || settings.caldav_password_set);
+    (password.trim() !== '' || settings.caldav_password_state === 'set');
 
   const hasEventCalendar = settings.caldav_calendar_name !== '';
   const hasBlockerCalendar = settings.caldav_blocker_calendar_name !== '';
@@ -322,6 +346,33 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         /* CONNECTED STATE                                                  */
         /* ================================================================ */
         <div className="max-w-lg space-y-6">
+          {/* ---- D-10: 'unreadable' App-Passwort — Sackgassen-Fix (UI-SPEC S3) ---- */}
+          {settings.caldav_password_state === 'unreadable' && (
+            <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 space-y-3">
+              <div className="flex gap-2">
+                <TriangleAlert
+                  size={16}
+                  className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5"
+                />
+                <p className="text-xs text-amber-700 dark:text-amber-300">
+                  Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar.
+                  Synchronisierung und Kalenderwechsel funktionieren erst wieder nach einer
+                  Neueingabe.
+                </p>
+              </div>
+              <SettingsField
+                label="App-Passwort"
+                settingsKey="caldav_password"
+                value={password}
+                type="password"
+                placeholder="xxxx-xxxx-xxxx-xxxx"
+                onValueChange={setPassword}
+                revealKey="caldav_password"
+                state={settings.caldav_password_state}
+              />
+            </div>
+          )}
+
           {/* ---- Bandkalender (Events) ---- */}
           <div className="space-y-3">
             <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
@@ -587,7 +638,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               placeholder="xxxx-xxxx-xxxx-xxxx"
               onValueChange={setPassword}
               revealKey="caldav_password"
-              isSet={settings.caldav_password_set}
+              state={settings.caldav_password_state}
             />
             <button
               type="button"
@@ -616,11 +667,17 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
           </Button>
 
           {/* Hint when button is disabled */}
-          {!canTest && (
-            <p className="text-xs text-muted-foreground">
-              Alle Felder (URL, Benutzername, App-Passwort) muessen ausgefuellt sein.
-            </p>
-          )}
+          {!canTest &&
+            (settings.caldav_password_state === 'unreadable' && password.trim() === '' ? (
+              <p className="text-xs text-muted-foreground">
+                Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar. Bitte neu
+                eingeben, um die Verbindung zu testen.
+              </p>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Alle Felder (URL, Benutzername, App-Passwort) muessen ausgefuellt sein.
+              </p>
+            ))}
 
           {/* Calendar list after successful test */}
           {calendars && calendars.length > 0 && (

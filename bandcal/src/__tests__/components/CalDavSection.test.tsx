@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { toast } from 'sonner';
 import { CalDavSection } from '@/components/settings/CalDavSection';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { CalendarInfo } from '@/lib/api';
@@ -62,7 +63,7 @@ describe('CalDavSection', () => {
           ...mockSettings,
           caldav_connected: 0,
           caldav_username: 'test@icloud.com',
-          caldav_password_set: true,
+          caldav_password_state: 'set',
         }}
         onRefresh={onRefresh}
       />,
@@ -97,7 +98,7 @@ describe('CalDavSection', () => {
           ...mockSettings,
           caldav_connected: 0,
           caldav_username: 'test@icloud.com',
-          caldav_password_set: true,
+          caldav_password_state: 'set',
         }}
         onRefresh={onRefresh}
       />,
@@ -146,5 +147,54 @@ describe('CalDavSection', () => {
       caldav_calendar_name: '',
       caldav_blocker_calendar_name: '',
     });
+  });
+
+  // D-10: the third password state ('unreadable') must gate the two
+  // previously-ungated revealPassword call sites in the connected view.
+  it('does not call revealPassword and shows a specific toast when caldav_password_state is unreadable (Kalender wechseln)', () => {
+    render(
+      <CalDavSection
+        settings={{
+          ...mockSettings,
+          caldav_connected: 1,
+          caldav_calendar_name: 'Bandkalender',
+          caldav_password_state: 'unreadable',
+        }}
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /^Kalender wechseln$/i }));
+
+    expect(mockRevealPassword).not.toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringContaining('nicht lesbar'),
+      expect.objectContaining({ duration: Infinity }),
+    );
+  });
+
+  it('does not open the blocker calendar picker when caldav_password_state is unreadable', () => {
+    render(
+      <CalDavSection
+        settings={{
+          ...mockSettings,
+          caldav_connected: 1,
+          caldav_calendar_name: 'Bandkalender',
+          caldav_password_state: 'unreadable',
+        }}
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Kalender auswaehlen/i }));
+
+    expect(mockRevealPassword).not.toHaveBeenCalled();
+    expect(
+      screen.queryByRole('button', { name: /Sperrtermin-Kalender verbinden/i }),
+    ).not.toBeInTheDocument();
+    expect(toast.error).toHaveBeenCalledWith(
+      expect.stringContaining('nicht lesbar'),
+      expect.objectContaining({ duration: Infinity }),
+    );
   });
 });
