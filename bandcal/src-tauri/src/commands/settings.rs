@@ -647,6 +647,22 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
     ))
 }
 
+/// CRED-02: maximum accepted logo size, checked server-side after Base64
+/// decode (byte length of the actual image, not the ~33% inflated Base64
+/// string) and before any filesystem write.
+const MAX_LOGO_BYTES: usize = 5 * 1024 * 1024;
+
+/// CRED-02: pure size guard, extracted so it is unit-testable without a
+/// Tauri `AppHandle`/`State`.
+pub(crate) fn check_logo_size(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_LOGO_BYTES {
+        return Err(AppError::Other(
+            "Logo zu gross (maximal 5 MB erlaubt)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Upload a band logo image (base64-encoded) and store it in the app data directory.
 ///
 /// The decoded bytes are written to `{app_data_dir}/band_logo.png` and the
@@ -662,6 +678,8 @@ pub async fn upload_band_logo(
     let bytes = STANDARD
         .decode(&data)
         .map_err(|e| AppError::Other(format!("Logo konnte nicht dekodiert werden: {}", e)))?;
+
+    check_logo_size(&bytes)?;
 
     let data_dir = app_handle
         .path()
@@ -1640,5 +1658,114 @@ mod tests {
         let a = std::path::PathBuf::from("C:/data/bandcal.sqlite");
         let b = std::path::PathBuf::from("D:/other/bandcal.sqlite");
         assert!(!is_self_copy(&a, &b));
+    }
+
+    // ---------------------------------------------------------------------
+    // CRED-02: server-side logo size limit.
+    // ---------------------------------------------------------------------
+
+    #[test]
+    fn upload_band_logo_rejects_oversized() {
+        let oversized = vec![0u8; MAX_LOGO_BYTES + 1];
+        let result = check_logo_size(&oversized);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("5 MB"),
+            "error message must mention the 5 MB limit: {}",
+            msg
+        );
+
+        let at_limit = vec![0u8; MAX_LOGO_BYTES];
+        assert!(
+            check_logo_size(&at_limit).is_ok(),
+            "exactly the limit must still be accepted"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // CRED-03: reveal_password access logging (field name only, never the
+    // value). No precedent exists in the repo for a log-capture test -- `log`
+    // has no built-in test sink, so this installs a minimal process-wide
+    // collecting logger. Because the logger is process-global, the test
+    // clears the shared buffer at the start and asserts on presence rather
+    // than exact count; the crate's test suite must run with
+    // `--test-threads=1` for this test to be reliable against concurrent
+    // logging from other tests.
+    // ---------------------------------------------------------------------
+
+    struct CapturingLogger {
+        records: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, _metadata: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            self.records
+                .lock()
+                .unwrap()
+                .push(format!("{}", record.args()));
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURED_LOGS: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<String>>>> =
+        std::sync::OnceLock::new();
+
+    fn install_capturing_logger() -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        let records = CAPTURED_LOGS.get_or_init(|| {
+            let records = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let logger = CapturingLogger {
+                records: records.clone(),
+            };
+            // Ignore the error: a prior test in the same process may already
+            // have installed the logger -- we only care about the shared
+            // Arc<Mutex<Vec<String>>>, not which CapturingLogger instance
+            // ended up registered (they all share the same `records`).
+            let _ = log::set_boxed_logger(Box::new(logger));
+            log::set_max_level(log::LevelFilter::Info);
+            records
+        });
+        records.lock().unwrap().clear();
+        records.clone()
+    }
+
+    #[test]
+    fn reveal_password_logs_field_name_not_value() {
+        let records = install_capturing_logger();
+
+        block_on(async {
+            let pool = mem_pool().await;
+            let ciphertext = crate::crypto::encrypt_secret("streng-geheim-4711").expect("encrypt");
+            sqlx::query("UPDATE settings SET smtp_password = ? WHERE id = 1")
+                .bind(&ciphertext)
+                .execute(&pool)
+                .await
+                .expect("set smtp_password");
+
+            let result = reveal_password_inner(&pool, "smtp_password").await;
+            assert_eq!(result.expect("reveal should succeed"), "streng-geheim-4711");
+        });
+
+        let logs = records.lock().unwrap();
+        assert!(
+            logs.iter().any(|l| l.contains("smtp_password")),
+            "expected a log line naming the field: {:?}",
+            *logs
+        );
+        assert!(
+            !logs.iter().any(|l| l.contains("streng-geheim-4711")),
+            "log must never contain the plaintext password value: {:?}",
+            *logs
+        );
+        assert!(
+            !logs.iter().any(|l| l.contains("enc:v1:")),
+            "log must never contain the ciphertext: {:?}",
+            *logs
+        );
     }
 }
