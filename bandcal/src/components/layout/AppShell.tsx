@@ -1,12 +1,15 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router';
 import { ErrorBoundary } from 'react-error-boundary';
+import { TriangleAlert } from 'lucide-react';
+import { toast } from 'sonner';
 import Sidebar from './Sidebar';
 import Header from './Header';
 import { ErrorFallback } from './ErrorFallback';
 import { Toaster } from '../ui/sonner';
 import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
 import { SettingsProvider } from '../../hooks/useSettings';
+import { api, type StartupStatus } from '../../lib/api';
 
 // Nav paths matching sidebar order: Dashboard, Mitglieder, Sperrtermine, Termine, Kalender, Einstellungen
 const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/settings'];
@@ -15,6 +18,37 @@ function AppShellInner() {
   const location = useLocation();
   const navigate = useNavigate();
   const { triggerFullSync } = useSyncState();
+  const [startupStatus, setStartupStatus] = useState<StartupStatus | null>(null);
+  // Guards against a double toast on React-StrictMode double-mount -- the
+  // effect below must show the D-14 post-import warning exactly once.
+  const credentialWarningShown = useRef(false);
+
+  // D-05/D-14: Startzustand vom Backend holen -- ein nicht erreichbarer
+  // Statuscommand darf die Oberflaeche nicht blockieren (Bestandsmuster
+  // DatabasePathSection.tsx, `.catch(() => {})`).
+  useEffect(() => {
+    api
+      .getStartupStatus()
+      .then((status) => {
+        setStartupStatus(status);
+        if (status.credentialsUnreadable && !credentialWarningShown.current) {
+          credentialWarningShown.current = true;
+          toast.warning('Zugangsdaten nicht lesbar', {
+            description:
+              'Die importierten SMTP-/iCloud-Passwörter wurden auf einem anderen Windows-Benutzer oder Rechner verschlüsselt. Sie bleiben unverändert gespeichert und müssen in den Einstellungen neu eingegeben werden.',
+            duration: Infinity,
+            action: {
+              label: 'Einstellungen öffnen',
+              onClick: () => void navigate('/settings'),
+            },
+          });
+          // D-14: Backend-Einmal-Flag quittieren -- ohne Quittung erscheint
+          // die Meldung beim naechsten Start erneut (sichere Seite).
+          void api.ackCredentialWarning();
+        }
+      })
+      .catch(() => {});
+  }, [navigate]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -53,6 +87,38 @@ function AppShellInner() {
       <Sidebar />
       <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
         <Header />
+        {/* D-05: eigenes Geschwisterelement zwischen Header und main -- main
+            remountet bei jedem Routenwechsel (key={location.pathname}),
+            dieser Banner soll die Navigation strukturell überleben. Nicht
+            schließbar, solange die Sitzung läuft. */}
+        {startupStatus?.fallbackActive === true && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="shrink-0 flex items-start gap-2 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2"
+          >
+            <TriangleAlert
+              size={16}
+              className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs text-amber-700 dark:text-amber-300">
+                Standard-Datenbank aktiv — der eingestellte Speicherort war beim Start nicht
+                erreichbar.
+              </p>
+              <p className="font-mono text-xs text-amber-700/80 dark:text-amber-300/80 break-all">
+                {startupStatus.requestedPath}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void navigate('/settings')}
+              className="ml-auto shrink-0 whitespace-nowrap text-xs text-amber-700 dark:text-amber-300 underline underline-offset-2"
+            >
+              Einstellungen öffnen
+            </button>
+          </div>
+        )}
         {/* key causes remount on route change, triggering the page-enter CSS animation */}
         <main key={location.pathname} className="flex-1 overflow-y-auto page-enter">
           <ErrorBoundary
