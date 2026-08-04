@@ -1,0 +1,92 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { DatabasePathSection } from '@/components/settings/DatabasePathSection';
+
+// IN-06: the seam under test is "does the bandcal:dbPathChanged marker
+// survive a non-restarting exit path" -- self-copy no-op and conflict-dialog
+// abort must both clear it; an open-but-undecided conflict dialog must not.
+
+const DB_PATH_CHANGED_KEY = 'bandcal:dbPathChanged';
+
+const mockGetDbPath = vi.fn();
+const mockChangeDbPath = vi.fn();
+const mockApplyDbPathChange = vi.fn();
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      getDbPath: (...args: unknown[]) => mockGetDbPath(...args) as Promise<unknown>,
+      changeDbPath: (...args: unknown[]) => mockChangeDbPath(...args) as Promise<unknown>,
+      applyDbPathChange: (...args: unknown[]) => mockApplyDbPathChange(...args) as Promise<unknown>,
+    },
+  };
+});
+
+vi.mock('sonner', () => ({
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), custom: vi.fn() },
+}));
+
+describe('DatabasePathSection', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    mockGetDbPath.mockResolvedValue({
+      path: 'C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite',
+      isNetwork: false,
+      isCustom: false,
+    });
+  });
+
+  it('IN-06: Selbstkopie (changeDbPath resolved mit null) hinterlaesst keinen Marker', async () => {
+    mockChangeDbPath.mockResolvedValue(null);
+
+    render(<DatabasePathSection />);
+
+    // Wait for the initial mount effect (marker-eval effect) to settle first
+    // -- the marker is not set yet at this point, so nothing to read here.
+    await screen.findByText('C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Speicherort ändern' }));
+
+    await waitFor(() => expect(mockChangeDbPath).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBeNull());
+  });
+
+  it('IN-06: Konflikt + Abbrechen hinterlaesst keinen Marker', async () => {
+    mockChangeDbPath.mockResolvedValue({ folder: 'D:\\Geteilt\\Band' });
+
+    render(<DatabasePathSection />);
+
+    await screen.findByText('C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Speicherort ändern' }));
+
+    await screen.findByText('Datenbank bereits vorhanden');
+    // Marker was set right before the conflict dialog opened.
+    expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBe('1');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }));
+
+    await waitFor(() => expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBeNull());
+    expect(mockApplyDbPathChange).not.toHaveBeenCalled();
+  });
+
+  it('IN-06 Negativkontrolle: offener Konfliktdialog ohne Entscheidung behaelt den Marker', async () => {
+    mockChangeDbPath.mockResolvedValue({ folder: 'D:\\Geteilt\\Band' });
+
+    render(<DatabasePathSection />);
+
+    await screen.findByText('C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Speicherort ändern' }));
+
+    await screen.findByText('Datenbank bereits vorhanden');
+
+    expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBe('1');
+    // No further interaction — dialog stays open, undecided.
+    expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBe('1');
+  });
+});

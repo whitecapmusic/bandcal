@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { api } from '@/lib/api';
 
 const DB_PATH_ADOPTED_FROM_KEY = 'bandcal:dbPathAdoptedFrom';
+const DB_PATH_CHANGED_KEY = 'bandcal:dbPathChanged';
 
 export function DatabasePathSection() {
   const [dbPath, setDbPath] = useState('');
@@ -49,9 +50,9 @@ export function DatabasePathSection() {
   // übernächsten Start liegen bleibt. Keine zweite Bestätigung -- die Wahl
   // bleibt frei, der NAS-Sharing-Fall ist ein gewollter Flow.
   useEffect(() => {
-    const changed = localStorage.getItem('bandcal:dbPathChanged');
+    const changed = localStorage.getItem(DB_PATH_CHANGED_KEY);
     if (!changed) return;
-    localStorage.removeItem('bandcal:dbPathChanged');
+    localStorage.removeItem(DB_PATH_CHANGED_KEY);
     api
       .getDbPath()
       .then((info) => {
@@ -71,7 +72,7 @@ export function DatabasePathSection() {
 
   async function handleChange() {
     setIsChanging(true);
-    localStorage.setItem('bandcal:dbPathChanged', '1');
+    localStorage.setItem(DB_PATH_CHANGED_KEY, '1');
     try {
       // PERS-06: null means either applied directly (app restarts, this call
       // never actually resolves in that case) or a self-copy no-op (D-05,
@@ -80,10 +81,14 @@ export function DatabasePathSection() {
       const result = await api.changeDbPath();
       if (result) {
         setConflictFolder(result.folder);
+      } else {
+        // Ok(None): self-copy no-op -- nothing changed, the app does not
+        // restart, so the marker must not linger until the next mount (IN-06).
+        localStorage.removeItem(DB_PATH_CHANGED_KEY);
       }
       setIsChanging(false);
     } catch (err) {
-      localStorage.removeItem('bandcal:dbPathChanged');
+      localStorage.removeItem(DB_PATH_CHANGED_KEY);
       const msg = typeof err === 'string' ? err : String(err);
       if (!msg.includes('Abgebrochen')) {
         toast.error(`Speicherort ändern fehlgeschlagen: ${msg}`);
@@ -98,13 +103,13 @@ export function DatabasePathSection() {
     // D-04: persist the OLD path before applying -- the app restarts, so a
     // toast now would be lost; this survives the restart via localStorage.
     localStorage.setItem(DB_PATH_ADOPTED_FROM_KEY, dbPath);
-    localStorage.setItem('bandcal:dbPathChanged', '1');
+    localStorage.setItem(DB_PATH_CHANGED_KEY, '1');
     try {
       // This call will not resolve on success -- app restarts
       await api.applyDbPathChange(conflictFolder, 'adopt');
     } catch (err) {
       localStorage.removeItem(DB_PATH_ADOPTED_FROM_KEY);
-      localStorage.removeItem('bandcal:dbPathChanged');
+      localStorage.removeItem(DB_PATH_CHANGED_KEY);
       const msg = typeof err === 'string' ? err : String(err);
       toast.error(`Übernehmen fehlgeschlagen: ${msg}`);
       setIsApplyingConflict(false);
@@ -114,12 +119,12 @@ export function DatabasePathSection() {
   async function handleOverwriteExisting() {
     if (!conflictFolder) return;
     setIsApplyingConflict(true);
-    localStorage.setItem('bandcal:dbPathChanged', '1');
+    localStorage.setItem(DB_PATH_CHANGED_KEY, '1');
     try {
       // This call will not resolve on success -- app restarts
       await api.applyDbPathChange(conflictFolder, 'overwrite');
     } catch (err) {
-      localStorage.removeItem('bandcal:dbPathChanged');
+      localStorage.removeItem(DB_PATH_CHANGED_KEY);
       const msg = typeof err === 'string' ? err : String(err);
       toast.error(`Überschreiben fehlgeschlagen: ${msg}`);
       setIsApplyingConflict(false);
@@ -277,7 +282,13 @@ export function DatabasePathSection() {
       <AlertDialog.Root
         open={conflictFolder !== null}
         onOpenChange={(val) => {
-          if (!isApplyingConflict && !val) setConflictFolder(null);
+          if (!isApplyingConflict && !val) {
+            setConflictFolder(null);
+            // IN-06: the marker was set in handleChange right before the
+            // conflict dialog opened; aborting here means no restart is
+            // coming, so it must not linger until the next mount.
+            localStorage.removeItem(DB_PATH_CHANGED_KEY);
+          }
         }}
       >
         <AlertDialog.Portal>
