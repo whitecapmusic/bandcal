@@ -84,17 +84,19 @@ pub fn run() {
                             _ => std::process::exit(1),
                         }
                     }
-                    Err(StartupError::CorruptConfig {
-                        corrupt_path,
+                    Err(StartupError::ConfigProblem {
+                        path,
                         reason,
+                        problem,
                     }) => {
                         log::error!(
-                            "Konfigurationsdatei beim Start unparsebar: {} ({})",
-                            corrupt_path.display(),
+                            "Konfigurationsdatei beim Start nicht verwendbar: {} ({:?}: {})",
+                            path.display(),
+                            problem,
                             reason
                         );
                         let log_path = native_dialog::log_file_path();
-                        match native_dialog::show_variant_c(&corrupt_path, &log_path) {
+                        match native_dialog::show_variant_c(&path, &log_path, problem, &reason) {
                             StartupChoice::StandardVerwenden => {
                                 force_default = true;
                                 continue;

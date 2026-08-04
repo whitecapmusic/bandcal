@@ -84,15 +84,48 @@ pub fn body_variant_b(db_path: &Path, log_path: &Path) -> String {
     )
 }
 
-/// Body für Variante C -- `bandcal-config.json` unparsebar (D-06).
-pub fn body_variant_c(corrupt_path: &Path, log_path: &Path) -> String {
+/// Body für Variante C -- Problem beim Lesen von `bandcal-config.json`
+/// (D-06/WR-03). Drei Auspraegungen je nach `ConfigProblem`:
+/// - `UnparsableBackedUp`: der bestehende Wortlaut bleibt woertlich erhalten
+///   -- die Datei wurde tatsaechlich als `.corrupt-<ts>` beiseitegelegt.
+/// - `UnparsableInPlace`: das Beiseitelegen ist fehlgeschlagen, die Datei
+///   liegt unveraendert unter dem Originalpfad.
+/// - `Unreadable`: die Datei konnte gar nicht gelesen werden (z.B.
+///   Virenscanner-/OneDrive-Lock), nichts wurde angefasst.
+///
+/// In allen drei Faellen gilt der Standard-verwenden-Ausweg unveraendert.
+pub fn body_variant_c(
+    path: &Path,
+    log_path: &Path,
+    problem: crate::config::ConfigProblem,
+    reason: &str,
+) -> String {
+    use crate::config::ConfigProblem;
+    let intro = match problem {
+        ConfigProblem::UnparsableBackedUp => format!(
+            "Die Konfigurationsdatei ist beschädigt und konnte nicht gelesen werden.\n\
+             Sie wurde gesichert als: {}",
+            path.display()
+        ),
+        ConfigProblem::UnparsableInPlace => format!(
+            "Die Konfigurationsdatei ist beschädigt und konnte nicht gelesen werden.\n\
+             Sie konnte nicht beiseitegelegt werden und liegt unverändert unter: {}",
+            path.display()
+        ),
+        ConfigProblem::Unreadable => format!(
+            "Die Konfigurationsdatei konnte nicht gelesen werden:\n\
+             {}\n\
+             Die Datei wurde nicht verändert: {}",
+            reason,
+            path.display()
+        ),
+    };
     format!(
-        "Die Konfigurationsdatei ist beschädigt und konnte nicht gelesen werden.\n\
-         Sie wurde gesichert als: {}\n\
+        "{}\n\
          \n\
          BandCal kann mit den Standardeinstellungen starten (Standard-Speicherort der Datenbank).\n\
          Log: {}",
-        corrupt_path.display(),
+        intro,
         log_path.display()
     )
 }
@@ -156,9 +189,16 @@ pub fn show_variant_b(db_path: &Path, log_path: &Path) -> StartupChoice {
     }
 }
 
-/// Variante C -- `bandcal-config.json` unparsebar. Nur zwei Buttons.
-pub fn show_variant_c(corrupt_path: &Path, log_path: &Path) -> StartupChoice {
-    let body = body_variant_c(corrupt_path, log_path);
+/// Variante C -- Problem beim Lesen von `bandcal-config.json`. Nur zwei
+/// Buttons; Text variiert per `ConfigProblem`, Buttons/Rueckgabe-Mapping
+/// bleiben fuer alle drei Auspraegungen gleich.
+pub fn show_variant_c(
+    path: &Path,
+    log_path: &Path,
+    problem: crate::config::ConfigProblem,
+    reason: &str,
+) -> StartupChoice {
+    let body = body_variant_c(path, log_path, problem, reason);
     let result = show_blocking_error(
         "BandCal",
         &body,
@@ -235,8 +275,51 @@ mod tests {
         let corrupt_path =
             Path::new("C:\\ProgramData\\BandCal\\bandcal-config.json.corrupt-20260803");
         let log_path = Path::new("C:\\ProgramData\\BandCal\\bandcal.log");
-        let body = body_variant_c(corrupt_path, log_path);
+        let body = body_variant_c(
+            corrupt_path,
+            log_path,
+            crate::config::ConfigProblem::UnparsableBackedUp,
+            "kaputt",
+        );
         assert!(body.contains("bandcal-config.json.corrupt-20260803"));
+    }
+
+    /// Test D: Dialog C behauptet eine Sicherung nur, wenn tatsaechlich eine
+    /// angelegt wurde (WR-03/T-B1H-03).
+    #[test]
+    fn dialog_body_variant_c_only_claims_backup_when_backed_up() {
+        use crate::config::ConfigProblem;
+        let log_path = Path::new("C:\\ProgramData\\BandCal\\bandcal.log");
+
+        let in_place_path = Path::new("C:\\ProgramData\\BandCal\\bandcal-config.json");
+        let in_place_body = body_variant_c(
+            in_place_path,
+            log_path,
+            ConfigProblem::UnparsableInPlace,
+            "kaputt",
+        );
+        assert!(!in_place_body.contains("gesichert als"));
+
+        let unreadable_path = Path::new("C:\\ProgramData\\BandCal\\bandcal-config.json");
+        let unreadable_reason = "Zugriff verweigert (os error 5)";
+        let unreadable_body = body_variant_c(
+            unreadable_path,
+            log_path,
+            ConfigProblem::Unreadable,
+            unreadable_reason,
+        );
+        assert!(!unreadable_body.contains("gesichert als"));
+        assert!(unreadable_body.contains(unreadable_reason));
+
+        let backed_up_path =
+            Path::new("C:\\ProgramData\\BandCal\\bandcal-config.json.corrupt-20260804");
+        let backed_up_body = body_variant_c(
+            backed_up_path,
+            log_path,
+            ConfigProblem::UnparsableBackedUp,
+            "kaputt",
+        );
+        assert!(backed_up_body.contains("gesichert als"));
     }
 
     #[test]

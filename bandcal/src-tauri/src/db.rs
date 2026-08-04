@@ -79,10 +79,14 @@ pub enum StartupError {
     /// Variante B: der in der Config hinterlegte Custom-Pfad ist nicht
     /// erreichbar (Verzeichnis existiert nicht/nicht gemountet).
     UnreachablePath { requested: PathBuf },
-    /// Variante C: `bandcal-config.json` ist vorhanden, aber unparsebar.
-    CorruptConfig {
-        corrupt_path: PathBuf,
+    /// Variante C: `bandcal-config.json` ist vorhanden, konnte aber nicht
+    /// gelesen werden -- entweder unparsebar (WR-03: `problem` unterscheidet,
+    /// ob das Beiseitelegen geklappt hat) oder ganz unlesbar. `path` ist
+    /// immer der tatsaechliche Aufenthaltsort der Datei.
+    ConfigProblem {
+        path: PathBuf,
         reason: String,
+        problem: crate::config::ConfigProblem,
     },
 }
 
@@ -190,23 +194,28 @@ pub(crate) fn resolve_db_target(
     let cfg = match crate::config::read_config_checked(app_data_dir) {
         crate::config::ConfigReadResult::Parsed(c) => c,
         crate::config::ConfigReadResult::Missing => crate::config::DbConfig::default(),
-        crate::config::ConfigReadResult::Corrupt {
-            corrupt_path,
+        crate::config::ConfigReadResult::Problem {
+            path,
             reason,
+            problem,
         } => {
             // D-06: Hat der Nutzer im Dialog bereits "Standard verwenden"
-            // gewaehlt (force_default), wird eine kaputte Config wie eine
-            // fehlende behandelt -- kein zweiter Fehler fuer dieselbe Ursache.
+            // gewaehlt (force_default), wird ein Config-Problem wie eine
+            // fehlende Config behandelt -- kein zweiter Fehler fuer dieselbe
+            // Ursache. Gilt unveraendert fuer ALLE drei ConfigProblem-
+            // Auspraegungen.
             if force_default {
                 log::warn!(
-                    "Kaputte Config wird nach Nutzerwahl 'Standard verwenden' ignoriert: {}",
-                    corrupt_path.display()
+                    "Config-Problem wird nach Nutzerwahl 'Standard verwenden' ignoriert: {} ({:?})",
+                    path.display(),
+                    problem
                 );
                 crate::config::DbConfig::default()
             } else {
-                return Err(StartupError::CorruptConfig {
-                    corrupt_path,
+                return Err(StartupError::ConfigProblem {
+                    path,
                     reason,
+                    problem,
                 });
             }
         }

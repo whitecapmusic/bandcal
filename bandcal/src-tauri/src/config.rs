@@ -13,56 +13,117 @@ pub fn config_path(app_data_dir: &Path) -> PathBuf {
 }
 
 /// Dünner Wrapper um `read_config_checked` für Aufrufer, die den D-06-
-/// Unterschied zwischen "fehlt" und "unparsebar" nicht brauchen. Bleibt
-/// erhalten, damit bestehende Call-Sites unveraendert kompilieren; der
-/// einzige neue Aufrufer des vollen `ConfigReadResult`-Wegs ist `setup_db`.
+/// Unterschied zwischen "fehlt" und "unparsebar"/"nicht lesbar" nicht
+/// brauchen. Bleibt erhalten, damit bestehende Call-Sites unveraendert
+/// kompilieren; der einzige neue Aufrufer des vollen `ConfigReadResult`-Wegs
+/// ist `setup_db`.
 pub fn read_config(app_data_dir: &Path) -> DbConfig {
     match read_config_checked(app_data_dir) {
         ConfigReadResult::Parsed(c) => c,
-        ConfigReadResult::Missing | ConfigReadResult::Corrupt { .. } => DbConfig::default(),
+        ConfigReadResult::Missing | ConfigReadResult::Problem { .. } => DbConfig::default(),
     }
 }
 
-/// PERS-09/D-06: unterscheidet "Datei fehlt" (stiller Normalfall beim
-/// Erststart) von "Datei vorhanden, aber unparsebar" (Fehlerfall, der einen
-/// Dialog ausloest -- siehe `db.rs::setup_db`/`StartupError::CorruptConfig`).
+/// WR-03: die drei unterscheidbaren Auspraegungen eines Konfigurations-
+/// Lesefehlers. Der gemeldete Pfad in `ConfigReadResult::Problem` ist immer
+/// der Ort, an dem die Datei TATSAECHLICH liegt -- nicht der, an dem sie
+/// liegen sollte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigProblem {
+    /// Inhalt unparsebar, Datei erfolgreich als `.corrupt-<ts>` beiseitegelegt.
+    UnparsableBackedUp,
+    /// Inhalt unparsebar, Beiseitelegen (fs::rename) fehlgeschlagen -- die
+    /// Datei liegt unveraendert unter dem Originalnamen.
+    UnparsableInPlace,
+    /// Datei konnte gar nicht gelesen werden (z.B. PermissionDenied durch
+    /// Virenscanner/OneDrive-Lock) -- nichts wurde angefasst.
+    Unreadable,
+}
+
+/// PERS-09/D-06/WR-03: unterscheidet "Datei fehlt" (stiller Normalfall beim
+/// Erststart) von "Datei vorhanden, aber Problem beim Lesen" (Fehlerfall, der
+/// einen Dialog ausloest -- siehe `db.rs::setup_db`/`StartupError::ConfigProblem`).
+/// Das Feld heisst bewusst `path` und nicht `corrupt_path`: es benennt den
+/// tatsaechlichen Aufenthaltsort der Datei, nicht den, an dem sie liegen sollte.
 #[derive(Debug)]
 pub enum ConfigReadResult {
     Missing,
     Parsed(DbConfig),
-    Corrupt {
-        corrupt_path: PathBuf,
+    Problem {
+        path: PathBuf,
         reason: String,
+        problem: ConfigProblem,
     },
+}
+
+/// Reine Naht (Testbarkeits-Konvention, analog `classify_reset_result`):
+/// bildet aus dem Ergebnis eines Rename-Versuchs die passende
+/// `ConfigReadResult::Problem`-Auspraegung. Bei `renamed == true` liegt die
+/// Datei jetzt unter `corrupt_path` (UnparsableBackedUp); bei `renamed ==
+/// false` ist das Rename gescheitert und die Datei liegt unveraendert unter
+/// `original` (UnparsableInPlace).
+pub(crate) fn classify_parse_failure(
+    original: &Path,
+    corrupt_path: &Path,
+    renamed: bool,
+    reason: String,
+) -> ConfigReadResult {
+    if renamed {
+        ConfigReadResult::Problem {
+            path: corrupt_path.to_path_buf(),
+            reason,
+            problem: ConfigProblem::UnparsableBackedUp,
+        }
+    } else {
+        ConfigReadResult::Problem {
+            path: original.to_path_buf(),
+            reason,
+            problem: ConfigProblem::UnparsableInPlace,
+        }
+    }
 }
 
 /// Liest `bandcal-config.json` und legt eine unparsebare Datei als
 /// `bandcal-config.json.corrupt-<timestamp>` beiseite (D-06), statt sie
-/// stillschweigend zu ignorieren oder zu ueberschreiben.
+/// stillschweigend zu ignorieren oder zu ueberschreiben. WR-03: ein IO-Fehler
+/// beim Lesen (z.B. `PermissionDenied`), der NICHT `NotFound` ist, wird als
+/// `Unreadable` gemeldet -- die Datei wird dabei nicht angefasst, denn sie
+/// ist nicht beschaedigt, sondern nur gerade nicht lesbar.
 pub fn read_config_checked(app_data_dir: &Path) -> ConfigReadResult {
     let path = config_path(app_data_dir);
     match std::fs::read_to_string(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigReadResult::Missing,
-        Err(e) => ConfigReadResult::Corrupt {
-            corrupt_path: path,
-            reason: e.to_string(),
-        },
+        Err(e) => {
+            log::warn!(
+                "Konfigurationsdatei nicht lesbar: {} (Pfad: {})",
+                e,
+                path.display()
+            );
+            ConfigReadResult::Problem {
+                path,
+                reason: e.to_string(),
+                problem: ConfigProblem::Unreadable,
+            }
+        }
         Ok(json) => match serde_json::from_str::<DbConfig>(&json) {
             Ok(cfg) => ConfigReadResult::Parsed(cfg),
             Err(parse_err) => {
                 let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
                 let corrupt_path = path.with_extension(format!("json.corrupt-{}", ts));
-                if let Err(rename_err) = std::fs::rename(&path, &corrupt_path) {
+                let rename_result = std::fs::rename(&path, &corrupt_path);
+                if let Err(ref rename_err) = rename_result {
                     log::error!(
                         "Kaputte Config konnte nicht umbenannt werden: {} (Pfad: {})",
                         rename_err,
                         path.display()
                     );
                 }
-                ConfigReadResult::Corrupt {
-                    corrupt_path,
-                    reason: parse_err.to_string(),
-                }
+                classify_parse_failure(
+                    &path,
+                    &corrupt_path,
+                    rename_result.is_ok(),
+                    parse_err.to_string(),
+                )
             }
         },
     }
@@ -184,17 +245,16 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&missing_dir);
 
-        // Corrupt: Datei mit unparsebarem Inhalt.
+        // Corrupt (unparsebar, erfolgreich beiseitegelegt): Datei mit
+        // unparsebarem Inhalt.
         let corrupt_dir = temp_dir("corrupt");
         std::fs::create_dir_all(&corrupt_dir).expect("create temp dir");
         std::fs::write(config_path(&corrupt_dir), "{ das ist kein json")
             .expect("write garbage config");
         match read_config_checked(&corrupt_dir) {
-            ConfigReadResult::Corrupt { corrupt_path, .. } => {
-                assert!(
-                    corrupt_path.exists(),
-                    "beiseitegelegte Datei muss existieren"
-                );
+            ConfigReadResult::Problem { path, problem, .. } => {
+                assert_eq!(problem, ConfigProblem::UnparsableBackedUp);
+                assert!(path.exists(), "beiseitegelegte Datei muss existieren");
                 assert!(
                     !config_path(&corrupt_dir).exists(),
                     "Originalname darf nicht mehr existieren"
@@ -213,7 +273,7 @@ mod tests {
                     entries
                 );
             }
-            other => panic!("erwartete Corrupt, bekam: {:?}", other),
+            other => panic!("erwartete Problem(UnparsableBackedUp), bekam: {:?}", other),
         }
         let _ = std::fs::remove_dir_all(&corrupt_dir);
 
@@ -231,6 +291,73 @@ mod tests {
             other => panic!("erwartete Parsed, bekam: {:?}", other),
         }
         let _ = std::fs::remove_dir_all(&parsed_dir);
+    }
+
+    /// Test A: ein nicht lesbarer Config-PFAD (hier als Verzeichnis angelegt)
+    /// erzeugt `ConfigProblem::Unreadable`, OHNE die Datei anzufassen -- kein
+    /// Rename, keine `.corrupt-`-Datei. `read_to_string` gegen einen
+    /// Verzeichnis-Pfad liefert unter Windows zuverlaessig einen echten
+    /// IO-Fehler ungleich `NotFound`, ohne Rechtemanipulation/Admin.
+    #[test]
+    fn read_config_reports_unreadable_without_touching_file() {
+        let dir = temp_dir("unreadable");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = config_path(&dir);
+        std::fs::create_dir_all(&cfg_path).expect("create config path as directory");
+
+        match read_config_checked(&dir) {
+            ConfigReadResult::Problem { path, problem, .. } => {
+                assert_eq!(problem, ConfigProblem::Unreadable);
+                assert_eq!(path, cfg_path);
+            }
+            other => panic!("erwartete Problem(Unreadable), bekam: {:?}", other),
+        }
+
+        assert!(
+            cfg_path.exists(),
+            "Verzeichnis muss unveraendert existieren"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("bandcal-config.json.corrupt-"))
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "keine .corrupt-Datei erwartet: {:?}",
+            entries
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Test B: reine Naht `classify_parse_failure` direkt getestet -- ein
+    /// gescheitertes Rename faellt auf den Originalpfad zurueck
+    /// (UnparsableInPlace), ein erfolgreiches meldet den neuen Pfad
+    /// (UnparsableBackedUp). Ein echtes `fs::rename`-Scheitern ist auf
+    /// Windows nicht deterministisch erzeugbar (Zielname traegt einen
+    /// Laufzeit-Zeitstempel).
+    #[test]
+    fn classify_parse_failure_falls_back_to_original_path_when_rename_failed() {
+        let original = Path::new("C:\\data\\bandcal-config.json");
+        let corrupt = Path::new("C:\\data\\bandcal-config.json.corrupt-20260804-120000");
+
+        match classify_parse_failure(original, corrupt, false, "kaputt".to_string()) {
+            ConfigReadResult::Problem { path, problem, .. } => {
+                assert_eq!(path, original);
+                assert_eq!(problem, ConfigProblem::UnparsableInPlace);
+            }
+            other => panic!("erwartete Problem(UnparsableInPlace), bekam: {:?}", other),
+        }
+
+        match classify_parse_failure(original, corrupt, true, "kaputt".to_string()) {
+            ConfigReadResult::Problem { path, problem, .. } => {
+                assert_eq!(path, corrupt);
+                assert_eq!(problem, ConfigProblem::UnparsableBackedUp);
+            }
+            other => panic!("erwartete Problem(UnparsableBackedUp), bekam: {:?}", other),
+        }
     }
 
     #[test]
