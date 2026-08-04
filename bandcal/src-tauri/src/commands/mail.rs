@@ -857,16 +857,15 @@ pub(crate) fn build_mailer(
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, Tokio1Executor};
 
-    // D-12: deckt alle vier build_mailer-Aufrufer ab (build_mailer_from_db,
-    // mail.rs:1065/:1686, sync.rs:536) -- nie einen automatischen Leerwert,
-    // derselbe Wortlaut wie smtp_password_for_send aus Plan 04-03.
-    let smtp_password = crate::crypto::decrypt_secret(&settings.smtp_password).map_err(|()| {
-        AppError::Other(
-            "Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. \
-             Bitte in den Einstellungen neu eingeben."
-                .to_string(),
-        )
-    })?;
+    // D-12/WR-07: deckt alle vier build_mailer-Aufrufer ab (build_mailer_from_db,
+    // mail.rs:1065/:1686, sync.rs:536). Ruft direkt settings::smtp_password_for_send
+    // statt roh crypto::decrypt_secret auf, damit der Tri-State ausgewertet wird:
+    // ein leeres gespeichertes Passwort bricht hier sofort mit "SMTP-Passwort ist
+    // erforderlich" ab, statt als Ok(String::new()) durchzurutschen und waehrend
+    // eines Syncs pro Event einen rohen SMTP-Auth-Fehler zu erzeugen. Der
+    // Unreadable-Wortlaut kommt jetzt strukturell aus derselben Quelle wie bei
+    // smtp_password_for_send, statt hier separat dupliziert zu sein.
+    let smtp_password = crate::commands::settings::smtp_password_for_send(&settings.smtp_password)?;
     let creds = Credentials::new(settings.smtp_user.clone(), smtp_password);
     let host = settings.smtp_host.trim().to_string();
     let port = settings.smtp_port as u16;
@@ -1942,6 +1941,43 @@ mod tests {
                 bad
             );
         }
+    }
+
+    // --- WR-07: build_mailer wertet den Passwort-Tri-State aus ---
+
+    #[test]
+    fn build_mailer_rejects_unset_password() {
+        // Leeres gespeichertes Passwort -- der Fehler faellt VOR dem
+        // Transportbau, deshalb ist der Test wie
+        // build_mailer_rejects_unknown_encryption ohne Crypto-Provider/
+        // Tokio-Runtime lauffaehig.
+        let mut settings = settings_with_encryption("SSL");
+        settings.smtp_password = String::new();
+
+        let r = build_mailer(&settings);
+        let err = r.expect_err("empty stored password must be rejected");
+        assert!(
+            err.to_string().contains("SMTP-Passwort ist erforderlich"),
+            "unexpected error text: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn build_mailer_unreadable_password_wording_matches_settings() {
+        // Nicht dekodierbarer Ciphertext -- Base64-Decode schlaegt fehl, also
+        // PasswordState::Unreadable, ohne DPAPI-Aufruf.
+        let mut settings = settings_with_encryption("SSL");
+        settings.smtp_password = "enc:v1:!!!".to_string();
+
+        let r = build_mailer(&settings);
+        let err = r.expect_err("unreadable stored password must be rejected");
+
+        // Gegen die zweite Funktion vergleichen, nicht gegen ein dupliziertes
+        // String-Literal, damit ein spaeteres Auseinanderdriften auffliegt.
+        let expected = crate::commands::settings::smtp_password_for_send("enc:v1:!!!")
+            .expect_err("smtp_password_for_send must also reject an undecodable ciphertext");
+        assert_eq!(err.to_string(), expected.to_string());
     }
 
     // --- K-4: SMTP header injection guard ---
