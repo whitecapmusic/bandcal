@@ -46,7 +46,20 @@ pub fn run() {
                             db_path.display()
                         );
                         let log_path = native_dialog::log_file_path();
-                        match native_dialog::show_variant_a(&log_path, &db_path) {
+                        // WR-02a: steht in der Config ein Custom-DB-Pfad, dessen
+                        // Elternordner erreichbar, dessen Datei aber nicht
+                        // oeffenbar/migrierbar ist, bietet Variante A einen
+                        // Ausweg auf die Standard-DB (sonst waere die App bis zum
+                        // manuellen Loeschen der Config unbenutzbar). Laesst sich
+                        // das App-Datenverzeichnis nicht aufloesen, gibt es auch
+                        // keine lesbare Config -> kein Angebot, konservativ.
+                        let escape = app
+                            .path()
+                            .app_data_dir()
+                            .ok()
+                            .map(|dir| db::standard_db_escape_available(&dir, force_default))
+                            .unwrap_or(false);
+                        match native_dialog::show_variant_a(&log_path, &db_path, escape) {
                             StartupChoice::LogOeffnen => {
                                 native_dialog::open_path_best_effort(&log_path);
                                 continue;
@@ -57,10 +70,20 @@ pub fn run() {
                                 );
                                 continue;
                             }
+                            // D-04: gilt nur fuer diesen Prozess; die Config
+                            // behaelt den Custom-Pfad (WR-02a).
+                            StartupChoice::StandardDb => {
+                                force_default = true;
+                                continue;
+                            }
                             // "Beenden" oder Fenster-X/ESC -- D-02: der Dialog meldet
-                            // und hilft, er repariert nicht. force_default bleibt hier
-                            // bewusst unveraendert: ein DB-/Migrationsfehler wird nicht
-                            // durch einen anderen Speicherort behoben.
+                            // und hilft, er repariert nicht. Bei Standard-DB (kein
+                            // hinterlegter Custom-Pfad) bleibt force_default hier
+                            // bewusst unveraendert: ein DB-/Migrationsfehler wird
+                            // nicht durch einen anderen Speicherort behoben. Bei
+                            // einem hinterlegten Custom-Pfad ist der Speicherort
+                            // sehr wohl die Ursache -- dafuer existiert seit WR-02a
+                            // der `StandardDb`-Zweig oben, nicht dieser Auffangfall.
                             _ => std::process::exit(1),
                         }
                     }

@@ -58,17 +58,34 @@ pub fn show_blocking_error(
         .show()
 }
 
-/// Body für Variante A -- DB-/Migrationsfehler (D-02). Wörtlich aus
-/// `04-UI-SPEC.md` S1 übernommen.
-pub fn body_variant_a(log_path: &Path, db_path: &Path) -> String {
-    format!(
-        "Die Datenbank konnte nicht geöffnet werden.\n\
-         BandCal wird beendet. Die Ursache steht in der Logdatei.\n\
-         Log: {}\n\
-         Datenbank: {}",
-        log_path.display(),
-        db_path.display()
-    )
+/// Body für Variante A -- DB-/Migrationsfehler (D-02). `offer_standard_db ==
+/// false` ist wörtlich der ursprüngliche Text aus `04-UI-SPEC.md` S1
+/// (Standard-DB, unverändert). `offer_standard_db == true` (WR-02a: ein
+/// hinterlegter Custom-DB-Pfad ist erreichbar, aber die Datei dort nicht
+/// öffenbar/migrierbar) darf NICHT "BandCal wird beendet" behaupten -- es
+/// gibt hier einen Ausweg, das wäre eine Falschaussage.
+pub fn body_variant_a(log_path: &Path, db_path: &Path, offer_standard_db: bool) -> String {
+    if offer_standard_db {
+        format!(
+            "Die Datenbank konnte nicht geöffnet werden:\n\
+             {}\n\
+             \n\
+             BandCal kann stattdessen mit der Standard-Datenbank am üblichen Speicherort arbeiten.\n\
+             Die Einstellung bleibt erhalten — beim nächsten Start wird der eingestellte Speicherort erneut versucht.\n\
+             Log: {}",
+            db_path.display(),
+            log_path.display()
+        )
+    } else {
+        format!(
+            "Die Datenbank konnte nicht geöffnet werden.\n\
+             BandCal wird beendet. Die Ursache steht in der Logdatei.\n\
+             Log: {}\n\
+             Datenbank: {}",
+            log_path.display(),
+            db_path.display()
+        )
+    }
 }
 
 /// Body für Variante B -- Custom-DB-Pfad unerreichbar (D-03, D-04).
@@ -147,18 +164,36 @@ pub fn body_variant_d(error_text: &str, log_path: &Path) -> String {
 /// nicht-terminal; der Aufrufer (Plan 04-02) muss den Dialog danach erneut
 /// zeigen. Jeder nicht eindeutig zuordenbare Rückgabewert (Fenster-X, ESC)
 /// gilt als `Beenden` (UI-SPEC: „sichere Seite").
-pub fn show_variant_a(log_path: &Path, db_path: &Path) -> StartupChoice {
-    let body = body_variant_a(log_path, db_path);
-    let result = show_blocking_error(
-        "BandCal",
-        &body,
+///
+/// rfd 0.16 deckelt bei drei Buttons (`YesNoCancelCustom`) -- ein vierter
+/// Button ist mit dem aktuellen Dialog-Backend nicht baubar (siehe PLAN
+/// `<constraint_note>`). Deshalb ist der Button-Satz fallabhängig statt um
+/// einen vierten Button erweitert:
+/// - `offer_standard_db == false` (Standard-DB): unverändert
+///   `Log öffnen` / `Ordner öffnen` / `Beenden`.
+/// - `offer_standard_db == true` (WR-02a, hinterlegter Custom-Pfad):
+///   `Mit Standard-Datenbank arbeiten` / `Log öffnen` / `Beenden` --
+///   `Ordner öffnen` entfällt genau in diesem Fall, weil es gegenüber
+///   `Log öffnen` fast redundant ist (öffnet nur den Eltern-Ordner der
+///   Logdatei) und `Beenden` die terminale sichere Aktion bleiben muss.
+pub fn show_variant_a(log_path: &Path, db_path: &Path, offer_standard_db: bool) -> StartupChoice {
+    let body = body_variant_a(log_path, db_path, offer_standard_db);
+    let buttons = if offer_standard_db {
+        MessageButtons::YesNoCancelCustom(
+            BTN_STANDARD_DB.to_string(),
+            BTN_LOG_OEFFNEN.to_string(),
+            BTN_BEENDEN.to_string(),
+        )
+    } else {
         MessageButtons::YesNoCancelCustom(
             BTN_LOG_OEFFNEN.to_string(),
             BTN_ORDNER_OEFFNEN.to_string(),
             BTN_BEENDEN.to_string(),
-        ),
-    );
+        )
+    };
+    let result = show_blocking_error("BandCal", &body, buttons);
     match result {
+        MessageDialogResult::Custom(label) if label == BTN_STANDARD_DB => StartupChoice::StandardDb,
         MessageDialogResult::Custom(label) if label == BTN_LOG_OEFFNEN => StartupChoice::LogOeffnen,
         MessageDialogResult::Custom(label) if label == BTN_ORDNER_OEFFNEN => {
             StartupChoice::OrdnerOeffnen
@@ -255,9 +290,30 @@ mod tests {
     fn dialog_body_variant_a_contains_log_and_db_path() {
         let log_path = Path::new("C:\\ProgramData\\BandCal\\bandcal.log");
         let db_path = Path::new("C:\\ProgramData\\BandCal\\bandcal.sqlite");
-        let body = body_variant_a(log_path, db_path);
+        let body = body_variant_a(log_path, db_path, false);
         assert!(body.contains("Log: C:\\ProgramData\\BandCal\\bandcal.log"));
         assert!(body.contains("Datenbank: C:\\ProgramData\\BandCal\\bandcal.sqlite"));
+    }
+
+    /// Test D (WR-02a): der Standard-DB-Ausweg wird nur erwaehnt, wenn
+    /// verfuegbar, und verspricht dann keine Beendigung.
+    #[test]
+    fn dialog_body_variant_a_offers_escape_only_when_available() {
+        let log_path = Path::new("C:\\ProgramData\\BandCal\\bandcal.log");
+        let db_path = Path::new("Z:\\band\\bandcal.sqlite");
+
+        let with_escape = body_variant_a(log_path, db_path, true);
+        assert!(with_escape.contains("Standard-Datenbank"));
+        assert!(!with_escape.contains("wird beendet"));
+
+        let without_escape = body_variant_a(log_path, db_path, false);
+        assert_eq!(
+            without_escape,
+            "Die Datenbank konnte nicht geöffnet werden.\n\
+             BandCal wird beendet. Die Ursache steht in der Logdatei.\n\
+             Log: C:\\ProgramData\\BandCal\\bandcal.log\n\
+             Datenbank: Z:\\band\\bandcal.sqlite"
+        );
     }
 
     #[test]

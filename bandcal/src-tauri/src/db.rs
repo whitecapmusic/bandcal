@@ -259,6 +259,36 @@ pub(crate) fn resolve_db_target(
     }
 }
 
+/// WR-02a: reine Naht -- entscheidet, ob Variante A (`StartupError::Database`)
+/// den Standard-DB-Ausweg ("Mit Standard-Datenbank arbeiten") anbieten darf.
+///
+/// Die Sackgasse, die dieser Ausweg schliesst, gilt praezise fuer den Fall
+/// "Elternordner erreichbar, Datei aber nicht oeffenbar/migrierbar" -- ein
+/// fehlender Elternordner erzeugt bereits `StartupError::UnreachablePath`
+/// (Variante B), die den Ausweg schon hat.
+///
+/// Bei `force_default == true` liefert diese Funktion sofort `false`
+/// (Schleifenschutz): laeuft die App bereits auf der Standard-DB, waere ein
+/// erneutes Standard-DB-Angebot fuer denselben Fehler eine Endlosschleife.
+///
+/// Ansonsten wird die Config ein zweites Mal gelesen und `true` genau dann
+/// geliefert, wenn sie `Parsed(cfg)` mit `cfg.db_path.is_some()` ergibt. Dieses
+/// Zweitlesen ist nebenwirkungsfrei: es laeuft ausschliesslich im
+/// `Database`-Arm von `lib.rs::run`, und dort ist die Config nachweislich
+/// bereits einmal erfolgreich geparst worden (sonst waere der
+/// `ConfigProblem`-Arm gelaufen, nicht der `Database`-Arm) -- das
+/// `.corrupt-`-Rename in `read_config_checked` kann hier also nicht erneut
+/// ausgeloest werden.
+pub(crate) fn standard_db_escape_available(app_data_dir: &Path, force_default: bool) -> bool {
+    if force_default {
+        return false;
+    }
+    matches!(
+        crate::config::read_config_checked(app_data_dir),
+        crate::config::ConfigReadResult::Parsed(crate::config::DbConfig { db_path: Some(_) })
+    )
+}
+
 /// Oeffnet die SQLite-Datenbank am aufgeloesten Pfad, legt bei Bedarf das
 /// Praee-0.4-Backup an und fuehrt die sqlx-Migrationen aus. `App`-frei,
 /// asynchron -- separiert von `resolve_db_target`, damit beide Haelften
@@ -687,6 +717,79 @@ mod tests {
             before, after,
             "force_default darf die Config nicht veraendern"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- WR-02a: `standard_db_escape_available` -----
+
+    /// Test A: bei hinterlegtem Custom-Pfad und `force_default == false` ist
+    /// der Standard-DB-Ausweg verfuegbar.
+    #[test]
+    fn standard_db_escape_available_for_custom_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal-db-test-escape-custom-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp app_data_dir");
+
+        crate::config::write_config(
+            &dir,
+            &crate::config::DbConfig {
+                db_path: Some("Z:\\band\\bandcal.sqlite".to_string()),
+            },
+        )
+        .expect("write config");
+
+        assert!(standard_db_escape_available(&dir, false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Test B: bei Standard-DB (kein Custom-Pfad, auch komplett ohne Config)
+    /// ist der Ausweg nicht verfuegbar -- der Speicherort ist dort nicht die
+    /// Fehlerursache.
+    #[test]
+    fn standard_db_escape_unavailable_for_default_config() {
+        let dir_with_none = std::env::temp_dir().join(format!(
+            "bandcal-db-test-escape-none-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir_with_none).expect("create temp app_data_dir");
+        crate::config::write_config(&dir_with_none, &crate::config::DbConfig { db_path: None })
+            .expect("write config");
+        assert!(!standard_db_escape_available(&dir_with_none, false));
+        let _ = std::fs::remove_dir_all(&dir_with_none);
+
+        let dir_missing = std::env::temp_dir().join(format!(
+            "bandcal-db-test-escape-missing-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir_missing).expect("create temp app_data_dir");
+        assert!(!standard_db_escape_available(&dir_missing, false));
+        let _ = std::fs::remove_dir_all(&dir_missing);
+    }
+
+    /// Test C (Schleifenschutz): laeuft die App bereits mit `force_default ==
+    /// true`, wird der Ausweg nicht erneut angeboten, auch wenn ein
+    /// Custom-Pfad in der Config steht.
+    #[test]
+    fn standard_db_escape_unavailable_when_force_default_already_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal-db-test-escape-force-default-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp app_data_dir");
+
+        crate::config::write_config(
+            &dir,
+            &crate::config::DbConfig {
+                db_path: Some("Z:\\band\\bandcal.sqlite".to_string()),
+            },
+        )
+        .expect("write config");
+
+        assert!(!standard_db_escape_available(&dir, true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
