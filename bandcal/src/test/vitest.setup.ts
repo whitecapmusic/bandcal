@@ -1,8 +1,9 @@
-import { afterEach, beforeAll, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, vi } from 'vitest';
 import { cleanup } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { randomFillSync } from 'crypto';
+import { mockSettings } from '@/__tests__/fixtures/fixtures';
 
 // WebCrypto polyfill for jsdom (needed for uuid generation etc.)
 beforeAll(() => {
@@ -13,38 +14,15 @@ beforeAll(() => {
   });
 });
 
-// Global Tauri IPC mock — intercepts all invoke() calls with realistic defaults
-beforeAll(() => {
+// Global Tauri IPC mock — intercepts all invoke() calls with realistic defaults.
+// IN-05: re-registered in beforeEach (not beforeAll), because the afterEach
+// clearMocks() below wipes window.__TAURI_INTERNALS__ after every test --
+// leaving it in beforeAll broke IPC for every test after the first in a file.
+beforeEach(() => {
   mockIPC((cmd: string) => {
     switch (cmd) {
       case 'get_settings':
-        return {
-          id: 1,
-          theme: 'dark',
-          timezone: 'Europe/Berlin',
-          organizer_name: 'Test Organizer',
-          organizer_email: 'organizer@testband.de',
-          band_name: 'Test Band',
-          smtp_host: 'smtp.testband.de',
-          smtp_port: 587,
-          smtp_user: 'smtp@testband.de',
-          smtp_password_state: 'set',
-          smtp_encryption: 'STARTTLS',
-          smtp_last_test_at: null,
-          smtp_last_test_ok: 0,
-          sidebar_collapsed: 0,
-          caldav_url: '',
-          caldav_username: '',
-          caldav_password_state: 'unset',
-          caldav_calendar_path: '',
-          caldav_calendar_name: '',
-          caldav_server_url: '',
-          caldav_principal_path: '',
-          caldav_last_test_at: null,
-          caldav_last_test_ok: 0,
-          caldav_connected: 0,
-          band_logo: '',
-        };
+        return mockSettings;
       case 'list_members':
         return [];
       case 'list_events':

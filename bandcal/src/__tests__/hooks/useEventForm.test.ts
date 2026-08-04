@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
-import { mockEvent } from '@/__tests__/fixtures/fixtures';
+import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
 import { EVENT_TYPE_COLORS } from '@/lib/api';
 
 // Mock showApiError to prevent unhandled errors in tests
@@ -250,6 +250,20 @@ describe('useEventForm', () => {
       expect(result.current.description).toBe('Support act');
       expect(result.current.startTime).toBe('20:00');
       expect(result.current.endTime).toBe('23:00');
+    });
+  });
+
+  describe('enabledTypes', () => {
+    it('IN-05: laedt enabledTypes aus dem Settings-Effekt gemaess mockSettings.enabled_event_types', async () => {
+      // Arrange & Act
+      const { result } = renderHook(() => useEventForm(makeParams()));
+
+      // Assert — the global IPC mock (vitest.setup.ts) now serves
+      // mockSettings from a single source, so the settings effect's
+      // s.enabled_event_types.split(',') actually runs and lands in state.
+      await waitFor(() => {
+        expect(result.current.enabledTypes).toEqual(mockSettings.enabled_event_types.split(','));
+      });
     });
   });
 

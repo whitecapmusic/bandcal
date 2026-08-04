@@ -35,7 +35,7 @@ export const mockSettings: Settings = {
   caldav_last_test_ok: 0,
   caldav_connected: 0,
   band_logo: '',
-  enabled_event_types: 'gig',
+  enabled_event_types: 'gig,probe',
   auto_send_mail_on_sync: 1,
 };
 
