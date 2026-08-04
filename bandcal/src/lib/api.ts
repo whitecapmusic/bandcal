@@ -381,6 +381,8 @@ export interface StartupStatus {
   fallbackActive: boolean;
   requestedPath: string | null;
   credentialsUnreadable: boolean;
+  /** WR-02: reason for the fallback, mirrors `db::FallbackReason` (serde `lowercase`). */
+  fallbackReason: 'unreachable' | 'database' | null;
 }
 
 /**

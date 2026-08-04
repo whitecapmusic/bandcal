@@ -10,6 +10,7 @@ import { Toaster } from '../ui/sonner';
 import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
 import { SettingsProvider } from '../../hooks/useSettings';
 import { api, type StartupStatus } from '../../lib/api';
+import { fallbackBannerText } from '../../lib/startupBanner';
 
 // Nav paths matching sidebar order: Dashboard, Mitglieder, Sperrtermine, Termine, Kalender, Einstellungen
 const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/settings'];
@@ -103,8 +104,7 @@ function AppShellInner() {
             />
             <div className="min-w-0 flex-1">
               <p className="text-xs text-amber-700 dark:text-amber-300">
-                Standard-Datenbank aktiv — der eingestellte Speicherort war beim Start nicht
-                erreichbar.
+                {fallbackBannerText(startupStatus.fallbackReason)}
               </p>
               <p className="font-mono text-xs text-amber-700/80 dark:text-amber-300/80 break-all">
                 {startupStatus.requestedPath}
