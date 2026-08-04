@@ -26,7 +26,17 @@ pub fn run() {
         eprintln!("Logging konnte nicht initialisiert werden: {}", e);
     }
 
-    tauri::Builder::default()
+    // WR-05': `build(context)`-Fehler (z.B. fehlende WebView2-Laufzeitumgebung,
+    // gescheiterte Fenster-/Webview-Erstellung) treten VOR der abgesicherten
+    // DB-Startschleife auf. Die vier `app.handle().plugin(...)?`-Aufrufe im
+    // `setup`-Closure unten bleiben unangetastet -- sie sind auf Windows-Desktop
+    // nachweislich infallibel (kein `plugins`-Block in `tauri.conf.json`), und
+    // ein Setup-Fehler erreicht diesen `run()`-Fehlerpfad ohnehin nie (Tauri
+    // panikt bei einem Setup-Fehler vorher intern). Behandelt wird
+    // ausschliesslich der `run()`-Rueckgabewert selbst: `main.rs` baut mit
+    // `windows_subsystem = "windows"`, ein `.expect()` waere im Release ein
+    // stiller Panic ohne sichtbare Konsole.
+    if let Err(e) = tauri::Builder::default()
         .setup(|app| {
             // PERS-03/D-01..D-06: setup_db liefert Result<SetupOutcome, StartupError>
             // statt zu paniken. Bei Err zeigt diese Schleife den blockierenden nativen
@@ -229,5 +239,10 @@ pub fn run() {
             commands::startup::ack_credential_warning,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+    {
+        log::error!("BandCal konnte nicht gestartet werden: {}", e);
+        let log_path = native_dialog::log_file_path();
+        native_dialog::show_variant_e(&e.to_string(), &log_path);
+        std::process::exit(1);
+    }
 }

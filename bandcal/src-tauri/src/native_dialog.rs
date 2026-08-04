@@ -261,6 +261,39 @@ pub fn show_variant_d(error_text: &str, log_path: &Path) -> StartupChoice {
     StartupChoice::NeuStarten
 }
 
+/// Body für Variante E -- Startabbruch aus `tauri::Builder::run` (WR-05',
+/// z.B. fehlende WebView2-Laufzeitumgebung oder gescheiterte Fenster-
+/// Erstellung). Bewusst KEINE eigene Wiederverwendung von Variante D: D sagt
+/// wörtlich einen Neustart zu ("BandCal wird jetzt neu gestartet") -- hier
+/// wird aber beendet, denselben Body zu verwenden wäre exakt die Sorte
+/// Falschaussage, die WR-03 in diesem Plan beseitigt.
+pub fn body_variant_e(error_text: &str, log_path: &Path) -> String {
+    format!(
+        "BandCal konnte nicht gestartet werden.\n\
+         {}\n\
+         \n\
+         Mögliche Ursache: die WebView2-Laufzeitumgebung fehlt, oder das Anwendungsfenster konnte nicht erstellt werden.\n\
+         Log: {}",
+        error_text,
+        log_path.display()
+    )
+}
+
+/// Variante E -- Startabbruch aus `run()`. Ein einziger Button; es gibt
+/// hier nichts zu entscheiden -- der Dialog existiert ausschließlich, damit
+/// der Nutzer im `windows_subsystem = "windows"`-Build überhaupt etwas
+/// sieht (analog `show_variant_d`, dessen Rückgabewert ebenfalls konstant
+/// ist).
+pub fn show_variant_e(error_text: &str, log_path: &Path) -> StartupChoice {
+    let body = body_variant_e(error_text, log_path);
+    show_blocking_error(
+        "BandCal",
+        &body,
+        MessageButtons::OkCustom(BTN_BEENDEN.to_string()),
+    );
+    StartupChoice::Beenden
+}
+
 /// Öffnet eine Datei bzw. einen Ordner für „Log öffnen"/„Ordner öffnen".
 /// Plugin-frei, weil dieser Pfad vor der Plugin-Registrierung laufen kann
 /// (04-RESEARCH.md Assumptions Log A5). Fehler werden nur geloggt, nie
@@ -384,5 +417,24 @@ mod tests {
         let body = body_variant_d("Datei konnte nicht kopiert werden", log_path);
         assert!(body.contains("wird jetzt neu gestartet"));
         assert!(body.contains("Datei konnte nicht kopiert werden"));
+    }
+
+    /// Test A: `body_variant_e` enthaelt den freien Fehlertext und den
+    /// Log-Pfad.
+    #[test]
+    fn dialog_body_variant_e_names_error_and_log() {
+        let log_path = Path::new("C:\\ProgramData\\BandCal\\bandcal.log");
+        let body = body_variant_e("WebView2 nicht gefunden", log_path);
+        assert!(body.contains("WebView2 nicht gefunden"));
+        assert!(body.contains("Log: C:\\ProgramData\\BandCal\\bandcal.log"));
+    }
+
+    /// Test B: der Body verspricht keinen Neustart -- Abgrenzung zu
+    /// Variante D, die genau das zusagt.
+    #[test]
+    fn dialog_body_variant_e_does_not_promise_restart() {
+        let log_path = Path::new("C:\\ProgramData\\BandCal\\bandcal.log");
+        let body = body_variant_e("WebView2 nicht gefunden", log_path);
+        assert!(!body.contains("neu gestartet"));
     }
 }
