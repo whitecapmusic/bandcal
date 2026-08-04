@@ -19,6 +19,12 @@ export function DatabasePathSection() {
   // once, so we must resolve via applyDbPathChange, not re-call changeDbPath.
   const [conflictFolder, setConflictFolder] = useState<string | null>(null);
   const [isApplyingConflict, setIsApplyingConflict] = useState(false);
+  // WR-03: im Fallback-Zustand ist state.db_path bereits der Standardort
+  // (isCustom === false), die Config zeigt aber weiterhin auf den defekten
+  // Custom-Pfad -- fallbackActive/fallbackRequestedPath speisen den
+  // Sichtbarkeits-Guard des Reset-Links unten.
+  const [fallbackActive, setFallbackActive] = useState(false);
+  const [fallbackRequestedPath, setFallbackRequestedPath] = useState<string | null>(null);
 
   useEffect(() => {
     api
@@ -27,6 +33,15 @@ export function DatabasePathSection() {
         setDbPath(info.path);
         setDbIsNetwork(info.isNetwork);
         setDbIsCustom(info.isCustom);
+      })
+      .catch(() => {});
+    // WR-03: ein nicht erreichbarer Statuscommand darf die Seite nicht
+    // blockieren -- gleiches .catch(() => {})-Muster wie beim getDbPath-Aufruf.
+    api
+      .getStartupStatus()
+      .then((status) => {
+        setFallbackActive(status.fallbackActive);
+        setFallbackRequestedPath(status.requestedPath);
       })
       .catch(() => {});
   }, []);
@@ -198,17 +213,29 @@ export function DatabasePathSection() {
             </button>
           </div>
 
-          {/* Reset link -- only shown if NOT on default path */}
-          {dbIsCustom && dbPath && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setResetOpen(true)}
-                className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors underline underline-offset-2"
-              >
-                <RotateCcw size={13} />
-                Auf Standard zurücksetzen
-              </button>
+          {/* Reset link -- shown on a custom path (Regelfall) UND im
+              Fallback-Zustand (WR-03): dort ist dbIsCustom bereits false
+              (state.db_path zeigt schon auf den Standardort), aber die
+              Config traegt weiterhin den defekten Custom-Pfad -- ohne
+              diesen Zweig war der Factory-Reset der einzige Ausweg. */}
+          {(dbIsCustom || fallbackActive) && dbPath && (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setResetOpen(true)}
+                  className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors underline underline-offset-2"
+                >
+                  <RotateCcw size={13} />
+                  Auf Standard zurücksetzen
+                </button>
+              </div>
+              {fallbackActive && !dbIsCustom && (
+                <p className="text-xs text-muted-foreground">
+                  In den Einstellungen ist weiterhin „{fallbackRequestedPath}" als Speicherort
+                  hinterlegt. Zurücksetzen entfernt diesen Eintrag.
+                </p>
+              )}
             </div>
           )}
         </div>
@@ -231,11 +258,21 @@ export function DatabasePathSection() {
               <div className="flex flex-col items-center justify-center py-8 gap-4">
                 <Loader2 size={40} className="text-primary animate-spin" />
                 <p className="text-sm text-muted-foreground text-center">
-                  Daten werden zurückkopiert...
-                  <br />
-                  Speicherort wird zurückgesetzt
-                  <br />
-                  App wird neu gestartet
+                  {dbIsCustom ? (
+                    <>
+                      Daten werden zurückkopiert...
+                      <br />
+                      Speicherort wird zurückgesetzt
+                      <br />
+                      App wird neu gestartet
+                    </>
+                  ) : (
+                    <>
+                      Speicherort wird zurückgesetzt
+                      <br />
+                      App wird neu gestartet
+                    </>
+                  )}
                 </p>
               </div>
             ) : (
@@ -247,9 +284,30 @@ export function DatabasePathSection() {
                   id="reset-db-path-description"
                   className="text-sm text-muted-foreground mt-2"
                 >
-                  Die App verwendet wieder den Standard-Speicherort. Ihr aktueller Datenstand wird
-                  dorthin zurückkopiert; die Datenbank am bisherigen Speicherort bleibt zusätzlich
-                  erhalten.
+                  {dbIsCustom ? (
+                    // CR-01: der aktuelle Datenstand wird an den Standardort
+                    // zurueckkopiert; die Datenbank am bisherigen Speicherort
+                    // bleibt erhalten. Liegt dort bereits eine Datenbank, wird
+                    // sie dabei ersetzt -- vorher aber automatisch gesichert
+                    // (ueber die Sicherungsliste wiederherstellbar).
+                    <>
+                      Die App verwendet wieder den Standard-Speicherort. Ihr aktueller Datenstand
+                      wird dorthin zurückkopiert; die Datenbank am bisherigen Speicherort bleibt
+                      zusätzlich erhalten. Liegt am Standard-Speicherort bereits eine Datenbank,
+                      wird sie dabei ersetzt — vorher aber automatisch gesichert (über die
+                      Sicherungsliste wiederherstellbar).
+                    </>
+                  ) : (
+                    // WR-03: reiner Fallback -- state.db_path ist bereits der
+                    // Standardort, es werden also KEINE Daten kopiert. Nur der
+                    // in der Config hinterlegte (defekte) Speicherort wird
+                    // entfernt.
+                    <>
+                      Es werden keine Daten kopiert — die Datenbank läuft bereits am
+                      Standard-Speicherort. Zurücksetzen entfernt lediglich den in den Einstellungen
+                      hinterlegten Speicherort; danach startet die App neu.
+                    </>
+                  )}
                 </AlertDialog.Description>
                 <div className="mt-5 flex justify-end gap-2">
                   <AlertDialog.Cancel asChild>

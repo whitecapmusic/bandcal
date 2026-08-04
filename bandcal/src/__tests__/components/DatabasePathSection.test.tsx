@@ -11,6 +11,7 @@ const DB_PATH_CHANGED_KEY = 'bandcal:dbPathChanged';
 const mockGetDbPath = vi.fn();
 const mockChangeDbPath = vi.fn();
 const mockApplyDbPathChange = vi.fn();
+const mockGetStartupStatus = vi.fn();
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -21,6 +22,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       getDbPath: (...args: unknown[]) => mockGetDbPath(...args) as Promise<unknown>,
       changeDbPath: (...args: unknown[]) => mockChangeDbPath(...args) as Promise<unknown>,
       applyDbPathChange: (...args: unknown[]) => mockApplyDbPathChange(...args) as Promise<unknown>,
+      getStartupStatus: (...args: unknown[]) => mockGetStartupStatus(...args) as Promise<unknown>,
     },
   };
 });
@@ -37,6 +39,12 @@ describe('DatabasePathSection', () => {
       path: 'C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite',
       isNetwork: false,
       isCustom: false,
+    });
+    mockGetStartupStatus.mockResolvedValue({
+      fallbackActive: false,
+      requestedPath: null,
+      credentialsUnreadable: false,
+      fallbackReason: null,
     });
   });
 
@@ -88,5 +96,36 @@ describe('DatabasePathSection', () => {
     expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBe('1');
     // No further interaction — dialog stays open, undecided.
     expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBe('1');
+  });
+
+  // ----- WR-03: Reset-Link im Fallback-Zustand -----
+
+  it('WR-03: isCustom=false UND fallbackActive=true zeigt "Auf Standard zurücksetzen" (RED-Fall)', async () => {
+    mockGetStartupStatus.mockResolvedValue({
+      fallbackActive: true,
+      requestedPath: 'Z:\\band\\bandcal.sqlite',
+      credentialsUnreadable: false,
+      fallbackReason: 'unreachable',
+    });
+
+    render(<DatabasePathSection />);
+
+    await screen.findByText('C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite');
+
+    expect(
+      await screen.findByRole('button', { name: /Auf Standard zurücksetzen/ }),
+    ).toBeInTheDocument();
+  });
+
+  it('WR-03 Negativkontrolle: isCustom=false UND fallbackActive=false zeigt den Link NICHT', async () => {
+    render(<DatabasePathSection />);
+
+    await screen.findByText('C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite');
+    // Give the getStartupStatus mount effect a tick to resolve as well.
+    await waitFor(() => expect(mockGetStartupStatus).toHaveBeenCalledTimes(1));
+
+    expect(
+      screen.queryByRole('button', { name: /Auf Standard zurücksetzen/ }),
+    ).not.toBeInTheDocument();
   });
 });
