@@ -2938,6 +2938,133 @@ mod tests {
         assert!(closed_json.get("pool_closed").is_none());
     }
 
+    // ---------------------------------------------------------------------
+    // WR-04/CR-01: prepare_default_db_restore -- eine am Standardort
+    // liegende, dem Prozess unbekannte Datenbank ueberlebt den Reset als
+    // Sicherung.
+    // ---------------------------------------------------------------------
+
+    /// CR-01/WR-04: `prepare_default_db_restore`'s tests brauchen einen
+    /// echten dateibasierten Quell-Pool -- `VACUUM INTO` gegen einen
+    /// In-Memory-Pool (`mem_pool()`) erzeugt auf diesem SQLite-Build
+    /// nachweislich KEINE Zieldatei (`execute()` liefert `Ok` mit veraltetem
+    /// `changes`/`last_insert_rowid`, aber die Datei entsteht nie -- geprueft
+    /// sowohl mit gebundenem als auch mit literalem Parameter und einem
+    /// frischen, unbenutzten `:memory:`-Pool). Der Produktionscode ruft
+    /// `prepare_default_db_restore` ausschliesslich mit `state.db` auf, das
+    /// immer dateibasiert ist -- dieser Helfer bildet also den echten Pfad
+    /// ab, nicht `mem_pool()`.
+    async fn file_backed_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("create file-backed pool");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        pool
+    }
+
+    #[test]
+    fn prepare_default_db_restore_empty_target_leaves_no_backup() {
+        block_on(async {
+            let data_dir = std::env::temp_dir().join(format!(
+                "bandcal_test_reset_default_empty_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&data_dir).expect("create data_dir");
+            let default_db = data_dir.join("bandcal.sqlite");
+            let source_db = data_dir.join("source.sqlite");
+            let pool = file_backed_pool(&source_db).await;
+
+            let part = prepare_default_db_restore(&pool, &data_dir)
+                .await
+                .expect("prepare_default_db_restore must succeed on an empty target");
+            assert!(part.exists(), ".part snapshot must exist");
+
+            promote_part_file(&part, &default_db).expect("promote must succeed");
+            assert!(
+                default_db.exists(),
+                "bandcal.sqlite must exist after promote"
+            );
+            let len = std::fs::metadata(&default_db).expect("metadata").len();
+            assert!(len > 0, "promoted db must not be empty");
+
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert!(
+                backups.is_empty(),
+                "no backup may be created when the target did not exist: {:?}",
+                backups
+            );
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    #[test]
+    fn prepare_default_db_restore_occupied_target_backs_up_old_content() {
+        block_on(async {
+            let data_dir = std::env::temp_dir().join(format!(
+                "bandcal_test_reset_default_occupied_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&data_dir).expect("create data_dir");
+            let default_db = data_dir.join("bandcal.sqlite");
+            // Bewusst kein gueltiges SQLite -- die Datei wird nie geoeffnet,
+            // nur kopiert und ueberschrieben; genau das macht die
+            // Byte-Assertion unten aussagekraeftig.
+            std::fs::write(&default_db, b"ALTBESTAND").expect("write old target content");
+
+            let source_db = data_dir.join("source.sqlite");
+            let pool = file_backed_pool(&source_db).await;
+
+            let part = prepare_default_db_restore(&pool, &data_dir)
+                .await
+                .expect("prepare_default_db_restore must succeed on an occupied target");
+
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(
+                backups.len(),
+                1,
+                "exactly one backup of the pre-existing target must exist: {:?}",
+                backups
+            );
+            let (backup_path, _suffix, _len) = &backups[0];
+            let backup_file_name = backup_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("file name");
+            assert!(
+                backup_timestamp_suffix(backup_file_name).is_some(),
+                "backup file name must match the BACKUP_PREFIX scheme recognised by list_backups/restore_backup"
+            );
+            let backup_content = std::fs::read(backup_path).expect("read backup content");
+            assert_eq!(
+                backup_content, b"ALTBESTAND",
+                "backup must carry the OLD content byte-for-byte"
+            );
+
+            // Negativkontrolle: der Promote hat tatsaechlich ueberschrieben --
+            // die Sicherung ist das Einzige, was den alten Stand noch traegt.
+            promote_part_file(&part, &default_db).expect("promote must succeed");
+            let promoted_content = std::fs::read(&default_db).expect("read promoted content");
+            assert_ne!(
+                promoted_content, b"ALTBESTAND",
+                "promote must have overwritten the old target content"
+            );
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
     #[test]
     fn remove_wal_shm_siblings_removes_only_siblings() {
         let dir = std::env::temp_dir().join(format!(
