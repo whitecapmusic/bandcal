@@ -5,6 +5,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{App, Manager};
 
+/// WR-02: Grund des Startup-Fallbacks auf die Standard-Datenbank -- speist
+/// zusammen mit `AppState::startup_fallback_from` das Fallback-Banner
+/// (`commands::startup::get_startup_status`), damit der Banner-Text den
+/// tatsaechlich durchlaufenen Dialog-Arm nennt statt immer denselben Text.
+///
+/// `Unreachable`: der Elternordner des Custom-Pfads war beim Start nicht
+/// erreichbar (Variante B) -- deckt auch den TOCTOU-Fall auf Netzlaufwerken
+/// ab (zwischen Pruefung und tatsaechlichem Zugriff kann die Freigabe wieder
+/// verschwinden).
+/// `Database`: der Elternordner war erreichbar, aber die Datei selbst nicht
+/// oeffenbar/migrierbar (WR-02a, Variante-A-Ausweg).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FallbackReason {
+    Unreachable,
+    Database,
+}
+
 /// Shared application state managed by Tauri.
 /// All Tauri commands that access the database receive this via `State<'_, AppState>`.
 pub struct AppState {
@@ -24,6 +42,11 @@ pub struct AppState {
     /// steht hier der urspruenglich gewuenschte Pfad -- Quelle fuer das
     /// Fallback-Banner (`commands::startup::get_startup_status`).
     pub startup_fallback_from: Option<PathBuf>,
+    /// WR-02: der Grund des Fallbacks (siehe `FallbackReason`). Gilt nur in
+    /// Verbindung mit `startup_fallback_from` -- ist der Fallback aktiv, aber
+    /// dieses Feld `None` (sollte strukturell nicht vorkommen), behandelt das
+    /// Frontend das wie `Unreachable` (konservative Formulierung).
+    pub startup_fallback_reason: Option<FallbackReason>,
     /// Vorbereitung fuer D-14 (Plan 04-04): wird hier bereits angelegt und mit
     /// `false` initialisiert. `commands::startup::get_startup_status` liest es
     /// bereits; Plan 04-04 ist der erste Aufrufer, der es aktiv auf `true` setzt.
@@ -515,6 +538,7 @@ mod tests {
             sync_cancel: Arc::new(AtomicBool::new(false)),
             sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             startup_fallback_from: None,
+            startup_fallback_reason: None,
             credentials_unreadable: Arc::new(AtomicBool::new(false)),
         }
     }

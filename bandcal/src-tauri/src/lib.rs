@@ -46,6 +46,10 @@ pub fn run() {
             // Schleife läuft danach erneut, statt die App nach einem Blick ins Log
             // stumm zu beenden (Schleifenpflicht, 04-UI-SPEC.md S1).
             let mut force_default = false;
+            // WR-02: begleitet force_default und haelt fest, WELCHER
+            // Dialog-Arm den Fallback ausgeloest hat -- Quelle fuer den
+            // ehrlichen Banner-Text (commands::startup::get_startup_status).
+            let mut fallback_reason: Option<db::FallbackReason> = None;
             let outcome = loop {
                 match tauri::async_runtime::block_on(setup_db(app, force_default)) {
                     Ok(outcome) => break outcome,
@@ -84,6 +88,7 @@ pub fn run() {
                             // behaelt den Custom-Pfad (WR-02a).
                             StartupChoice::StandardDb => {
                                 force_default = true;
+                                fallback_reason = Some(db::FallbackReason::Database);
                                 continue;
                             }
                             // "Beenden" oder Fenster-X/ESC -- D-02: der Dialog meldet
@@ -112,6 +117,7 @@ pub fn run() {
                             // den Custom-Pfad.
                             StartupChoice::StandardDb => {
                                 force_default = true;
+                                fallback_reason = Some(db::FallbackReason::Unreachable);
                                 continue;
                             }
                             _ => std::process::exit(1),
@@ -132,6 +138,14 @@ pub fn run() {
                         match native_dialog::show_variant_c(&path, &log_path, problem, &reason) {
                             StartupChoice::StandardVerwenden => {
                                 force_default = true;
+                                // WR-02: fallback_reason bleibt None -- ein
+                                // Config-Problem, das ueber diesen Dialog mit
+                                // force_default aufgeloest wird, bildet
+                                // resolve_db_target ohnehin auf
+                                // DbConfig::default() ab (siehe force_default-
+                                // Zweig dort); fallback_from wird dadurch
+                                // ebenfalls None, es entsteht also gar kein
+                                // Banner, das einen Grund braeuchte.
                                 continue;
                             }
                             _ => std::process::exit(1),
@@ -147,6 +161,7 @@ pub fn run() {
                 sync_cancel: Arc::new(AtomicBool::new(false)),
                 sync_lock: Arc::new(tokio::sync::Mutex::new(())),
                 startup_fallback_from: outcome.fallback_from,
+                startup_fallback_reason: fallback_reason,
                 credentials_unreadable: Arc::new(AtomicBool::new(outcome.credentials_unreadable)),
             });
 
