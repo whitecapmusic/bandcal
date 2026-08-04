@@ -6,8 +6,10 @@ import { api } from '@/lib/api';
 import type { BackupEntry, BackupList } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
 
-function formatBackupDate(createdAt: string): string {
-  return new Date(createdAt).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
+function formatBackupDate(createdAt: string): string | null {
+  const d = new Date(createdAt);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
 }
 
 function formatBackupSize(sizeBytes: number): string {
@@ -233,7 +235,9 @@ export function BackupSection() {
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         <Database size={15} className="text-muted-foreground shrink-0" />
-                        <span className="text-sm text-foreground tabular-nums">{datum}</span>
+                        <span className="text-sm text-foreground tabular-nums">
+                          {datum ?? 'Unbekanntes Datum'}
+                        </span>
                         <span className="text-xs text-muted-foreground tabular-nums">
                           {formatBackupSize(entry.sizeBytes)} MB
                         </span>
@@ -242,7 +246,11 @@ export function BackupSection() {
                         type="button"
                         onClick={() => setRestoreTarget(entry)}
                         disabled={isImporting || isRestoring}
-                        aria-label={`Sicherung vom ${datum} wiederherstellen`}
+                        aria-label={
+                          datum
+                            ? `Sicherung vom ${datum} wiederherstellen`
+                            : 'Sicherung mit unbekanntem Datum wiederherstellen'
+                        }
                         className="shrink-0 px-3 py-1.5 rounded-md border border-border bg-card hover:bg-secondary text-sm font-medium disabled:opacity-50"
                       >
                         Wiederherstellen
@@ -348,9 +356,9 @@ export function BackupSection() {
                   id="restore-backup-description"
                   className="text-sm text-muted-foreground mt-2"
                 >
-                  Die aktuelle Datenbank wird durch die Sicherung vom{' '}
-                  {restoreTarget ? formatBackupDate(restoreTarget.createdAt) : ''} ersetzt. Die App
-                  wird danach automatisch neu gestartet.
+                  {restoreTarget && formatBackupDate(restoreTarget.createdAt)
+                    ? `Die aktuelle Datenbank wird durch die Sicherung vom ${formatBackupDate(restoreTarget.createdAt)} ersetzt. Die App wird danach automatisch neu gestartet.`
+                    : 'Die aktuelle Datenbank wird durch die ausgewählte Sicherung ersetzt. Die App wird danach automatisch neu gestartet.'}
                 </AlertDialog.Description>
 
                 <div className="mt-4 rounded-md border border-border bg-muted/30 px-4 py-3">

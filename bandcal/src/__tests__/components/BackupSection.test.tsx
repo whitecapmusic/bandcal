@@ -156,4 +156,29 @@ describe('BackupSection', () => {
     await waitFor(() => expect(mockRestoreBackup).toHaveBeenCalledTimes(1));
     expect(mockRestoreBackup).toHaveBeenCalledWith(entries[1].path);
   });
+
+  it('bleibt bei unparsebarem Zeitstempel sichtbar und wiederherstellbar (IN-04)', async () => {
+    const entries = [makeEntry({ path: 'broken', createdAt: '' })];
+    mockListBackups.mockResolvedValue(makeList(entries));
+    mockRestoreBackup.mockReturnValue(new Promise<void>(() => {}));
+
+    render(<BackupSection />);
+
+    expect(await screen.findByText('Unbekanntes Datum')).toBeInTheDocument();
+    expect(screen.queryByText(/Invalid Date/)).not.toBeInTheDocument();
+
+    const button = screen.getByRole('button', {
+      name: 'Sicherung mit unbekanntem Datum wiederherstellen',
+    });
+
+    fireEvent.click(button);
+
+    const dialog = await screen.findByRole('alertdialog');
+    expect(within(dialog).queryByText(/Invalid Date/)).not.toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Wiederherstellen' }));
+
+    await waitFor(() => expect(mockRestoreBackup).toHaveBeenCalledTimes(1));
+    expect(mockRestoreBackup).toHaveBeenCalledWith('broken');
+  });
 });
