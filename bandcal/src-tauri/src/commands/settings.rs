@@ -1654,11 +1654,18 @@ pub async fn change_db_path(
 ///
 /// - `"adopt"` (D-04): the existing target DB AND the current DB at the old
 ///   path are left untouched -- only the config is repointed at the existing
-///   target DB, then the app restarts (NAS-sharing scenario).
+///   target DB, then the app restarts (NAS-sharing scenario). WR-02b: the
+///   `adopt` branch was the real-world creation path for the WR-02a startup
+///   dead end (config points at a file that turns out to be unopenable/
+///   unmigratable on the next start) -- it therefore now runs through the
+///   same validation as `import_database` before touching anything.
 /// - `"overwrite"`: a timestamp-backup of the EXISTING target file is made
 ///   first (mirrors `import_database`'s backup pattern), then the shared
 ///   checkpoint/close/copy/write_config/restart flow runs via
-///   `finish_db_path_change`.
+///   `finish_db_path_change`. Deliberately OUT of scope for the WR-02b
+///   validation below: this branch copies the RUNNING db over the target, so
+///   no foreign schema is ever adopted -- `validate_import_source` would be
+///   moot here.
 #[tauri::command]
 pub async fn apply_db_path_change(
     app_handle: tauri::AppHandle,
@@ -1672,6 +1679,32 @@ pub async fn apply_db_path_change(
 
     match action.as_str() {
         "adopt" => {
+            // WR-02b: `adopt` conceptually presumes an EXISTING target DB
+            // (`change_db_path` only ever returns the conflict when the file
+            // exists) -- a target that vanished in the meantime must not
+            // result in a config pointer into the void.
+            if !new_db_path.exists() {
+                return Err(AppError::Other("Ziel-Datenbank nicht gefunden".to_string()));
+            }
+
+            // H-7/WR-02b: read the running DB's migration version BEFORE
+            // touching anything, so we can fingerprint the adopted DB
+            // against the schema this build expects -- literally the same
+            // pattern as `import_database`.
+            let expected_version: i64 =
+                sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+                    .fetch_one(&state.db)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+
+            // Symlink rejection, read-only open without URI parsing, schema
+            // fingerprint (v <= expected). If this fails, NOTHING is written
+            // and NO restart happens -- the AppError goes to the frontend,
+            // which already displays it.
+            validate_import_source(&new_db_path, expected_version).await?;
+
             // D-04: leave both the existing target DB and the current DB at
             // the old path untouched -- just repoint config at the existing DB.
             let data_dir = app_handle.path().app_data_dir().map_err(|e| {
