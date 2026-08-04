@@ -1247,6 +1247,18 @@ pub async fn import_database(
     // fingerprint the schema against _sqlx_migrations.
     validate_import_source(&source, expected_version).await?;
 
+    // T-04-32/WR-01: copy the EXTERNAL import source into a `.part` sibling
+    // of db_path BEFORE the snapshot/rotation below runs -- a plain
+    // filesystem copy of a foreign file onto a sibling path of the still-
+    // running DB does not need the pool closed, so a failure here still
+    // returns a clean `Err` (nothing has been changed at db_path itself).
+    // Staging first, not after rotation, matters because rotation could
+    // otherwise delete the source itself if the user picked exactly the
+    // 4th-newest managed backup as their import source (mirrors
+    // `restore_backup`).
+    let import_part = stage_import_source(&source, &db_path)
+        .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
+
     // D-18/D-23/D-24/D-25: shared "snapshot the current DB via VACUUM INTO"
     // step (also used by `restore_backup`, Plan 04-08) -- runs against the
     // STILL OPEN pool, BEFORE state.db.close() below. A failure here
@@ -1254,25 +1266,24 @@ pub async fn import_database(
     // cleanly without needing a restart. This also finally makes good on
     // the promise BackupSection.tsx already makes to the user ("Eine
     // Sicherung der aktuellen Datenbank wird automatisch erstellt.") -- a
-    // failed backup now aborts the import instead of silently vanishing.
-    let backup_path = snapshot_current_db(&state.db, &data_dir)
-        .await
-        .map_err(|e| AppError::Other(format!("{} -- Import abgebrochen", e)))?;
+    // failed backup now aborts the import instead of silently vanishing. A
+    // failure here must not leave the already-staged `.part` copy above
+    // behind as a leftover.
+    let backup_path = match snapshot_current_db(&state.db, &data_dir).await {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(&import_part);
+            return Err(AppError::Other(format!("{} -- Import abgebrochen", e)));
+        }
+    };
     log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
 
     // D-24: rotate AFTER creating the new backup, so exactly the last
-    // BACKUP_KEEP backups (including the one just created) remain.
+    // BACKUP_KEEP backups (including the one just created) remain. The
+    // import source is already safely staged in import_part by this point,
+    // so it cannot be caught up in this rotation even if it was itself a
+    // rotation-managed backup file (WR-01).
     let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
-
-    // D-18/D-20a: copy the EXTERNAL import source into a `.part` sibling of
-    // db_path BEFORE closing the pool -- a plain filesystem copy of a
-    // foreign file onto a sibling path of the still-running DB does not
-    // need the pool closed, so a failure here still returns a clean `Err`
-    // (nothing has been changed at db_path itself).
-    let import_part = part_path_for(&db_path);
-    let _ = std::fs::remove_file(&import_part);
-    std::fs::copy(&source, &import_part)
-        .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
 
     // Close current DB pool (releases WAL locks on Windows)
     state.db.close().await;
@@ -1457,6 +1468,23 @@ pub(crate) fn part_path_for(target: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|| "bandcal.sqlite.part".to_string());
     p.set_file_name(file_name);
     p
+}
+
+/// T-04-32/WR-01: copies `source` into the `.part` sibling of `db_path`,
+/// removing any stale `.part` leftover first. Shared by `import_database`
+/// and `restore_backup` so both stage their external source file BEFORE
+/// `snapshot_current_db`/`rotate_import_backups` run -- rotation could
+/// otherwise delete the source itself if it happens to be exactly the
+/// 4th-newest managed backup. Returns `std::io::Result` (not the crate
+/// `Result`) so each call site keeps its own German error wording.
+pub(crate) fn stage_import_source(
+    source: &std::path::Path,
+    db_path: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let part = part_path_for(db_path);
+    let _ = std::fs::remove_file(&part);
+    std::fs::copy(source, &part)?;
+    Ok(part)
 }
 
 /// D-18: promotes an already-written `.part` snapshot to `target` via an
@@ -1828,9 +1856,7 @@ pub async fn restore_backup(
 
     // T-04-32: copy the source out to a `.part` sibling BEFORE the
     // snapshot/rotation below runs -- see the doc comment above.
-    let part = part_path_for(&state.db_path);
-    let _ = std::fs::remove_file(&part);
-    std::fs::copy(&source, &part)
+    let part = stage_import_source(&source, &state.db_path)
         .map_err(|e| AppError::Other(format!("Wiederherstellung fehlgeschlagen: {}", e)))?;
 
     // D-25: snapshot the CURRENT state before overwriting it -- a mistaken
@@ -2824,6 +2850,72 @@ mod tests {
         assert!(
             config.exists(),
             "rotation must never touch bandcal-config.json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_import_source_survives_rotation_of_its_own_source() {
+        // WR-01: the property that saves the import when the user picks a
+        // rotation-managed backup as their source -- once staged, the
+        // import no longer depends on whether rotation later deletes the
+        // original source file.
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_stage_survives_rotation_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let db_path = dir.join("bandcal.sqlite");
+
+        let backups: Vec<std::path::PathBuf> = (1..=5)
+            .map(|n| dir.join(format!("{}20260801-10000{}", BACKUP_PREFIX, n)))
+            .collect();
+        for p in &backups {
+            std::fs::write(p, b"backup").expect("write backup");
+        }
+        // The oldest backup is the chosen import source -- rotation with
+        // BACKUP_KEEP=3 would delete it (only the newest 3 survive).
+        let quelle = &backups[0];
+        std::fs::write(quelle, b"quelle").expect("write quelle");
+
+        let part = stage_import_source(quelle, &db_path).expect("stage");
+        rotate_import_backups(&dir, BACKUP_KEEP).expect("rotate");
+
+        assert!(
+            !quelle.exists(),
+            "the source itself must have been rotated away"
+        );
+        assert!(part.exists(), "the staged .part file must survive rotation");
+        assert_eq!(
+            std::fs::read(&part).expect("read part"),
+            b"quelle",
+            "the staged .part file must carry the exact source content"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_import_source_overwrites_stale_part() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_stage_overwrites_stale_part_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let db_path = dir.join("bandcal.sqlite");
+        let part = part_path_for(&db_path);
+        std::fs::write(&part, b"stale leftover").expect("write stale part");
+
+        let quelle = dir.join("quelle.sqlite");
+        std::fs::write(&quelle, b"frisch").expect("write quelle");
+
+        stage_import_source(&quelle, &db_path).expect("stage");
+
+        assert_eq!(
+            std::fs::read(&part).expect("read part"),
+            b"frisch",
+            "stage_import_source must overwrite a stale .part leftover, not fail or keep it"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
