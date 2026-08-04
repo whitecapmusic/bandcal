@@ -1812,6 +1812,64 @@ pub async fn apply_db_path_change(
     }
 }
 
+/// CR-01: bündelt alles, was in `reset_db_path` VOR `state.db.close()`
+/// fehlschlagen darf -- das Zurückkopieren des aktuellen Datenstands an den
+/// Standardort (via `snapshot_db_to_part`) UND, falls dort bereits eine
+/// Datenbank liegt, deren Zeitstempel-Sicherung unter `BACKUP_PREFIX`.
+///
+/// Ohne diese Sicherung würde `promote_part_file` eine am Standardort
+/// liegende, dem laufenden Prozess unbekannte Datenbank per
+/// `std::fs::rename` ersatzlos überschreiben -- der einzige
+/// Überschreibe-Pfad des Moduls ohne vorherige Sicherung. Das
+/// `BACKUP_PREFIX`-Schema ist bewusst dasselbe wie bei `import_database`
+/// (nicht durch ein eigenes Namensschema ersetzen): nur so ist die
+/// Sicherung über `list_backups`/`restore_backup` wiederherstellbar und
+/// wird von `rotate_import_backups` rotiert.
+///
+/// Gibt den `.part`-Pfad des zurückkopierten Datenstands zurück; der
+/// Aufrufer promotet ihn erst NACH `state.db.close()`. Schlägt die
+/// Sicherung der Zieldatei fehl, wird die bereits angelegte `.part`-Datei
+/// entfernt und ein sauberes `Err` bei weiterhin lebendem Pool
+/// zurückgegeben -- nichts wurde bis dahin verändert.
+pub(crate) async fn prepare_default_db_restore(
+    pool: &sqlx::SqlitePool,
+    data_dir: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let default_db = data_dir.join("bandcal.sqlite");
+    // Best-effort: der Datenordner kann in der Zwischenzeit verschwunden sein.
+    let _ = std::fs::create_dir_all(data_dir);
+
+    let part = snapshot_db_to_part(pool, &default_db).await.map_err(|e| {
+        AppError::Other(format!(
+            "Zurückkopieren der Datenbank fehlgeschlagen: {}",
+            e
+        ))
+    })?;
+
+    if default_db.exists() {
+        let backup_path = data_dir.join(format!(
+            "{}{}",
+            BACKUP_PREFIX,
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        if let Err(e) = std::fs::copy(&default_db, &backup_path) {
+            let _ = std::fs::remove_file(&part);
+            return Err(AppError::Other(format!(
+                "Sicherung der vorhandenen Standard-Datenbank fehlgeschlagen: {} -- Zurücksetzen abgebrochen",
+                e
+            )));
+        }
+        log::info!(
+            "Vorhandene Standard-Datenbank vor Zurücksetzen gesichert: {}",
+            backup_path.display()
+        );
+        // D-24: rotieren NACH dem Anlegen, exakt wie in import_database.
+        let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
+    }
+
+    Ok(part)
+}
+
 /// Reset database path to default (app_data_dir).
 ///
 /// WR-04: unlike the previous implementation, this now brings the CURRENT
@@ -1821,12 +1879,18 @@ pub async fn apply_db_path_change(
 /// would silently freeze on the day of the original move and the user would
 /// land on stale data with no warning.
 ///
+/// CR-01: eine bereits am Standardort liegende Datenbank wird dabei nicht
+/// mehr stillschweigend überschrieben -- `prepare_default_db_restore`
+/// sichert sie zuerst als `bandcal.sqlite.bak-<ts>` (über `list_backups`
+/// wiederherstellbar), bevor der zurückkopierte Stand promotet wird.
+///
 /// D-18/D-20a: the fallible steps (resolving `data_dir`, the `snapshot_db_to_part`
-/// copy) run BEFORE `state.db.close()` and return a clean `Err` with the pool
-/// still open. AFTER `close()`, only the atomic `promote_part_file` rename,
-/// the best-effort WAL/SHM cleanup, and `write_config` remain -- none of
-/// those may ever surface as `Err`: a failure forces the Variant-D dialog +
-/// restart instead, exactly like `finish_db_path_change`/`import_database`.
+/// copy, the CR-01 target backup) run BEFORE `state.db.close()` and return a
+/// clean `Err` with the pool still open. AFTER `close()`, only the atomic
+/// `promote_part_file` rename, the best-effort WAL/SHM cleanup, and
+/// `write_config` remain -- none of those may ever surface as `Err`: a
+/// failure forces the Variant-D dialog + restart instead, exactly like
+/// `finish_db_path_change`/`import_database`.
 #[tauri::command]
 pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
     use tauri::Manager;
@@ -1853,18 +1917,10 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
     }
 
     // Custom path -- bring the current data back to the default location
-    // first. Best-effort: the data dir may have vanished in the meantime.
-    let _ = std::fs::create_dir_all(&data_dir);
-
-    // Fehlbar, pool still open -- clean Err on failure, nothing changed yet.
-    let part = snapshot_db_to_part(&state.db, &default_db)
-        .await
-        .map_err(|e| {
-            AppError::Other(format!(
-                "Zurückkopieren der Datenbank fehlgeschlagen: {}",
-                e
-            ))
-        })?;
+    // first, sichert dabei CR-01-konform eine ggf. bereits vorhandene
+    // Standard-Datenbank. Fehlbar, pool still open -- clean Err on failure,
+    // nothing changed yet.
+    let part = prepare_default_db_restore(&state.db, &data_dir).await?;
 
     // Close pool (release locks). Everything from here on runs with a dead
     // pool (D-18) -- only the atomic rename, WAL/SHM cleanup, write_config
@@ -1896,8 +1952,10 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
         // NICHT geloescht -- sie liegt am app-eigenen Standardort (kein
         // verwaister Fremdordner, T-04-27 zielt auf einen nutzergewaehlten
         // Zielordner), die Config zeigt weiterhin auf den intakten
-        // Custom-Pfad, und ein Loeschen wuerde den vorher dort liegenden
-        // Stand vernichten.
+        // Custom-Pfad, und der vorher dort liegende Stand ist seit CR-01
+        // bereits als `bandcal.sqlite.bak-<ts>` gesichert und ueber
+        // list_backups/restore_backup wiederherstellbar -- ein Loeschen der
+        // promoteten Datei wuerde also nichts Einzigartiges retten.
         let message = match classify_path_change_result(Err(PostCloseError::ConfigWriteFailed {
             message: write_err.to_string(),
         })) {
