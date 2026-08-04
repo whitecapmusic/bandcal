@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, type ResetCounts } from '@/lib/api';
+import { api, isFactoryResetError, type ResetCounts } from '@/lib/api';
 
 export function FactoryResetSection() {
   const [open, setOpen] = useState(false);
@@ -15,6 +15,10 @@ export function FactoryResetSection() {
   // (conservative: nothing extra gets deleted without a known path).
   const [customDbPath, setCustomDbPath] = useState<string | null>(null);
   const [deleteCustomDb, setDeleteCustomDb] = useState(false);
+  // CR-01: set when the backend reports poolClosed === true -- the dialog
+  // becomes permanently locked (Variante D), the only way out is the
+  // "Neu starten"-Button below.
+  const [fatalError, setFatalError] = useState<string | null>(null);
 
   // Fetch counts whenever dialog opens; reset state on close
   useEffect(() => {
@@ -24,6 +28,7 @@ export function FactoryResetSection() {
       setCountsError(null);
       setDeleteCustomDb(false);
       setCustomDbPath(null);
+      setFatalError(null);
 
       api
         .getResetCounts()
@@ -42,8 +47,10 @@ export function FactoryResetSection() {
   }, [open]);
 
   function handleOpenChange(val: boolean) {
-    // Prevent closing while reset is running
-    if (isResetting) return;
+    // Prevent closing while reset is running, or while the dialog is locked
+    // in the fatal (pool-closed) state -- the only way out is the "Neu
+    // starten"-Button.
+    if (isResetting || fatalError) return;
     setOpen(val);
   }
 
@@ -59,22 +66,33 @@ export function FactoryResetSection() {
       localStorage.clear();
       await api.restartApp();
     } catch (err) {
-      const msg = typeof err === 'string' ? err : String(err);
-      toast.error(`Reset fehlgeschlagen: ${msg}`, {
+      // CR-01/D-16/D-20a: der Backend-Fehler entscheidet ueber poolClosed,
+      // nicht ein Teilstring der Meldung. Ein unbekannt geformter Fehler
+      // (weder FactoryResetError noch String) gilt bewusst als poolClosed --
+      // lieber ein ueberfluessiger Neustart als ein Weiterlaufen auf einem
+      // moeglicherweise toten Pool.
+      const normalized = isFactoryResetError(err)
+        ? err
+        : { message: typeof err === 'string' ? err : String(err), poolClosed: true };
+
+      toast.error(`Reset fehlgeschlagen: ${normalized.message}`, {
         duration: Infinity,
       });
-      if (msg.includes('Es wurden keine Daten gelöscht')) {
-        // D-16: Abbruch, nichts geloescht -- kein Neustart, der Nutzer soll
-        // die Meldung lesen koennen, Dialog bleibt offen.
+
+      if (normalized.poolClosed) {
+        // D-16/D-20a: der Pool ist bereits tot -- die Meldung bleibt
+        // dauerhaft lesbar, der Dialog wird gesperrt, der einzige Ausweg ist
+        // der explizite "Neu starten"-Button (kein automatischer Neustart
+        // mehr im catch).
         setIsResetting(false);
+        setFatalError(normalized.message);
         return;
       }
-      // D-20a: jeder andere Fehler laeuft NACH `factory_reset` zurueck --
-      // der Pool ist ab dessen Rueckkehr in jedem Fall geschlossen, die App
-      // darf nicht mit totem Pool weiterlaufen. Diese Kopplung ist
-      // beabsichtigt und darf bei einem spaeteren Refactoring nicht wieder
-      // getrennt werden.
-      void api.restartApp();
+
+      // Fehler VOR state.db.close() (z. B. Pfadaufloesung) -- der Pool lebt
+      // noch, nichts wurde veraendert. Dialog bleibt bedienbar, kein
+      // erzwungener Neustart.
+      setIsResetting(false);
     }
   }
 
@@ -122,7 +140,39 @@ export function FactoryResetSection() {
             className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[460px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
             aria-describedby="factory-reset-description"
           >
-            {isResetting ? (
+            {fatalError ? (
+              /* ------------------------------------------------------------ */
+              /* Fatal state — pool already closed, app cannot continue       */
+              /* running (D-16/D-20a). Ton der UI-SPEC-Variante D; einziger   */
+              /* Ausweg ist der Neustart-Button, kein Abbrechen/Schließen.    */
+              /* ------------------------------------------------------------ */
+              <>
+                <AlertDialog.Title className="text-base font-semibold mb-1">
+                  Zurücksetzen fehlgeschlagen
+                </AlertDialog.Title>
+                <AlertDialog.Description
+                  id="factory-reset-description"
+                  role="alert"
+                  className="text-sm text-red-400 mt-2"
+                >
+                  {fatalError}
+                </AlertDialog.Description>
+                <p className="text-sm text-muted-foreground mt-3">
+                  Die Datenbankverbindung ist bereits geschlossen — BandCal muss neu gestartet
+                  werden, damit keine Daten verloren gehen.
+                </p>
+                <div className="mt-5 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void api.restartApp()}
+                    className="px-4 py-2 rounded-md text-white text-sm font-medium transition-colors flex items-center gap-2"
+                    style={{ backgroundColor: '#DC2626' }}
+                  >
+                    Neu starten
+                  </button>
+                </div>
+              </>
+            ) : isResetting ? (
               /* ------------------------------------------------------------ */
               /* Loading overlay — shown while reset is running               */
               /* ------------------------------------------------------------ */
@@ -254,18 +304,26 @@ export function FactoryResetSection() {
                       Abbrechen
                     </button>
                   </AlertDialog.Cancel>
-                  <AlertDialog.Action asChild>
-                    <button
-                      type="button"
-                      onClick={() => void handleReset()}
-                      disabled={!canReset}
-                      className="px-4 py-2 rounded-md text-white text-sm font-medium transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
-                      style={{ backgroundColor: canReset ? '#DC2626' : undefined }}
-                    >
-                      {isResetting && <Loader2 size={14} className="animate-spin" />}
-                      App zurücksetzen
-                    </button>
-                  </AlertDialog.Action>
+                  {/* CR-01-Fix (Rule 1): kein `AlertDialog.Action` -- das ist
+                      intern `Dialog.Close` und schliesst per
+                      `@radix-ui/react-slot`-`mergeProps` UNBEDINGT (kein
+                      `preventDefault`-Check), sobald `handleReset` synchron
+                      zurueckkehrt -- die `isResetting`/`fatalError`-Gates in
+                      `handleOpenChange` sehen wegen React-Batching noch den
+                      Stand VOR dem Klick und verhindern das Schliessen nicht.
+                      Ein einfacher Button haelt den Dialog offen, bis der
+                      Erfolgsfall die App neu startet oder ein Fehlerfall den
+                      Dialog bewusst offen laesst (D-16/D-20a). */}
+                  <button
+                    type="button"
+                    onClick={() => void handleReset()}
+                    disabled={!canReset}
+                    className="px-4 py-2 rounded-md text-white text-sm font-medium transition-colors flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                    style={{ backgroundColor: canReset ? '#DC2626' : undefined }}
+                  >
+                    {isResetting && <Loader2 size={14} className="animate-spin" />}
+                    App zurücksetzen
+                  </button>
                 </div>
               </>
             )}

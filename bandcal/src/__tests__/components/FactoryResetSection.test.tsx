@@ -107,9 +107,11 @@ describe('FactoryResetSection', () => {
 
   it('leert localStorage nicht, wenn der Reset fehlschlaegt', async () => {
     localStorage.setItem('bandcal:probe', 'x');
-    mockFactoryReset.mockRejectedValue(
-      'Zurücksetzen abgebrochen: Die Datenbank unter „Z:\\band\\bandcal.sqlite" konnte nicht gelöscht werden. Es wurden keine Daten gelöscht.',
-    );
+    mockFactoryReset.mockRejectedValue({
+      message:
+        'Zurücksetzen abgebrochen: Die Datenbank unter „Z:\\band\\bandcal.sqlite" konnte nicht gelöscht werden. Es wurden keine Daten gelöscht.',
+      poolClosed: true,
+    });
 
     render(<FactoryResetSection />);
     await openDialogAndConfirm();
@@ -124,7 +126,53 @@ describe('FactoryResetSection', () => {
     });
 
     expect(localStorage.getItem('bandcal:probe')).toBe('x');
+    expect(screen.getByRole('alert')).toHaveTextContent('Es wurden keine Daten gelöscht');
+    expect(screen.queryByRole('button', { name: 'Abbrechen' })).not.toBeInTheDocument();
     expect(mockRestartApp).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Neu starten' }));
+    await waitFor(() => {
+      expect(mockRestartApp).toHaveBeenCalled();
+    });
+  });
+
+  it('haelt den Dialog offen und gesperrt, solange der Pool tot ist', async () => {
+    mockFactoryReset.mockRejectedValue({
+      message: 'Zurücksetzen abgebrochen: Es wurden keine Daten gelöscht.',
+      poolClosed: true,
+    });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' });
+
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('zeigt bei lebendem Pool nur einen Toast', async () => {
+    mockFactoryReset.mockRejectedValue({
+      message: 'Pfad konnte nicht aufgelöst werden: kein Zugriff',
+      poolClosed: false,
+    });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalled();
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Neu starten' })).not.toBeInTheDocument();
+    expect(mockRestartApp).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Abbrechen' })).toBeInTheDocument();
   });
 
   it('reicht die Checkbox an das Backend weiter', async () => {
