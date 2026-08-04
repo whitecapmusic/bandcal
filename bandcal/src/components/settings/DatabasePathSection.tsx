@@ -226,7 +226,9 @@ export function DatabasePathSection() {
               <div className="flex flex-col items-center justify-center py-8 gap-4">
                 <Loader2 size={40} className="text-primary animate-spin" />
                 <p className="text-sm text-muted-foreground text-center">
-                  Speicherort wird zurückgesetzt...
+                  Daten werden zurückkopiert...
+                  <br />
+                  Speicherort wird zurückgesetzt
                   <br />
                   App wird neu gestartet
                 </p>
@@ -240,8 +242,9 @@ export function DatabasePathSection() {
                   id="reset-db-path-description"
                   className="text-sm text-muted-foreground mt-2"
                 >
-                  Die App wird den Standard-Speicherort verwenden. Die Datenbank am aktuellen
-                  Speicherort bleibt erhalten.
+                  Die App verwendet wieder den Standard-Speicherort. Ihr aktueller Datenstand wird
+                  dorthin zurückkopiert; die Datenbank am bisherigen Speicherort bleibt zusätzlich
+                  erhalten.
                 </AlertDialog.Description>
                 <div className="mt-5 flex justify-end gap-2">
                   <AlertDialog.Cancel asChild>

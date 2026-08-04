@@ -84,6 +84,37 @@ pub(crate) fn is_custom_db_path(db_path: &std::path::Path, data_dir: &std::path:
 /// `Other` error here is an EXPECTED outcome of a sharing violation, not a
 /// bug -- deliberately no retry/sleep loop (that would mask a connection
 /// that is genuinely still open).
+/// WR-04: best-effort removal of `db_path`'s `-wal`/`-shm` siblings -- shared
+/// by `perform_factory_reset_fs` (deleting a custom DB) and `reset_db_path`
+/// (after promoting the rescued copy to the default location). Same
+/// filename-suffix pattern as `import_database` (NOT `with_extension`: the
+/// file ends in `.sqlite`, the correct sibling is `bandcal.sqlite-wal`).
+/// `NotFound` is not a failure; any other error is logged only, never
+/// propagated -- a leftover sibling is at worst harmless, and this must
+/// never block the caller's own (possibly post-close, D-20a) flow.
+pub(crate) fn remove_wal_shm_siblings(db_path: &std::path::Path) {
+    for suffix in ["-wal", "-shm"] {
+        let sibling = {
+            let mut p = db_path.to_path_buf();
+            let file_name = p
+                .file_name()
+                .map(|n| format!("{}{}", n.to_string_lossy(), suffix))
+                .unwrap_or_else(|| format!("bandcal.sqlite{}", suffix));
+            p.set_file_name(file_name);
+            p
+        };
+        if let Err(e) = std::fs::remove_file(&sibling) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "Nebendatei konnte nicht geloescht werden: {} ({})",
+                    sibling.display(),
+                    e
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn perform_factory_reset_fs(
     data_dir: &std::path::Path,
     custom_db: Option<&std::path::Path>,
@@ -102,30 +133,9 @@ pub(crate) fn perform_factory_reset_fs(
             }
         }
 
-        // Best-effort WAL/SHM siblings -- same filename-suffix pattern as
-        // `import_database` above (NOT `with_extension`: the file ends in
-        // `.sqlite`, the correct sibling is `bandcal.sqlite-wal`). Failures
-        // here are logged only, never propagated.
-        for suffix in ["-wal", "-shm"] {
-            let sibling = {
-                let mut p = custom_db.to_path_buf();
-                let file_name = p
-                    .file_name()
-                    .map(|n| format!("{}{}", n.to_string_lossy(), suffix))
-                    .unwrap_or_else(|| format!("bandcal.sqlite{}", suffix));
-                p.set_file_name(file_name);
-                p
-            };
-            if let Err(e) = std::fs::remove_file(&sibling) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!(
-                        "Factory-Reset: Nebendatei konnte nicht geloescht werden: {} ({})",
-                        sibling.display(),
-                        e
-                    );
-                }
-            }
-        }
+        // Best-effort WAL/SHM siblings -- failures here are logged only,
+        // never propagated.
+        remove_wal_shm_siblings(custom_db);
     }
 
     if data_dir.exists() {
@@ -1425,11 +1435,11 @@ fn is_self_copy(new_path: &std::path::Path, current_path: &std::path::Path) -> b
 }
 
 /// D-18/D-20a: shared error type for any fallible step in `finish_db_path_change`
-/// / `import_database` that must run AFTER `state.db.close()`. There is
-/// structurally no path from a `PostCloseError` back to an `Err` return
-/// value of the command -- see `classify_path_change_result`, which forces a
-/// restart instead (`reset_db_path` no longer needs this: after this plan
-/// its only fallible steps run BEFORE `close()`).
+/// / `import_database` / `reset_db_path` (WR-04: it gained a post-close
+/// promote+write_config branch of its own) that must run AFTER
+/// `state.db.close()`. There is structurally no path from a `PostCloseError`
+/// back to an `Err` return value of the command -- see
+/// `classify_path_change_result`, which forces a restart instead.
 #[derive(Debug)]
 pub(crate) enum PostCloseError {
     RenameFailed {
@@ -1535,6 +1545,37 @@ pub(crate) fn promote_part_file(
     })
 }
 
+/// D-18: shared "checkpoint the WAL, then `VACUUM INTO` a `.part` sibling of
+/// `target`" step -- used by `finish_db_path_change` and (WR-04)
+/// `reset_db_path`. MUST run against the STILL OPEN `pool`. Like
+/// `stage_import_source`, this returns the raw `sqlx::Error` (not the crate
+/// `Result`) so each call site keeps its own German error wording. Returns
+/// the `.part` path on success.
+pub(crate) async fn snapshot_db_to_part(
+    pool: &sqlx::SqlitePool,
+    target: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, sqlx::Error> {
+    // Flush WAL before copying.
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(pool)
+        .await;
+
+    // D-18: transactionally consistent snapshot onto a `.part` sibling,
+    // against the STILL OPEN pool -- replaces a raw `std::fs::copy` that
+    // would otherwise have to run AFTER `close()`. Failure here returns a
+    // clean `Err` with the pool still open, nothing has been changed yet.
+    // VACUUM INTO fails if the destination already exists (Landmine L-5) --
+    // remove any stale `.part` leftover first.
+    let part = part_path_for(target);
+    let _ = std::fs::remove_file(&part);
+    sqlx::query("VACUUM INTO ?")
+        .bind(part.to_string_lossy().to_string())
+        .execute(pool)
+        .await?;
+
+    Ok(part)
+}
+
 /// Shared checkpoint/close/copy/write_config/restart flow. Used by both the
 /// non-conflict branch of `change_db_path` and the "overwrite" branch of
 /// `apply_db_path_change`, so the flow is implemented exactly once (no
@@ -1559,20 +1600,7 @@ async fn finish_db_path_change(
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
-    // Flush WAL before copying
-    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&state.db)
-        .await;
-
-    // D-18: transactionally consistent snapshot onto a `.part` sibling,
-    // against the STILL OPEN pool -- replaces the previous raw
-    // `std::fs::copy` that ran AFTER `close()`. Failure here returns a
-    // clean `Err` with the pool still open, nothing has been changed yet.
-    let part = part_path_for(&new_db_path);
-    let _ = std::fs::remove_file(&part);
-    sqlx::query("VACUUM INTO ?")
-        .bind(part.to_string_lossy().to_string())
-        .execute(&state.db)
+    let part = snapshot_db_to_part(&state.db, &new_db_path)
         .await
         .map_err(|e| AppError::Other(format!("Kopieren fehlgeschlagen: {}", e)))?;
 
@@ -1785,13 +1813,20 @@ pub async fn apply_db_path_change(
 }
 
 /// Reset database path to default (app_data_dir).
-/// Writes config with db_path: None and restarts.
-/// Does NOT copy the DB back -- the default location still has the original.
 ///
-/// D-18: both fallible steps (resolving `data_dir`, `write_config`) now run
-/// BEFORE `state.db.close()` -- a structural post-close failure case no
-/// longer exists here at all (unlike `finish_db_path_change`/
-/// `import_database`, there is no rename/copy to perform after the close).
+/// WR-04: unlike the previous implementation, this now brings the CURRENT
+/// data at the custom path back to the default location BEFORE the config
+/// is repointed at `None` -- `finish_db_path_change`'s copy is one-way (it
+/// never deletes the source), so without this the default-location file
+/// would silently freeze on the day of the original move and the user would
+/// land on stale data with no warning.
+///
+/// D-18/D-20a: the fallible steps (resolving `data_dir`, the `snapshot_db_to_part`
+/// copy) run BEFORE `state.db.close()` and return a clean `Err` with the pool
+/// still open. AFTER `close()`, only the atomic `promote_part_file` rename,
+/// the best-effort WAL/SHM cleanup, and `write_config` remain -- none of
+/// those may ever surface as `Err`: a failure forces the Variant-D dialog +
+/// restart instead, exactly like `finish_db_path_change`/`import_database`.
 #[tauri::command]
 pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
     use tauri::Manager;
@@ -1800,13 +1835,79 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
         .path()
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+    let default_db = data_dir.join("bandcal.sqlite");
 
-    crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
-        .map_err(|e| AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e)))?;
+    if !is_custom_db_path(&state.db_path, &data_dir) {
+        // Already at the default location -- nothing to copy back, same
+        // behaviour as before this plan.
+        crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
+            .map_err(|e| {
+                AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e))
+            })?;
 
+        state.db.close().await;
+
+        log::info!("Datenbank-Speicherort zurückgesetzt auf Standard");
+
+        app_handle.restart();
+    }
+
+    // Custom path -- bring the current data back to the default location
+    // first. Best-effort: the data dir may have vanished in the meantime.
+    let _ = std::fs::create_dir_all(&data_dir);
+
+    // Fehlbar, pool still open -- clean Err on failure, nothing changed yet.
+    let part = snapshot_db_to_part(&state.db, &default_db)
+        .await
+        .map_err(|e| {
+            AppError::Other(format!(
+                "Zurückkopieren der Datenbank fehlgeschlagen: {}",
+                e
+            ))
+        })?;
+
+    // Close pool (release locks). Everything from here on runs with a dead
+    // pool (D-18) -- only the atomic rename, WAL/SHM cleanup, write_config
+    // and the restart remain.
     state.db.close().await;
 
-    log::info!("Datenbank-Speicherort zurückgesetzt auf Standard");
+    if let Err(post_close_err) = promote_part_file(&part, &default_db) {
+        let message = match classify_path_change_result(Err(post_close_err)) {
+            PathChangeOutcome::MustRestart { message } => message,
+            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+        };
+        // The config is NOT written yet -- a rename failure here means the
+        // app restarts with the OLD config, still pointing at the intact
+        // custom database.
+        restart_after_post_close_failure(&app_handle, &message);
+    }
+
+    // WR-04: the default location can carry `-wal`/`-shm` siblings left over
+    // from BEFORE the original move away from it -- the freshly promoted
+    // `VACUUM INTO` output has no WAL of its own, and a leftover sibling of
+    // the same DB file name must not get applied to the new file on the next
+    // open.
+    remove_wal_shm_siblings(&default_db);
+
+    if let Err(write_err) =
+        crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
+    {
+        // Anders als `finish_db_path_change`: die promotete Datei wird HIER
+        // NICHT geloescht -- sie liegt am app-eigenen Standardort (kein
+        // verwaister Fremdordner, T-04-27 zielt auf einen nutzergewaehlten
+        // Zielordner), die Config zeigt weiterhin auf den intakten
+        // Custom-Pfad, und ein Loeschen wuerde den vorher dort liegenden
+        // Stand vernichten.
+        let message = match classify_path_change_result(Err(PostCloseError::ConfigWriteFailed {
+            message: write_err.to_string(),
+        })) {
+            PathChangeOutcome::MustRestart { message } => message,
+            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+        };
+        restart_after_post_close_failure(&app_handle, &message);
+    }
+
+    log::info!("Datenbank-Speicherort zurückgesetzt auf Standard (Daten zurückkopiert)");
 
     app_handle.restart();
 }
@@ -2777,6 +2878,35 @@ mod tests {
             Some(true)
         );
         assert!(closed_json.get("pool_closed").is_none());
+    }
+
+    #[test]
+    fn remove_wal_shm_siblings_removes_only_siblings() {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal_test_wal_shm_siblings_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let db = dir.join("bandcal.sqlite");
+        let wal = dir.join("bandcal.sqlite-wal");
+        let shm = dir.join("bandcal.sqlite-shm");
+        std::fs::write(&db, b"db").expect("write db");
+        std::fs::write(&wal, b"wal").expect("write wal");
+        std::fs::write(&shm, b"shm").expect("write shm");
+
+        remove_wal_shm_siblings(&db);
+
+        assert!(!wal.exists(), "-wal sibling must be removed");
+        assert!(!shm.exists(), "-shm sibling must be removed");
+        assert!(db.exists(), "the main db file must be untouched");
+
+        // Second call on a path with no siblings left must not fail (best
+        // effort, NotFound is not an error).
+        remove_wal_shm_siblings(&db);
+        assert!(db.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
