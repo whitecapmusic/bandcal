@@ -12,18 +12,6 @@ pub fn config_path(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join(CONFIG_FILENAME)
 }
 
-/// Dünner Wrapper um `read_config_checked` für Aufrufer, die den D-06-
-/// Unterschied zwischen "fehlt" und "unparsebar"/"nicht lesbar" nicht
-/// brauchen. Bleibt erhalten, damit bestehende Call-Sites unveraendert
-/// kompilieren; der einzige neue Aufrufer des vollen `ConfigReadResult`-Wegs
-/// ist `setup_db`.
-pub fn read_config(app_data_dir: &Path) -> DbConfig {
-    match read_config_checked(app_data_dir) {
-        ConfigReadResult::Parsed(c) => c,
-        ConfigReadResult::Missing | ConfigReadResult::Problem { .. } => DbConfig::default(),
-    }
-}
-
 /// WR-03: die drei unterscheidbaren Auspraegungen eines Konfigurations-
 /// Lesefehlers. Der gemeldete Pfad in `ConfigReadResult::Problem` ist immer
 /// der Ort, an dem die Datei TATSAECHLICH liegt -- nicht der, an dem sie
@@ -181,8 +169,10 @@ pub fn is_network_path(path: &Path) -> bool {
     // Form fuer GetDriveTypeW -- siehe 04-RESEARCH.md Pattern 3, Assumptions
     // Log A2). Alles andere (relative Pfade, unbekanntes Format) gilt
     // konservativ als "kein Netzwerkpfad".
-    let root = match s.chars().nth(1) {
-        Some(':') => format!("{}:\\", &s[0..1]),
+    let root = match s.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() && s.chars().nth(1) == Some(':') => {
+            format!("{}:\\", c)
+        }
         _ => return false,
     };
     let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
@@ -372,5 +362,14 @@ mod tests {
         // Sofern C: auf dem Testrechner kein Netzlaufwerk ist (dokumentierter
         // Normalfall in CI/Dev-Umgebungen).
         assert!(!is_network_path(Path::new("C:\\Users")));
+    }
+
+    /// IN-03: ein mehrbytiges erstes Zeichen (Offset 1 liegt nicht auf einer
+    /// Char-Grenze) darf nicht mehr panicken, und ein nicht-alphabetisches
+    /// erstes Zeichen vor einem Doppelpunkt ist kein Laufwerksbuchstabe.
+    #[test]
+    fn is_network_path_survives_multibyte_first_char() {
+        assert!(!is_network_path(Path::new("Ω:\\band")));
+        assert!(!is_network_path(Path::new("1:\\daten")));
     }
 }

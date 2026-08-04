@@ -17,12 +17,6 @@
 //! - Ein Wert ohne `enc:v1:`-Präfix wird unverändert als Klartext
 //!   durchgereicht -- Übergangsfall vor dem Startup-Sweep (Plan 04-04).
 
-// Diese Funktionen werden erst in Plan 04-03/04-04 dieser Phase an den
-// Lese-/Schreibstellen (settings.rs/caldav.rs) verdrahtet -- bis dahin sind
-// sie ausserhalb der eigenen Tests ungenutzt. Der `#[allow(dead_code)]`
-// entfaellt automatisch, sobald die erste Aufrufstelle entsteht.
-#![allow(dead_code)]
-
 use base64::{engine::general_purpose::STANDARD, Engine};
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
