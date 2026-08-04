@@ -180,27 +180,54 @@ pub(crate) fn classify_reset_result(
     }
 }
 
+/// CR-01/D-16/D-20a: structured error the frontend uses to decide whether it
+/// may leave the reset dialog usable or MUST force a restart. Replaces the
+/// previous approach of matching a substring of the German error text.
+///
+/// `pool_closed == true` means `state.db.close()` has already run -- the app
+/// must not keep running, the frontend has to force a restart. `false` means
+/// a clean abort BEFORE the pool was closed -- nothing happened, the dialog
+/// stays usable and no restart is required.
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryResetError {
+    pub message: String,
+    pub pool_closed: bool,
+}
+
+impl FactoryResetError {
+    pub(crate) fn pool_alive(message: impl Into<String>) -> Self {
+        FactoryResetError {
+            message: message.into(),
+            pool_closed: false,
+        }
+    }
+
+    pub(crate) fn pool_closed(message: impl Into<String>) -> Self {
+        FactoryResetError {
+            message: message.into(),
+            pool_closed: true,
+        }
+    }
+}
+
 /// Performs a full factory reset: closes the DB pool, deletes the custom DB
 /// (if `delete_custom_db` is set and applicable) and the entire app data
 /// directory, and returns `Ok(())` -- the restart itself lives in the
 /// separate `restart_app` command (D-17), so the frontend can only clear
 /// `localStorage` after a genuinely successful backend call (PERS-11/AUD-067).
 ///
-/// D-20a: from the moment `state.db.close()` runs below, the pool is dead.
-/// If `perform_factory_reset_fs` fails with `AppDataDirDeleteFailed` (i.e.
-/// AFTER the pool is already closed), this function does NOT return `Err` --
-/// it shows the blocking Variant-D dialog and force-restarts the process
-/// itself (D-18/D-19/D-20): the app must never keep running with a dead
-/// pool. The one case that DOES return `Err` (`CustomDbDeleteFailed`) still
-/// leaves the pool closed -- the frontend (Plan 04-10) MUST restart even on
-/// this error path; that coupling is deliberate (D-20a) and must not be
-/// re-separated later.
+/// CR-01: rather than have the frontend infer from a substring whether the
+/// pool is still alive, every `Err` carries `FactoryResetError.pool_closed`.
+/// `pool_closed: true` forces the frontend into a non-closable fatal state
+/// with a restart button (Task 2 of this plan); `pool_closed: false` is a
+/// consequence-free abort -- the dialog stays usable, no restart is forced.
 #[tauri::command]
 pub async fn factory_reset(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
     delete_custom_db: bool,
-) -> Result<()> {
+) -> std::result::Result<(), FactoryResetError> {
     log::warn!(
         "Factory-Reset durchgefuehrt! (Custom-DB loeschen: {})",
         delete_custom_db
@@ -208,10 +235,10 @@ pub async fn factory_reset(
 
     use tauri::Manager;
 
-    let data_dir = app_handle
-        .path()
-        .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+    // Runs BEFORE state.db.close() -- the pool is still alive if this fails.
+    let data_dir = app_handle.path().app_data_dir().map_err(|e| {
+        FactoryResetError::pool_alive(format!("Pfad konnte nicht aufgelöst werden: {}", e))
+    })?;
 
     // D-15: without the checkbox, the custom DB stays untouched even if one
     // is configured -- both conditions must hold.
@@ -227,14 +254,16 @@ pub async fn factory_reset(
 
     match classify_reset_result(perform_factory_reset_fs(&data_dir, custom_db.as_deref())) {
         ResetOutcome::Done => Ok(()),
-        ResetOutcome::AbortNothingDeleted { message } => Err(AppError::Other(message)),
+        ResetOutcome::AbortNothingDeleted { message } => {
+            Err(FactoryResetError::pool_closed(message))
+        }
         ResetOutcome::MustRestart { message } => {
             log::error!(
                 "Factory-Reset: app_data_dir-Loeschung fehlgeschlagen nach close(): {}",
                 message
             );
             crate::native_dialog::show_variant_d(&message, &crate::native_dialog::log_file_path());
-            // Not-Neustart -- return type `!` coerces to `Result<()>`.
+            // Not-Neustart -- return type `!` coerces to `Result<(), FactoryResetError>`.
             app_handle.restart();
         }
     }
@@ -2718,6 +2747,36 @@ mod tests {
             ResetOutcome::Done => {}
             other => panic!("Ok(()) must classify as Done, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn factory_reset_error_serialises_pool_closed_flag() {
+        let alive = FactoryResetError::pool_alive("x");
+        let alive_json = serde_json::to_value(&alive).expect("serialise pool_alive");
+        assert_eq!(
+            alive_json.get("message").and_then(|v| v.as_str()),
+            Some("x")
+        );
+        assert_eq!(
+            alive_json.get("poolClosed").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert!(
+            alive_json.get("pool_closed").is_none(),
+            "must not serialise a snake_case field alongside the camelCase one"
+        );
+
+        let closed = FactoryResetError::pool_closed("y");
+        let closed_json = serde_json::to_value(&closed).expect("serialise pool_closed");
+        assert_eq!(
+            closed_json.get("message").and_then(|v| v.as_str()),
+            Some("y")
+        );
+        assert_eq!(
+            closed_json.get("poolClosed").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(closed_json.get("pool_closed").is_none());
     }
 
     #[test]

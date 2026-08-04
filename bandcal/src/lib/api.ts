@@ -331,6 +331,30 @@ export interface ResetCounts {
 }
 
 /**
+ * CR-01/D-16/D-20a: mirrors `commands::settings::FactoryResetError` (camelCase
+ * serde). `poolClosed === true` means `state.db.close()` already ran on the
+ * backend -- the app must not keep running, the frontend has to force a
+ * restart. `poolClosed === false` means a clean abort BEFORE the pool was
+ * closed -- nothing happened, no restart is required.
+ */
+export interface FactoryResetError {
+  message: string;
+  poolClosed: boolean;
+}
+
+/** Type guard for the rejection value of `api.factoryReset` -- distinguishes
+ *  the structured `FactoryResetError` from any other shape a rejected
+ *  promise might carry. */
+export function isFactoryResetError(err: unknown): err is FactoryResetError {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    typeof (err as FactoryResetError).message === 'string' &&
+    typeof (err as FactoryResetError).poolClosed === 'boolean'
+  );
+}
+
+/**
  * PERS-10/D-23/D-25: a single automatic import backup.
  * `createdAt` is a UTC ISO string (`Z` suffix) -- use `new Date(createdAt)`,
  * never slice/parse the string manually.
@@ -506,9 +530,9 @@ export const api = {
   /** D-15: `deleteCustomDb` ist Default AUS; nur bei `true` wird eine
    *  Custom-DB mitgelöscht (Rust-Parameter `delete_custom_db`, camelCase
    *  Tauri-Auto-Konvertierung).
-   *  D-17: Der Command kehrt mit `Ok` zurück und startet nicht mehr selbst
-   *  neu -- der Aufrufer muss danach `restartApp()` rufen, auch im
-   *  Fehlerfall (D-20a, der Pool ist ab Rückkehr geschlossen). */
+   *  CR-01/D-16/D-20a: lehnt mit einem `FactoryResetError`-Objekt ab (nicht
+   *  mehr mit einem rohen String) -- `poolClosed` entscheidet, ob der
+   *  Aufrufer einen Neustart erzwingen muss (siehe `isFactoryResetError`). */
   factoryReset: (deleteCustomDb: boolean) => invoke<void>('factory_reset', { deleteCustomDb }),
   exportDatabase: () => invoke<string>('export_database'),
   importDatabase: () => invoke('import_database'),
