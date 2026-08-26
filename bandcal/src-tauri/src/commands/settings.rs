@@ -1621,6 +1621,20 @@ async fn finish_db_path_change(
         restart_after_post_close_failure(app_handle, &message);
     }
 
+    // Der Zielordner kann `-wal`/`-shm` einer FRUEHEREN, inhaltlich voellig
+    // anderen Datenbank gleichen Namens tragen -- etwa aus einer unsauber
+    // beendeten Sitzung (bei sauberem Close entfernt SQLite die Siblings
+    // selbst). Die frisch promotete `VACUUM INTO`-Ausgabe hat kein eigenes
+    // WAL; ein liegengebliebenes Fremd-WAL wird beim naechsten Oeffnen auf
+    // sie angewendet und verdraengt die gerade mitgenommenen Daten still.
+    // Empirisch verifiziert: der rollback/delete-Header der VACUUM-Ausgabe
+    // schuetzt NICHT, sobald `PRAGMA journal_mode=WAL` gesetzt wird.
+    // Dieselbe Zeile steht aus demselben Grund in `reset_db_path`; die
+    // Konfliktpruefung in `change_db_path` deckt den Fall nicht ab, weil sie
+    // nur `new_db_path.exists()` prueft und ein verwaistes Sibling ohne
+    // Hauptdatei damit gar keinen Konfliktdialog ausloest.
+    remove_wal_shm_siblings(&new_db_path);
+
     // Write config. The database is already at its new location (the
     // rename above succeeded) -- if this fails, best-effort remove the
     // just-promoted copy again before restarting: it is a pure copy of the
@@ -3092,6 +3106,136 @@ mod tests {
         assert!(db.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Schlanker dateibasierter Pool OHNE Migrationen -- fuer Tests, die nur
+    /// SQLite-Dateiverhalten pruefen und kein Projektschema brauchen.
+    async fn raw_file_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("create raw file-backed pool")
+    }
+
+    /// Regression fuer den Live-Test-Befund aus Plan 04-11: bleibt am Zielort
+    /// ein `-wal` einer FRUEHEREN, inhaltlich anderen Datenbank liegen, wendet
+    /// SQLite es beim naechsten Oeffnen auf die frisch promotete Datei an und
+    /// verdraengt die gerade mitgenommenen Daten still -- der rollback/delete-
+    /// Header der `VACUUM INTO`-Ausgabe schuetzt NICHT.
+    ///
+    /// Der Test faehrt bewusst BEIDE Seiten: ohne `remove_wal_shm_siblings`
+    /// gewinnt das Fremd-WAL (Negativkontrolle -- ohne sie wuerde der Test
+    /// auch dann gruen bleiben, wenn SQLite das WAL von sich aus verwuerfe),
+    /// mit dem Aufruf gewinnen die eigenen Daten.
+    #[test]
+    fn stale_target_wal_must_not_override_promoted_db() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "bandcal_test_stale_target_wal_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create dir");
+
+            // 1. Fremde Datenbank mit HEISSEM WAL: autocheckpoint aus, damit
+            //    die Zeile nur im WAL steht und nicht in der Hauptdatei.
+            let alien = dir.join("alien.sqlite");
+            let alien_pool = raw_file_pool(&alien).await;
+            let _ = sqlx::query("PRAGMA journal_mode=WAL")
+                .execute(&alien_pool)
+                .await;
+            let _ = sqlx::query("PRAGMA wal_autocheckpoint=0")
+                .execute(&alien_pool)
+                .await;
+            sqlx::query("CREATE TABLE fremd (v TEXT)")
+                .execute(&alien_pool)
+                .await
+                .expect("create alien table");
+            sqlx::query("INSERT INTO fremd VALUES ('FREMDDATEN')")
+                .execute(&alien_pool)
+                .await
+                .expect("insert alien row");
+
+            // Bytes sichern, SOLANGE der Pool offen ist -- ein sauberes
+            // close() wuerde das WAL checkpointen und entfernen.
+            let alien_main = std::fs::read(&alien).expect("read alien main");
+            let alien_wal =
+                std::fs::read(dir.join("alien.sqlite-wal")).expect("read alien wal (must be hot)");
+            alien_pool.close().await;
+            assert!(
+                !alien_wal.is_empty(),
+                "Testvoraussetzung: das Fremd-WAL muss Daten tragen"
+            );
+
+            // 2. Quelldatenbank, die per VACUUM INTO mitgenommen wird.
+            let src = dir.join("src.sqlite");
+            let src_pool = raw_file_pool(&src).await;
+            sqlx::query("CREATE TABLE meine (v TEXT)")
+                .execute(&src_pool)
+                .await
+                .expect("create source table");
+            sqlx::query("INSERT INTO meine VALUES ('MEINE-DATEN')")
+                .execute(&src_pool)
+                .await
+                .expect("insert source row");
+
+            for cleanup in [false, true] {
+                let sub = dir.join(if cleanup { "mit" } else { "ohne" });
+                std::fs::create_dir_all(&sub).expect("create subdir");
+                let target = sub.join("bandcal.sqlite");
+
+                // Zielordner traegt die alte Datenbank samt heissem WAL.
+                std::fs::write(&target, &alien_main).expect("write target main");
+                std::fs::write(sub.join("bandcal.sqlite-wal"), &alien_wal)
+                    .expect("write target wal");
+
+                let part = snapshot_db_to_part(&src_pool, &target)
+                    .await
+                    .expect("snapshot must succeed");
+                promote_part_file(&part, &target).expect("promote must succeed");
+                if cleanup {
+                    remove_wal_shm_siblings(&target);
+                }
+
+                // Oeffnen wie die App beim Start (db.rs setzt WAL).
+                let check = raw_file_pool(&target).await;
+                let _ = sqlx::query("PRAGMA journal_mode=WAL").execute(&check).await;
+                let tables: Vec<String> = sqlx::query_scalar(
+                    "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name",
+                )
+                .fetch_all(&check)
+                .await
+                .expect("read table list");
+                check.close().await;
+
+                let hat_eigene = tables.iter().any(|t| t == "meine");
+                let hat_fremde = tables.iter().any(|t| t == "fremd");
+
+                if cleanup {
+                    assert!(
+                        hat_eigene && !hat_fremde,
+                        "mit remove_wal_shm_siblings muessen die mitgenommenen Daten gewinnen, \
+                         Tabellen waren: {:?}",
+                        tables
+                    );
+                } else {
+                    assert!(
+                        hat_fremde,
+                        "Negativkontrolle: ohne remove_wal_shm_siblings muss das Fremd-WAL \
+                         angewendet werden -- sonst prueft der Positivfall nichts. \
+                         Tabellen waren: {:?}",
+                        tables
+                    );
+                }
+            }
+
+            src_pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
