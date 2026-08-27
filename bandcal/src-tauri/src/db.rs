@@ -815,6 +815,36 @@ mod tests {
                 contains("Testband"),
                 "Kontrolle: der Rohbytes-Scan muss vorhandene Werte finden koennen"
             );
+
+            // Das UPDATE erzeugt ein Rollback-Journal, das VACUUM zusaetzlich
+            // temporaere Dateien. Keine davon darf mit Klartext zurueckbleiben --
+            // sonst waere der Klartext nur aus der Hauptdatei verschwunden und
+            // laege stattdessen daneben.
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let sibling = std::path::PathBuf::from(format!("{}{}", path.display(), suffix));
+                assert!(
+                    !sibling.exists(),
+                    "Nebendatei {} darf nach der Bereinigung nicht zurueckbleiben",
+                    sibling.display()
+                );
+            }
+            let dir = path.parent().expect("parent dir");
+            let stem = path
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .to_string();
+            let leftovers: Vec<_> = std::fs::read_dir(dir)
+                .expect("read temp dir")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with(&stem) && *n != stem)
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "keine Geschwisterdateien erlaubt, gefunden: {:?}",
+                leftovers
+            );
             assert_eq!(
                 band, "Testband",
                 "die uebrigen Daten muessen erhalten bleiben -- der Downgrade-Pfad lebt davon"
