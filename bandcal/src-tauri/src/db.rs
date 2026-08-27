@@ -365,9 +365,23 @@ async fn strip_credentials_from_backup(path: &Path) -> Result<(), sqlx::Error> {
                 .create_if_missing(false),
         )
         .await?;
-    let result = sqlx::query("UPDATE settings SET smtp_password = '', caldav_password = ''")
-        .execute(&pool)
-        .await;
+    // Ein blosses UPDATE genuegt NICHT: SQLite gibt die alte Zeilenversion als
+    // freien Bereich frei, ohne sie zu ueberschreiben -- der Klartext bleibt
+    // dann im Hex-Dump der Datei lesbar (empirisch verifiziert, der erste
+    // Anlauf dieses Fixes war genau deshalb wirkungslos). `secure_delete`
+    // ueberschreibt freigegebene Bereiche mit Nullen, das anschliessende
+    // VACUUM schreibt die Datei zusaetzlich kompakt neu.
+    let result = async {
+        sqlx::query("PRAGMA secure_delete = ON")
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE settings SET smtp_password = '', caldav_password = ''")
+            .execute(&pool)
+            .await?;
+        sqlx::query("VACUUM").execute(&pool).await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
     // IMMER schliessen, auch im Fehlerfall -- unter Windows scheitert das
     // anschliessende `rename` sonst an einem offenen Handle.
     pool.close().await;
@@ -777,6 +791,30 @@ mod tests {
             };
             assert_eq!(smtp, "", "smtp_password muss im Backup geleert sein");
             assert_eq!(caldav, "", "caldav_password muss im Backup geleert sein");
+
+            // Die eigentliche Sicherheitsaussage: der Klartext darf auch in den
+            // ROHBYTES nicht mehr stehen. Ein blosses UPDATE erfuellt das NICHT
+            // -- SQLite gibt die alte Zeilenversion frei, ohne sie zu
+            // ueberschreiben, und ein Hex-Dump findet sie weiterhin. Ohne
+            // `secure_delete`/VACUUM in `strip_credentials_from_backup` schlaegt
+            // genau diese Assertion fehl; sie ist der Grund, warum der erste
+            // Anlauf dieses Fixes verworfen wurde.
+            let raw = std::fs::read(&path).expect("read backup bytes");
+            let contains = |needle: &str| raw.windows(needle.len()).any(|w| w == needle.as_bytes());
+            assert!(
+                !contains("klartext-smtp"),
+                "smtp-Klartext darf nicht mehr in den Rohbytes der Datei stehen"
+            );
+            assert!(
+                !contains("klartext-caldav"),
+                "caldav-Klartext darf nicht mehr in den Rohbytes der Datei stehen"
+            );
+            // Gegenprobe, dass der Rohbytes-Scan ueberhaupt etwas findet:
+            // die unveraenderten Nutzdaten muessen weiterhin nachweisbar sein.
+            assert!(
+                contains("Testband"),
+                "Kontrolle: der Rohbytes-Scan muss vorhandene Werte finden koennen"
+            );
             assert_eq!(
                 band, "Testband",
                 "die uebrigen Daten muessen erhalten bleiben -- der Downgrade-Pfad lebt davon"
@@ -788,6 +826,65 @@ mod tests {
                 .expect("Datei muss nach dem Bereinigen umbenennbar sein (kein offenes Handle)");
 
             let _ = std::fs::remove_file(&renamed);
+        });
+    }
+
+    /// Negativkontrolle zu `strip_credentials_from_backup_clears_plaintext_*`:
+    /// belegt, dass ein blosses `UPDATE` den Klartext NICHT aus der Datei
+    /// entfernt. Ohne diesen Test saehe die Rohbytes-Assertion oben wie eine
+    /// Selbstverstaendlichkeit aus -- tatsaechlich war genau das der Grund,
+    /// warum der erste Anlauf des SEC-01-Fixes wirkungslos war.
+    ///
+    /// Schlaegt dieser Test eines Tages fehl, weil SQLite sein Verhalten
+    /// geaendert hat, ist das kein Sicherheitsproblem -- dann ist lediglich
+    /// `secure_delete`/`VACUUM` nicht mehr noetig. Der Test dokumentiert also
+    /// die Begruendung des Fixes, nicht den Fix selbst.
+    #[test]
+    fn plain_update_alone_leaves_cleartext_in_file_bytes() {
+        block_on(async {
+            let path = temp_db_path("plain_update_residue");
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("create db");
+            sqlx::query(
+                "CREATE TABLE settings (id INTEGER PRIMARY KEY, smtp_password TEXT, \
+                 caldav_password TEXT)",
+            )
+            .execute(&pool)
+            .await
+            .expect("create settings");
+            sqlx::query(
+                "INSERT INTO settings (id, smtp_password, caldav_password) \
+                 VALUES (1, 'rest-smtp-geheim', 'rest-caldav-geheim')",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert");
+            // NUR das UPDATE -- ohne secure_delete, ohne VACUUM.
+            sqlx::query("UPDATE settings SET smtp_password = '', caldav_password = ''")
+                .execute(&pool)
+                .await
+                .expect("update");
+            pool.close().await;
+
+            let raw = std::fs::read(&path).expect("read bytes");
+            let residue = raw
+                .windows("rest-smtp-geheim".len())
+                .any(|w| w == b"rest-smtp-geheim");
+            assert!(
+                residue,
+                "Begruendung des Fixes: ein blosses UPDATE laesst den Klartext als freigegebenen \
+                 Bereich in der Datei stehen. Faellt diese Annahme weg, ist secure_delete/VACUUM \
+                 in strip_credentials_from_backup nicht mehr noetig."
+            );
+
+            let _ = std::fs::remove_file(&path);
         });
     }
 
