@@ -312,6 +312,75 @@ pub(crate) fn standard_db_escape_available(app_data_dir: &Path, force_default: b
     )
 }
 
+/// SEC-01: Leert die beiden Passwortspalten IM PRAE-0.4-BACKUP.
+///
+/// Das Backup entsteht per `VACUUM INTO` VOR dem Credential-Sweep
+/// (`encrypt_plaintext_credentials`) -- ohne diesen Schritt konservierte es
+/// beim ersten v0.4-Start einer Bestands-DB dauerhaft KLARTEXT-Zugangsdaten
+/// im `app_data_dir`. Der Sweep erreicht die Datei nie (er liest nur
+/// `settings WHERE id = 1` der Live-DB), und die Backup-Rotation fasst sie
+/// ebenfalls nicht an (anderes Namensschema).
+///
+/// Bewusst NICHT stattdessen den Sweep vorziehen: das Backup ist der
+/// Downgrade-Pfad auf v0.3 (D-07), und ein v0.3-Build kann `enc:v1:`-Werte
+/// nicht entschluesseln -- er wuerde den Envelope-String als Passwort an
+/// SMTP/CalDAV schicken und stille Anmeldefehler produzieren. Ein leeres Feld
+/// ist der ehrlichere Zustand: nach einem Downgrade sind die Zugangsdaten neu
+/// einzugeben, alle uebrigen Daten bleiben erhalten. Der Verlust ist gering,
+/// weil die Werte DPAPI-gebunden sind und auf einem anderen Windows-Benutzer
+/// oder Rechner ohnehin nicht lesbar waeren.
+///
+/// Der Aufrufer verwirft das Backup, wenn dieser Schritt fehlschlaegt --
+/// lieber kein Downgrade-Pfad als einer mit Klartext-Zugangsdaten.
+/// Windows gibt das Dateihandle nach dem Schliessen eines SQLite-Pools nicht
+/// immer sofort frei (dasselbe Muster, das `promote_part_file` als "Pitfall 4 --
+/// sharing violation" kennt); zusaetzlich greifen Virenscanner und der
+/// Suchindex kurz zu. Ein einzelner `rename`-Versuch direkt nach
+/// `strip_credentials_from_backup` ist deshalb gelegentlich zu frueh -- in
+/// einem von vier Testlaeufen unter paralleler Last beobachtet.
+///
+/// Bewusst nur wenige kurze Versuche: schlaegt es dauerhaft fehl, ist das
+/// Handle wirklich blockiert, und der Aufrufer verwirft das Backup.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last = match std::fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+async fn strip_credentials_from_backup(path: &Path) -> Result<(), sqlx::Error> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(false),
+        )
+        .await?;
+    let result = sqlx::query("UPDATE settings SET smtp_password = '', caldav_password = ''")
+        .execute(&pool)
+        .await;
+    // IMMER schliessen, auch im Fehlerfall -- unter Windows scheitert das
+    // anschliessende `rename` sonst an einem offenen Handle.
+    pool.close().await;
+    result?;
+    // Ein Rollback-Journal des UPDATE wuerde sonst neben der umbenannten
+    // Datei zurueckbleiben.
+    let _ = std::fs::remove_file(std::path::PathBuf::from(format!(
+        "{}-journal",
+        path.display()
+    )));
+    Ok(())
+}
+
 /// Oeffnet die SQLite-Datenbank am aufgeloesten Pfad, legt bei Bedarf das
 /// Praee-0.4-Backup an und fuehrt die sqlx-Migrationen aus. `App`-frei,
 /// asynchron -- separiert von `resolve_db_target`, damit beide Haelften
@@ -431,12 +500,26 @@ pub(crate) async fn open_and_migrate(
                 .execute(&db)
                 .await
             {
-                Ok(_) => match std::fs::rename(&tmp_path, &backup_path) {
-                    Ok(_) => log::info!("Prae-0.4-Backup angelegt: {}", backup_path.display()),
+                // SEC-01: erst die Zugangsdaten aus der Kopie entfernen, dann
+                // finalisieren. Solange die Datei noch `.part` heisst, ist sie
+                // kein Fund fuer jemanden, der das Verzeichnis durchsieht.
+                Ok(_) => match strip_credentials_from_backup(&tmp_path).await {
+                    Ok(()) => match rename_with_retry(&tmp_path, &backup_path) {
+                        Ok(_) => log::info!("Prae-0.4-Backup angelegt: {}", backup_path.display()),
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            log::error!(
+                                "Prae-0.4-Backup nicht finalisierbar: {} -- Start wird fortgesetzt",
+                                e
+                            );
+                        }
+                    },
                     Err(e) => {
                         let _ = std::fs::remove_file(&tmp_path);
                         log::error!(
-                            "Prae-0.4-Backup nicht finalisierbar: {} -- Start wird fortgesetzt",
+                            "Prae-0.4-Backup konnte nicht von Klartext-Zugangsdaten befreit werden ({}): {} \
+                             -- Backup VERWORFEN, Start wird fortgesetzt",
+                            backup_path.display(),
                             e
                         );
                     }
@@ -615,6 +698,134 @@ mod tests {
             tag,
             uuid::Uuid::new_v4()
         ))
+    }
+
+    /// SEC-01: das Prae-0.4-Backup entsteht VOR dem Credential-Sweep und
+    /// konservierte ohne Bereinigung dauerhaft Klartext-Zugangsdaten im
+    /// `app_data_dir`. Belegt war das nicht nur am Code, sondern an einer
+    /// realen Datei auf der Maschine des Entwicklers.
+    ///
+    /// Der Test prueft die drei Eigenschaften, auf die es ankommt:
+    /// 1. der Klartext ist vorher wirklich da (sonst prueft der Rest nichts),
+    /// 2. nach dem Aufruf sind beide Spalten leer, die uebrigen Daten intakt,
+    /// 3. die Datei ist danach umbenennbar -- unter Windows scheitert das
+    ///    `rename` des Aufrufers an einem offen gebliebenen Pool-Handle.
+    #[test]
+    fn strip_credentials_from_backup_clears_plaintext_and_releases_file() {
+        block_on(async {
+            let path = temp_db_path("strip_creds");
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("create backup-like db");
+            sqlx::query(
+                "CREATE TABLE settings (id INTEGER PRIMARY KEY, band_name TEXT, \
+                 smtp_password TEXT, caldav_password TEXT)",
+            )
+            .execute(&pool)
+            .await
+            .expect("create settings");
+            sqlx::query(
+                "INSERT INTO settings (id, band_name, smtp_password, caldav_password) \
+                 VALUES (1, 'Testband', 'klartext-smtp', 'klartext-caldav')",
+            )
+            .execute(&pool)
+            .await
+            .expect("insert row");
+            pool.close().await;
+
+            // 1. Ausgangslage: der Klartext steht wirklich drin.
+            let before: (String, String) = {
+                let p = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+                    .await
+                    .expect("reopen");
+                let row = sqlx::query_as("SELECT smtp_password, caldav_password FROM settings")
+                    .fetch_one(&p)
+                    .await
+                    .expect("read before");
+                p.close().await;
+                row
+            };
+            assert_eq!(
+                before,
+                ("klartext-smtp".to_string(), "klartext-caldav".to_string()),
+                "Testvoraussetzung: die Kopie muss vorher Klartext tragen"
+            );
+
+            strip_credentials_from_backup(&path)
+                .await
+                .expect("strip must succeed");
+
+            // 2. Danach leer, Nutzdaten unangetastet.
+            let (smtp, caldav, band): (String, String, String) = {
+                let p = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+                    .await
+                    .expect("reopen after strip");
+                let row = sqlx::query_as(
+                    "SELECT smtp_password, caldav_password, band_name FROM settings",
+                )
+                .fetch_one(&p)
+                .await
+                .expect("read after");
+                p.close().await;
+                row
+            };
+            assert_eq!(smtp, "", "smtp_password muss im Backup geleert sein");
+            assert_eq!(caldav, "", "caldav_password muss im Backup geleert sein");
+            assert_eq!(
+                band, "Testband",
+                "die uebrigen Daten muessen erhalten bleiben -- der Downgrade-Pfad lebt davon"
+            );
+
+            // 3. Handle freigegeben: der Aufrufer benennt die Datei anschliessend um.
+            let renamed = path.with_extension("renamed.sqlite");
+            rename_with_retry(&path, &renamed)
+                .expect("Datei muss nach dem Bereinigen umbenennbar sein (kein offenes Handle)");
+
+            let _ = std::fs::remove_file(&renamed);
+        });
+    }
+
+    /// Gegenstueck: schlaegt die Bereinigung fehl, MUSS ein Fehler kommen --
+    /// der Aufrufer verwirft daraufhin das Backup, statt es mit Klartext
+    /// liegen zu lassen. Ein `Ok` im Fehlerfall waere hier das gefaehrlichste
+    /// Ergebnis.
+    #[test]
+    fn strip_credentials_from_backup_errors_when_settings_missing() {
+        block_on(async {
+            let path = temp_db_path("strip_creds_nosettings");
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true),
+                )
+                .await
+                .expect("create db");
+            sqlx::query("CREATE TABLE irgendwas (x INTEGER)")
+                .execute(&pool)
+                .await
+                .expect("create table");
+            pool.close().await;
+
+            let result = strip_credentials_from_backup(&path).await;
+            assert!(
+                result.is_err(),
+                "ohne settings-Tabelle muss ein Err kommen, damit der Aufrufer das Backup verwirft"
+            );
+
+            // Auch im Fehlerfall darf kein Handle offen bleiben.
+            let renamed = path.with_extension("renamed.sqlite");
+            rename_with_retry(&path, &renamed)
+                .expect("auch im Fehlerfall muss der Pool geschlossen sein");
+            let _ = std::fs::remove_file(&renamed);
+        });
     }
 
     /// PERS-03: ein Migrationsfehler (hier: inkonsistente `_sqlx_migrations`-
