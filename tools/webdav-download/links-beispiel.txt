@@ -1,0 +1,3 @@
+# Beispiel-Linkliste: eine URL pro Zeile, # = Kommentar
+https://xxx.xxx.de/weiter-weiter-weiter-datei-pfad/testdatei.docx
+https://xxx.xxx.de/weiter-weiter-weiter-datei-pfad/Bericht%202026.pdf
