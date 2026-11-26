@@ -8,18 +8,20 @@
  * Annahme (<= 200). Die < 100 ms-Pruefung laeuft nur mit PERF=1 und bleibt ein
  * Richtwert. Verbindlich ist die manuelle Pruefung in der echten App (siehe 05-12).
  *
- * Die strikte Annahme steht bewusst als it.fails: Sie ist heute rot-by-design und
- * schlaegt erst nach der Optimierung an. Dann meldet vitest einen Fehler und zwingt
- * 05-12, sie zu einem normalen it(...) umzustellen.
+ * Die strikte Annahme (<= 200 Parse-Aufrufe) ist seit 05-12 ein normaler Test; sie schlaegt
+ * fehl, sobald memo(BlockerList/-Row) oder das Vorparsen im Kalender zurueckgenommen wird.
  */
 import { Profiler, act, useState } from 'react';
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
+import { format } from 'date-fns';
+import { de } from 'date-fns/locale';
 import { makeBlockerDataset } from '@/__tests__/fixtures/blockerDataset';
 import { parseLocalISO } from '@/lib/dates';
 import Sperrtermine from '@/routes/Sperrtermine';
 import { BlockerList } from '@/components/blockers/BlockerList';
+import { BlockerCalendar } from '@/components/blockers/BlockerCalendar';
 import type { Blocker } from '@/lib/api';
 
 // parseLocalISO zaehlen, ohne das Verhalten zu aendern (Original wird durchgereicht).
@@ -52,6 +54,9 @@ vi.mock('@/hooks/useSyncState', () => ({
 
 const WARMUP_SWITCHES = 2;
 const MEASURED_SWITCHES = 7;
+
+/** Letzter DOM-Zustand der Messung: schuetzt davor, dass ein leeres Rendering 0 Aufrufe 'besteht'. */
+let lastDom = { listGroups: 0, dayCells: 0, bars: 0 };
 
 interface SwitchSample {
   parseCalls: number;
@@ -108,6 +113,11 @@ async function measureMonthSwitches(): Promise<SwitchSample[]> {
       });
     }
   }
+  lastDom = {
+    listGroups: document.querySelectorAll('[data-date]').length,
+    dayCells: document.querySelectorAll('div[role="button"][aria-label]').length,
+    bars: document.querySelectorAll('div[role="button"][title]').length,
+  };
   return samples;
 }
 
@@ -187,16 +197,17 @@ describe('Sperrtermine Monatswechsel (D-03 Messung)', () => {
     );
     expect(samples).toHaveLength(MEASURED_SWITCHES);
   }, 60000);
-  // Erwartet rot (PERF-03/04 Ziel): heute ~10^5 Aufrufe pro Wechsel (42 Zellen x n x 2
-  // plus ein Parse-Durchlauf pro Listenzeile). 05-12 stellt das auf it(...) um.
-  it.fails(
-    'parses at most 200 dates per month switch (PERF-03/04 target)',
-    async () => {
-      const samples = await getSamples();
-      expect(median(samples.map((s) => s.parseCalls))).toBeLessThanOrEqual(200);
-    },
-    60000,
-  );
+  // PERF-03/04 Ziel: vorher ~10^5 Aufrufe pro Wechsel (42 Zellen x n x 2 plus ein Parse-Durchlauf
+  // pro Listenzeile). Konkrete Zahl statt "irgendein Fehler": ein kaputtes Harness faellt durch.
+  it('parses at most 200 dates per month switch (PERF-03/04 target)', async () => {
+    const samples = await getSamples();
+    expect(samples).toHaveLength(MEASURED_SWITCHES);
+    expect(median(samples.map((s) => s.parseCalls))).toBeLessThanOrEqual(200);
+    // Die Seite war wirklich gefuellt (Liste + Kalender), sonst waere 0 Aufrufe wertlos.
+    expect(lastDom.listGroups).toBeGreaterThan(100);
+    expect(lastDom.dayCells).toBeGreaterThanOrEqual(35);
+    expect(lastDom.bars).toBeGreaterThan(0);
+  }, 60000);
 
   // jsdom-Zeit ist relativ, daher nur auf Anforderung (PERF=1 npm run test).
   it.runIf(process.env.PERF === '1')(
@@ -263,4 +274,117 @@ describe('BlockerList Monatswechsel (PERF-04)', () => {
     // memo(BlockerList): der Listenrumpf lief gar nicht erneut.
     expect(filterSpy).toHaveBeenCalledTimes(0);
   }, 60000);
+});
+
+describe('BlockerCalendar Randfaelle (PERF-03)', () => {
+  const base: Blocker = {
+    id: 1,
+    member_id: 1,
+    start_at: '2026-01-31T23:00:00Z',
+    end_at: '2026-02-01T01:00:00Z',
+    title: 'Nachtschicht',
+    note: null,
+    manager_notes: null,
+    all_day: 0,
+    feed_uid: null,
+    source: 'manual',
+    recurrence_group_id: null,
+    created_at: '2026-01-01T00:00:00Z',
+    deletable: 1,
+  };
+
+  function renderCalendar(blockers: Blocker[], month: Date) {
+    return render(
+      <BlockerCalendar
+        blockers={blockers}
+        bandEvents={[]}
+        memberColorMap={{ 1: '#123456' }}
+        visibleMembers={new Set([1])}
+        currentMonth={month}
+        onPrevMonth={() => {}}
+        onNextMonth={() => {}}
+        onToday={() => {}}
+        onBlockerClick={() => {}}
+        onDayClick={() => {}}
+      />,
+    );
+  }
+
+  const cellLabel = (d: Date) => format(d, 'EEEE, d. MMMM yyyy', { locale: de });
+
+  it.each([
+    ['Januar', new Date(2026, 0, 15)],
+    ['Februar', new Date(2026, 1, 15)],
+  ])('blocker across midnight shows on both day cells in %s view', (_name, month) => {
+    renderCalendar([base], month);
+    for (const day of [new Date(2026, 0, 31), new Date(2026, 1, 1)]) {
+      const cell = screen.getByLabelText(cellLabel(day));
+      expect(within(cell).getByTitle('Nachtschicht')).toBeTruthy();
+    }
+    // und nur dort
+    expect(screen.getAllByTitle('Nachtschicht')).toHaveLength(2);
+  });
+
+  it('zero blockers renders all day cells without bars', () => {
+    renderCalendar([], new Date(2026, 5, 15));
+    // Juni 2026: Mo 1.6. bis So 5.7. = 35 Zellen
+    expect(document.querySelectorAll('div[role="button"][aria-label]')).toHaveLength(35);
+    expect(document.querySelectorAll('div[role="button"][title]')).toHaveLength(0);
+  });
+
+  it('multi-day blocker fills every day of its range exactly once, hidden members excluded', () => {
+    const multi: Blocker = {
+      ...base,
+      id: 2,
+      title: 'Urlaub',
+      start_at: '2026-06-10T00:00:00Z',
+      end_at: '2026-06-12T23:59:59Z',
+    };
+    const hidden: Blocker = { ...base, id: 3, member_id: 2, title: 'Unsichtbar' };
+    renderCalendar([multi, hidden], new Date(2026, 5, 15));
+    expect(screen.getAllByTitle('Urlaub')).toHaveLength(3);
+    expect(screen.queryByTitle('Unsichtbar')).toBeNull();
+  });
+});
+
+describe('BlockerList Reihenfolge (PERF-04)', () => {
+  it('date groups and rows keep the pre-change order and labels', () => {
+    // Jeder dritte Blocker, damit Serien-/Feed-Termine gemischt und nicht vorsortiert ankommen.
+    const subset = dataset.blockers.filter((_, i) => i % 3 === 0);
+    const colorMap: Record<number, string> = {};
+    render(
+      <BlockerList
+        blockers={subset}
+        members={dataset.members}
+        memberColorMap={colorMap}
+        memberFilter={null}
+        onMemberFilterChange={() => {}}
+        includePast={false}
+        onIncludePastChange={() => {}}
+        onEdit={() => {}}
+      />,
+    );
+
+    // Erwartung unabhaengig berechnet: Gruppenschluessel aufsteigend, Zeilen in Eingabereihenfolge.
+    const byKey = new Map<string, Blocker[]>();
+    for (const b of subset) {
+      const key = format(parseLocalISO(b.start_at), 'yyyy-MM-dd');
+      byKey.set(key, [...(byKey.get(key) ?? []), b]);
+    }
+    const expectedKeys = [...byKey.keys()].sort();
+    const expectedIds = expectedKeys.flatMap((k) => byKey.get(k)!.map((b) => b.id));
+
+    const headers = [...document.querySelectorAll('[data-date]')];
+    expect(headers.map((h) => h.getAttribute('data-date'))).toEqual(expectedKeys);
+    expect(expectedKeys.length).toBeGreaterThan(50);
+
+    const rowIds = [...document.querySelectorAll('button[aria-controls^="blocker-detail-"]')].map(
+      (el) => Number(el.getAttribute('aria-controls')!.replace('blocker-detail-', '')),
+    );
+    expect(rowIds).toEqual(expectedIds);
+
+    // Label des ersten Tages wie zuvor: Wochentag, dd.MM.yyyy (CSS-capitalize aendert nur die Darstellung).
+    const firstDate = parseLocalISO(byKey.get(expectedKeys[0])![0].start_at);
+    expect(headers[0].textContent).toBe(format(firstDate, 'EEEE, dd.MM.yyyy', { locale: de }));
+  });
 });

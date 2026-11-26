@@ -43,31 +43,54 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
   return chunks;
 }
 
-/** Pre-compute which blockers touch each day in the current month view */
+/** Blocker mit einmal geparsten Grenzen (PERF-03: pro blockers-Aenderung, nicht pro Monat/Zelle). */
+interface ParsedBlocker {
+  blocker: Blocker;
+  start: Date;
+  end: Date;
+}
+
+/** Parst start/end jedes Blockers genau einmal; kaputte ISO-Strings fallen heraus. */
+function parseBlockers(blockers: Blocker[]): ParsedBlocker[] {
+  const parsed: ParsedBlocker[] = [];
+  for (const blocker of blockers) {
+    try {
+      parsed.push({
+        blocker,
+        start: parseLocalISO(blocker.start_at),
+        end: parseLocalISO(blocker.end_at),
+      });
+    } catch {
+      // skip kaputte ISO-Strings
+    }
+  }
+  return parsed;
+}
+
+/**
+ * Ordnet vorgeparste Blocker den Tagen der sichtbaren Spanne zu (yyyy-MM-dd -> Blocker).
+ * Ein Blocker liegt auf Tag D, wenn start <= Ende von D und end >= Anfang von D; pro Blocker
+ * werden nur die Tage der Schnittmenge mit der Spanne besucht, kein Filter pro Zelle.
+ */
 function buildBlockersForRange(
-  blockers: Blocker[],
+  parsed: ParsedBlocker[],
   visibleMembers: Set<number>,
   days: Date[],
-): Map<string, Blocker[]> {
-  const map = new Map<string, Blocker[]>();
+): Map<string, ParsedBlocker[]> {
+  const map = new Map<string, ParsedBlocker[]>();
+  for (const day of days) map.set(format(day, 'yyyy-MM-dd'), []);
+  if (days.length === 0) return map;
 
-  for (const day of days) {
-    const dayStart = startOfDay(day);
-    const dayEnd = endOfDay(day);
-    const key = format(day, 'yyyy-MM-dd');
+  const rangeStart = startOfDay(days[0]);
+  const rangeEnd = endOfDay(days[days.length - 1]);
 
-    const dayBlockers = blockers.filter((b) => {
-      if (!visibleMembers.has(b.member_id)) return false;
-      try {
-        const start = parseLocalISO(b.start_at);
-        const end = parseLocalISO(b.end_at);
-        return start <= dayEnd && end >= dayStart;
-      } catch {
-        return false;
-      }
-    });
-
-    map.set(key, dayBlockers);
+  for (const entry of parsed) {
+    if (!visibleMembers.has(entry.blocker.member_id)) continue;
+    if (entry.start > rangeEnd || entry.end < rangeStart) continue;
+    const first = entry.start > rangeStart ? entry.start : rangeStart;
+    for (let d = startOfDay(first); d <= entry.end && d <= rangeEnd; d = addDays(d, 1)) {
+      map.get(format(d, 'yyyy-MM-dd'))?.push(entry);
+    }
   }
 
   return map;
@@ -95,10 +118,13 @@ export function BlockerCalendar({
     return { allDays: days, weeks: chunkArray(days, 7) };
   }, [currentMonth]);
 
-  // Pre-group blockers by day (memoized so it only recomputes when blockers/visibility changes)
+  // PERF-03: start/end jedes Blockers einmal pro blockers-Aenderung parsen, nicht pro Monatswechsel.
+  const parsedBlockers = useMemo(() => parseBlockers(blockers), [blockers]);
+
+  // Pro Monat nur noch zuordnen (kein Parsen, kein Filter ueber alle Blocker pro Zelle).
   const blockersForDay = useMemo(
-    () => buildBlockersForRange(blockers, visibleMembers, allDays),
-    [blockers, visibleMembers, allDays],
+    () => buildBlockersForRange(parsedBlockers, visibleMembers, allDays),
+    [parsedBlockers, visibleMembers, allDays],
   );
 
   // Pre-group band events by yyyy-MM-dd so the per-cell render does not run
@@ -230,19 +256,10 @@ export function BlockerCalendar({
 
                   {/* Blocker strips — Gantt-style */}
                   <div className="flex flex-col gap-px flex-1 min-h-0">
-                    {dayBlockers.slice(0, 4).map((blocker) => {
+                    {dayBlockers.slice(0, 4).map(({ blocker, start, end }) => {
                       const color = memberColorMap[blocker.member_id] ?? '#6B7280';
-                      let blockerStart: Date;
-                      let blockerEnd: Date;
-                      try {
-                        blockerStart = parseLocalISO(blocker.start_at);
-                        blockerEnd = parseLocalISO(blocker.end_at);
-                      } catch {
-                        return null;
-                      }
-
-                      const startsThisDay = isSameDay(blockerStart, day);
-                      const endsThisDay = isSameDay(blockerEnd, day);
+                      const startsThisDay = isSameDay(start, day);
+                      const endsThisDay = isSameDay(end, day);
 
                       return (
                         <div
