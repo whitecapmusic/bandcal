@@ -145,63 +145,159 @@ pub struct SetupOutcome {
 /// NAS-DB wuerde ein Ueberschreiben die Zugangsdaten des anderen
 /// Bandmitglieds zerstoeren).
 pub(crate) async fn encrypt_plaintext_credentials(db: &SqlitePool) -> Result<bool, sqlx::Error> {
-    let mut tx = db.begin().await?;
+    // EINE explizit gehaltene Verbindung: `PRAGMA secure_delete` und
+    // `wal_checkpoint` gelten pro Verbindung, der Pool verteilt Statements
+    // sonst auf beliebige Verbindungen.
+    let mut conn = db.acquire().await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
 
-    let row = sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
-        .fetch_one(&mut *tx)
-        .await?;
-    let smtp: String = row.get("smtp_password");
-    let caldav: String = row.get("caldav_password");
+    let mut prev_secure_delete: Option<i64> = None;
+    let mut encrypted_any = false;
 
-    // D-11: idempotent per Praefix-Check -- leer oder bereits "enc:v1:" -> skip.
-    // D-11a: is_empty() ist Pflicht -- sonst meldet die UI nach einem
-    // CalDAV-Disconnect faelschlich "Passwort hinterlegt", und der Sweep waere
-    // gegenueber dem Disconnect-Pfad nicht mehr idempotent.
-    let needs_smtp = !smtp.is_empty() && !smtp.starts_with(crate::crypto::ENC_PREFIX);
-    let needs_caldav = !caldav.is_empty() && !caldav.starts_with(crate::crypto::ENC_PREFIX);
-
-    if needs_smtp || needs_caldav {
-        let new_smtp = if needs_smtp {
-            crate::crypto::encrypt_secret(&smtp).map_err(|_e| {
-                sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
-            })?
-        } else {
-            smtp.clone()
-        };
-        let new_caldav = if needs_caldav {
-            crate::crypto::encrypt_secret(&caldav).map_err(|_e| {
-                sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
-            })?
-        } else {
-            caldav.clone()
-        };
-        sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
-            .bind(new_smtp)
-            .bind(new_caldav)
-            .execute(&mut *tx)
+    let body = async {
+        let row = sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
+            .fetch_one(&mut *tx)
             .await?;
-        log::info!("Zugangsdaten-Sweep: Klartext-Passwoerter nachverschluesselt");
-    }
+        let smtp: String = row.get("smtp_password");
+        let caldav: String = row.get("caldav_password");
 
-    // D-10/D-14-Erkennung, GETRENNT vom Schreibpfad: fuer jede Spalte, die
-    // bereits mit dem Praefix beginnt (also NICHT im obigen Zweig behandelt
-    // wurde), probeweise entschluesseln. Schlaegt das fehl, wird nur das
-    // Rueckgabeflag gesetzt und geloggt -- niemals geschrieben.
-    let mut unreadable = false;
-    for (column, value) in [("smtp_password", &smtp), ("caldav_password", &caldav)] {
-        if value.starts_with(crate::crypto::ENC_PREFIX)
-            && crate::crypto::decrypt_secret(value).is_err()
+        // D-11: idempotent per Praefix-Check -- leer oder bereits "enc:v1:" -> skip.
+        // D-11a: is_empty() ist Pflicht -- sonst meldet die UI nach einem
+        // CalDAV-Disconnect faelschlich "Passwort hinterlegt", und der Sweep waere
+        // gegenueber dem Disconnect-Pfad nicht mehr idempotent.
+        let needs_smtp = !smtp.is_empty() && !smtp.starts_with(crate::crypto::ENC_PREFIX);
+        let needs_caldav = !caldav.is_empty() && !caldav.starts_with(crate::crypto::ENC_PREFIX);
+
+        if needs_smtp || needs_caldav {
+            let new_smtp = if needs_smtp {
+                crate::crypto::encrypt_secret(&smtp).map_err(|_e| {
+                    sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
+                })?
+            } else {
+                smtp.clone()
+            };
+            let new_caldav = if needs_caldav {
+                crate::crypto::encrypt_secret(&caldav).map_err(|_e| {
+                    sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
+                })?
+            } else {
+                caldav.clone()
+            };
+            // T3: Der Klartext darf nach dem Sweep nirgends in der DB-Datei
+            // zurueckbleiben. `secure_delete` ueberschreibt freigegebene
+            // Bereiche mit Nullen (Gegenstueck: `plain_update_alone_leaves_
+            // cleartext_in_file_bytes`, SEC-01). EHRLICHER STAND: fuer die
+            // aktuelle `settings`-Seite war die Hauptdatei auch ohne diesen
+            // Schritt sauber (empirisch, kein Test kippt ohne ihn) -- er ist
+            // Absicherung gegen Seitenlayout-Aenderungen, die tragende Wirkung
+            // gegen die `-wal`-Reste hat der Checkpoint unten.
+            // Wert merken, damit er danach wiederhergestellt werden kann.
+            prev_secure_delete = Some(
+                sqlx::query_scalar::<_, i64>("PRAGMA secure_delete")
+                    .fetch_one(&mut *tx)
+                    .await?,
+            );
+            sqlx::query("PRAGMA secure_delete = ON")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
+                .bind(new_smtp)
+                .bind(new_caldav)
+                .execute(&mut *tx)
+                .await?;
+            encrypted_any = true;
+            log::info!("Zugangsdaten-Sweep: Klartext-Passwoerter nachverschluesselt");
+        }
+
+        // D-10/D-14-Erkennung, GETRENNT vom Schreibpfad: fuer jede Spalte, die
+        // bereits mit dem Praefix beginnt (also NICHT im obigen Zweig behandelt
+        // wurde), probeweise entschluesseln. Schlaegt das fehl, wird nur das
+        // Rueckgabeflag gesetzt und geloggt -- niemals geschrieben.
+        let mut unreadable = false;
+        for (column, value) in [("smtp_password", &smtp), ("caldav_password", &caldav)] {
+            if value.starts_with(crate::crypto::ENC_PREFIX)
+                && crate::crypto::decrypt_secret(value).is_err()
+            {
+                unreadable = true;
+                log::warn!(
+                    "Zugangsdaten-Sweep: {} ist auf diesem Rechner nicht lesbar -- Wert bleibt unveraendert",
+                    column
+                );
+            }
+        }
+        Ok::<bool, sqlx::Error>(unreadable)
+    }
+    .await;
+
+    let outcome = match body {
+        Ok(unreadable) => tx.commit().await.map(|_| unreadable),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    };
+
+    // `secure_delete` zurueck auf den vorherigen Wert -- die Verbindung geht
+    // in den Pool zurueck und soll sich danach nicht anders verhalten.
+    if let Some(prev) = prev_secure_delete {
+        if let Err(e) = sqlx::query(&format!("PRAGMA secure_delete = {}", prev))
+            .execute(&mut *conn)
+            .await
         {
-            unreadable = true;
             log::warn!(
-                "Zugangsdaten-Sweep: {} ist auf diesem Rechner nicht lesbar -- Wert bleibt unveraendert",
-                column
+                "Zugangsdaten-Sweep: secure_delete nicht zurueckgesetzt: {}",
+                e
             );
         }
     }
 
-    tx.commit().await?;
+    let unreadable = outcome?;
+
+    // T3: Die alten Klartext-Frames stehen nach dem Commit weiter im `-wal`
+    // (ein WAL-Reset kuerzt die Datei nicht, `pool.close()` loescht sie nicht
+    // zuverlaessig). TRUNCATE checkpointet UND kuerzt das WAL auf 0 Bytes.
+    // Nur wenn der Sweep tatsaechlich etwas verschluesselt hat -- der Normalfall
+    // (alles bereits `enc:v1:`) bekommt keinen Mehraufwand. Ein gescheiterter
+    // Checkpoint bricht den Start NICHT ab (Verfuegbarkeit vor Kosmetik),
+    // wird aber laut geloggt.
+    if encrypted_any {
+        truncate_wal_after_sweep(&mut conn).await;
+    }
+
     Ok(unreadable)
+}
+
+/// `PRAGMA wal_checkpoint(TRUNCATE)` auf der uebergebenen Verbindung; ein
+/// einziger kurzer Wiederholungsversuch bei `busy != 0`. Im DELETE-Journal-
+/// Modus (Netzwerk-DB) ist der Aufruf ein No-op und liefert `(0, -1, -1)`.
+/// Scheitern wird nur geloggt, nie propagiert.
+async fn truncate_wal_after_sweep(conn: &mut sqlx::SqliteConnection) {
+    for attempt in 0..2 {
+        match sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&mut *conn)
+            .await
+        {
+            Ok(row) => {
+                let busy: i64 = row.try_get(0).unwrap_or(1);
+                if busy == 0 {
+                    return;
+                }
+                if attempt == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "Zugangsdaten-Sweep: WAL-Checkpoint fehlgeschlagen, Klartext-Reste im -wal moeglich: {}",
+                    e
+                );
+                return;
+            }
+        }
+    }
+    log::warn!(
+        "Zugangsdaten-Sweep: WAL-Checkpoint blockiert (busy), Klartext-Reste im -wal moeglich"
+    );
 }
 
 /// Reine, `App`-freie Pfad-/Config-Aufloesung (PERS-03/PERS-05/PERS-09).
@@ -897,6 +993,8 @@ mod tests {
             .await
             .expect("insert");
             // NUR das UPDATE -- ohne secure_delete, ohne VACUUM.
+            // (Live-Pfad analog: `encrypt_plaintext_credentials` setzt
+            // secure_delete und checkpointet das WAL -- T3.)
             sqlx::query("UPDATE settings SET smtp_password = '', caldav_password = ''")
                 .execute(&pool)
                 .await
