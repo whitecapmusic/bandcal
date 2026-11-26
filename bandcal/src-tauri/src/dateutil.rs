@@ -8,6 +8,24 @@ pub fn format_utc_canonical(dt: chrono::DateTime<chrono::Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }
 
+/// Fail-closed Datumspraefix (`YYYY-MM-DD`) eines Datums-/Zeitstempel-Strings (MAIL-05).
+///
+/// Ersetzt die ungeprueften `&s[..10]`-Slices: `str::get(..10)` liefert `None` bei
+/// kuerzerem Input UND bei einer Zeichengrenzen-Verletzung (Multibyte-Zeichen ueber
+/// Byte 10), statt zu paniken. Anschliessend muss der Praefix ein echtes
+/// Kalenderdatum sein. Fehlertext deutsch, Eingabe auf 40 Zeichen gekuerzt.
+pub fn date_prefix(s: &str) -> Result<&str, String> {
+    let invalid = || {
+        format!(
+            "Ungültiges Datum '{}'",
+            s.chars().take(40).collect::<String>()
+        )
+    };
+    let prefix = s.get(..10).ok_or_else(invalid)?;
+    chrono::NaiveDate::parse_from_str(prefix, "%Y-%m-%d").map_err(|_| invalid())?;
+    Ok(prefix)
+}
+
 /// Normalize any RFC 3339 datetime string to canonical `.000Z` format.
 ///
 /// Handles both `+00:00` and `Z` suffixes, as well as non-zero offsets (e.g., `+01:00`).
@@ -232,6 +250,29 @@ mod tests {
     use super::*;
     use chrono::{NaiveDate, TimeZone, Utc};
     use icalendar::{CalendarDateTime, DatePerhapsTime};
+
+    #[test]
+    fn mail05_date_prefix_accepts_canonical() {
+        assert_eq!(date_prefix("2026-11-26T00:00:00.000Z"), Ok("2026-11-26"));
+        assert_eq!(date_prefix("2026-11-26"), Ok("2026-11-26"));
+    }
+
+    #[test]
+    fn mail05_date_prefix_rejects_short_and_multibyte() {
+        assert!(date_prefix("2026-11").is_err());
+        assert!(date_prefix("").is_err());
+        // 'ä' (2 Byte) belegt Byte 9-10 -> Byte 10 liegt mitten im Zeichen
+        let straddle = "2026-01-0ä-01T00:00:00.000Z";
+        assert!(!straddle.is_char_boundary(10));
+        assert!(date_prefix(straddle).is_err());
+        // Praefix 10 Byte lang, aber kein Datum
+        assert!(date_prefix("abcdefghijk").is_err());
+        assert!(date_prefix("2026-13-45T00:00:00Z").is_err());
+        // Fehlertext ist deutsch und auf 40 Zeichen gekuerzt
+        let long = "x".repeat(100);
+        let msg = date_prefix(&long).unwrap_err();
+        assert_eq!(msg, format!("Ungültiges Datum '{}'", "x".repeat(40)));
+    }
 
     #[test]
     fn test_format_utc_canonical() {

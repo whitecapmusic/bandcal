@@ -228,11 +228,16 @@ pub fn build_ics(
 
     if all_day {
         // All-day: VALUE=DATE format (RFC 5545 §3.3.4)
-        let start_date_str = &dtstart[..10]; // "YYYY-MM-DD"
+        // MAIL-05: fail-closed statt ungeprueftem Byte-Slice (korrupte DB-Werte -> Err, kein Panic)
+        let start_date_str = crate::dateutil::date_prefix(dtstart).map_err(|e| {
+            crate::error::AppError::Other(format!("build_ics: ungültiges Start-Datum: {}", e))
+        })?; // "YYYY-MM-DD"
         let dtstart_date = start_date_str.replace('-', "");
 
         // DTEND is exclusive: parse end date and add 1 day
-        let end_date_str = &dtend[..10];
+        let end_date_str = crate::dateutil::date_prefix(dtend).map_err(|e| {
+            crate::error::AppError::Other(format!("build_ics: ungültiges End-Datum: {}", e))
+        })?;
         let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").map_err(|e| {
             crate::error::AppError::Other(format!(
                 "build_ics: ungültiges End-Datum '{}': {}",
@@ -334,6 +339,46 @@ mod tests {
                 role: "Manager".to_string(),
             },
         ]
+    }
+
+    fn build_all_day_ics(start: &str, end: &str) -> crate::error::Result<String> {
+        build_ics(
+            "REQUEST",
+            "abc-123",
+            0,
+            "CONFIRMED",
+            "Ganztags",
+            None,
+            None,
+            start,
+            end,
+            true,
+            "Max Mustermann",
+            "max@band.de",
+            &make_attendees(),
+        )
+    }
+
+    #[test]
+    fn mail05_build_ics_all_day_corrupt_start_errs() {
+        // kurz / Multibyte ueber Byte 10 / kein Datum: vor dem Fix Panic
+        for bad in ["2026-1", "", "2026-01-0ä-01T00:00:00Z", "abcdefghijk"] {
+            let res = build_all_day_ics(bad, "2026-03-16T00:00:00.000Z");
+            assert!(res.is_err(), "Start {bad:?} muss Err liefern");
+        }
+    }
+
+    #[test]
+    fn mail05_build_ics_all_day_corrupt_end_errs() {
+        for bad in ["2026-1", "", "2026-01-0ä-01T00:00:00Z", "abcdefghijk"] {
+            let res = build_all_day_ics("2026-03-15T00:00:00.000Z", bad);
+            assert!(res.is_err(), "Ende {bad:?} muss Err liefern");
+        }
+        // Positivkontrolle: gueltige Werte bauen weiterhin
+        let ok = build_all_day_ics("2026-03-15T00:00:00.000Z", "2026-03-15T00:00:00.000Z")
+            .expect("gueltig");
+        assert!(ok.contains("DTSTART;VALUE=DATE:20260315"));
+        assert!(ok.contains("DTEND;VALUE=DATE:20260316"));
     }
 
     fn build_request_ics() -> String {
