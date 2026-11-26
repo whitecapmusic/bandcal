@@ -261,9 +261,20 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     errorContext: 'Termin konnte nicht gespeichert werden',
   });
 
+  // [EVT-03] eventMemberIds is read via ref inside the open effect instead of
+  // being a dependency: the parent derives it from memberMap[event.id], which
+  // gets a new array identity on every background reload. As a dependency it
+  // re-ran initForm and wiped what the user was typing. Declared BEFORE the
+  // open effect so the ref is current when initForm runs.
+  const eventMemberIdsRef = useRef(eventMemberIds);
+  useEffect(() => {
+    eventMemberIdsRef.current = eventMemberIds;
+  });
+
   // Reset form on open/close
   useEffect(() => {
     if (!open) return;
+    const currentEventMemberIds = eventMemberIdsRef.current;
 
     let ignore = false;
 
@@ -318,9 +329,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         // wird er uebernommen; ist er unbekannt, wird er HIER autoritativ
         // per Einzel-Call nachgeladen. Schlaegt auch das fehl, bleibt
         // recipientsLoaded=false — handleSubmit blockiert dann das Speichern.
-        if (eventMemberIds !== undefined) {
-          setRecipientIds(eventMemberIds);
-          setOriginalRecipientIds(eventMemberIds);
+        if (currentEventMemberIds !== undefined) {
+          setRecipientIds(currentEventMemberIds);
+          setOriginalRecipientIds(currentEventMemberIds);
           setRecipientsLoaded(true);
         } else {
           try {
@@ -441,7 +452,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     return () => {
       ignore = true;
     };
-  }, [open, event, eventMemberIds, initialDate, prefill, setSaveError]);
+  }, [open, event, initialDate, prefill, setSaveError]);
 
   async function handleDelete(): Promise<void> {
     if (!event) return;

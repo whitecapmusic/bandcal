@@ -225,6 +225,72 @@ describe('useEventForm', () => {
       expect(result.current.saveError).toContain('Teilnehmer');
       expect(mockUpdateEvent).not.toHaveBeenCalled();
     });
+
+    it('keeps edits when eventMemberIds identity changes (EVT-03)', async () => {
+      // Arrange — open edit form for event 1 with members [1,2]
+      const { result, rerender } = renderHook((p: UseEventFormParams) => useEventForm(p), {
+        initialProps: makeParams({ event: mockEvent, eventMemberIds: [1, 2] }),
+      });
+      await waitFor(() => {
+        expect(result.current.title).toBe('Bandprobe');
+      });
+
+      // Act — user edits title and selection ...
+      act(() => {
+        result.current.setTitle('Neu');
+        result.current.setRecipientIds([2]);
+      });
+      // ... then a background reload hands in a fresh array with the same content
+      rerender(makeParams({ event: mockEvent, eventMemberIds: [1, 2] }));
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // Assert — edits survive
+      expect(result.current.title).toBe('Neu');
+      expect(result.current.recipientIds).toEqual([2]);
+    });
+
+    it('reinitialises on different event id (EVT-03)', async () => {
+      // Arrange
+      const params = makeParams({ event: mockEvent, eventMemberIds: [1, 2] });
+      const { result, rerender } = renderHook((p: UseEventFormParams) => useEventForm(p), {
+        initialProps: params,
+      });
+      await waitFor(() => {
+        expect(result.current.title).toBe('Bandprobe');
+      });
+      act(() => {
+        result.current.setTitle('Neu');
+      });
+
+      // Act — a different event is opened
+      const other = { ...mockEvent, id: 8, title: 'Anderer Termin' };
+      rerender(makeParams({ event: other, eventMemberIds: [3] }));
+
+      // Assert
+      await waitFor(() => {
+        expect(result.current.title).toBe('Anderer Termin');
+      });
+      expect(result.current.recipientIds).toEqual([3]);
+    });
+
+    it('still loads members when eventMemberIds is undefined (EVT-03)', async () => {
+      // Arrange
+      mockGetEventMembers.mockResolvedValue([5, 6]);
+
+      // Act
+      const { result } = renderHook(() =>
+        useEventForm(makeParams({ event: mockEvent, eventMemberIds: undefined })),
+      );
+
+      // Assert — loaded exactly once for this event
+      await waitFor(() => {
+        expect(result.current.recipientIds).toEqual([5, 6]);
+      });
+      expect(mockGetEventMembers).toHaveBeenCalledTimes(1);
+      expect(mockGetEventMembers).toHaveBeenCalledWith(mockEvent.id);
+    });
   });
 
   describe('prefill mode', () => {
