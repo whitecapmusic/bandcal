@@ -197,6 +197,65 @@ async fn insert_send_log(
     }
 }
 
+/// MAIL-04: process-wide send lock. A manual "Einladung senden" and the
+/// `full_sync` mail phase both end in `send_invitation_inner` /
+/// `send_cancel_inner`; without serialization both can pass the duplicate guard
+/// before either has written its send-log row and the recipient gets the mail
+/// twice. The lock is taken once at the top of each of those two entry points
+/// (they never call each other — tokio's Mutex is not reentrant) and covers
+/// guard check, SMTP send and `insert_send_log`.
+static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Acquire the process-wide send lock (see `SEND_LOCK`).
+pub(crate) async fn acquire_send_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    SEND_LOCK.lock().await
+}
+
+/// MAIL-04: duplicate guard shared by all three production sites. `true` when a
+/// `sent` row for this event/member/method at `sequence_sent >= min_seq`
+/// already exists. The `Result` is NOT collapsed: a DB error must never read
+/// as "not sent yet" (old `unwrap_or(0)` turned a DB hiccup into a resend).
+pub(crate) async fn recipient_already_sent(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+    member_id: i64,
+    min_seq: i64,
+    method: &str,
+) -> std::result::Result<bool, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM event_send_log \
+         WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
+         AND method = ? AND status = 'sent'",
+    )
+    .bind(event_id)
+    .bind(member_id)
+    .bind(min_seq)
+    .bind(method)
+    .fetch_one(db)
+    .await?;
+    Ok(count > 0)
+}
+
+/// Outcome of the duplicate guard for one recipient.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GuardDecision {
+    /// Already sent at this sequence — skip silently.
+    Skip,
+    /// Not sent yet — proceed.
+    Send,
+    /// Guard query failed — count the recipient as failed, never send.
+    Fail(String),
+}
+
+/// MAIL-04: fail-closed mapping of the guard query result.
+pub(crate) fn guard_decision(r: std::result::Result<bool, sqlx::Error>) -> GuardDecision {
+    match r {
+        Ok(true) => GuardDecision::Skip,
+        Ok(false) => GuardDecision::Send,
+        Err(e) => GuardDecision::Fail(format!("Versandstatus konnte nicht geprüft werden: {e}")),
+    }
+}
+
 /// Build the plain-text email body in German.
 #[allow(clippy::too_many_arguments)]
 fn build_plain_text(
@@ -950,6 +1009,9 @@ pub(crate) async fn send_invitation_inner(
     use sqlx::Row;
     use tauri::Emitter;
 
+    // MAIL-04: serialize guard check + SMTP send + send-log insert process-wide.
+    let _send_guard = acquire_send_lock().await;
+
     // L10: optional shared Settings (full_sync loads once and threads them in,
     // avoiding K Singleton-Reads). None -> per-call load preserves the single-call
     // contract for direct callers.
@@ -1119,27 +1181,39 @@ pub(crate) async fn send_invitation_inner(
         let member_email: String = member.get("email");
 
         // Per-member duplicate guard: skip if CANCEL already sent at >= this sequence
-        let already_sent: bool = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM event_send_log \
-             WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
-             AND method = 'CANCEL' AND status = 'sent'",
-        )
-        .bind(event_id)
-        .bind(member_id)
-        .bind(event_seq)
-        .fetch_one(db)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if already_sent {
-            log::debug!(
-                "Ueberspringe CANCEL (removed member) {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                member_email,
-                event_seq,
-                event_id
-            );
-            continue;
+        // MAIL-04: a failing guard query fails the recipient closed (never a resend).
+        match guard_decision(
+            recipient_already_sent(db, event_id, member_id, event_seq, "CANCEL").await,
+        ) {
+            GuardDecision::Skip => {
+                log::debug!(
+                    "Ueberspringe CANCEL (removed member) {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                    member_email,
+                    event_seq,
+                    event_id
+                );
+                continue;
+            }
+            GuardDecision::Send => {}
+            GuardDecision::Fail(msg) => {
+                log::error!(
+                    "Duplikat-Pruefung (CANCEL removed-member) fehlgeschlagen fuer member_id={}: {}",
+                    member_id,
+                    msg
+                );
+                failed += 1;
+                errors.push(format!("{}: {}", member_name, msg));
+                let _ = app.emit(
+                    "send_progress",
+                    SendProgress {
+                        current: rm_idx + 1,
+                        total,
+                        member_name: member_name.clone(),
+                        success: false,
+                    },
+                );
+                continue;
+            }
         }
 
         // MAIL-01 / Landmine L-1: the removed member is by definition NOT in
@@ -1299,27 +1373,39 @@ pub(crate) async fn send_invitation_inner(
         let member_email: String = member.get("email");
 
         // Per-member duplicate guard: skip if already sent at this or higher sequence
-        let already_sent: bool = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM event_send_log \
-             WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
-             AND method = 'REQUEST' AND status = 'sent'",
-        )
-        .bind(event_id)
-        .bind(member_id)
-        .bind(event_seq)
-        .fetch_one(db)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if already_sent {
-            log::debug!(
-                "Ueberspringe {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                member_email,
-                event_seq,
-                event_id
-            );
-            continue;
+        // MAIL-04: a failing guard query fails the recipient closed (never a resend).
+        match guard_decision(
+            recipient_already_sent(db, event_id, member_id, event_seq, "REQUEST").await,
+        ) {
+            GuardDecision::Skip => {
+                log::debug!(
+                    "Ueberspringe {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                    member_email,
+                    event_seq,
+                    event_id
+                );
+                continue;
+            }
+            GuardDecision::Send => {}
+            GuardDecision::Fail(msg) => {
+                log::error!(
+                    "Duplikat-Pruefung (REQUEST) fehlgeschlagen fuer member_id={}: {}",
+                    member_id,
+                    msg
+                );
+                failed += 1;
+                errors.push(format!("{}: {}", member_name, msg));
+                let _ = app.emit(
+                    "send_progress",
+                    SendProgress {
+                        current: removed_members.len() + i + 1,
+                        total,
+                        member_name: member_name.clone(),
+                        success: false,
+                    },
+                );
+                continue;
+            }
         }
 
         // Build ICS for this send
@@ -1623,6 +1709,9 @@ pub(crate) async fn send_cancel_inner(
     use sqlx::Row;
     use tauri::Emitter;
 
+    // MAIL-04: serialize guard check + SMTP send + send-log insert process-wide.
+    let _send_guard = acquire_send_lock().await;
+
     log::info!(
         "Absage-E-Mail senden (inner): Event {} (mutate_status_and_seq={})",
         event_id,
@@ -1732,27 +1821,39 @@ pub(crate) async fn send_cancel_inner(
         let member_email: String = member.email.clone();
 
         // Per-member duplicate guard: skip if already sent CANCEL at this or higher sequence
-        let already_sent: bool = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM event_send_log \
-             WHERE event_id = ? AND member_id = ? AND sequence_sent >= ? \
-             AND method = 'CANCEL' AND status = 'sent'",
-        )
-        .bind(event_id)
-        .bind(member_id)
-        .bind(event_seq)
-        .fetch_one(db)
-        .await
-        .unwrap_or(0)
-            > 0;
-
-        if already_sent {
-            log::debug!(
-                "Ueberspringe CANCEL {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                member_email,
-                event_seq,
-                event_id
-            );
-            continue;
+        // MAIL-04: a failing guard query fails the recipient closed (never a resend).
+        match guard_decision(
+            recipient_already_sent(db, event_id, member_id, event_seq, "CANCEL").await,
+        ) {
+            GuardDecision::Skip => {
+                log::debug!(
+                    "Ueberspringe CANCEL {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                    member_email,
+                    event_seq,
+                    event_id
+                );
+                continue;
+            }
+            GuardDecision::Send => {}
+            GuardDecision::Fail(msg) => {
+                log::error!(
+                    "Duplikat-Pruefung (CANCEL) fehlgeschlagen fuer member_id={}: {}",
+                    member_id,
+                    msg
+                );
+                failed += 1;
+                errors.push(format!("{}: {}", member_name, msg));
+                let _ = app.emit(
+                    "send_progress",
+                    SendProgress {
+                        current: i + 1,
+                        total,
+                        member_name: member_name.clone(),
+                        success: false,
+                    },
+                );
+                continue;
+            }
         }
 
         let ics = build_ics(
@@ -2418,6 +2519,134 @@ mod tests {
                     attendee_emails
                 );
             }
+        });
+    }
+
+    // ----- MAIL-04: duplicate guard fails closed + send lock serializes -----
+
+    /// Insert one `event_send_log` row with explicit `sent_at`.
+    async fn insert_log_row(
+        pool: &sqlx::SqlitePool,
+        event_id: i64,
+        member_id: i64,
+        seq: i64,
+        method: &str,
+        status: &str,
+        sent_at: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO event_send_log              (event_id, member_id, sequence_sent, method, status, sent_at)              VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .bind(seq)
+        .bind(method)
+        .bind(status)
+        .bind(sent_at)
+        .execute(pool)
+        .await
+        .expect("insert send log row");
+    }
+
+    #[test]
+    fn mail04_guard_decision_err_is_fail() {
+        // Old behaviour: unwrap_or(0) > 0 == false == "send". An Err must now
+        // be a Fail, never Send.
+        let d = guard_decision(Err(sqlx::Error::PoolClosed));
+        match d {
+            GuardDecision::Fail(msg) => assert!(
+                msg.starts_with("Versandstatus konnte nicht geprüft werden"),
+                "German error text expected, got {msg:?}"
+            ),
+            other => panic!("guard error must fail closed, got {other:?}"),
+        }
+        assert_eq!(guard_decision(Ok(true)), GuardDecision::Skip);
+        assert_eq!(guard_decision(Ok(false)), GuardDecision::Send);
+    }
+
+    #[test]
+    fn mail04_recipient_already_sent_closed_pool_errs() {
+        block_on(async {
+            let pool = mem_pool().await;
+            pool.close().await;
+            let r = recipient_already_sent(&pool, 1, 1, 0, "REQUEST").await;
+            assert!(r.is_err(), "closed pool must surface as Err, got {r:?}");
+            assert!(matches!(guard_decision(r), GuardDecision::Fail(_)));
+        });
+    }
+
+    #[test]
+    fn mail04_recipient_already_sent_counts_matching_rows() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 2).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "member", 1).await;
+            insert_member(&pool, 2, "Bert", "bert@band.de", "member", 1).await;
+
+            // Only a failed row, wrong member, wrong method, too-low sequence:
+            // none of them may count.
+            insert_log_row(&pool, 1, 1, 2, "REQUEST", "failed", "2026-11-26 10:00:00").await;
+            insert_log_row(&pool, 1, 2, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            insert_log_row(&pool, 1, 1, 2, "CANCEL", "sent", "2026-11-26 10:00:00").await;
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            assert!(!recipient_already_sent(&pool, 1, 1, 2, "REQUEST")
+                .await
+                .unwrap());
+
+            // The matching row (sent, same member, method, seq >= min_seq).
+            insert_log_row(&pool, 1, 1, 3, "REQUEST", "sent", "2026-11-26 10:00:01").await;
+            assert!(recipient_already_sent(&pool, 1, 1, 2, "REQUEST")
+                .await
+                .unwrap());
+            // Sequence above everything logged -> not yet sent.
+            assert!(!recipient_already_sent(&pool, 1, 1, 4, "REQUEST")
+                .await
+                .unwrap());
+        });
+    }
+
+    /// Runs the production protocol of one recipient: lock -> guard -> (SMTP
+    /// stand-in) -> send log, writing the log row only when the guard said Send.
+    async fn one_recipient_protocol(pool: sqlx::SqlitePool) {
+        let _guard = acquire_send_lock().await;
+        let decision = guard_decision(recipient_already_sent(&pool, 1, 1, 1, "REQUEST").await);
+        if decision == GuardDecision::Send {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            insert_send_log(&pool, 1, 1, 1, "REQUEST", "sent", None)
+                .await
+                .expect("insert_send_log");
+        }
+    }
+
+    #[test]
+    fn mail04_lock_serializes_guard_and_log() {
+        block_on(async {
+            // Shared-cache in-memory DB so both tasks really use 2 connections
+            // against one database.
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(2)
+                .connect("sqlite:file:mail04_lock?mode=memory&cache=shared")
+                .await
+                .expect("shared in-memory sqlite");
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("migrations");
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "member", 1).await;
+
+            let a = tokio::spawn(one_recipient_protocol(pool.clone()));
+            let b = tokio::spawn(one_recipient_protocol(pool.clone()));
+            a.await.expect("task a");
+            b.await.expect("task b");
+
+            let sent: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM event_send_log                  WHERE event_id = 1 AND member_id = 1 AND status = 'sent'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            assert_eq!(sent, 1, "send lock must let exactly one task send");
         });
     }
 }
