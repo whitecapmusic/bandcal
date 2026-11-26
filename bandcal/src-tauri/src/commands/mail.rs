@@ -2705,6 +2705,34 @@ mod tests {
         });
     }
 
+    /// Seam guard for MAIL-04: the protocol test above uses a stand-in flow, so
+    /// it stays green if a production entry point drops the lock. This scans the
+    /// production source: in both send entry points the lock must be taken before
+    /// the first duplicate-guard query and before the first SMTP send.
+    #[test]
+    fn mail04_entry_points_take_lock_before_guard_and_send() {
+        let src = include_str!("mail.rs");
+        for entry in [
+            "pub(crate) async fn send_invitation_inner(",
+            "pub(crate) async fn send_cancel_inner(",
+        ] {
+            let start = src.find(entry).expect("entry point present");
+            let body = &src[start..];
+            let lock = body
+                .find("acquire_send_lock().await")
+                .unwrap_or_else(|| panic!("{entry} must take the send lock"));
+            let guard = body
+                .find("recipient_already_sent(")
+                .expect("guard query present");
+            let send = body.find("mailer.send").expect("SMTP send present");
+            assert!(
+                lock < guard,
+                "{entry}: lock must precede the duplicate guard"
+            );
+            assert!(lock < send, "{entry}: lock must precede the SMTP send");
+        }
+    }
+
     // ----- MAIL-07: same-second log rows resolve to the highest id -----
 
     #[test]
