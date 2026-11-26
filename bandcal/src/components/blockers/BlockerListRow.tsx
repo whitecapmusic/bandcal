@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { format, isSameDay } from 'date-fns';
 import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
@@ -27,7 +27,7 @@ function formatDateRange(startIso: string, endIso: string): string {
   }
 }
 
-export function BlockerListRow({
+export const BlockerListRow = memo(function BlockerListRow({
   blocker,
   memberName,
   memberColor,
@@ -37,7 +37,10 @@ export function BlockerListRow({
   const [expanded, setExpanded] = useState(false);
   const isManual = blocker.source === 'manual';
   const isDeletable = blocker.deletable === 1;
-  const dateRange = formatDateRange(blocker.start_at, blocker.end_at);
+  const dateRange = useMemo(
+    () => formatDateRange(blocker.start_at, blocker.end_at),
+    [blocker.start_at, blocker.end_at],
+  );
   const detailId = `blocker-detail-${blocker.id}`;
 
   return (
@@ -145,4 +148,4 @@ export function BlockerListRow({
       )}
     </div>
   );
-}
+});

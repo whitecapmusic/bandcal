@@ -207,14 +207,15 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setPopupAnchor(null);
   }
 
-  function handlePopupEdit(blocker: Blocker) {
+  // PERF-04: stabile Identitaet (nur State-Setter), damit memo(BlockerList) beim Monatswechsel greift.
+  const handlePopupEdit = useCallback((blocker: Blocker) => {
     setPopupBlocker(null);
     setPopupAnchor(null);
     setEditBlocker(blocker);
     setModalInitialDate(null);
     setModalPrefilledMemberId(undefined);
     setModalOpen(true);
-  }
+  }, []);
 
   async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean, allMembers: boolean) {
     try {

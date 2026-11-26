@@ -1,4 +1,12 @@
-import { forwardRef, useImperativeHandle, useRef, useState } from 'react';
+import {
+  forwardRef,
+  memo,
+  useCallback,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { format } from 'date-fns';
 import { parseLocalISO } from '@/lib/dates';
 import { de } from 'date-fns/locale';
@@ -27,15 +35,20 @@ interface BlockerListProps {
 type GroupedBlockers = Array<{ dateKey: string; dateLabel: string; blockers: Blocker[] }>;
 
 function groupBlockersByDate(blockers: Blocker[]): GroupedBlockers {
-  const groups = new Map<string, Blocker[]>();
+  // Pro Tag: erstes geparstes Startdatum behalten, damit das Label ohne zweiten
+  // parseLocalISO-Aufruf (und ohne Z-Warnung auf dem dateKey) entsteht.
+  const groups = new Map<string, { date: Date; blockers: Blocker[] }>();
 
   for (const blocker of blockers) {
     try {
-      const dateKey = format(parseLocalISO(blocker.start_at), 'yyyy-MM-dd');
-      if (!groups.has(dateKey)) {
-        groups.set(dateKey, []);
+      const start = parseLocalISO(blocker.start_at);
+      const dateKey = format(start, 'yyyy-MM-dd');
+      const group = groups.get(dateKey);
+      if (group) {
+        group.blockers.push(blocker);
+      } else {
+        groups.set(dateKey, { date: start, blockers: [blocker] });
       }
-      groups.get(dateKey)!.push(blocker);
     } catch {
       // skip invalid dates
     }
@@ -44,232 +57,236 @@ function groupBlockersByDate(blockers: Blocker[]): GroupedBlockers {
   // Sort by date ascending
   const sorted = Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
 
-  return sorted.map(([dateKey, dayBlockers]) => {
-    // [FE-BUG-04 / D-10] Render-Pfad: dateKey aus format(...) — sollte nie kaputt sein,
-    // aber guard als Sicherheitsnetz.
+  return sorted.map(([dateKey, { date, blockers: dayBlockers }]) => {
+    // [FE-BUG-04 / D-10] Render-Pfad: guard als Sicherheitsnetz, Fallback auf den Rohstring.
     let dateLabel = dateKey;
     try {
-      const date = parseLocalISO(dateKey);
       dateLabel = format(date, 'EEEE, dd.MM.yyyy', { locale: de });
     } catch {
-      /* korrupter dateKey — Fallback auf Rohstring */
+      /* korruptes Datum — Fallback auf Rohstring */
     }
     return { dateKey, dateLabel, blockers: dayBlockers };
   });
 }
 
-export const BlockerList = forwardRef<BlockerListHandle, BlockerListProps>(function BlockerList(
-  {
-    blockers,
-    members,
-    memberColorMap,
-    memberFilter,
-    onMemberFilterChange,
-    includePast,
-    onIncludePastChange,
-    onEdit,
-    onDeleted,
-  },
-  ref,
-) {
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
-
-  // Delete confirmation state
-  const [deleteTarget, setDeleteTarget] = useState<Blocker | null>(null);
-  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
-  // D-03/C2: Umfangs-Vorschau fuer den Serien-Loesch-Dialog + Request-Guard
-  // gegen veraltete Antworten bei schnellem Zielwechsel (Runde 4, Luecke 3).
-  const [seriesScope, setSeriesScope] = useState<BlockerSeriesScope | null>(null);
-  const scopeReqRef = useRef(0);
-
-  useImperativeHandle(ref, () => ({
-    scrollToDate(date: Date) {
-      const dateKey = format(date, 'yyyy-MM-dd');
-      const container = scrollContainerRef.current;
-      if (!container) return;
-      const el = container.querySelector(`[data-date="${dateKey}"]`);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+// PERF-04: memo + stabile Props (Sperrtermine) -> kein Re-Render beim Monatswechsel.
+export const BlockerList = memo(
+  forwardRef<BlockerListHandle, BlockerListProps>(function BlockerList(
+    {
+      blockers,
+      members,
+      memberColorMap,
+      memberFilter,
+      onMemberFilterChange,
+      includePast,
+      onIncludePastChange,
+      onEdit,
+      onDeleted,
     },
-  }));
+    ref,
+  ) {
+    const scrollContainerRef = useRef<HTMLDivElement>(null);
 
-  const groups = groupBlockersByDate(blockers);
+    // Delete confirmation state
+    const [deleteTarget, setDeleteTarget] = useState<Blocker | null>(null);
+    const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+    // D-03/C2: Umfangs-Vorschau fuer den Serien-Loesch-Dialog + Request-Guard
+    // gegen veraltete Antworten bei schnellem Zielwechsel (Runde 4, Luecke 3).
+    const [seriesScope, setSeriesScope] = useState<BlockerSeriesScope | null>(null);
+    const scopeReqRef = useRef(0);
 
-  function getMemberName(memberId: number): string {
-    return members.find((m) => m.id === memberId)?.name ?? 'Unbekannt';
-  }
+    useImperativeHandle(ref, () => ({
+      scrollToDate(date: Date) {
+        const dateKey = format(date, 'yyyy-MM-dd');
+        const container = scrollContainerRef.current;
+        if (!container) return;
+        const el = container.querySelector(`[data-date="${dateKey}"]`);
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      },
+    }));
 
-  async function handleDeleteRequest(blocker: Blocker) {
-    const myReq = ++scopeReqRef.current;
-    setSeriesScope(null); // nie Counts eines vorherigen Ziels stehen lassen
-    if (blocker.recurrence_group_id) {
-      let scope: BlockerSeriesScope | null = null;
-      try {
-        scope = await api.getBlockerSeriesScope(blocker.id);
-      } catch (err) {
-        showApiError(err, 'Serienumfang konnte nicht ermittelt werden');
+    const groups = useMemo(() => groupBlockersByDate(blockers), [blockers]);
+
+    const memberNameById = useMemo(() => {
+      const map = new Map<number, string>();
+      for (const m of members) map.set(m.id, m.name);
+      return map;
+    }, [members]);
+
+    // Stabile Identitaet, damit memo(BlockerListRow) bei Dialog-State-Aenderungen greift.
+    const handleDeleteRequest = useCallback(async (blocker: Blocker) => {
+      const myReq = ++scopeReqRef.current;
+      setSeriesScope(null); // nie Counts eines vorherigen Ziels stehen lassen
+      if (blocker.recurrence_group_id) {
+        let scope: BlockerSeriesScope | null = null;
+        try {
+          scope = await api.getBlockerSeriesScope(blocker.id);
+        } catch (err) {
+          showApiError(err, 'Serienumfang konnte nicht ermittelt werden');
+        }
+        if (myReq !== scopeReqRef.current) return; // out-of-order-Antwort: veralteter Klick, komplett verwerfen
+        setSeriesScope(scope);
       }
-      if (myReq !== scopeReqRef.current) return; // out-of-order-Antwort: veralteter Klick, komplett verwerfen
-      setSeriesScope(scope);
+      setDeleteTarget(blocker);
+      setDeleteConfirmOpen(true);
+    }, []);
+
+    async function handleDeleteConfirm(deleteSeries: boolean, allMembers: boolean) {
+      if (!deleteTarget) return;
+      try {
+        await api.deleteBlocker(deleteTarget.id, deleteSeries, allMembers);
+        setDeleteConfirmOpen(false);
+        setDeleteTarget(null);
+        onDeleted?.();
+      } catch (err) {
+        showApiError(err, 'Blocker konnte nicht geloescht werden');
+      }
     }
-    setDeleteTarget(blocker);
-    setDeleteConfirmOpen(true);
-  }
 
-  async function handleDeleteConfirm(deleteSeries: boolean, allMembers: boolean) {
-    if (!deleteTarget) return;
-    try {
-      await api.deleteBlocker(deleteTarget.id, deleteSeries, allMembers);
-      setDeleteConfirmOpen(false);
-      setDeleteTarget(null);
-      onDeleted?.();
-    } catch (err) {
-      showApiError(err, 'Blocker konnte nicht geloescht werden');
-    }
-  }
+    const activeMembers = members.filter((m) => m.active === 1);
 
-  const activeMembers = members.filter((m) => m.active === 1);
+    return (
+      <div className="flex flex-col h-full">
+        {/* List header / filters */}
+        <div className="flex items-center gap-2 px-3 py-2 border-b border-border shrink-0 flex-wrap">
+          {/* Member filter dropdown */}
+          <select
+            value={memberFilter ?? ''}
+            onChange={(e) => {
+              const v = e.target.value;
+              onMemberFilterChange(v === '' ? null : Number(v));
+            }}
+            aria-label="Mitglied filtern"
+            className="text-xs rounded border border-input bg-background px-2 py-1 focus:outline-none focus:ring-1 focus:ring-ring"
+          >
+            <option value="">Alle Mitglieder</option>
+            {activeMembers.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
 
-  return (
-    <div className="flex flex-col h-full">
-      {/* List header / filters */}
-      <div className="flex items-center gap-2 px-3 py-2 border-b border-border shrink-0 flex-wrap">
-        {/* Member filter dropdown */}
-        <select
-          value={memberFilter ?? ''}
-          onChange={(e) => {
-            const v = e.target.value;
-            onMemberFilterChange(v === '' ? null : Number(v));
-          }}
-          aria-label="Mitglied filtern"
-          className="text-xs rounded border border-input bg-background px-2 py-1 focus:outline-none focus:ring-1 focus:ring-ring"
-        >
-          <option value="">Alle Mitglieder</option>
-          {activeMembers.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-            </option>
-          ))}
-        </select>
+          {/* Past toggle */}
+          <button
+            type="button"
+            onClick={() => onIncludePastChange(!includePast)}
+            className={`text-xs px-2 py-1 rounded border transition-colors ${
+              includePast
+                ? 'border-primary bg-primary/10 text-primary'
+                : 'border-border text-muted-foreground hover:text-foreground hover:bg-accent'
+            }`}
+          >
+            {includePast ? 'Vergangene aus' : 'Vergangene ein'}
+          </button>
 
-        {/* Past toggle */}
-        <button
-          type="button"
-          onClick={() => onIncludePastChange(!includePast)}
-          className={`text-xs px-2 py-1 rounded border transition-colors ${
-            includePast
-              ? 'border-primary bg-primary/10 text-primary'
-              : 'border-border text-muted-foreground hover:text-foreground hover:bg-accent'
-          }`}
-        >
-          {includePast ? 'Vergangene aus' : 'Vergangene ein'}
-        </button>
+          {/* Count badge */}
+          <span className="ml-auto text-xs text-muted-foreground">
+            {blockers.length} Eintr{blockers.length === 1 ? 'ag' : 'age'}
+          </span>
+        </div>
 
-        {/* Count badge */}
-        <span className="ml-auto text-xs text-muted-foreground">
-          {blockers.length} Eintr{blockers.length === 1 ? 'ag' : 'age'}
-        </span>
-      </div>
-
-      {/* Scrollable list */}
-      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
-        {groups.length === 0 ? (
-          <div className="flex items-center justify-center h-full text-sm text-muted-foreground p-4 text-center">
-            Keine Sperrtermine gefunden.
-          </div>
-        ) : (
-          groups.map(({ dateKey, dateLabel, blockers: dayBlockers }) => (
-            <div key={dateKey}>
-              {/* Sticky date header */}
-              <div
-                data-date={dateKey}
-                className="sticky top-0 z-10 bg-muted/90 backdrop-blur-sm px-3 py-1.5 text-xs font-semibold text-muted-foreground border-b border-border capitalize"
-              >
-                {dateLabel}
-              </div>
-
-              {/* Blockers for this date */}
-              {dayBlockers.map((blocker) => (
-                <BlockerListRow
-                  key={blocker.id}
-                  blocker={blocker}
-                  memberName={getMemberName(blocker.member_id)}
-                  memberColor={memberColorMap[blocker.member_id] ?? '#6B7280'}
-                  onEdit={onEdit}
-                  onDelete={handleDeleteRequest}
-                />
-              ))}
+        {/* Scrollable list */}
+        <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
+          {groups.length === 0 ? (
+            <div className="flex items-center justify-center h-full text-sm text-muted-foreground p-4 text-center">
+              Keine Sperrtermine gefunden.
             </div>
-          ))
-        )}
-      </div>
-
-      {/* Delete confirmation dialog */}
-      <AlertDialog.Root open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
-        <AlertDialog.Portal>
-          <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
-            <AlertDialog.Title className="text-base font-semibold mb-2">
-              Blocker löschen?
-            </AlertDialog.Title>
-            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              {deleteTarget?.recurrence_group_id
-                ? seriesScopeDescription(seriesScope)
-                : 'Der Blocker wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'}
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Cancel asChild>
-                <button
-                  type="button"
-                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
+          ) : (
+            groups.map(({ dateKey, dateLabel, blockers: dayBlockers }) => (
+              <div key={dateKey}>
+                {/* Sticky date header */}
+                <div
+                  data-date={dateKey}
+                  className="sticky top-0 z-10 bg-muted/90 backdrop-blur-sm px-3 py-1.5 text-xs font-semibold text-muted-foreground border-b border-border capitalize"
                 >
-                  Abbrechen
-                </button>
-              </AlertDialog.Cancel>
-              {deleteTarget?.recurrence_group_id ? (
-                <>
+                  {dateLabel}
+                </div>
+
+                {/* Blockers for this date */}
+                {dayBlockers.map((blocker) => (
+                  <BlockerListRow
+                    key={blocker.id}
+                    blocker={blocker}
+                    memberName={memberNameById.get(blocker.member_id) ?? 'Unbekannt'}
+                    memberColor={memberColorMap[blocker.member_id] ?? '#6B7280'}
+                    onEdit={onEdit}
+                    onDelete={handleDeleteRequest}
+                  />
+                ))}
+              </div>
+            ))
+          )}
+        </div>
+
+        {/* Delete confirmation dialog */}
+        <AlertDialog.Root open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
+          <AlertDialog.Portal>
+            <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
+            <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
+              <AlertDialog.Title className="text-base font-semibold mb-2">
+                Blocker löschen?
+              </AlertDialog.Title>
+              <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
+                {deleteTarget?.recurrence_group_id
+                  ? seriesScopeDescription(seriesScope)
+                  : 'Der Blocker wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'}
+              </AlertDialog.Description>
+              <div className="flex justify-end gap-2">
+                <AlertDialog.Cancel asChild>
                   <button
                     type="button"
-                    onClick={() => void handleDeleteConfirm(false, false)}
-                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                    className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
                   >
-                    Nur diesen
+                    Abbrechen
                   </button>
-                  {(seriesScope === null || seriesScope.thisMemberCount > 1) && (
+                </AlertDialog.Cancel>
+                {deleteTarget?.recurrence_group_id ? (
+                  <>
                     <button
                       type="button"
-                      onClick={() => void handleDeleteConfirm(true, false)}
+                      onClick={() => void handleDeleteConfirm(false, false)}
                       className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
                     >
-                      Alle Wiederholungen (nur dieses Mitglied)
+                      Nur diesen
                     </button>
-                  )}
-                  {(seriesScope === null || seriesScope.memberCount > 1) && (
+                    {(seriesScope === null || seriesScope.thisMemberCount > 1) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteConfirm(true, false)}
+                        className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                      >
+                        Alle Wiederholungen (nur dieses Mitglied)
+                      </button>
+                    )}
+                    {(seriesScope === null || seriesScope.memberCount > 1) && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteConfirm(true, true)}
+                        className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                      >
+                        Für alle Mitglieder löschen
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <AlertDialog.Action asChild>
                     <button
                       type="button"
-                      onClick={() => void handleDeleteConfirm(true, true)}
+                      onClick={() => void handleDeleteConfirm(false, false)}
                       className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
                     >
-                      Für alle Mitglieder löschen
+                      Löschen
                     </button>
-                  )}
-                </>
-              ) : (
-                <AlertDialog.Action asChild>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteConfirm(false, false)}
-                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-                  >
-                    Löschen
-                  </button>
-                </AlertDialog.Action>
-              )}
-            </div>
-          </AlertDialog.Content>
-        </AlertDialog.Portal>
-      </AlertDialog.Root>
-    </div>
-  );
-});
+                  </AlertDialog.Action>
+                )}
+              </div>
+            </AlertDialog.Content>
+          </AlertDialog.Portal>
+        </AlertDialog.Root>
+      </div>
+    );
+  }),
+);

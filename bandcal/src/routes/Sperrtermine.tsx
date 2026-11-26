@@ -1,3 +1,4 @@
+import { useCallback } from 'react';
 import { Plus, RefreshCw, CalendarDays, LayoutGrid } from 'lucide-react';
 import { format } from 'date-fns';
 import { de } from 'date-fns/locale';
@@ -14,6 +15,9 @@ import { useSperrterminePage } from '@/hooks/useSperrterminePage';
 
 export default function Sperrtermine() {
   const page = useSperrterminePage();
+  // PERF-04: stabile Identitaet, damit memo(BlockerList) beim Monatswechsel nicht neu rendert.
+  const { loadData } = page;
+  const handleListDeleted = useCallback(() => void loadData(), [loadData]);
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -125,7 +129,7 @@ export default function Sperrtermine() {
               includePast={page.includePast}
               onIncludePastChange={page.setIncludePast}
               onEdit={page.handlePopupEdit}
-              onDeleted={() => void page.loadData()}
+              onDeleted={handleListDeleted}
             />
           </ResizablePanel>
         </ResizablePanelGroup>

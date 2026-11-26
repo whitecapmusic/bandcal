@@ -12,13 +12,15 @@
  * schlaegt erst nach der Optimierung an. Dann meldet vitest einen Fehler und zwingt
  * 05-12, sie zu einem normalen it(...) umzustellen.
  */
-import { Profiler, act } from 'react';
+import { Profiler, act, useState } from 'react';
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { makeBlockerDataset } from '@/__tests__/fixtures/blockerDataset';
 import { parseLocalISO } from '@/lib/dates';
 import Sperrtermine from '@/routes/Sperrtermine';
+import { BlockerList } from '@/components/blockers/BlockerList';
+import type { Blocker } from '@/lib/api';
 
 // parseLocalISO zaehlen, ohne das Verhalten zu aendern (Original wird durchgereicht).
 vi.mock('@/lib/dates', async (importOriginal) => {
@@ -205,4 +207,60 @@ describe('Sperrtermine Monatswechsel (D-03 Messung)', () => {
     },
     60000,
   );
+});
+
+// PERF-04: Die Liste darf bei einem Monatswechsel (= unabhaengiger State im Elternteil,
+// gleiche Props) gar nicht neu rendern. Ohne memo(BlockerList) parst jeder Wechsel alle
+// Zeilen neu; das Ergebnis ist konkret 0 Aufrufe, nicht "irgendein Fehler".
+describe('BlockerList Monatswechsel (PERF-04)', () => {
+  const colorMap: Record<number, string> = {};
+  dataset.members.forEach((m, i) => {
+    colorMap[m.id] = `#00${i}0${i}0`;
+  });
+  const noop = () => {};
+  const onEdit = (_b: Blocker) => {};
+
+  function Host() {
+    const [tick, setTick] = useState(0);
+    return (
+      <div>
+        <button type="button" onClick={() => setTick((t) => t + 1)}>
+          unrelated-{tick}
+        </button>
+        <BlockerList
+          blockers={dataset.blockers}
+          members={dataset.members}
+          memberColorMap={colorMap}
+          memberFilter={null}
+          onMemberFilterChange={noop}
+          includePast={false}
+          onIncludePastChange={noop}
+          onEdit={onEdit}
+          onDeleted={noop}
+        />
+      </div>
+    );
+  }
+
+  it('list does not re-parse on month switch (PERF-04)', () => {
+    // Render-Sonde: der Listenrumpf ruft pro Ausfuehrung members.filter (activeMembers) auf.
+    // Ein Profiler taugt nicht: er committet selbst, sobald das Elternteil neu rendert.
+    const filterSpy = vi.spyOn(dataset.members, 'filter');
+    render(<Host />);
+    const rows = document.querySelectorAll('[data-date]').length;
+    // Sicherheitsnetz gegen ein leeres/kaputtes Rendering und gegen eine tote Sonde.
+    expect(rows).toBeGreaterThan(100);
+    expect(filterSpy).toHaveBeenCalled();
+    const parseMock = vi.mocked(parseLocalISO);
+    parseMock.mockClear();
+    filterSpy.mockClear();
+    act(() => {
+      fireEvent.click(screen.getByText(/^unrelated-0$/));
+    });
+    expect(screen.getByText('unrelated-1')).toBeTruthy();
+    // Gruppierung und Zeilen memoisiert: kein Re-Parse.
+    expect(parseMock).toHaveBeenCalledTimes(0);
+    // memo(BlockerList): der Listenrumpf lief gar nicht erneut.
+    expect(filterSpy).toHaveBeenCalledTimes(0);
+  }, 60000);
 });
