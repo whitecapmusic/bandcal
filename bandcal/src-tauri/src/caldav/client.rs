@@ -514,7 +514,14 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
             };
 
             // Get optional properties
-            let title = event.get_summary().unwrap_or("Kein Titel").to_string();
+            // D-13 / EVT-05: an empty or whitespace-only SUMMARY must fall back
+            // too -- create_event now rejects blank titles, so a raw "" would
+            // make an importable iCloud event fail on batch forward.
+            let title = event
+                .get_summary()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Kein Titel")
+                .to_string();
 
             let location = event.get_location().map(|s| s.to_string());
             let description = event.get_description().map(|s| s.to_string());
@@ -996,6 +1003,21 @@ mod tests {
         assert!(ev.all_day);
         assert_eq!(ev.start_at, "2026-11-26T00:00:00.000Z");
         assert_eq!(ev.end_at, "2026-11-26T23:59:59.000Z");
+    }
+
+    /// D-13: a blank or whitespace-only SUMMARY maps to "Kein Titel", so the
+    /// imported event still passes EVT-05 validation when it is forwarded.
+    #[test]
+    fn evt05_ics_blank_summary_falls_back_to_kein_titel() {
+        let base = all_day_ics("20261126", "20261127");
+        for blank in ["SUMMARY:\r\n", "SUMMARY:   \r\n"] {
+            let ics = base.replace("SUMMARY:Ganztaegig\r\n", blank);
+            assert!(ics.contains(blank), "fixture must carry the blank SUMMARY");
+            let ev = parse_ics_event(&ics).expect("VEVENT must parse");
+            assert_eq!(ev.title, "Kein Titel", "blank SUMMARY {blank:?}");
+        }
+        let named = parse_ics_event(&base).expect("VEVENT must parse");
+        assert_eq!(named.title, "Ganztaegig");
     }
 
     /// D-13: the normal exclusive DTEND keeps its -1 day mapping.
