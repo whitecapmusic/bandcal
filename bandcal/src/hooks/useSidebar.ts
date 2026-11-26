@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { api } from '../lib/api';
+import { showApiError } from '@/lib/errors';
 import { useSettings } from './useSettings';
 
 export function useSidebar() {
@@ -14,7 +15,10 @@ export function useSidebar() {
   function toggle() {
     const newCollapsed = !collapsed;
     setCollapsed(newCollapsed);
-    api.updateSetting('sidebar_collapsed', newCollapsed ? '1' : '0').catch(console.error);
+    // UI-03: surface save failures as a German toast; no rollback (optimistic state stays).
+    api
+      .updateSetting('sidebar_collapsed', newCollapsed ? '1' : '0')
+      .catch((err) => showApiError(err, 'Seitenleiste konnte nicht gespeichert werden'));
   }
 
   return { collapsed, toggle };
