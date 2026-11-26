@@ -391,6 +391,15 @@ pub(crate) trait PushRemote {
         all_day: bool,
     ) -> Result<(), String>;
 
+    /// CAL-04: PUT one event (ICS already built, `content_hash` excludes DTSTAMP).
+    async fn put_event(
+        &self,
+        db: &sqlx::SqlitePool,
+        event: &Event,
+        ics_body: &str,
+        content_hash: &str,
+    ) -> Result<(), String>;
+
     async fn delete_item(
         &self,
         db: &sqlx::SqlitePool,
@@ -430,6 +439,26 @@ impl PushRemote for HttpPushRemote<'_> {
             start,
             end,
             all_day,
+        )
+        .await
+    }
+
+    async fn put_event(
+        &self,
+        db: &sqlx::SqlitePool,
+        event: &Event,
+        ics_body: &str,
+        content_hash: &str,
+    ) -> Result<(), String> {
+        push_event_ics(
+            self.client,
+            db,
+            self.calendar_url,
+            self.username,
+            self.password,
+            event,
+            ics_body,
+            content_hash,
         )
         .await
     }
@@ -566,27 +595,58 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> Result<String,
 // Push orchestration: single event
 // ---------------------------------------------------------------------------
 
-/// Push a single event to CalDAV. Creates or updates the resource.
-/// Upserts the tracking record in `caldav_push_log`.
-pub async fn push_single_event(
+/// CAL-04: content hash of a pushed event ICS (FNV-1a-64, 16 lowercase hex digits).
+///
+/// Hashes every line EXCEPT `DTSTAMP:` (that line carries `Utc::now()` and would
+/// make every run look like a change). Everything else that ends up on iCloud
+/// (UID, SEQUENCE, DTSTART/DTEND incl. all-day form, SUMMARY, LOCATION,
+/// DESCRIPTION incl. the participant list, STATUS) is part of the ICS body and
+/// therefore part of the hash: a real change can never be skipped.
+pub fn compute_event_content_hash(ics: &str) -> String {
+    let mut hasher = FnvHasher::default();
+    for line in ics.lines() {
+        if line.starts_with("DTSTAMP:") {
+            continue;
+        }
+        hasher.write(line.as_bytes());
+        hasher.write(b"\r\n");
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// Resource URL of an event in the push calendar: `<base><uid>.ics`.
+/// `base` must already end with a slash (see `normalize_calendar_base`).
+pub(crate) fn event_resource_url(base: &str, event_uid: &str) -> String {
+    format!("{}{}.ics", base, event_uid)
+}
+
+/// Ensures the trailing slash so path segment joins correctly.
+pub(crate) fn normalize_calendar_base(base_calendar_url: &str) -> String {
+    if base_calendar_url.ends_with('/') {
+        base_calendar_url.to_string()
+    } else {
+        format!("{}/", base_calendar_url)
+    }
+}
+
+/// PUT an already built event ICS to CalDAV (create or update the resource) and
+/// upsert the tracking record in `caldav_push_log` including `content_hash`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn push_event_ics(
     http_client: &reqwest::Client,
     db: &sqlx::SqlitePool,
     base_calendar_url: &str,
     username: &str,
     password: &str,
     event: &Event,
-    member_names: &[String],
+    ics_body: &str,
+    content_hash: &str,
 ) -> Result<(), String> {
     let caldav_uid = format!("{}@bandcal.app", event.uid);
 
     // Always compute resource URL fresh from base_calendar_url (never reuse stale href from push_log)
-    // Ensure trailing slash so path segment joins correctly
-    let base = if base_calendar_url.ends_with('/') {
-        base_calendar_url.to_string()
-    } else {
-        format!("{}/", base_calendar_url)
-    };
-    let resource_url = format!("{}{}.ics", base, event.uid);
+    let base = normalize_calendar_base(base_calendar_url);
+    let resource_url = event_resource_url(&base, &event.uid);
     log::info!(
         "Push Event {} (uid={}) -> {}",
         event.id,
@@ -604,33 +664,52 @@ pub async fn push_single_event(
     .map_err(|e| format!("DB-Fehler: {}", e))?
     .and_then(|row| row.get("caldav_etag"));
 
-    // Generate ICS
-    let ics_body = build_event_ics(event, member_names)?;
-
     // PUT to CalDAV
     let new_etag = client::caldav_put(
         http_client,
         &resource_url,
         username,
         password,
-        &ics_body,
+        ics_body,
         etag.as_deref(),
     )
     .await?;
 
     log::info!("Event {} gepusht, ETag={:?}", event.id, new_etag);
 
-    // Upsert push_log
-    sqlx::query(
-        "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
-         VALUES ('event', ?, ?, ?, ?) \
-         ON CONFLICT(item_type, item_id) DO UPDATE SET \
-           caldav_etag=excluded.caldav_etag, caldav_href=excluded.caldav_href, updated_at=datetime('now')",
+    record_event_push(
+        db,
+        event.id,
+        &caldav_uid,
+        &resource_url,
+        &new_etag,
+        content_hash,
     )
-    .bind(event.id)
-    .bind(&caldav_uid)
-    .bind(&resource_url)
-    .bind(&new_etag)
+    .await
+}
+
+/// Upserts the `caldav_push_log` row of a pushed event (incl. `content_hash`).
+pub(crate) async fn record_event_push(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+    uid: &str,
+    href: &str,
+    etag: &Option<String>,
+    content_hash: &str,
+) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO caldav_push_log \
+         (item_type, item_id, caldav_uid, caldav_href, caldav_etag, content_hash) \
+         VALUES ('event', ?, ?, ?, ?, ?) \
+         ON CONFLICT(item_type, item_id) DO UPDATE SET \
+           caldav_etag=excluded.caldav_etag, caldav_href=excluded.caldav_href, \
+           content_hash=excluded.content_hash, updated_at=datetime('now')",
+    )
+    .bind(event_id)
+    .bind(uid)
+    .bind(href)
+    .bind(etag)
+    .bind(content_hash)
     .execute(db)
     .await
     .map_err(|e| format!("DB-Fehler beim Speichern des Push-Logs: {}", e))?;
@@ -760,6 +839,60 @@ mod tests {
             created_at: "2026-01-01T00:00:00.000Z".to_string(),
             updated_at: "2026-01-01T00:00:00.000Z".to_string(),
         }
+    }
+
+    /// CAL-04: the content hash ignores DTSTAMP (Utc::now) but reacts to every
+    /// field that ends up in the pushed ICS (T-05-24: no real change is skipped).
+    #[test]
+    fn cal04_event_content_hash_ignores_dtstamp() {
+        // Same event, two different DTSTAMPs -> equal hash.
+        let a = "BEGIN:VEVENT\r\nUID:x\r\nDTSTAMP:20260101T000000Z\r\nSUMMARY:A\r\nEND:VEVENT\r\n";
+        let b = "BEGIN:VEVENT\r\nUID:x\r\nDTSTAMP:20991231T235959Z\r\nSUMMARY:A\r\nEND:VEVENT\r\n";
+        assert_eq!(compute_event_content_hash(a), compute_event_content_hash(b));
+        // Differing SUMMARY -> different hash.
+        let c = a.replace("SUMMARY:A", "SUMMARY:B");
+        assert_ne!(
+            compute_event_content_hash(a),
+            compute_event_content_hash(&c)
+        );
+        // 16 lowercase hex digits.
+        let h = compute_event_content_hash(a);
+        assert_eq!(h.len(), 16);
+        assert!(h
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()));
+
+        // Through the real builder: two builds of one event differ at most in
+        // DTSTAMP, so the hash is stable; each pushed field changes it.
+        let mut ev = all_day_event("2026-06-01T00:00:00.000Z", "2026-06-02T00:00:00.000Z");
+        let base = compute_event_content_hash(&build_event_ics(&ev, &[]).unwrap());
+        assert_eq!(
+            base,
+            compute_event_content_hash(&build_event_ics(&ev, &[]).unwrap())
+        );
+        let with_member =
+            compute_event_content_hash(&build_event_ics(&ev, &["Anna".to_string()]).unwrap());
+        assert_ne!(base, with_member, "participant list is part of the hash");
+        ev.sequence = 1;
+        assert_ne!(
+            base,
+            compute_event_content_hash(&build_event_ics(&ev, &[]).unwrap()),
+            "SEQUENCE is part of the hash"
+        );
+        ev.sequence = 0;
+        ev.status = "CANCELLED".to_string();
+        assert_ne!(
+            base,
+            compute_event_content_hash(&build_event_ics(&ev, &[]).unwrap()),
+            "STATUS is part of the hash"
+        );
+        ev.status = "CONFIRMED".to_string();
+        ev.all_day = 0;
+        assert_ne!(
+            base,
+            compute_event_content_hash(&build_event_ics(&ev, &[]).unwrap()),
+            "all-day vs timed is part of the hash"
+        );
     }
 
     /// H-9: a valid all-day event yields DTEND = end_date + 1 day (RFC 5545

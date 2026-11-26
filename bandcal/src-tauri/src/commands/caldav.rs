@@ -532,10 +532,7 @@ pub async fn sync_caldav_inner(
         //   4. caldav_push_log nur loeschen NACH erfolgreichem CalDAV-DELETE
         //      (oder bei 404 "schon weg") - bei Fehler vorher behalten
         //   5. event_members + event_send_log BLEIBEN -> Mail-Loop braucht sie
-        let find_forwarded_sql = "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief \
-             INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id \
-             WHERE ie.start_at >= ? AND ie.start_at <= ? \
-             AND ie.uid NOT IN (SELECT value FROM json_each(?))";
+        let find_forwarded_sql = "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief              INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id              WHERE ie.start_at >= ? AND ie.start_at <= ?              AND ie.uid NOT IN (SELECT value FROM json_each(?))";
         let find_fwd_query = sqlx::query_scalar::<_, i64>(find_forwarded_sql)
             .bind(&start_rfc)
             .bind(&end_rfc)
@@ -2347,56 +2344,25 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
     })
 }
 
-/// Push all non-cancelled BandCal events to the connected CalDAV calendar.
-/// Also cleans up push_log entries for deleted/cancelled events.
-#[tauri::command]
-pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
-    // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
-    let _guard = state.try_begin_cancellable().ok_or_else(|| {
-        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
-    })?;
-    let cancel = &state.sync_cancel;
+/// Push SELECT of the event push: non-cancelled future events that are not
+/// forwarded iCloud events (those live in the user's own calendar already).
+const PUSH_EVENT_SELECT_SQL: &str =
+    "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
+     all_day, event_type, status, sequence, created_at, updated_at \
+     FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now') \
+     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)";
 
-    let settings = read_caldav_push_settings(&state.db, "event").await?;
-    let (calendar_url, username, password) = match settings {
-        Some(s) => s,
-        None => {
-            return Ok(PushCaldavResponse::default());
-        }
-    };
+/// Loads the events to push together with their participant names.
+///
+/// Batch member-name lookup (M13: avoid N+1; M05: `?` surfaces DB errors instead of
+/// silently pushing a participant-less event). The names are sorted: the participant
+/// list is part of the ICS and therefore of the CAL-04 content hash, so an unstable
+/// order would look like a change and cause a needless PUT.
+async fn load_events_for_push(db: &sqlx::SqlitePool) -> Result<Vec<(Event, Vec<String>)>> {
+    let events = sqlx::query_as::<_, Event>(PUSH_EVENT_SELECT_SQL)
+        .fetch_all(db)
+        .await?;
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
-
-    // Query non-cancelled events with future end_at
-    let events = sqlx::query_as::<_, Event>(
-        "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
-         all_day, event_type, status, sequence, created_at, updated_at \
-         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now') \
-         AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
-    )
-    .fetch_all(&state.db)
-    .await?;
-
-    log::info!("Push Events gestartet: {} Events", events.len());
-
-    // Clear stale push_log entries from previous URL scheme (e.g., double-path bug)
-    // Ensures fresh pushes use If-None-Match: * instead of stale If-Match etags
-    let current_base = if calendar_url.ends_with('/') {
-        calendar_url.clone()
-    } else {
-        format!("{}/", calendar_url)
-    };
-    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?")
-        .bind(format!("{}%", current_base))
-        .execute(&state.db)
-        .await
-        .ok(); // Non-fatal: best-effort cleanup
-
-    let mut pushed = 0usize;
-    let mut errors: Vec<String> = Vec::new();
-
-    // Batch member-name lookup (M13: avoid N+1; M05: `?` surfaces DB errors instead of
-    // silently pushing a participant-less event).
     let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
     let mut members_by_event: HashMap<i64, Vec<String>> = HashMap::new();
     if !event_ids.is_empty() {
@@ -2404,14 +2370,14 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
         let sql = format!(
             "SELECT em.event_id, m.name FROM event_members em \
              JOIN members m ON m.id = em.member_id \
-             WHERE em.event_id IN ({})",
+             WHERE em.event_id IN ({}) ORDER BY em.event_id, m.name",
             placeholders
         );
         let mut q = sqlx::query(&sql);
         for id in &event_ids {
             q = q.bind(id);
         }
-        let rows = q.fetch_all(&state.db).await?;
+        let rows = q.fetch_all(db).await?;
         for row in rows {
             let event_id = row.get::<i64, _>("event_id");
             let name = row.get::<String, _>("name");
@@ -2419,41 +2385,133 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
         }
     }
 
-    for event in &events {
+    // `.unwrap_or_default()` is legitimate here: an event with no members has no
+    // map entry -- this is not a DB error.
+    Ok(events
+        .into_iter()
+        .map(|e| {
+            let names = members_by_event.remove(&e.id).unwrap_or_default();
+            (e, names)
+        })
+        .collect())
+}
+
+/// Clear stale push_log entries from a previous URL scheme (e.g. double-path bug)
+/// so fresh pushes use If-None-Match: * instead of stale If-Match etags.
+async fn purge_stale_event_push_log(db: &sqlx::SqlitePool, current_base: &str) {
+    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?")
+        .bind(format!("{}%", current_base))
+        .execute(db)
+        .await
+        .ok(); // Non-fatal: best-effort cleanup
+}
+
+/// CAL-04 part B: pushes the events and reconciles the remote. Shared by both
+/// event push entry points.
+///
+/// * An event is skipped (no PUT) only when `force == false` AND its push_log row
+///   carries the same `content_hash` (FNV over the ICS without DTSTAMP), a
+///   non-null `caldav_etag` and `caldav_href == <base><uid>.ics`. A NULL hash
+///   (pre-migration rows, D-06) never matches, so it is pushed exactly once.
+///   D-11: the remote state of skipped events is not re-checked; drift made
+///   directly in iCloud is repaired by the next local change or the manual
+///   (forced) push (D-12).
+/// * The orphan phase deletes the pushed copy (via the push_log href, i.e. only
+///   BandCal's own resource in the push calendar) of every logged event that is
+///   deleted or CANCELLED. CAL-11: a cancelled event that is linked in
+///   `icloud_event_forwards` is cleaned up too; the forward's iCloud source is
+///   never touched. A non-cancelled forwarded event is not an orphan.
+///
+/// `pushed` counts real PUTs only. Only a cancel inside the item loop reports
+/// `total` (D-01).
+pub(crate) async fn run_event_push<R: caldav::push::PushRemote>(
+    db: &sqlx::SqlitePool,
+    remote: &R,
+    events: &[(Event, Vec<String>)],
+    base: &str,
+    force: bool,
+    cancel: &Arc<AtomicBool>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<PushCaldavResponse> {
+    let mut pushed = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    // item_id -> (content_hash, caldav_etag, caldav_href), read once.
+    type LogRow = (Option<String>, Option<String>, Option<String>);
+    let existing: HashMap<i64, LogRow> = sqlx::query(
+        "SELECT item_id, content_hash, caldav_etag, caldav_href FROM caldav_push_log \
+         WHERE item_type = 'event'",
+    )
+    .fetch_all(db)
+    .await?
+    .iter()
+    .map(|row| {
+        (
+            row.get::<i64, _>("item_id"),
+            (
+                row.get::<Option<String>, _>("content_hash"),
+                row.get::<Option<String>, _>("caldav_etag"),
+                row.get::<Option<String>, _>("caldav_href"),
+            ),
+        )
+    })
+    .collect();
+
+    // (event, ICS body, content hash) of every event that must really be PUT.
+    let mut to_push: Vec<(&Event, String, String)> = Vec::new();
+    for (event, member_names) in events {
+        let ics = match caldav::push::build_event_ics(event, member_names) {
+            Ok(ics) => ics,
+            Err(e) => {
+                errors.push(format!("Event {}: {}", event.id, e));
+                continue;
+            }
+        };
+        let hash = caldav::push::compute_event_content_hash(&ics);
+        let expected_href = caldav::push::event_resource_url(base, &event.uid);
+        let unchanged = !force
+            && matches!(
+                existing.get(&event.id),
+                Some((Some(h), Some(_etag), Some(href)))
+                    if *h == hash && *href == expected_href
+            );
+        if !unchanged {
+            to_push.push((event, ics, hash));
+        }
+    }
+
+    let total_to_push = to_push.len();
+    for (idx, (event, ics, hash)) in to_push.iter().enumerate() {
         // D-13 (Phase 14): cancel check per event
         if cancel.load(Ordering::SeqCst) {
             log::info!(
                 "CalDAV Event-Push abgebrochen durch Benutzer ({} von {} gepusht)",
                 pushed,
-                events.len()
+                total_to_push
             );
+            // D-01: only this cancel point reports the event total.
             return Ok(PushCaldavResponse {
                 pushed,
                 deleted: 0,
                 errors,
                 cancelled: true,
-                ..Default::default()
+                total: Some(total_to_push),
             });
         }
-        // Pure lookup from the pre-loop batch. `.unwrap_or_default()` is legitimate here:
-        // an event with no members has no map entry — this is not a DB error.
-        let member_names: Vec<String> =
-            members_by_event.get(&event.id).cloned().unwrap_or_default();
 
-        match caldav::push::push_single_event(
-            &client,
-            &state.db,
-            &calendar_url,
-            &username,
-            &password,
-            event,
-            &member_names,
-        )
-        .await
-        {
+        match remote.put_event(db, event, ics, hash).await {
             Ok(()) => pushed += 1,
             Err(e) => errors.push(format!("Event {}: {}", event.id, e)),
         }
+
+        // W1: echte Push-Zaehler statt Label-only (D-01-Beispiel "Events pushen… 5/50").
+        crate::commands::sync::emit_progress(
+            app,
+            crate::commands::sync::SyncPhase::Icloud,
+            "Events werden gepusht…",
+            Some(idx + 1),
+            Some(total_to_push),
+        );
     }
 
     // D-13 (Phase 14): cancel check before orphan cleanup
@@ -2468,14 +2526,16 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
         });
     }
 
-    // Cleanup: orphaned push entries (event deleted or cancelled)
+    // Cleanup: orphaned push entries (event deleted or cancelled). CAL-11: forwarded
+    // events are NOT excluded here -- a cancelled forward's pushed copy must go too.
+    // Only non-cancelled events are protected; the delete uses the push_log href.
     let orphans = sqlx::query(
         "SELECT item_id FROM caldav_push_log \
          WHERE item_type = 'event' \
          AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED') \
          AND item_id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
     )
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
 
     let mut deleted = 0usize;
@@ -2492,11 +2552,7 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
             });
         }
         let item_id: i64 = orphan.get("item_id");
-        match caldav::push::delete_pushed_item(
-            &client, &state.db, &username, &password, "event", item_id,
-        )
-        .await
-        {
+        match remote.delete_item(db, "event", item_id).await {
             Ok(()) => deleted += 1,
             Err(e) => errors.push(format!("Cleanup Event {}: {}", item_id, e)),
         }
@@ -2518,10 +2574,60 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
     })
 }
 
+/// Push all non-cancelled BandCal events to the connected CalDAV calendar.
+/// Also cleans up push_log entries for deleted/cancelled events.
+///
+/// D-12: the manual button always pushes every event (`force = true`); only the
+/// automatic `full_sync` uses the content-hash skip.
+#[tauri::command]
+pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCaldavResponse> {
+    // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
+    let _guard = state.try_begin_cancellable().ok_or_else(|| {
+        AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
+    })?;
+    let cancel = &state.sync_cancel;
+
+    let settings = read_caldav_push_settings(&state.db, "event").await?;
+    let (calendar_url, username, password) = match settings {
+        Some(s) => s,
+        None => {
+            return Ok(PushCaldavResponse::default());
+        }
+    };
+
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    let events = load_events_for_push(&state.db).await?;
+    log::info!("Push Events gestartet: {} Events", events.len());
+
+    let current_base = caldav::push::normalize_calendar_base(&calendar_url);
+    purge_stale_event_push_log(&state.db, &current_base).await;
+
+    let remote = caldav::push::HttpPushRemote {
+        client: &client,
+        calendar_url: &calendar_url,
+        username: &username,
+        password: &password,
+    };
+    run_event_push(
+        &state.db,
+        &remote,
+        &events,
+        &current_base,
+        true,
+        cancel,
+        None,
+    )
+    .await
+}
+
 /// Internal push events helper (without Tauri State wrapper).
 /// `app` (W1): optional AppHandle fuer die Per-Item-Fortschritts-Zaehler
 /// ueber `full_sync_progress` (None an den bestehenden `push_events_to_caldav`-
 /// Call-Sites, Some(&app) von full_sync_inner).
+///
+/// CAL-04 / D-12: the automatic sync never forces (`force = false`), unchanged
+/// events are skipped by content hash.
 pub(crate) async fn push_events_to_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
@@ -2537,150 +2643,18 @@ pub(crate) async fn push_events_to_caldav_inner(
 
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
 
-    let events = sqlx::query_as::<_, Event>(
-        "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
-         all_day, event_type, status, sequence, created_at, updated_at \
-         FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now') \
-         AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
-    )
-    .fetch_all(db)
-    .await?;
+    let events = load_events_for_push(db).await?;
 
-    let current_base = if calendar_url.ends_with('/') {
-        calendar_url.clone()
-    } else {
-        format!("{}/", calendar_url)
+    let current_base = caldav::push::normalize_calendar_base(&calendar_url);
+    purge_stale_event_push_log(db, &current_base).await;
+
+    let remote = caldav::push::HttpPushRemote {
+        client: &client,
+        calendar_url: &calendar_url,
+        username: &username,
+        password: &password,
     };
-    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?")
-        .bind(format!("{}%", current_base))
-        .execute(db)
-        .await
-        .ok();
-
-    let mut pushed = 0usize;
-    let mut errors: Vec<String> = Vec::new();
-
-    // Batch member-name lookup (M13: avoid N+1; M05: `?` surfaces DB errors instead of
-    // silently pushing a participant-less event).
-    let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
-    let mut members_by_event: HashMap<i64, Vec<String>> = HashMap::new();
-    if !event_ids.is_empty() {
-        let placeholders = vec!["?"; event_ids.len()].join(",");
-        let sql = format!(
-            "SELECT em.event_id, m.name FROM event_members em \
-             JOIN members m ON m.id = em.member_id \
-             WHERE em.event_id IN ({})",
-            placeholders
-        );
-        let mut q = sqlx::query(&sql);
-        for id in &event_ids {
-            q = q.bind(id);
-        }
-        let rows = q.fetch_all(db).await?;
-        for row in rows {
-            let event_id = row.get::<i64, _>("event_id");
-            let name = row.get::<String, _>("name");
-            members_by_event.entry(event_id).or_default().push(name);
-        }
-    }
-
-    let total_events = events.len();
-    for (idx, event) in events.iter().enumerate() {
-        // D-13 (Phase 14): cancel check per event
-        if cancel.load(Ordering::SeqCst) {
-            log::info!(
-                "CalDAV Event-Push (inner) abgebrochen durch Benutzer ({} von {} gepusht)",
-                pushed,
-                total_events
-            );
-            return Ok(PushCaldavResponse {
-                pushed,
-                deleted: 0,
-                errors,
-                cancelled: true,
-                ..Default::default()
-            });
-        }
-        // Pure lookup from the pre-loop batch. `.unwrap_or_default()` is legitimate here:
-        // an event with no members has no map entry — this is not a DB error.
-        let member_names: Vec<String> =
-            members_by_event.get(&event.id).cloned().unwrap_or_default();
-
-        match caldav::push::push_single_event(
-            &client,
-            db,
-            &calendar_url,
-            &username,
-            &password,
-            event,
-            &member_names,
-        )
-        .await
-        {
-            Ok(()) => pushed += 1,
-            Err(e) => errors.push(format!("Event {}: {}", event.id, e)),
-        }
-
-        // W1: echte Push-Zaehler statt Label-only (D-01-Beispiel "Events pushen… 5/50").
-        crate::commands::sync::emit_progress(
-            app,
-            crate::commands::sync::SyncPhase::Icloud,
-            "Events werden gepusht…",
-            Some(idx + 1),
-            Some(total_events),
-        );
-    }
-
-    // D-13 (Phase 14): cancel check before orphan cleanup
-    if cancel.load(Ordering::SeqCst) {
-        log::info!("CalDAV Event-Push (inner) abgebrochen durch Benutzer (vor Orphan-Cleanup)");
-        return Ok(PushCaldavResponse {
-            pushed,
-            deleted: 0,
-            errors,
-            cancelled: true,
-            ..Default::default()
-        });
-    }
-
-    let orphans = sqlx::query(
-        "SELECT item_id FROM caldav_push_log \
-         WHERE item_type = 'event' \
-         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED') \
-         AND item_id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
-    )
-    .fetch_all(db)
-    .await?;
-
-    let mut deleted = 0usize;
-    for orphan in &orphans {
-        // D-13 (Phase 14): cancel check per orphan
-        if cancel.load(Ordering::SeqCst) {
-            log::info!("CalDAV Event-Push (inner) abgebrochen durch Benutzer (Orphan-Loop)");
-            return Ok(PushCaldavResponse {
-                pushed,
-                deleted,
-                errors,
-                cancelled: true,
-                ..Default::default()
-            });
-        }
-        let item_id: i64 = orphan.get("item_id");
-        match caldav::push::delete_pushed_item(&client, db, &username, &password, "event", item_id)
-            .await
-        {
-            Ok(()) => deleted += 1,
-            Err(e) => errors.push(format!("Cleanup Event {}: {}", item_id, e)),
-        }
-    }
-
-    Ok(PushCaldavResponse {
-        pushed,
-        deleted,
-        errors,
-        cancelled: false,
-        ..Default::default()
-    })
+    run_event_push(db, &remote, &events, &current_base, false, cancel, app).await
 }
 
 /// Internal push blockers helper (without Tauri State wrapper).
@@ -4015,6 +3989,8 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum FakeCall {
         Put(i64),
+        /// CAL-04 part B: PUT of a BandCal event (event id).
+        PutEvent(i64),
         Delete(String, i64),
     }
 
@@ -4046,6 +4022,15 @@ mod tests {
                 .iter()
                 .filter(|c| matches!(c, FakeCall::Put(_)))
                 .count()
+        }
+        fn event_put_ids(&self) -> Vec<i64> {
+            self.calls()
+                .iter()
+                .filter_map(|c| match c {
+                    FakeCall::PutEvent(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
         }
         fn delete_count(&self) -> usize {
             self.calls()
@@ -4084,6 +4069,39 @@ mod tests {
                 uid,
                 &href,
                 &Some("fake-etag".to_string()),
+            )
+            .await?;
+            if let Some((n, flag)) = &self.cancel_after_puts {
+                if puts_so_far >= *n {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        }
+
+        async fn put_event(
+            &self,
+            db: &sqlx::SqlitePool,
+            event: &Event,
+            _ics_body: &str,
+            content_hash: &str,
+        ) -> std::result::Result<(), String> {
+            let puts_so_far = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(FakeCall::PutEvent(event.id));
+                calls
+                    .iter()
+                    .filter(|c| matches!(c, FakeCall::Put(_) | FakeCall::PutEvent(_)))
+                    .count()
+            };
+            // Mirrors push_event_ics: href = <base><uid>.ics, etag from the server.
+            caldav::push::record_event_push(
+                db,
+                event.id,
+                &format!("{}@bandcal.app", event.uid),
+                &caldav::push::event_resource_url(CAL13_BASE, &event.uid),
+                &Some("fake-etag".to_string()),
+                content_hash,
             )
             .await?;
             if let Some((n, flag)) = &self.cancel_after_puts {
@@ -4657,6 +4675,322 @@ mod tests {
             .unwrap();
             sqlx::migrate!("./migrations").run(&pool2).await.unwrap();
             assert_eq!(d06_flag(&pool2).await, 0);
+        });
+    }
+
+    // ----- CAL-04 part B / CAL-11 / EVT-04 seams: event push (FakeRemote) -----
+
+    /// Push calendar base of the fake remote (FakeRemote::put_event writes
+    /// `<base><uid>.ics` into push_log, exactly like push_event_ics).
+    const CAL13_BASE: &str = "https://fake/cal/";
+
+    const CAL13_START: &str = "2099-06-01T18:00:00Z";
+    const CAL13_END: &str = "2099-06-01T22:00:00Z";
+
+    /// Event ids 1..=n, CONFIRMED, far in the future (so load_events_for_push selects them).
+    async fn cal13_seed_events(pool: &sqlx::SqlitePool, n: i64) {
+        for id in 1..=n {
+            insert_event(
+                pool,
+                id,
+                "CONFIRMED",
+                &format!("Gig {}", id),
+                CAL13_START,
+                CAL13_END,
+                0,
+            )
+            .await;
+        }
+    }
+
+    /// The event push as push_events_to_caldav_inner drives it (real SELECT +
+    /// member lookup + run_event_push), only the HTTP remote is fake.
+    async fn cal13_push_with(
+        pool: &sqlx::SqlitePool,
+        remote: &FakeRemote,
+        force: bool,
+        cancel: &Arc<AtomicBool>,
+    ) -> PushCaldavResponse {
+        let events = load_events_for_push(pool).await.expect("load events");
+        run_event_push(pool, remote, &events, CAL13_BASE, force, cancel, None)
+            .await
+            .expect("run_event_push")
+    }
+
+    async fn cal13_push(
+        pool: &sqlx::SqlitePool,
+        remote: &FakeRemote,
+        force: bool,
+    ) -> PushCaldavResponse {
+        let cancel = Arc::new(AtomicBool::new(false));
+        cal13_push_with(pool, remote, force, &cancel).await
+    }
+
+    async fn cal13_log_hash(pool: &sqlx::SqlitePool, id: i64) -> Option<String> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT content_hash FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("push_log row")
+    }
+
+    /// CAL-04 seam: the second full_sync event push without local changes sends
+    /// nothing; the first one PUTs everything and stores the content hash.
+    #[test]
+    fn cal04_event_second_run_puts_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 2).await;
+
+            let first = FakeRemote::new();
+            let r1 = cal13_push(&pool, &first, false).await;
+            assert_eq!(first.event_put_ids(), vec![1, 2], "first run PUTs all");
+            assert_eq!(r1.pushed, 2);
+            assert!(cal13_log_hash(&pool, 1).await.is_some());
+
+            let second = FakeRemote::new();
+            let r2 = cal13_push(&pool, &second, false).await;
+            assert!(
+                second.calls().is_empty(),
+                "second run: {:?}",
+                second.calls()
+            );
+            assert_eq!((r2.pushed, r2.deleted), (0, 0));
+            assert!(r2.errors.is_empty() && !r2.cancelled && r2.total.is_none());
+        });
+    }
+
+    /// T-05-24: a real change is pushed -- title, a participant, the sequence
+    /// and the status each lead to exactly one PUT of exactly that event.
+    #[test]
+    fn cal04_event_title_change_puts_once() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 2).await;
+            cal13_push(&pool, &FakeRemote::new(), false).await;
+
+            sqlx::query("UPDATE events SET title = 'Neuer Titel' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let changed = FakeRemote::new();
+            let r = cal13_push(&pool, &changed, false).await;
+            assert_eq!(changed.event_put_ids(), vec![1], "only the changed event");
+            assert_eq!(r.pushed, 1);
+
+            // ... and afterwards it is unchanged again.
+            let again = FakeRemote::new();
+            cal13_push(&pool, &again, false).await;
+            assert!(again.calls().is_empty(), "calls: {:?}", again.calls());
+
+            // Participant added to event 2 (part of DESCRIPTION).
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) VALUES (5, 'Anna', 'a@t.l', 1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (2, 5)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let with_member = FakeRemote::new();
+            cal13_push(&pool, &with_member, false).await;
+            assert_eq!(with_member.event_put_ids(), vec![2]);
+
+            // SEQUENCE + STATUS bump of event 1.
+            sqlx::query("UPDATE events SET sequence = 1, status = 'TENTATIVE' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let seq = FakeRemote::new();
+            cal13_push(&pool, &seq, false).await;
+            assert_eq!(seq.event_put_ids(), vec![1]);
+        });
+    }
+
+    /// D-06: after the migration every row has content_hash NULL -> the first
+    /// sync PUTs it exactly once, never skipped.
+    #[test]
+    fn cal04_event_null_hash_after_migration_puts() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 2).await;
+            cal13_push(&pool, &FakeRemote::new(), false).await;
+
+            sqlx::query("UPDATE caldav_push_log SET content_hash = NULL WHERE item_type = 'event'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let migrated = FakeRemote::new();
+            cal13_push(&pool, &migrated, false).await;
+            assert_eq!(migrated.event_put_ids(), vec![1, 2]);
+
+            let after = FakeRemote::new();
+            cal13_push(&pool, &after, false).await;
+            assert!(
+                after.calls().is_empty(),
+                "exactly once: {:?}",
+                after.calls()
+            );
+        });
+    }
+
+    /// Skip needs a non-null etag and href == `<base><uid>.ics`.
+    #[test]
+    fn cal04_event_href_mismatch_puts() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 2).await;
+            cal13_push(&pool, &FakeRemote::new(), false).await;
+
+            // Event 1: href points to another calendar; event 2: etag missing.
+            sqlx::query(
+                "UPDATE caldav_push_log SET caldav_href = 'https://other/cal/uid-1.ics' \
+                 WHERE item_type = 'event' AND item_id = 1",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "UPDATE caldav_push_log SET caldav_etag = NULL \
+                 WHERE item_type = 'event' AND item_id = 2",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let remote = FakeRemote::new();
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(remote.event_put_ids(), vec![1, 2]);
+        });
+    }
+
+    /// D-12: force = true (manual "Termine pushen") PUTs unchanged events too.
+    #[test]
+    fn cal04_event_standalone_force_puts_all() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 2).await;
+            cal13_push(&pool, &FakeRemote::new(), false).await;
+
+            let forced = FakeRemote::new();
+            let r = cal13_push(&pool, &forced, true).await;
+            assert_eq!(forced.event_put_ids(), vec![1, 2]);
+            assert_eq!(r.pushed, 2);
+        });
+    }
+
+    /// D-12 wiring (grep-gated: the Tauri command needs a State and real HTTP):
+    /// the manual command forces, the automatic sync helper does not.
+    #[test]
+    fn cal04_event_entry_points_force_flags() {
+        let src = include_str!("caldav.rs");
+        let squash = |s: &str| s.split_whitespace().collect::<String>();
+        let manual_start = src.find("pub async fn push_events_to_caldav(").unwrap();
+        let inner_start = src
+            .find("pub(crate) async fn push_events_to_caldav_inner(")
+            .unwrap();
+        let blockers_start = src
+            .find("pub(crate) async fn push_blockers_to_caldav_inner(")
+            .unwrap();
+        let manual = squash(&src[manual_start..inner_start]);
+        let inner = squash(&src[inner_start..blockers_start]);
+        assert!(
+            manual.contains(
+                "run_event_push(&state.db,&remote,&events,&current_base,true,cancel,None,)"
+            ),
+            "manual push must run with force = true"
+        );
+        assert!(
+            inner.contains("run_event_push(db,&remote,&events,&current_base,false,cancel,app)"),
+            "full_sync push must run with force = false"
+        );
+    }
+
+    /// D-01: only a cancel inside the event item loop reports the total.
+    #[test]
+    fn d01_event_loop_cancel_reports_total() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 2).await;
+
+            // Cancel set before the loop: the first item sees it.
+            let pre = FakeRemote::new();
+            let cancel = Arc::new(AtomicBool::new(true));
+            let r = cal13_push_with(&pool, &pre, false, &cancel).await;
+            assert!(r.cancelled);
+            assert_eq!(r.total, Some(2), "to_push.len() at the loop cancel point");
+            assert_eq!(r.pushed, 0);
+            assert!(pre.calls().is_empty());
+
+            // Cancel after the first PUT: second iteration cancels, total = 2.
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut mid = FakeRemote::new();
+            mid.cancel_after_puts = Some((1, cancel.clone()));
+            let r = cal13_push_with(&pool, &mid, false, &cancel).await;
+            assert!(r.cancelled);
+            assert_eq!((r.pushed, r.total), (1, Some(2)));
+
+            // Cancel only after the last PUT: pre-orphan cancel point -> no total.
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut late = FakeRemote::new();
+            late.cancel_after_puts = Some((1, cancel.clone()));
+            sqlx::query("DELETE FROM caldav_push_log")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM events WHERE id = 2")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let r = cal13_push_with(&pool, &late, false, &cancel).await;
+            assert!(r.cancelled);
+            assert_eq!((r.pushed, r.total), (1, None));
+        });
+    }
+
+    async fn cal13_mark_request_sent(pool: &sqlx::SqlitePool, event_id: i64) {
+        sqlx::query("INSERT OR IGNORE INTO members (id, name, email, active) VALUES (7, 'M7', 'm7@test.local', 1)")
+            .execute(pool)
+            .await
+            .expect("member");
+        sqlx::query(
+            "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status, error) \
+             VALUES (?, 7, 0, 'REQUEST', 'sent', NULL)",
+        )
+        .bind(event_id)
+        .execute(pool)
+        .await
+        .expect("send log");
+    }
+
+    /// EVT-04 seam (05-02 push healing): a rejected hard delete (REQUEST already
+    /// sent) whose remote DELETE succeeded drops the push_log row, so the next
+    /// full_sync push re-PUTs the event instead of skipping it by unchanged hash.
+    #[test]
+    fn evt04_healed_push_log_row_is_put() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 1).await;
+            cal13_push(&pool, &FakeRemote::new(), false).await;
+            // Unchanged event: a normal run would skip it.
+            let control = FakeRemote::new();
+            cal13_push(&pool, &control, false).await;
+            assert!(control.calls().is_empty(), "control: {:?}", control.calls());
+
+            cal13_mark_request_sent(&pool, 1).await;
+            let r = crate::commands::events::finish_hard_delete(&pool, 1, None, false, true).await;
+            assert!(r.is_err(), "hard delete is rejected after a sent REQUEST");
+
+            let healed = FakeRemote::new();
+            cal13_push(&pool, &healed, false).await;
+            assert_eq!(
+                healed.event_put_ids(),
+                vec![1],
+                "healed (row dropped) event must be PUT again"
+            );
         });
     }
 }
