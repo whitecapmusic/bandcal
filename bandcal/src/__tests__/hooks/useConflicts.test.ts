@@ -117,4 +117,71 @@ describe('useConflicts', () => {
     expect(mockCheckConflicts).toHaveBeenCalledTimes(1);
     expect(mockCheckConflicts).toHaveBeenCalledWith('2026-03-15T20:00:00.000Z', endAt, [1]);
   });
+
+  describe('out-of-order responses (BLOCK-07)', () => {
+    const endAt = '2026-03-15T21:00:00.000Z';
+    const startA = '2026-03-15T18:00:00.000Z';
+    const startB = '2026-03-15T19:00:00.000Z';
+    const conflictA = { ...mockConflict, blockerTitle: 'A' };
+    const conflictB = { ...mockConflict, blockerTitle: 'B' };
+
+    function deferred<T>() {
+      let resolve!: (v: T) => void;
+      let reject!: (e: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    async function renderWithTwoInFlightRequests() {
+      const a = deferred<(typeof conflictA)[]>();
+      const b = deferred<(typeof conflictB)[]>();
+      mockCheckConflicts.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise);
+
+      const { result, rerender } = renderHook(({ startAt }) => useConflicts(startAt, endAt, [1]), {
+        initialProps: { startAt: startA },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      rerender({ startAt: startB });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(mockCheckConflicts).toHaveBeenCalledTimes(2);
+      return { result, a, b };
+    }
+
+    it('out-of-order responses keep the newest result (BLOCK-07)', async () => {
+      const { result, a, b } = await renderWithTwoInFlightRequests();
+
+      await act(async () => {
+        b.resolve([conflictB]);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        a.resolve([conflictA]);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(result.current).toEqual([conflictB]);
+    });
+
+    it('a late rejection of the older request does not clear the newest result (BLOCK-07)', async () => {
+      const { result, a, b } = await renderWithTwoInFlightRequests();
+
+      await act(async () => {
+        b.resolve([conflictB]);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        a.reject(new Error('late failure'));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(result.current).toEqual([conflictB]);
+    });
+  });
 });

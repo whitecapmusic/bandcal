@@ -33,14 +33,25 @@ export function useConflicts(
       return;
     }
 
+    // BLOCK-07: last-request-wins. Cleanup (input change or unmount) marks the
+    // in-flight request stale so a late answer/rejection cannot overwrite a newer result.
+    let cancelled = false;
+
     const timer = setTimeout(() => {
       api
         .checkConflicts(startAt, endAt, memberIds)
-        .then((result) => setConflicts(result))
-        .catch(() => setConflicts([])); // Non-critical — silent failure
+        .then((result) => {
+          if (!cancelled) setConflicts(result);
+        })
+        .catch(() => {
+          if (!cancelled) setConflicts([]); // Non-critical — silent failure
+        });
     }, 300);
 
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startAt, endAt, memberIdsKey]);
 
