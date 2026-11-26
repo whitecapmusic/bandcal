@@ -1526,6 +1526,16 @@ pub(crate) fn stage_import_source(
     Ok(part)
 }
 
+/// RED-Stub (BEFUND-02): reine Delegation an `std::fs::copy`.
+pub(crate) async fn copy_db_file_with_wal(
+    source: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::result::Result<(), sqlx::Error> {
+    std::fs::copy(source, dest)
+        .map(|_| ())
+        .map_err(sqlx::Error::Io)
+}
+
 /// D-18: promotes an already-written `.part` snapshot to `target` via an
 /// atomic rename. On failure, best-effort removes the `.part` leftover
 /// (same cleanup pattern as `db.rs`'s pre-0.4 backup block) and returns a
@@ -1866,7 +1876,7 @@ pub(crate) async fn prepare_default_db_restore(
             BACKUP_PREFIX,
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         ));
-        if let Err(e) = std::fs::copy(&default_db, &backup_path) {
+        if let Err(e) = copy_db_file_with_wal(&default_db, &backup_path).await {
             let _ = std::fs::remove_file(&part);
             return Err(AppError::Other(format!(
                 "Sicherung der vorhandenen Standard-Datenbank fehlgeschlagen: {} -- Zurücksetzen abgebrochen",
@@ -3073,6 +3083,182 @@ mod tests {
                 promoted_content, b"ALTBESTAND",
                 "promote must have overwritten the old target content"
             );
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    /// BEFUND-02: legt an `target` eine SQLite-Datei an, deren Marker
+    /// AUSSCHLIESSLICH im `-wal` daneben steht (Hauptdatei ohne den Marker).
+    /// Die Bytes werden gelesen, SOLANGE der Fixture-Pool offen ist -- ein
+    /// sauberes `close()` wuerde das WAL checkpointen und entfernen.
+    async fn write_hot_wal_fixture(target: &std::path::Path, marker: &str) {
+        let src_dir = target
+            .parent()
+            .expect("target parent")
+            .join(format!("fixture-src-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).expect("create fixture-src");
+        let fixture = src_dir.join("fixture.sqlite");
+        let pool = raw_file_pool(&fixture).await;
+        let _ = sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await;
+        let _ = sqlx::query("PRAGMA wal_autocheckpoint=0")
+            .execute(&pool)
+            .await;
+        sqlx::query("CREATE TABLE t (v TEXT)")
+            .execute(&pool)
+            .await
+            .expect("create fixture table");
+        sqlx::query("INSERT INTO t VALUES (?)")
+            .bind(marker)
+            .execute(&pool)
+            .await
+            .expect("insert marker");
+        let main_bytes = std::fs::read(&fixture).expect("read fixture main");
+        let wal_bytes = std::fs::read(src_dir.join("fixture.sqlite-wal"))
+            .expect("read fixture wal (must be hot)");
+        pool.close().await;
+        assert!(
+            !wal_bytes.is_empty(),
+            "Testvoraussetzung: das WAL muss Daten tragen"
+        );
+
+        // Negativkontrolle: nur die Hauptdatei -- der Marker darf NICHT
+        // sichtbar sein, sonst steht er nicht ausschliesslich im WAL und der
+        // Test waere auch ohne den Fix gruen.
+        let control = src_dir.join("kontrolle.sqlite");
+        std::fs::write(&control, &main_bytes).expect("write control");
+        assert_ne!(
+            read_marker(&control).await.as_deref(),
+            Some(marker),
+            "Testvoraussetzung: der Marker darf nicht in der Hauptdatei stehen"
+        );
+
+        std::fs::write(target, &main_bytes).expect("write target main");
+        let mut wal_name = target.file_name().expect("target file name").to_os_string();
+        wal_name.push("-wal");
+        std::fs::write(target.with_file_name(wal_name), &wal_bytes).expect("write target wal");
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    /// Liest den Marker aus Tabelle `t`; ein Fehler (Tabelle/Datei fehlt)
+    /// gilt als "nicht vorhanden". Schliesst den Pool immer.
+    async fn read_marker(db: &std::path::Path) -> Option<String> {
+        let pool = raw_file_pool(db).await;
+        let marker: Option<String> = sqlx::query_scalar("SELECT v FROM t LIMIT 1")
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+        pool.close().await;
+        marker
+    }
+
+    /// Nichtleeres, aber ungueltiges `-wal` neben `db`: laesst jede echte
+    /// SQLite-Sicherung scheitern, waehrend ein reines `fs::copy` es nicht merkt.
+    fn write_garbage_wal(db: &std::path::Path) {
+        let mut wal_name = db.file_name().expect("db file name").to_os_string();
+        wal_name.push("-wal");
+        std::fs::write(db.with_file_name(wal_name), b"kein gueltiges WAL").expect("write garbage");
+    }
+
+    #[test]
+    fn copy_db_file_with_wal_captures_hot_wal() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "bandcal_test_copy_hot_wal_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let target = dir.join("bandcal.sqlite");
+            write_hot_wal_fixture(&target, "NUR-IM-WAL").await;
+            let dest = dir.join("sicherung.sqlite");
+
+            copy_db_file_with_wal(&target, &dest)
+                .await
+                .expect("copy_db_file_with_wal must succeed");
+
+            assert_eq!(
+                read_marker(&dest).await.as_deref(),
+                Some("NUR-IM-WAL"),
+                "die Sicherung muss die Daten aus dem heissen WAL enthalten"
+            );
+            // T-261126-02: kein offenes Windows-Handle des Helpers.
+            std::fs::remove_file(&target).expect("source must not be locked by the helper");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn prepare_default_db_restore_backup_captures_hot_wal() {
+        block_on(async {
+            let data_dir = std::env::temp_dir().join(format!(
+                "bandcal_test_reset_default_hot_wal_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&data_dir).expect("create data_dir");
+            let default_db = data_dir.join("bandcal.sqlite");
+            write_hot_wal_fixture(&default_db, "STANDARD-WAL").await;
+            let pool = file_backed_pool(&data_dir.join("source.sqlite")).await;
+
+            prepare_default_db_restore(&pool, &data_dir)
+                .await
+                .expect("prepare_default_db_restore must succeed");
+
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 1, "exactly one backup: {:?}", backups);
+            assert_eq!(
+                read_marker(&backups[0].0).await.as_deref(),
+                Some("STANDARD-WAL"),
+                "die Sicherung der Standard-DB muss das heisse WAL enthalten"
+            );
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    #[test]
+    fn prepare_default_db_restore_hot_wal_failure_aborts_cleanly() {
+        block_on(async {
+            let data_dir = std::env::temp_dir().join(format!(
+                "bandcal_test_reset_default_hot_wal_fail_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&data_dir).expect("create data_dir");
+            let default_db = data_dir.join("bandcal.sqlite");
+            std::fs::write(&default_db, b"ALTBESTAND").expect("write old target");
+            write_garbage_wal(&default_db);
+            let pool = file_backed_pool(&data_dir.join("source.sqlite")).await;
+
+            let err = prepare_default_db_restore(&pool, &data_dir)
+                .await
+                .expect_err("a failing WAL backup must abort");
+            assert!(
+                err.to_string().contains("Zurücksetzen abgebrochen"),
+                "unexpected error: {}",
+                err
+            );
+            assert!(
+                !part_path_for(&default_db).exists(),
+                ".part must be removed on failure"
+            );
+            assert!(
+                collect_backup_files(&data_dir)
+                    .expect("collect backups")
+                    .is_empty(),
+                "no partial backup may remain"
+            );
+            assert_eq!(
+                std::fs::read(&default_db).expect("read default db"),
+                b"ALTBESTAND",
+                "the target must be untouched"
+            );
+            sqlx::query("SELECT 1")
+                .execute(&pool)
+                .await
+                .expect("pool must still be open");
 
             pool.close().await;
             let _ = std::fs::remove_dir_all(&data_dir);
