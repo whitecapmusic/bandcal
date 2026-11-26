@@ -2700,10 +2700,10 @@ mod tests {
             prepare_test_mail_row(&pool, &pw, "garbage").await;
 
             let settings = get_settings_inner(&pool).await.expect("settings");
-            let expected = crate::commands::mail::build_mailer(&settings)
-                .err()
-                .expect("build_mailer must reject unknown encryption")
-                .to_string();
+            let Err(err) = crate::commands::mail::build_mailer(&settings) else {
+                panic!("build_mailer must reject unknown encryption");
+            };
+            let expected = err.to_string();
             assert!(expected.contains("Unbekannte SMTP-Verschlüsselung"));
 
             let err = send_test_email_inner(&pool, "empfaenger@example.com")

@@ -955,24 +955,30 @@ mod tests {
 
         // Negativfall 5: icloud_sync_warning (Skip-Quoten-Warnung zaehlt als
         // unvollstaendiger Lauf, D-12-Diskretionsentscheidung).
-        let mut r = FullSyncResult::default();
-        r.icloud_sync_warning = Some("Loesch-Erkennung ausgesetzt (Skip-Quote > 10%)".to_string());
+        let r = FullSyncResult {
+            icloud_sync_warning: Some("Loesch-Erkennung ausgesetzt (Skip-Quote > 10%)".to_string()),
+            ..Default::default()
+        };
         assert!(
             !compute_success(&r),
             "eine icloud_sync_warning muss success=false erzwingen"
         );
 
         // Negativfall 6: cancelled.
-        let mut r = FullSyncResult::default();
-        r.cancelled = true;
+        let r = FullSyncResult {
+            cancelled: true,
+            ..Default::default()
+        };
         assert!(
             !compute_success(&r),
             "ein abgebrochener Lauf muss success=false erzwingen"
         );
 
         // Negativfall 7: fatal_error (D-10-Teilergebnis-Pfad).
-        let mut r = FullSyncResult::default();
-        r.fatal_error = Some("iCloud-Import fehlgeschlagen: Zeitueberschreitung".to_string());
+        let r = FullSyncResult {
+            fatal_error: Some("iCloud-Import fehlgeschlagen: Zeitueberschreitung".to_string()),
+            ..Default::default()
+        };
         assert!(
             !compute_success(&r),
             "ein fatal_error muss success=false erzwingen"
