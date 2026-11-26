@@ -1296,6 +1296,7 @@ pub async fn import_database(
     // 4th-newest managed backup as their import source (mirrors
     // `restore_backup`).
     let import_part = stage_import_source(&source, &db_path)
+        .await
         .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
 
     // D-18/D-23/D-24/D-25: shared "snapshot the current DB via VACUUM INTO"
@@ -1514,15 +1515,17 @@ pub(crate) fn part_path_for(target: &std::path::Path) -> std::path::PathBuf {
 /// and `restore_backup` so both stage their external source file BEFORE
 /// `snapshot_current_db`/`rotate_import_backups` run -- rotation could
 /// otherwise delete the source itself if it happens to be exactly the
-/// 4th-newest managed backup. Returns `std::io::Result` (not the crate
-/// `Result`) so each call site keeps its own German error wording.
-pub(crate) fn stage_import_source(
+/// 4th-newest managed backup. Returns `Result<_, sqlx::Error>` (not the crate
+/// `Result`) so each call site keeps its own German error wording. A source
+/// with a hot WAL is taken over completely (BEFUND-02,
+/// `copy_db_file_with_wal`); the source itself stays unchanged.
+pub(crate) async fn stage_import_source(
     source: &std::path::Path,
     db_path: &std::path::Path,
-) -> std::io::Result<std::path::PathBuf> {
+) -> std::result::Result<std::path::PathBuf, sqlx::Error> {
     let part = part_path_for(db_path);
     let _ = std::fs::remove_file(&part);
-    std::fs::copy(source, &part)?;
+    copy_db_file_with_wal(source, &part).await?;
     Ok(part)
 }
 
@@ -1867,30 +1870,43 @@ pub async fn apply_db_path_change(
             app_handle.restart();
         }
         "overwrite" => {
-            // Timestamp-backup of the EXISTING target file before overwriting
-            // it (mirrors import_database's backup pattern, settings.rs).
-            let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let backup_path = {
-                let mut p = new_db_path.clone();
-                let file_name = p
-                    .file_name()
-                    .map(|n| format!("{}.bak-{}", n.to_string_lossy(), timestamp))
-                    .unwrap_or_else(|| format!("bandcal.sqlite.bak-{}", timestamp));
-                p.set_file_name(file_name);
-                p
-            };
-            std::fs::copy(&new_db_path, &backup_path).map_err(|e| {
-                AppError::Other(format!("Backup der Zieldatei fehlgeschlagen: {}", e))
-            })?;
-            log::info!(
-                "Vorhandene Zieldatenbank gesichert: {}",
-                backup_path.display()
-            );
+            // Timestamp-backup of the EXISTING target file (incl. a hot WAL,
+            // BEFUND-02) before overwriting it. A failure returns BEFORE
+            // finish_db_path_change: pool still open, nothing changed.
+            backup_overwrite_target(&new_db_path).await?;
 
             finish_db_path_change(&app_handle, &state, new_db_path).await
         }
         _ => Err(AppError::Other("Ungültige Aktion".to_string())),
     }
+}
+
+/// Zeitstempel-Sicherung der VORHANDENEN Zieldatei vor dem Überschreiben im
+/// `overwrite`-Zweig von `apply_db_path_change` (`{dateiname}.bak-{%Y%m%d-%H%M%S}`).
+/// Herausgezogen, damit die Naht ohne `AppHandle` testbar ist. Die Sicherung
+/// schließt ein heißes WAL der Zieldatei ein (BEFUND-02,
+/// `copy_db_file_with_wal`). Gibt den Pfad der Sicherung zurück.
+pub(crate) async fn backup_overwrite_target(
+    target: &std::path::Path,
+) -> Result<std::path::PathBuf> {
+    let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let backup_path = {
+        let mut p = target.to_path_buf();
+        let file_name = p
+            .file_name()
+            .map(|n| format!("{}.bak-{}", n.to_string_lossy(), timestamp))
+            .unwrap_or_else(|| format!("bandcal.sqlite.bak-{}", timestamp));
+        p.set_file_name(file_name);
+        p
+    };
+    copy_db_file_with_wal(target, &backup_path)
+        .await
+        .map_err(|e| AppError::Other(format!("Backup der Zieldatei fehlgeschlagen: {}", e)))?;
+    log::info!(
+        "Vorhandene Zieldatenbank gesichert: {}",
+        backup_path.display()
+    );
+    Ok(backup_path)
 }
 
 /// CR-01: bündelt alles, was in `reset_db_path` VOR `state.db.close()`
@@ -2160,6 +2176,7 @@ pub async fn restore_backup(
     // T-04-32: copy the source out to a `.part` sibling BEFORE the
     // snapshot/rotation below runs -- see the doc comment above.
     let part = stage_import_source(&source, &state.db_path)
+        .await
         .map_err(|e| AppError::Other(format!("Wiederherstellung fehlgeschlagen: {}", e)))?;
 
     // D-25: snapshot the CURRENT state before overwriting it -- a mistaken
@@ -3674,7 +3691,7 @@ mod tests {
         let quelle = &backups[0];
         std::fs::write(quelle, b"quelle").expect("write quelle");
 
-        let part = stage_import_source(quelle, &db_path).expect("stage");
+        let part = block_on(async { stage_import_source(quelle, &db_path).await }).expect("stage");
         rotate_import_backups(&dir, BACKUP_KEEP).expect("rotate");
 
         assert!(
@@ -3705,7 +3722,7 @@ mod tests {
         let quelle = dir.join("quelle.sqlite");
         std::fs::write(&quelle, b"frisch").expect("write quelle");
 
-        stage_import_source(&quelle, &db_path).expect("stage");
+        block_on(async { stage_import_source(&quelle, &db_path).await }).expect("stage");
 
         assert_eq!(
             std::fs::read(&part).expect("read part"),
@@ -3714,6 +3731,111 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_import_source_captures_hot_wal() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "bandcal_test_stage_hot_wal_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let quelle = dir.join("quelle.sqlite");
+            write_hot_wal_fixture(&quelle, "IMPORT-WAL").await;
+            let db_path = dir.join("bandcal.sqlite");
+
+            let part = stage_import_source(&quelle, &db_path)
+                .await
+                .expect("stage must succeed");
+
+            assert_eq!(
+                read_marker(&part).await.as_deref(),
+                Some("IMPORT-WAL"),
+                "die gestagte .part-Datei muss das heisse WAL der Quelle enthalten"
+            );
+            assert!(
+                dir.join("quelle.sqlite-wal").exists(),
+                "das Quell-WAL darf nicht angefasst werden"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn backup_overwrite_target_captures_hot_wal() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "bandcal_test_overwrite_hot_wal_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let target = dir.join("bandcal.sqlite");
+            write_hot_wal_fixture(&target, "ZIEL-WAL").await;
+
+            let backup = backup_overwrite_target(&target)
+                .await
+                .expect("backup must succeed");
+
+            let name = backup
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("backup file name");
+            assert!(
+                name.starts_with(BACKUP_PREFIX),
+                "unexpected backup name: {}",
+                name
+            );
+            assert_eq!(
+                read_marker(&backup).await.as_deref(),
+                Some("ZIEL-WAL"),
+                "die Sicherung der Zieldatei muss das heisse WAL enthalten"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn backup_overwrite_target_hot_wal_failure_leaves_no_backup() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(format!(
+                "bandcal_test_overwrite_hot_wal_fail_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&dir).expect("create dir");
+            let target = dir.join("bandcal.sqlite");
+            std::fs::write(&target, b"ALTBESTAND").expect("write target");
+            write_garbage_wal(&target);
+
+            let err = backup_overwrite_target(&target)
+                .await
+                .expect_err("a failing WAL backup must abort");
+            assert!(
+                err.to_string()
+                    .contains("Backup der Zieldatei fehlgeschlagen"),
+                "unexpected error: {}",
+                err
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(&dir)
+                .expect("read dir")
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(BACKUP_PREFIX))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "no partial backup may remain: {:?}",
+                leftovers
+            );
+            assert_eq!(
+                std::fs::read(&target).expect("read target"),
+                b"ALTBESTAND",
+                "the target must be untouched"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     // ---------------------------------------------------------------------
