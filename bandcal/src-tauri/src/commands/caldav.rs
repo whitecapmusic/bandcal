@@ -94,25 +94,43 @@ pub struct SyncCaldavResponse {
 /// iCloud, but our own REPORT never re-queries that far out, so they must
 /// NEVER be interpreted as "no longer on iCloud" just because they fall
 /// outside this run's fetch window.
+///
+/// Review CR-01: only push_log rows that live in the CURRENT event calendar
+/// (`caldav_href` starts with `current_base`, the same predicate
+/// `purge_stale_event_push_log` uses) may be checked against its REPORT. A row
+/// that still carries an href of the previous calendar (calendar switch, push
+/// purge has not run yet) is absent from the new REPORT by construction and
+/// must never be read as "deleted on iCloud". A row without href is not
+/// attributable to any calendar and is skipped (a cancel is irreversible).
 async fn find_pushed_events_in_window(
     db: &sqlx::SqlitePool,
     start_rfc: &str,
     end_rfc: &str,
+    current_base: &str,
 ) -> Result<Vec<(i64, String)>> {
     let rows = sqlx::query_as::<_, (i64, String)>(
         "SELECT cpl.item_id, cpl.caldav_uid \
          FROM caldav_push_log cpl \
          INNER JOIN events e ON cpl.item_id = e.id \
          WHERE cpl.item_type = 'event' \
+           AND cpl.caldav_href LIKE ? \
            AND e.status != 'CANCELLED' \
            AND e.end_at >= ? \
            AND e.start_at <= ?",
     )
+    .bind(event_href_like_pattern(current_base))
     .bind(start_rfc)
     .bind(end_rfc)
     .fetch_all(db)
     .await?;
     Ok(rows)
+}
+
+/// LIKE pattern for "this `caldav_push_log.caldav_href` belongs to the event
+/// calendar with base URL `current_base`". Single definition shared by the
+/// remote-deletion detection and `purge_stale_event_push_log`.
+fn event_href_like_pattern(current_base: &str) -> String {
+    format!("{}%", current_base)
 }
 
 /// Zombie-cascade candidates: BandCal events forwarded from an iCloud source event
@@ -692,7 +710,9 @@ async fn pull_and_reconcile_events(
         // --- Detect BandCal-pushed events deleted on iCloud ---
         // If a pushed event's caldav_uid is no longer in the REPORT, iCloud deleted it.
         // Cancel locally instead of re-pushing.
-        let pushed_events_result = find_pushed_events_in_window(db, &start_rfc, &end_rfc).await;
+        let current_base = caldav::push::normalize_calendar_base(calendar_url);
+        let pushed_events_result =
+            find_pushed_events_in_window(db, &start_rfc, &end_rfc, &current_base).await;
 
         match pushed_events_result {
             Ok(pushed_rows) => {
@@ -1531,6 +1551,62 @@ pub async fn test_caldav_connection(
     Ok(response)
 }
 
+/// DB part of `select_caldav_calendar` (everything before the initial sync):
+/// on a real calendar switch detaches the forward links and drops the push_log
+/// rows of the previous event calendar, clears the CTag and persists the selection.
+pub(crate) async fn switch_event_calendar_inner(
+    db: &sqlx::SqlitePool,
+    calendar_path: &str,
+    calendar_name: &str,
+) -> Result<()> {
+    // Check if a different calendar was previously connected
+    let prev =
+        sqlx::query("SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await?;
+
+    let prev_path: String = prev.get("caldav_calendar_path");
+    let prev_connected: i64 = prev.get("caldav_connected");
+
+    // If switching calendars, clear old cache. CAL-09: Forward-Links werden dabei
+    // nicht verworfen, sondern abgetrennt (Re-Attach bei gleicher UID im neuen
+    // Kalender) -- ein Wechsel sagt kein weitergeleitetes Event ab und erzeugt keine Duplikate.
+    if prev_connected == 1 && !prev_path.is_empty() && prev_path != calendar_path {
+        let detached = detach_forwards_for_calendar_switch(db).await?;
+        log::info!(
+            "Kalenderwechsel: {} Forward-Links abgetrennt (CAL-09)",
+            detached
+        );
+        // Review CR-01: die push_log-Zeilen der gepushten BandCal-Events zeigen auf
+        // den ALTEN Kalender. Der initiale Sync darunter wuerde sie sonst gegen den
+        // REPORT des neuen Kalenders pruefen und jedes Event, das dort fehlt, als
+        // "auf iCloud geloescht" unwiderruflich absagen. Ohne Zeile gilt das Event
+        // als ungepusht: der naechste Push legt es im neuen Kalender an (die Kopien
+        // im alten Kalender bleiben, wie bei purge_stale_event_push_log).
+        let purged = sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event'")
+            .execute(db)
+            .await?
+            .rows_affected();
+        log::info!(
+            "Kalenderwechsel: {} Event-Push-Log-Zeilen des alten Kalenders entfernt",
+            purged
+        );
+    }
+    // CAL-05: auch bei erneuter Auswahl desselben Kalenders -- der initiale Sync
+    // unten muss immer ein voller Pull sein.
+    clear_ctag(db, CtagKind::Events).await?;
+
+    // Update settings with selected calendar
+    sqlx::query(
+        "UPDATE settings SET caldav_calendar_path = ?, caldav_calendar_name = ?, caldav_connected = 1 WHERE id = 1"
+    )
+    .bind(calendar_path)
+    .bind(calendar_name)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Select a CalDAV calendar: clear old cache if switching, persist selection, trigger immediate sync.
 #[tauri::command]
 pub async fn select_caldav_calendar(
@@ -1551,37 +1627,7 @@ pub async fn select_caldav_calendar(
         AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
     })?;
 
-    // Check if a different calendar was previously connected
-    let prev =
-        sqlx::query("SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1")
-            .fetch_one(&state.db)
-            .await?;
-
-    let prev_path: String = prev.get("caldav_calendar_path");
-    let prev_connected: i64 = prev.get("caldav_connected");
-
-    // If switching calendars, clear old cache. CAL-09: Forward-Links werden dabei
-    // nicht verworfen, sondern abgetrennt (Re-Attach bei gleicher UID im neuen
-    // Kalender) -- ein Wechsel sagt nie ein BandCal-Event ab und erzeugt keine Duplikate.
-    if prev_connected == 1 && !prev_path.is_empty() && prev_path != calendar_path {
-        let detached = detach_forwards_for_calendar_switch(&state.db).await?;
-        log::info!(
-            "Kalenderwechsel: {} Forward-Links abgetrennt (CAL-09)",
-            detached
-        );
-    }
-    // CAL-05: auch bei erneuter Auswahl desselben Kalenders -- der initiale Sync
-    // unten muss immer ein voller Pull sein.
-    clear_ctag(&state.db, CtagKind::Events).await?;
-
-    // Update settings with selected calendar
-    sqlx::query(
-        "UPDATE settings SET caldav_calendar_path = ?, caldav_calendar_name = ?, caldav_connected = 1 WHERE id = 1"
-    )
-    .bind(&calendar_path)
-    .bind(&calendar_name)
-    .execute(&state.db)
-    .await?;
+    switch_event_calendar_inner(&state.db, &calendar_path, &calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
     // Der initiale Sync ist best-effort; sein Fehler wird nicht-fatal als
@@ -2911,7 +2957,7 @@ async fn load_events_for_push(db: &sqlx::SqlitePool) -> Result<Vec<(Event, Vec<S
 /// so fresh pushes use If-None-Match: * instead of stale If-Match etags.
 async fn purge_stale_event_push_log(db: &sqlx::SqlitePool, current_base: &str) {
     sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND caldav_href NOT LIKE ?")
-        .bind(format!("{}%", current_base))
+        .bind(event_href_like_pattern(current_base))
         .execute(db)
         .await
         .ok(); // Non-fatal: best-effort cleanup
@@ -3877,8 +3923,8 @@ mod tests {
             )
             .await;
             sqlx::query(
-                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
-                 VALUES ('event', 1, 'uid-1')",
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
+                 VALUES ('event', 1, 'uid-1', 'https://fake/cal/uid-1.ics')",
             )
             .execute(&pool)
             .await
@@ -3886,7 +3932,7 @@ mod tests {
 
             let start_rfc = "2026-06-24T00:00:00.000Z";
             let end_rfc = "2026-07-19T00:00:00.000Z"; // well before the event's start_at
-            let rows = find_pushed_events_in_window(&pool, start_rfc, end_rfc)
+            let rows = find_pushed_events_in_window(&pool, start_rfc, end_rfc, "https://fake/cal/")
                 .await
                 .expect("query");
             assert!(
@@ -3913,8 +3959,8 @@ mod tests {
             )
             .await;
             sqlx::query(
-                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
-                 VALUES ('event', 1, 'uid-1')",
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
+                 VALUES ('event', 1, 'uid-1', 'https://fake/cal/uid-1.ics')",
             )
             .execute(&pool)
             .await
@@ -3922,7 +3968,7 @@ mod tests {
 
             let start_rfc = "2026-06-24T00:00:00.000Z";
             let end_rfc = "2027-06-24T00:00:00.000Z";
-            let rows = find_pushed_events_in_window(&pool, start_rfc, end_rfc)
+            let rows = find_pushed_events_in_window(&pool, start_rfc, end_rfc, "https://fake/cal/")
                 .await
                 .expect("query");
             assert_eq!(rows.len(), 1);
@@ -6846,6 +6892,160 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(left, vec![11]);
+        });
+    }
+
+    // ----- Phase-5 code review fixes (CR-01, CalDAV WR-01, CalDAV WR-02) -----
+
+    /// Seed: BandCal event `id` inside the sync window (+30 days, like the fake
+    /// REPORT), already pushed, push_log row with the given resource href.
+    async fn seed_pushed_event(pool: &sqlx::SqlitePool, id: i64, href: &str) {
+        let s = chrono::Utc::now() + chrono::Duration::days(30);
+        let start = format_utc_canonical(s);
+        let end = format_utc_canonical(s + chrono::Duration::hours(2));
+        insert_event(pool, id, "CONFIRMED", "Gig", &start, &end, 0).await;
+        sqlx::query(
+            "INSERT INTO caldav_push_log \
+             (item_type, item_id, caldav_uid, caldav_href, caldav_etag, content_hash) \
+             VALUES ('event', ?, ?, ?, 'old-etag', 'old-hash')",
+        )
+        .bind(id)
+        .bind(format!("uid-{}@bandcal.app", id))
+        .bind(href)
+        .execute(pool)
+        .await
+        .expect("insert push_log");
+    }
+
+    async fn event_sequence(pool: &sqlx::SqlitePool, id: i64) -> i64 {
+        sqlx::query_scalar("SELECT sequence FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("sequence")
+    }
+
+    async fn event_push_log_rows(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM caldav_push_log WHERE item_type = 'event'")
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    /// CR-01 end to end (select path): a pushed event whose push_log row carries
+    /// the OLD calendar's href survives the switch to a non-empty new calendar
+    /// that does not contain it -- not cancelled, sequence unchanged -- and the
+    /// next push (re)creates it in the new calendar.
+    #[test]
+    fn cr01_calendar_switch_does_not_cancel_pushed_events() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await; // event calendar = /cal/
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+
+            switch_event_calendar_inner(&pool, "/cal2/", "Neu")
+                .await
+                .expect("switch");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                0,
+                "rows of the old calendar are dropped on the switch"
+            );
+
+            // New calendar is non-empty and parses fine -> deletion detection active.
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+
+            // Next push: the event is PUT to the new calendar.
+            let remote = FakeRemote::new();
+            let events = load_events_for_push(&pool).await.expect("load");
+            let new_base = format!("{}/cal2/", fake.base_url());
+            let push = run_event_push(
+                &pool,
+                &remote,
+                &events,
+                &new_base,
+                false,
+                &no_cancel(),
+                None,
+            )
+            .await
+            .expect("push");
+            assert_eq!(remote.event_put_ids(), vec![1]);
+            assert_eq!(push.pushed, 1);
+        });
+    }
+
+    /// CR-01 layer 1 in isolation: even if stale old-calendar rows are still in
+    /// the push_log (purge not run), the remote-deletion detection of the pull
+    /// only looks at rows of the CURRENT calendar.
+    #[test]
+    fn cr01_pull_ignores_push_log_rows_of_other_calendar() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await; // event calendar = /cal/
+            seed_pushed_event(&pool, 1, &format!("{}/old-cal/uid-1.ics", fake.base_url())).await;
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(event_push_log_rows(&pool).await, 1, "row untouched");
+        });
+    }
+
+    /// CR-01 guard: a pushed event of the CURRENT calendar that is genuinely gone
+    /// from the REPORT is still detected (cancelled, sequence + 1, push_log row
+    /// dropped); a sibling row of another calendar in the same run is not.
+    #[test]
+    fn cr01_genuine_remote_deletion_in_current_calendar_still_cancels() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            seed_pushed_event(&pool, 2, &format!("{}/cal/uid-2.ics", fake.base_url())).await;
+            seed_pushed_event(&pool, 3, &format!("{}/old-cal/uid-3.ics", fake.base_url())).await;
+
+            fake.set_ctag(Some("c1"));
+            // uid-2 is still on the server, uid-1 was deleted there.
+            fake.set_report(&[("uid-2@bandcal.app", "Gig"), ("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 1);
+            assert_eq!(event_status(&pool, 2).await, "CONFIRMED");
+            assert_eq!(event_status(&pool, 3).await, "CONFIRMED");
+            let left: Vec<i64> = sqlx::query_scalar(
+                "SELECT item_id FROM caldav_push_log WHERE item_type = 'event' ORDER BY item_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(left, vec![2, 3]);
+        });
+    }
+
+    /// Re-selecting the SAME calendar is no switch: push_log stays.
+    #[test]
+    fn cr01_reselecting_same_calendar_keeps_push_log() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("reselect");
+            assert_eq!(event_push_log_rows(&pool).await, 1);
         });
     }
 }
