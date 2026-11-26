@@ -1057,7 +1057,11 @@ async fn pull_and_reconcile_events(
         errors,
         cancelled: false,
         sync_warning,
-        incomplete: suspend_deletion_detection || cascade_incomplete,
+        // Review WR-01: an empty REPORT skips the deletion detection above (safety
+        // behaviour, unchanged) but must not count as a clean run -- otherwise the
+        // CTag read before a spurious empty 207 would be stored and every further
+        // sync of the UTC day would short-circuit past the missing events.
+        incomplete: suspend_deletion_detection || cascade_incomplete || fetched_uids.is_empty(),
     })
 }
 
@@ -2091,9 +2095,12 @@ pub async fn sync_caldav_blockers_inner(
     // vollen Lauf merken (keine Fehler, nicht abgebrochen, Loesch-Erkennung nicht
     // ausgesetzt). Eigene Blocker-PUTs liefen im full_sync schon VOR diesem Pull,
     // der gelesene CTag enthaelt sie also bereits.
+    // Review WR-01: a 0-entry REPORT skipped the cleanup above and is therefore
+    // not "clean" either -- never remember the CTag after it.
     let clean = !was_cancelled
         && !suspend_deletion_detection
         && errors.is_empty()
+        && !fetched_uids.is_empty()
         && !cancel.load(Ordering::SeqCst);
     if let Err(e) = finish_ctag(
         db,
@@ -7046,6 +7053,93 @@ mod tests {
                 .await
                 .expect("reselect");
             assert_eq!(event_push_log_rows(&pool).await, 1);
+        });
+    }
+
+    /// WR-01 (events): an empty REPORT keeps skipping the deletion detection
+    /// (pushed event of the current calendar is NOT cancelled) but never stores
+    /// the CTag, so the next sync re-REPORTs; a non-empty REPORT stores it.
+    #[test]
+    fn wr01_empty_event_report_never_stores_ctag() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[]);
+
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("run 1");
+            assert_eq!(fake.counts(), (1, 1));
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "empty REPORT must still skip the deletion detection"
+            );
+
+            // Same CTag, still empty -> no short circuit, full REPORT again.
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("run 2");
+            assert_eq!(fake.counts(), (2, 2));
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+
+            // Server recovers: events arrive despite the unchanged CTag, CTag is stored.
+            fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("run 3");
+            assert_eq!(fake.counts(), (3, 3));
+            assert_eq!(icloud_uids(&pool).await, vec!["ev-a"]);
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .ctag,
+                "c1"
+            );
+        });
+    }
+
+    /// WR-01 (blockers): same contract for the blocker pull.
+    #[test]
+    fn wr01_empty_blocker_report_never_stores_ctag() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query("INSERT INTO members (id, name, email, active) VALUES (1, 'Max Muster', 'max@example.com', 1)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            // Previously imported blocker: the empty REPORT must not delete it.
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, NULL, 'blk-1', 'caldav', '2099-01-01T00:00:00.000Z', '2099-01-01T01:00:00.000Z', 'MM')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            fake.set_ctag(Some("b1"));
+            fake.set_report(&[]);
+
+            sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("run 1");
+            assert_eq!(fake.counts(), (1, 1));
+            assert_eq!(load_ctag(&pool, CtagKind::Blockers).await.unwrap(), None);
+            assert_eq!(count_table(&pool, "blockers").await, 1, "no cleanup");
+
+            sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("run 2");
+            assert_eq!(fake.counts(), (2, 2), "no short circuit after empty REPORT");
+
+            fake.set_report(&[("blk-1", "MM")]);
+            sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("run 3");
+            assert_eq!(fake.counts(), (3, 3));
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap().unwrap();
+            assert!(stored.ctag.starts_with("b1|"), "{}", stored.ctag);
         });
     }
 }
