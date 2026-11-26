@@ -158,6 +158,107 @@ async fn delete_forwards_older_than(db: &sqlx::SqlitePool, cutoff: &str) -> Resu
     Ok(result.rows_affected())
 }
 
+/// CAL-09: Kalenderwechsel -- verschiebt alle Forward-Links nach
+/// `icloud_event_forwards_detached` (UID + Snapshot + `suppressed_at`) und leert
+/// danach `icloud_events` / `icloud_event_forwards`, alles in EINER Transaktion:
+/// schlaegt ein Statement fehl, bleiben Forwards und Cache unveraendert.
+///
+/// Ohne diesen Schritt cascadiert das `DELETE FROM icloud_events` die Forwards
+/// weg, und die weitergeleiteten Events werden als Duplikate neu importiert bzw.
+/// in den Push-Kalender gepusht. Die separate Tabelle haelt die Forwards aus
+/// der Apply-/Zombie-Logik heraus -- ein abgetrennter Forward kann nie als "auf
+/// iCloud geloescht" eine automatische Absage (CANCELLED ist final) ausloesen.
+///
+/// Idempotent: `bandcal_event_id` ist Primaerschluessel, ein zweiter Wechsel
+/// aktualisiert die Zeile statt eine zweite anzulegen. Gibt die Zahl der
+/// abgetrennten Forwards zurueck.
+pub(crate) async fn detach_forwards_for_calendar_switch(db: &sqlx::SqlitePool) -> Result<usize> {
+    let detached_at = format_utc_canonical(chrono::Utc::now());
+    let mut tx = db.begin().await?;
+
+    // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
+    // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
+    let moved = sqlx::query(
+        "INSERT INTO icloud_event_forwards_detached \
+         (bandcal_event_id, icloud_uid, suppressed_at, source_etag, source_title, \
+          source_start_at, source_end_at, source_location, source_description, detached_at) \
+         SELECT f.bandcal_event_id, ie.uid, f.suppressed_at, f.source_etag, f.source_title, \
+                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ? \
+         FROM icloud_event_forwards f \
+         JOIN icloud_events ie ON ie.id = f.icloud_event_id \
+         WHERE 1 \
+         ON CONFLICT(bandcal_event_id) DO UPDATE SET \
+           icloud_uid = excluded.icloud_uid, \
+           suppressed_at = excluded.suppressed_at, \
+           source_etag = excluded.source_etag, \
+           source_title = excluded.source_title, \
+           source_start_at = excluded.source_start_at, \
+           source_end_at = excluded.source_end_at, \
+           source_location = excluded.source_location, \
+           source_description = excluded.source_description, \
+           detached_at = excluded.detached_at",
+    )
+    .bind(&detached_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as usize;
+
+    sqlx::query("DELETE FROM icloud_events")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM icloud_event_forwards")
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(moved)
+}
+
+/// CAL-09: haengt abgetrennte Forwards wieder an, sobald ihre UID im (neuen)
+/// Event-Kalender wieder in `icloud_events` auftaucht. Als Snapshot dienen die
+/// AKTUELLEN `icloud_events`-Werte (keine scheinbare Aenderung, die
+/// `apply_icloud_changes_inner` ins BandCal-Event propagieren wuerde);
+/// `suppressed_at` bleibt erhalten. Die abgetrennte Zeile wird entfernt, es
+/// entsteht weder ein zweites BandCal-Event noch eine neue Einladung -- das
+/// BandCal-Event wird gar nicht angefasst. Eine Transaktion.
+///
+/// Gibt die Zahl der wieder angehaengten Forwards zurueck.
+pub(crate) async fn reattach_detached_forwards(db: &sqlx::SqlitePool) -> Result<usize> {
+    let mut tx = db.begin().await?;
+
+    // NOT EXISTS: ein bereits bestehender Forward fuer dasselbe Paar (Unique-Index)
+    // wird nie doppelt angelegt.
+    let attached = sqlx::query(
+        "INSERT INTO icloud_event_forwards \
+         (icloud_event_id, bandcal_event_id, source_etag, source_title, \
+          source_start_at, source_end_at, source_location, source_description, suppressed_at) \
+         SELECT ie.id, d.bandcal_event_id, ie.etag, ie.title, ie.start_at, ie.end_at, \
+                ie.location, ie.description, d.suppressed_at \
+         FROM icloud_event_forwards_detached d \
+         JOIN icloud_events ie ON ie.uid = d.icloud_uid \
+         WHERE NOT EXISTS ( \
+             SELECT 1 FROM icloud_event_forwards f \
+             WHERE f.icloud_event_id = ie.id AND f.bandcal_event_id = d.bandcal_event_id)",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected() as usize;
+
+    // Alle abgetrennten Zeilen entfernen, zu denen jetzt ein aktiver Forward existiert.
+    sqlx::query(
+        "DELETE FROM icloud_event_forwards_detached WHERE EXISTS ( \
+         SELECT 1 FROM icloud_event_forwards f \
+         JOIN icloud_events ie ON ie.id = f.icloud_event_id \
+         WHERE f.bandcal_event_id = icloud_event_forwards_detached.bandcal_event_id \
+           AND ie.uid = icloud_event_forwards_detached.icloud_uid)",
+    )
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(attached)
+}
+
 /// D-08 (CAL-03): true when more than 10% of this run's raw REPORT entries
 /// failed to parse into an `ICloudEvent`. When true, callers must suspend
 /// deletion-detection for the run (D-09: user-visible via `sync_warning` +
@@ -1101,6 +1202,18 @@ pub async fn sync_caldav_inner(
             }
         };
 
+    // CAL-09: abgetrennte Forwards (Kalenderwechsel) wieder anhaengen, bevor
+    // auto_import prueft, was "noch nicht weitergeleitet" ist. Laeuft auf dem
+    // vollen Pfad und auf dem CTag-Kurzschluss. Ein Fehler bricht den Sync nicht ab.
+    match reattach_detached_forwards(db).await {
+        Ok(n) if n > 0 => log::info!("CalDAV Sync: {} abgetrennte Forwards wieder angehaengt", n),
+        Ok(_) => {}
+        Err(e) => errors.push(format!(
+            "Abgetrennte Weiterleitungen konnten nicht wieder angehängt werden: {}",
+            e
+        )),
+    }
+
     // Auto-import new iCloud events as BandCal Gig events
     let auto_imported = auto_import_icloud_events(db).await.unwrap_or_else(|e| {
         log::warn!("Auto-Import-Fehler: {}", e);
@@ -1445,14 +1558,15 @@ pub async fn select_caldav_calendar(
     let prev_path: String = prev.get("caldav_calendar_path");
     let prev_connected: i64 = prev.get("caldav_connected");
 
-    // If switching calendars, clear old cache
+    // If switching calendars, clear old cache. CAL-09: Forward-Links werden dabei
+    // nicht verworfen, sondern abgetrennt (Re-Attach bei gleicher UID im neuen
+    // Kalender) -- ein Wechsel sagt nie ein BandCal-Event ab und erzeugt keine Duplikate.
     if prev_connected == 1 && !prev_path.is_empty() && prev_path != calendar_path {
-        sqlx::query("DELETE FROM icloud_events")
-            .execute(&state.db)
-            .await?;
-        sqlx::query("DELETE FROM icloud_event_forwards")
-            .execute(&state.db)
-            .await?;
+        let detached = detach_forwards_for_calendar_switch(&state.db).await?;
+        log::info!(
+            "Kalenderwechsel: {} Forward-Links abgetrennt (CAL-09)",
+            detached
+        );
     }
     // CAL-05: auch bei erneuter Auswahl desselben Kalenders -- der initiale Sync
     // unten muss immer ein voller Pull sein.
@@ -6254,6 +6368,286 @@ mod tests {
             .unwrap();
             assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
             assert_eq!(load_ctag(&pool, CtagKind::Blockers).await.unwrap(), None);
+        });
+    }
+
+    // ----- CAL-09: Forward-Links ueberleben den Kalenderwechsel (detach / re-attach) -----
+
+    /// Seed: BandCal-Event `bc_id` weitergeleitet aus iCloud-Event `ic_id` / `uid`.
+    async fn seed_forwarded(
+        pool: &sqlx::SqlitePool,
+        ic_id: i64,
+        uid: &str,
+        bc_id: i64,
+        suppressed: bool,
+    ) {
+        insert_event(
+            pool,
+            bc_id,
+            "CONFIRMED",
+            "Gig",
+            "2026-06-01T10:00:00.000Z",
+            "2026-06-01T11:00:00.000Z",
+            0,
+        )
+        .await;
+        insert_icloud(
+            pool,
+            ic_id,
+            uid,
+            "Gig",
+            "2026-06-01T10:00:00.000Z",
+            "2026-06-01T11:00:00.000Z",
+            "etag-old",
+        )
+        .await;
+        insert_forward(
+            pool,
+            ic_id,
+            bc_id,
+            "Gig",
+            "2026-06-01T10:00:00.000Z",
+            "2026-06-01T11:00:00.000Z",
+            "etag-old",
+            suppressed,
+        )
+        .await;
+    }
+
+    async fn count_table(pool: &sqlx::SqlitePool, table: &str) -> i64 {
+        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", table))
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    #[test]
+    fn cal09_switch_detaches_forwards() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_forwarded(&pool, 1, "uid-a", 10, true).await;
+            seed_forwarded(&pool, 2, "uid-b", 11, false).await;
+
+            let n = detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+            assert_eq!(n, 2);
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 0);
+            assert_eq!(count_table(&pool, "icloud_events").await, 0);
+            // Die BandCal-Events bleiben unveraendert bestehen.
+            let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM events ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(statuses, vec!["CONFIRMED", "CONFIRMED"]);
+
+            let rows = sqlx::query(
+                "SELECT bandcal_event_id, icloud_uid, suppressed_at, source_title, \
+                 source_etag, detached_at FROM icloud_event_forwards_detached \
+                 ORDER BY bandcal_event_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].get::<i64, _>("bandcal_event_id"), 10);
+            assert_eq!(rows[0].get::<String, _>("icloud_uid"), "uid-a");
+            assert!(
+                rows[0].get::<Option<String>, _>("suppressed_at").is_some(),
+                "suppressed_at must be carried over"
+            );
+            assert_eq!(rows[0].get::<String, _>("source_title"), "Gig");
+            assert_eq!(rows[0].get::<String, _>("source_etag"), "etag-old");
+            assert!(!rows[0].get::<String, _>("detached_at").is_empty());
+            assert_eq!(rows[1].get::<String, _>("icloud_uid"), "uid-b");
+            assert!(rows[1].get::<Option<String>, _>("suppressed_at").is_none());
+        });
+    }
+
+    #[test]
+    fn cal09_reattach_on_matching_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_forwarded(&pool, 1, "uid-a", 10, true).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+
+            // Ohne passende UID im neuen Kalender passiert nichts.
+            assert_eq!(reattach_detached_forwards(&pool).await.unwrap(), 0);
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                1
+            );
+
+            // Dieselbe UID taucht im neuen Kalender auf (anderer Titel/ETag/Zeit).
+            insert_icloud(
+                &pool,
+                5,
+                "uid-a",
+                "Gig neu",
+                "2026-06-02T10:00:00.000Z",
+                "2026-06-02T11:00:00.000Z",
+                "etag-new",
+            )
+            .await;
+            assert_eq!(reattach_detached_forwards(&pool).await.unwrap(), 1);
+
+            let row = sqlx::query(
+                "SELECT icloud_event_id, bandcal_event_id, suppressed_at, source_title, \
+                 source_etag, source_start_at FROM icloud_event_forwards",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row.get::<i64, _>("icloud_event_id"), 5);
+            assert_eq!(row.get::<i64, _>("bandcal_event_id"), 10);
+            assert!(
+                row.get::<Option<String>, _>("suppressed_at").is_some(),
+                "suppressed_at must be preserved on re-attach"
+            );
+            // Snapshot = AKTUELLE icloud_events-Werte (keine Scheinaenderung).
+            assert_eq!(row.get::<String, _>("source_title"), "Gig neu");
+            assert_eq!(row.get::<String, _>("source_etag"), "etag-new");
+            assert_eq!(
+                row.get::<String, _>("source_start_at"),
+                "2026-06-02T10:00:00.000Z"
+            );
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                0
+            );
+            assert_eq!(
+                count_table(&pool, "events").await,
+                1,
+                "no second BandCal event"
+            );
+
+            // Zweiter Aufruf ist ein No-op.
+            assert_eq!(reattach_detached_forwards(&pool).await.unwrap(), 0);
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+        });
+    }
+
+    #[test]
+    fn cal09_switch_twice_is_idempotent() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_forwarded(&pool, 1, "uid-a", 10, false).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("first switch");
+            // Zweiter Wechsel direkt danach (nichts mehr zu verschieben).
+            let n = detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("second switch");
+            assert_eq!(n, 0);
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                1
+            );
+
+            // Wechsel -> Re-Attach -> Wechsel: weiterhin genau eine Zeile je Event.
+            insert_icloud(
+                &pool,
+                7,
+                "uid-a",
+                "Gig",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-x",
+            )
+            .await;
+            reattach_detached_forwards(&pool).await.expect("reattach");
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("third switch");
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                1
+            );
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 0);
+
+            // Konflikt-Pfad: das Event hat schon eine abgetrennte Zeile UND wieder
+            // einen aktiven Forward (andere UID) -> Upsert, weiterhin eine Zeile.
+            insert_icloud(
+                &pool,
+                8,
+                "uid-b",
+                "Gig",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-y",
+            )
+            .await;
+            insert_forward(
+                &pool,
+                8,
+                10,
+                "Gig",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-y",
+                false,
+            )
+            .await;
+            assert_eq!(
+                detach_forwards_for_calendar_switch(&pool)
+                    .await
+                    .expect("conflict switch"),
+                1
+            );
+            let uids: Vec<String> =
+                sqlx::query_scalar("SELECT icloud_uid FROM icloud_event_forwards_detached")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(uids, vec!["uid-b"]);
+        });
+    }
+
+    /// Seam: Wechsel -> echter sync_caldav_inner gegen den Fake-Server liefert
+    /// dieselbe UID im neuen Kalender -> Forward wieder aktiv, kein Duplikat,
+    /// BandCal-Event unveraendert (der Re-Attach-Aufruf sitzt wirklich im Sync).
+    #[test]
+    fn cal09_seam_sync_reattaches_matching_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_forwarded(&pool, 1, "ev-a", 10, true).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A"), ("ev-new", "Neu")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+            let fwd: Vec<(String, bool)> = sqlx::query(
+                "SELECT ie.uid, f.suppressed_at IS NOT NULL AS sup \
+                 FROM icloud_event_forwards f JOIN icloud_events ie ON ie.id = f.icloud_event_id \
+                 WHERE f.bandcal_event_id = 10",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get("uid"), r.get::<bool, _>("sup")))
+            .collect();
+            assert_eq!(fwd, vec![("ev-a".to_string(), true)]);
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                0
+            );
+            // Nur ev-new wurde neu importiert; ev-a erzeugte kein zweites Event.
+            assert_eq!(count_table(&pool, "events").await, 2);
+            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 10")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(status, "CONFIRMED");
         });
     }
 }
