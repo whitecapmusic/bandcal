@@ -6,9 +6,9 @@
 use crate::commands::events::Event;
 use crate::ics::{escape_text, fold_line, to_berlin_local, VTIMEZONE_BERLIN};
 use chrono::{NaiveDate, TimeDelta};
+use fnv::FnvHasher;
 use sqlx::Row;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 
 use super::client;
 
@@ -91,15 +91,26 @@ pub fn detect_initials_collisions(member_names: &[String]) -> Vec<(String, Vec<S
 }
 
 /// Compute a stable hash ID for a segment based on its boundaries and initials.
+///
+/// CAL-04: FNV-1a-64 over explicitly fed bytes, so the ID is identical across
+/// Rust versions and app restarts (the std default hasher is not guaranteed
+/// stable). Fields are separated by 0x1F (unit separator) so that
+/// ("ab", "c") and ("a", "bc") never collide. Never hash a `str` through the
+/// `Hash` trait here: it appends a 0xFF terminator whose exact form is not part
+/// of any stability guarantee. The 63-bit mask keeps the value a non-negative
+/// SQLite INTEGER. The ID is an identifier, not a security hash.
 pub fn compute_segment_hash(start: &str, end: &str, initials: &[String]) -> i64 {
-    let mut hasher = DefaultHasher::new();
-    start.hash(&mut hasher);
-    end.hash(&mut hasher);
+    const SEP: u8 = 0x1F;
+    let mut hasher = FnvHasher::default();
+    hasher.write(start.as_bytes());
+    hasher.write(&[SEP]);
+    hasher.write(end.as_bytes());
+    hasher.write(&[SEP]);
     for ini in initials {
-        ini.hash(&mut hasher);
+        hasher.write(ini.as_bytes());
+        hasher.write(&[SEP]);
     }
-    let hash = hasher.finish();
-    (hash as i64) & 0x7FFFFFFFFFFFFFFF
+    (hasher.finish() as i64) & 0x7FFFFFFFFFFFFFFF
 }
 
 /// Compute merged time segments from overlapping blockers.
@@ -336,21 +347,109 @@ pub async fn push_single_segment(
 
     log::info!("Segment {} gepusht, ETag={:?}", segment_hash, new_etag);
 
+    record_segment_push(db, segment_hash, segment_uid, &resource_url, &new_etag).await
+}
+
+/// Upserts the `caldav_push_log` row of a pushed blocker segment.
+pub(crate) async fn record_segment_push(
+    db: &sqlx::SqlitePool,
+    seg_hash: i64,
+    uid: &str,
+    href: &str,
+    etag: &Option<String>,
+) -> Result<(), String> {
     sqlx::query(
         "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
          VALUES ('blocker_segment', ?, ?, ?, ?) \
          ON CONFLICT(item_type, item_id) DO UPDATE SET \
            caldav_etag=excluded.caldav_etag, caldav_href=excluded.caldav_href, updated_at=datetime('now')",
     )
-    .bind(segment_hash)
-    .bind(segment_uid)
-    .bind(&resource_url)
-    .bind(&new_etag)
+    .bind(seg_hash)
+    .bind(uid)
+    .bind(href)
+    .bind(etag)
     .execute(db)
     .await
     .map_err(|e| format!("DB-Fehler beim Speichern des Push-Logs: {}", e))?;
 
     Ok(())
+}
+
+/// Abstraction over the destructive remote writes of the segment push, so the
+/// reconciling logic (`run_segment_push`) can be tested against a fake remote.
+/// `pub(crate)` keeps the async-fn-in-trait lint quiet.
+pub(crate) trait PushRemote {
+    #[allow(clippy::too_many_arguments)]
+    async fn put_segment(
+        &self,
+        db: &sqlx::SqlitePool,
+        seg_hash: i64,
+        uid: &str,
+        summary: &str,
+        start: &str,
+        end: &str,
+        all_day: bool,
+    ) -> Result<(), String>;
+
+    async fn delete_item(
+        &self,
+        db: &sqlx::SqlitePool,
+        item_type: &str,
+        item_id: i64,
+    ) -> Result<(), String>;
+}
+
+/// Production `PushRemote`: real CalDAV PUT / DELETE against iCloud.
+pub(crate) struct HttpPushRemote<'a> {
+    pub client: &'a reqwest::Client,
+    pub calendar_url: &'a str,
+    pub username: &'a str,
+    pub password: &'a str,
+}
+
+impl PushRemote for HttpPushRemote<'_> {
+    async fn put_segment(
+        &self,
+        db: &sqlx::SqlitePool,
+        seg_hash: i64,
+        uid: &str,
+        summary: &str,
+        start: &str,
+        end: &str,
+        all_day: bool,
+    ) -> Result<(), String> {
+        push_single_segment(
+            self.client,
+            db,
+            self.calendar_url,
+            self.username,
+            self.password,
+            seg_hash,
+            uid,
+            summary,
+            start,
+            end,
+            all_day,
+        )
+        .await
+    }
+
+    async fn delete_item(
+        &self,
+        db: &sqlx::SqlitePool,
+        item_type: &str,
+        item_id: i64,
+    ) -> Result<(), String> {
+        delete_pushed_item(
+            self.client,
+            db,
+            self.username,
+            self.password,
+            item_type,
+            item_id,
+        )
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +642,21 @@ pub async fn push_single_event(
 // Delete pushed item from CalDAV
 // ---------------------------------------------------------------------------
 
+/// Removes one row from `caldav_push_log` (no remote call).
+pub(crate) async fn remove_push_log_entry(
+    db: &sqlx::SqlitePool,
+    item_type: &str,
+    item_id: i64,
+) -> Result<(), String> {
+    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = ? AND item_id = ?")
+        .bind(item_type)
+        .bind(item_id)
+        .execute(db)
+        .await
+        .map_err(|e| format!("DB-Fehler beim Loeschen des Push-Logs: {}", e))?;
+    Ok(())
+}
+
 /// Delete a previously pushed item from the CalDAV server.
 /// Removes the tracking record from `caldav_push_log`.
 /// No-op if the item was never pushed.
@@ -583,12 +697,7 @@ pub async fn delete_pushed_item(
         }
 
         // Remove tracking record
-        sqlx::query("DELETE FROM caldav_push_log WHERE item_type = ? AND item_id = ?")
-            .bind(item_type)
-            .bind(item_id)
-            .execute(db)
-            .await
-            .map_err(|e| format!("DB-Fehler beim Loeschen des Push-Logs: {}", e))?;
+        remove_push_log_entry(db, item_type, item_id).await?;
     } else {
         // If not found in push_log: no-op (was never pushed)
         log::debug!(
@@ -605,6 +714,34 @@ pub async fn delete_pushed_item(
 mod tests {
     use super::*;
     use crate::commands::events::Event;
+
+    /// CAL-04: the segment ID is persisted in `caldav_push_log` and used as the
+    /// remote file name, so it must never change between Rust versions or app
+    /// runs. The literal was cross-checked with an independent FNV-1a-64
+    /// implementation (Python) over start|0x1F|end|0x1F|"FK"|0x1F|"JL"|0x1F,
+    /// masked to 63 bits. If this test fails, every existing segment would be
+    /// re-pushed under a new ID: change the literal only on purpose.
+    #[test]
+    fn cal04_segment_hash_known_answer() {
+        let h = compute_segment_hash(
+            "2026-03-14T18:00:00Z",
+            "2026-03-14T22:00:00Z",
+            &["FK".to_string(), "JL".to_string()],
+        );
+        assert_eq!(h, 3171956873123125855);
+        assert!(h >= 0, "63-bit mask keeps the ID non-negative");
+    }
+
+    /// CAL-04: field separators prevent boundary collisions.
+    #[test]
+    fn cal04_segment_hash_field_boundaries() {
+        let a = compute_segment_hash("ab", "c", &[]);
+        let b = compute_segment_hash("a", "bc", &[]);
+        assert_ne!(a, b);
+        let c = compute_segment_hash("s", "e", &["AB".to_string(), "C".to_string()]);
+        let d = compute_segment_hash("s", "e", &["A".to_string(), "BC".to_string()]);
+        assert_ne!(c, d);
+    }
 
     fn all_day_event(start_at: &str, end_at: &str) -> Event {
         Event {

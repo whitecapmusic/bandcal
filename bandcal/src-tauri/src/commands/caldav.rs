@@ -2850,15 +2850,85 @@ pub(crate) async fn push_blockers_to_caldav_inner(
 
     let segments = caldav::push::compute_segments(&blocker_inputs);
 
-    let total_segments = segments.len();
-    let mut pushed_hashes: Vec<i64> = Vec::new();
-    for (idx, seg) in segments.iter().enumerate() {
+    // CAL-04: skip-by-ID + orphan guard live in run_segment_push() (D-12: the
+    // automatic sync never forces; the manual buttons do, see 05-11).
+    let remote = caldav::push::HttpPushRemote {
+        client: &client,
+        calendar_url: &calendar_url,
+        username: &username,
+        password: &password,
+    };
+    let seg_result = run_segment_push(db, &remote, &segments, false, cancel, app).await?;
+
+    pushed += seg_result.pushed;
+    deleted += seg_result.deleted;
+    errors.extend(seg_result.errors);
+
+    Ok(PushCaldavResponse {
+        pushed,
+        deleted,
+        errors,
+        cancelled: seg_result.cancelled,
+    })
+}
+
+/// CAL-04: pushes the merged blocker segments and reconciles the remote.
+///
+/// * Segment IDs are content-derived (FNV, see `compute_segment_hash`): a segment
+///   whose ID is already in `caldav_push_log` is unchanged and is NOT PUT again
+///   (`force = false`). D-11: the remote state of skipped segments is not
+///   re-checked, so drift made directly in iCloud is only repaired by the next
+///   local change or the manual (forced) push (D-12).
+/// * Skipped IDs still count as "kept" (`pushed_hashes`), so the orphan phase
+///   never deletes an unchanged segment.
+/// * The orphan phase (HTTP DELETE of segments no longer computed) runs only if
+///   no PUT failed in this run (T-05-20): deleting old segments after a failed
+///   replacement PUT would leave a gap in the availability shown in iCloud.
+///   A cancel between PUT and orphan phase leaves old and new segments
+///   (duplicates, never gaps); the next complete run removes the old ones.
+///
+/// `pushed` counts real PUTs only, skipped segments are not included.
+pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
+    db: &sqlx::SqlitePool,
+    remote: &R,
+    segments: &[caldav::push::Segment],
+    force: bool,
+    cancel: &Arc<AtomicBool>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<PushCaldavResponse> {
+    let mut pushed = 0usize;
+    let mut deleted = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    let existing_ids: std::collections::HashSet<i64> =
+        sqlx::query("SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'")
+            .fetch_all(db)
+            .await?
+            .iter()
+            .map(|row| row.get::<i64, _>("item_id"))
+            .collect();
+
+    // Every ID that must survive the orphan phase (skipped + successfully PUT).
+    let mut pushed_hashes: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut to_push: Vec<(i64, &caldav::push::Segment)> = Vec::new();
+    for seg in segments {
+        let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
+        if !force && existing_ids.contains(&seg_hash) {
+            pushed_hashes.insert(seg_hash);
+        } else {
+            to_push.push((seg_hash, seg));
+        }
+    }
+
+    let total_to_push = to_push.len();
+    let mut segment_push_failed = false;
+    for (idx, (seg_hash, seg)) in to_push.iter().enumerate() {
         // D-13 (Phase 14): cancel check per segment
         if cancel.load(Ordering::SeqCst) {
             log::info!(
                 "CalDAV Blocker-Push (inner) abgebrochen durch Benutzer (Segment-Loop, {} von {} gepusht)",
                 pushed,
-                total_segments
+                total_to_push
             );
             return Ok(PushCaldavResponse {
                 pushed,
@@ -2867,30 +2937,29 @@ pub(crate) async fn push_blockers_to_caldav_inner(
                 cancelled: true,
             });
         }
-        let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
         let seg_uid = format!("bandcal-segment-{}@bandcal.app", seg_hash);
         let summary = seg.initials.join(" + ");
 
-        match caldav::push::push_single_segment(
-            &client,
-            db,
-            &calendar_url,
-            &username,
-            &password,
-            seg_hash,
-            &seg_uid,
-            &summary,
-            &seg.start,
-            &seg.end,
-            seg.all_day,
-        )
-        .await
+        match remote
+            .put_segment(
+                db,
+                *seg_hash,
+                &seg_uid,
+                &summary,
+                &seg.start,
+                &seg.end,
+                seg.all_day,
+            )
+            .await
         {
             Ok(()) => {
                 pushed += 1;
-                pushed_hashes.push(seg_hash);
+                pushed_hashes.insert(*seg_hash);
             }
-            Err(e) => errors.push(format!("Segment {}: {}", summary, e)),
+            Err(e) => {
+                segment_push_failed = true;
+                errors.push(format!("Segment {}: {}", summary, e));
+            }
         }
 
         // W1: echte Push-Zaehler statt Label-only.
@@ -2899,7 +2968,7 @@ pub(crate) async fn push_blockers_to_caldav_inner(
             crate::commands::sync::SyncPhase::Icloud,
             "Blocker werden gepusht…",
             Some(idx + 1),
-            Some(total_segments),
+            Some(total_to_push),
         );
     }
 
@@ -2911,6 +2980,19 @@ pub(crate) async fn push_blockers_to_caldav_inner(
             deleted,
             errors,
             cancelled: true,
+        });
+    }
+
+    // T-05-20: never delete remote segments after a failed PUT in this run.
+    if segment_push_failed {
+        log::warn!(
+            "Orphan-Cleanup uebersprungen: Segment-Push hatte Fehler, alte Segmente bleiben bestehen"
+        );
+        return Ok(PushCaldavResponse {
+            pushed,
+            deleted,
+            errors,
+            cancelled: false,
         });
     }
 
@@ -2933,16 +3015,7 @@ pub(crate) async fn push_blockers_to_caldav_inner(
         }
         let item_id: i64 = seg_log.get("item_id");
         if !pushed_hashes.contains(&item_id) {
-            match caldav::push::delete_pushed_item(
-                &client,
-                db,
-                &username,
-                &password,
-                "blocker_segment",
-                item_id,
-            )
-            .await
-            {
+            match remote.delete_item(db, "blocker_segment", item_id).await {
                 Ok(()) => deleted += 1,
                 Err(e) => errors.push(format!("Cleanup Segment {}: {}", item_id, e)),
             }
@@ -3988,6 +4061,338 @@ mod tests {
             assert_eq!(
                 raw, "",
                 "Disconnect muss caldav_password auf reinen Leerstring setzen (D-11a)"
+            );
+        });
+    }
+
+    // ----- CAL-04: stable segment IDs, skip-by-ID, orphan guard (FakeRemote) -----
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum FakeCall {
+        Put(i64),
+        Delete(String, i64),
+    }
+
+    /// Fake iCloud: records every PUT / DELETE the segment push would send and
+    /// mirrors what the real remote does to `caldav_push_log`.
+    struct FakeRemote {
+        calls: std::sync::Mutex<Vec<FakeCall>>,
+        fail_puts: std::collections::HashSet<i64>,
+        /// Sets the cancel flag after the n-th successful PUT.
+        cancel_after_puts: Option<(usize, Arc<AtomicBool>)>,
+    }
+
+    impl FakeRemote {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                fail_puts: std::collections::HashSet::new(),
+                cancel_after_puts: None,
+            }
+        }
+        fn calls(&self) -> Vec<FakeCall> {
+            self.calls.lock().unwrap().clone()
+        }
+        fn put_count(&self) -> usize {
+            self.calls()
+                .iter()
+                .filter(|c| matches!(c, FakeCall::Put(_)))
+                .count()
+        }
+        fn delete_count(&self) -> usize {
+            self.calls()
+                .iter()
+                .filter(|c| matches!(c, FakeCall::Delete(..)))
+                .count()
+        }
+    }
+
+    impl caldav::push::PushRemote for FakeRemote {
+        async fn put_segment(
+            &self,
+            db: &sqlx::SqlitePool,
+            seg_hash: i64,
+            uid: &str,
+            _summary: &str,
+            _start: &str,
+            _end: &str,
+            _all_day: bool,
+        ) -> std::result::Result<(), String> {
+            if self.fail_puts.contains(&seg_hash) {
+                return Err("fake: PUT abgelehnt".to_string());
+            }
+            let puts_so_far = {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(FakeCall::Put(seg_hash));
+                calls
+                    .iter()
+                    .filter(|c| matches!(c, FakeCall::Put(_)))
+                    .count()
+            };
+            let href = format!("https://fake/bandcal-segment-{}.ics", seg_hash);
+            caldav::push::record_segment_push(
+                db,
+                seg_hash,
+                uid,
+                &href,
+                &Some("fake-etag".to_string()),
+            )
+            .await?;
+            if let Some((n, flag)) = &self.cancel_after_puts {
+                if puts_so_far >= *n {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        }
+
+        async fn delete_item(
+            &self,
+            db: &sqlx::SqlitePool,
+            item_type: &str,
+            item_id: i64,
+        ) -> std::result::Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(FakeCall::Delete(item_type.to_string(), item_id));
+            caldav::push::remove_push_log_entry(db, item_type, item_id).await
+        }
+    }
+
+    fn cal04_segments() -> Vec<caldav::push::Segment> {
+        vec![
+            caldav::push::Segment {
+                start: "2026-03-14T18:00:00Z".to_string(),
+                end: "2026-03-14T22:00:00Z".to_string(),
+                initials: vec!["FK".to_string()],
+                all_day: false,
+            },
+            caldav::push::Segment {
+                start: "2026-03-15T08:00:00Z".to_string(),
+                end: "2026-03-15T12:00:00Z".to_string(),
+                initials: vec!["FK".to_string(), "JL".to_string()],
+                all_day: false,
+            },
+        ]
+    }
+
+    fn cal04_hash(seg: &caldav::push::Segment) -> i64 {
+        caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials)
+    }
+
+    async fn cal04_seed_old_row(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query(
+            "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
+             VALUES ('blocker_segment', ?, ?, ?, 'old-etag')",
+        )
+        .bind(id)
+        .bind(format!("bandcal-segment-{}@bandcal.app", id))
+        .bind(format!("https://fake/bandcal-segment-{}.ics", id))
+        .execute(pool)
+        .await
+        .expect("seed old push_log row");
+    }
+
+    async fn cal04_log_ids(pool: &sqlx::SqlitePool) -> Vec<i64> {
+        let mut ids: Vec<i64> =
+            sqlx::query("SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'")
+                .fetch_all(pool)
+                .await
+                .expect("read push_log")
+                .iter()
+                .map(|r| r.get::<i64, _>("item_id"))
+                .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// CAL-04 seam: the second run through run_segment_push (the function
+    /// push_blockers_to_caldav_inner calls for full_sync) sends nothing.
+    #[test]
+    fn cal04_second_run_without_changes_puts_and_deletes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let segs = cal04_segments();
+
+            let first = FakeRemote::new();
+            let r1 = run_segment_push(&pool, &first, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+            assert_eq!(first.put_count(), 2, "first run PUTs every segment");
+            assert_eq!(r1.pushed, 2);
+
+            let second = FakeRemote::new();
+            let r2 = run_segment_push(&pool, &second, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+            assert!(
+                second.calls().is_empty(),
+                "second run: {:?}",
+                second.calls()
+            );
+            assert_eq!((r2.pushed, r2.deleted), (0, 0));
+            assert!(r2.errors.is_empty() && !r2.cancelled);
+            // Unchanged segments must survive (they were skipped, not orphaned).
+            assert_eq!(cal04_log_ids(&pool).await.len(), 2);
+        });
+    }
+
+    /// CAL-04 / D-06 additive: old-ID rows are kept until the new segments are
+    /// PUT, then deleted via their stored hrefs.
+    #[test]
+    fn cal04_old_hash_rows_deleted_after_successful_push() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let segs = cal04_segments();
+            cal04_seed_old_row(&pool, 111).await;
+            cal04_seed_old_row(&pool, 222).await;
+
+            let remote = FakeRemote::new();
+            let r = run_segment_push(&pool, &remote, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            assert_eq!(remote.put_count(), 2);
+            let mut deletes: Vec<FakeCall> = remote
+                .calls()
+                .into_iter()
+                .filter(|c| matches!(c, FakeCall::Delete(..)))
+                .collect();
+            deletes.sort_by_key(|c| match c {
+                FakeCall::Delete(_, id) => *id,
+                _ => 0,
+            });
+            assert_eq!(
+                deletes,
+                vec![
+                    FakeCall::Delete("blocker_segment".to_string(), 111),
+                    FakeCall::Delete("blocker_segment".to_string(), 222),
+                ]
+            );
+            assert_eq!(r.deleted, 2);
+            let mut expected: Vec<i64> = segs.iter().map(cal04_hash).collect();
+            expected.sort_unstable();
+            assert_eq!(cal04_log_ids(&pool).await, expected);
+        });
+    }
+
+    /// CAL-04 / T-05-20: a failed PUT must not trigger any remote DELETE.
+    #[test]
+    fn cal04_orphan_phase_skipped_when_a_put_fails() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let segs = cal04_segments();
+            cal04_seed_old_row(&pool, 111).await;
+            cal04_seed_old_row(&pool, 222).await;
+
+            let mut remote = FakeRemote::new();
+            remote.fail_puts.insert(cal04_hash(&segs[1]));
+            let r = run_segment_push(&pool, &remote, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            assert_eq!(remote.delete_count(), 0, "calls: {:?}", remote.calls());
+            assert!(!r.errors.is_empty(), "the failed PUT must be reported");
+            assert!(!r.cancelled);
+            let ids = cal04_log_ids(&pool).await;
+            assert!(
+                ids.contains(&111) && ids.contains(&222),
+                "old rows: {:?}",
+                ids
+            );
+        });
+    }
+
+    /// CAL-04: cancel between the last PUT and the orphan phase leaves old and
+    /// new segments (duplicates, never gaps); the next complete run cleans up.
+    #[test]
+    fn cal04_cancel_between_put_and_orphan_keeps_old_segments() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let segs = cal04_segments();
+            cal04_seed_old_row(&pool, 111).await;
+            cal04_seed_old_row(&pool, 222).await;
+
+            let mut remote = FakeRemote::new();
+            remote.cancel_after_puts = Some((segs.len(), Arc::clone(&cancel)));
+            let r = run_segment_push(&pool, &remote, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+            assert!(r.cancelled, "run must report the cancel");
+            assert_eq!(remote.put_count(), 2);
+            assert_eq!(remote.delete_count(), 0, "no orphan deletion after cancel");
+            assert_eq!(cal04_log_ids(&pool).await.len(), 4, "old + new rows");
+
+            // Next complete run: new segments are skipped, old ones deleted.
+            cancel.store(false, Ordering::SeqCst);
+            let second = FakeRemote::new();
+            let r2 = run_segment_push(&pool, &second, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+            assert_eq!(second.put_count(), 0);
+            assert_eq!(second.delete_count(), 2);
+            assert_eq!(r2.deleted, 2);
+            assert_eq!(cal04_log_ids(&pool).await.len(), 2);
+        });
+    }
+
+    /// CAL-04 / D-12: force = true PUTs segments even if their ID is known.
+    #[test]
+    fn cal04_force_puts_existing_segments() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let segs = cal04_segments();
+
+            let first = FakeRemote::new();
+            run_segment_push(&pool, &first, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            let forced = FakeRemote::new();
+            let r = run_segment_push(&pool, &forced, &segs, true, &cancel, None)
+                .await
+                .unwrap();
+            assert_eq!(forced.put_count(), 2, "force must PUT again");
+            assert_eq!(r.pushed, 2);
+            assert_eq!(forced.delete_count(), 0);
+        });
+    }
+
+    /// CAL-04 / T-05-21: a changed segment (new content = new ID) is PUT and its
+    /// old version is removed; an unchanged neighbour is not touched.
+    #[test]
+    fn cal04_changed_segment_is_put_and_old_one_deleted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut segs = cal04_segments();
+
+            let first = FakeRemote::new();
+            run_segment_push(&pool, &first, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+            let old_hash = cal04_hash(&segs[1]);
+
+            segs[1].end = "2026-03-15T13:00:00Z".to_string();
+            let new_hash = cal04_hash(&segs[1]);
+            assert_ne!(old_hash, new_hash);
+
+            let second = FakeRemote::new();
+            run_segment_push(&pool, &second, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                second.calls(),
+                vec![
+                    FakeCall::Put(new_hash),
+                    FakeCall::Delete("blocker_segment".to_string(), old_hash),
+                ]
             );
         });
     }
