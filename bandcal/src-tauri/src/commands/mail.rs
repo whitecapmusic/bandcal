@@ -654,6 +654,14 @@ pub async fn get_event_send_status(
     state: State<'_, AppState>,
     event_id: i64,
 ) -> Result<EventSendStatus> {
+    get_event_send_status_inner(&state.db, event_id).await
+}
+
+/// Pool-based body of `get_event_send_status` (testable without Tauri State).
+pub(crate) async fn get_event_send_status_inner(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+) -> Result<EventSendStatus> {
     use sqlx::Row;
 
     // Single query: join members with their latest send log entry via ROW_NUMBER()
@@ -664,7 +672,7 @@ pub async fn get_event_send_status(
          JOIN event_members em ON em.member_id = m.id \
          LEFT JOIN ( \
            SELECT event_id, member_id, status, sent_at, error, method, \
-                  ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY sent_at DESC) AS rn \
+                  ROW_NUMBER() OVER (PARTITION BY member_id ORDER BY sent_at DESC, id DESC) AS rn \
            FROM event_send_log \
            WHERE event_id = ? \
          ) l ON l.member_id = m.id AND l.rn = 1 \
@@ -672,7 +680,7 @@ pub async fn get_event_send_status(
     )
     .bind(event_id)
     .bind(event_id)
-    .fetch_all(&state.db)
+    .fetch_all(db)
     .await?;
 
     let mut recipients: Vec<RecipientStatus> = Vec::new();
@@ -726,7 +734,7 @@ pub async fn get_event_send_status(
              GROUP BY e.id",
         )
         .bind(event_id)
-        .fetch_optional(&state.db)
+        .fetch_optional(db)
         .await?;
 
         match row {
@@ -757,6 +765,14 @@ pub async fn get_send_statuses_batch(
     state: State<'_, AppState>,
     event_ids: Vec<i64>,
 ) -> Result<std::collections::HashMap<i64, EventSendStatus>> {
+    get_send_statuses_batch_inner(&state.db, event_ids).await
+}
+
+/// Pool-based body of `get_send_statuses_batch` (testable without Tauri State).
+pub(crate) async fn get_send_statuses_batch_inner(
+    db: &sqlx::SqlitePool,
+    event_ids: Vec<i64>,
+) -> Result<std::collections::HashMap<i64, EventSendStatus>> {
     use sqlx::Row;
     use std::collections::HashMap;
 
@@ -775,7 +791,7 @@ pub async fn get_send_statuses_batch(
          JOIN event_members em ON em.member_id = m.id \
          LEFT JOIN ( \
            SELECT event_id, member_id, status, sent_at, error, method, \
-                  ROW_NUMBER() OVER (PARTITION BY event_id, member_id ORDER BY sent_at DESC) AS rn \
+                  ROW_NUMBER() OVER (PARTITION BY event_id, member_id ORDER BY sent_at DESC, id DESC) AS rn \
            FROM event_send_log \
            WHERE event_id IN ({placeholders}) \
          ) l ON l.member_id = m.id AND l.event_id = em.event_id AND l.rn = 1 \
@@ -791,7 +807,7 @@ pub async fn get_send_statuses_batch(
     for &id in &event_ids {
         q = q.bind(id);
     }
-    let rows = q.fetch_all(&state.db).await?;
+    let rows = q.fetch_all(db).await?;
 
     // Group results by event_id
     struct EventData {
@@ -860,7 +876,7 @@ pub async fn get_send_statuses_batch(
     for &id in &event_ids {
         q2 = q2.bind(id);
     }
-    let pending_rows = q2.fetch_all(&state.db).await?;
+    let pending_rows = q2.fetch_all(db).await?;
 
     let mut pending_map: HashMap<i64, bool> = HashMap::new();
     for row in &pending_rows {
@@ -2647,6 +2663,44 @@ mod tests {
             .await
             .expect("count");
             assert_eq!(sent, 1, "send lock must let exactly one task send");
+        });
+    }
+
+    // ----- MAIL-07: same-second log rows resolve to the highest id -----
+
+    #[test]
+    fn mail07_same_second_rows_pick_highest_id() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_event(&pool, 2, "CONFIRMED", 1).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "member", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_event_member(&pool, 2, 1).await;
+
+            let ts = "2026-11-26 10:00:00";
+            // Event 1: failed first (lower id), then sent (higher id) -> sent.
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "failed", ts).await;
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", ts).await;
+            // Event 2: reversed insert order -> failed.
+            insert_log_row(&pool, 2, 1, 1, "REQUEST", "sent", ts).await;
+            insert_log_row(&pool, 2, 1, 1, "REQUEST", "failed", ts).await;
+
+            let s1 = get_event_send_status_inner(&pool, 1)
+                .await
+                .expect("status 1");
+            assert_eq!(s1.recipients[0].status, "sent");
+            let s2 = get_event_send_status_inner(&pool, 2)
+                .await
+                .expect("status 2");
+            assert_eq!(s2.recipients[0].status, "failed");
+
+            // Same tiebreak in the batch query.
+            let batch = get_send_statuses_batch_inner(&pool, vec![1, 2])
+                .await
+                .expect("batch");
+            assert_eq!(batch[&1].recipients[0].status, "sent");
+            assert_eq!(batch[&2].recipients[0].status, "failed");
         });
     }
 }
