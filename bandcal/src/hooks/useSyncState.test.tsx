@@ -17,29 +17,37 @@ const LS_KEY = 'bandcal-last-sync-at';
 
 // vi.mock factories are hoisted above the module body -- mock fns referenced
 // inside them must be declared via vi.hoisted() so they exist by hoist-time.
-const { mockFullSync, mockRepush, mockToast, mockListen, listenHandlers, listenUnlistens } =
-  vi.hoisted(() => {
-    const listenHandlers = new Map<string, (event: { payload: unknown }) => void>();
-    const listenUnlistens = new Map<string, ReturnType<typeof vi.fn>>();
-    return {
-      mockFullSync: vi.fn(),
-      // 05-17/D-06: Antwort von invoke('get_caldav_repush_pending').
-      mockRepush: vi.fn(),
-      mockToast: {
-        loading: vi.fn(),
-        success: vi.fn(),
-        warning: vi.fn(),
-        error: vi.fn(),
-        info: vi.fn(),
-      },
-      // 02-04/Task 1: Handler-Capture-Mock statt eines statischen Stubs -- erlaubt
-      // den drei SYNC-06/08-Tests, den registrierten Event-Handler direkt aufzurufen
-      // und die pro Event gespeicherte unlisten-Mock-Funktion zu assertieren.
-      mockListen: vi.fn(),
-      listenHandlers,
-      listenUnlistens,
-    };
-  });
+const {
+  mockFullSync,
+  mockRepush,
+  mockMemberSync,
+  mockToast,
+  mockListen,
+  listenHandlers,
+  listenUnlistens,
+} = vi.hoisted(() => {
+  const listenHandlers = new Map<string, (event: { payload: unknown }) => void>();
+  const listenUnlistens = new Map<string, ReturnType<typeof vi.fn>>();
+  return {
+    mockFullSync: vi.fn(),
+    // 05-17/D-06: Antwort von invoke('get_caldav_repush_pending').
+    mockRepush: vi.fn(),
+    mockMemberSync: vi.fn(),
+    mockToast: {
+      loading: vi.fn(),
+      success: vi.fn(),
+      warning: vi.fn(),
+      error: vi.fn(),
+      info: vi.fn(),
+    },
+    // 02-04/Task 1: Handler-Capture-Mock statt eines statischen Stubs -- erlaubt
+    // den drei SYNC-06/08-Tests, den registrierten Event-Handler direkt aufzurufen
+    // und die pro Event gespeicherte unlisten-Mock-Funktion zu assertieren.
+    mockListen: vi.fn(),
+    listenHandlers,
+    listenUnlistens,
+  };
+});
 
 // 05-17 (Naht-Test): gemockt wird auf invoke-Ebene, NICHT mehr der api-Wrapper --
 // so laufen die echten Wrapper (Command-Name, Parameter) und der echte Hook
@@ -52,6 +60,7 @@ vi.mock('@tauri-apps/api/core', async (importOriginal) => {
     invoke: (cmd: string, args?: unknown): Promise<unknown> => {
       if (cmd === 'full_sync') return mockFullSync(args) as Promise<unknown>;
       if (cmd === 'get_caldav_repush_pending') return mockRepush() as Promise<unknown>;
+      if (cmd === 'sync_single_member_feed') return mockMemberSync(args) as Promise<unknown>;
       if (cmd === 'cancel_sync') return Promise.resolve();
       return Promise.reject(new Error(`unerwarteter invoke im Test: ${cmd}`));
     },
@@ -626,5 +635,113 @@ describe('useSyncState -- Abbruch-Toast mit Verhaeltnis (D-01, Naht ueber invoke
       description: undefined,
       duration: 6000,
     });
+  });
+});
+
+const HASH_MIGRATION_DESCRIPTION =
+  'Nach dem Update werden alle Termine und Sperrtermine einmal neu zu iCloud übertragen. Dieser Sync dauert deshalb länger als gewöhnlich.';
+
+function hashMigrationCalls(): unknown[][] {
+  return mockToast.info.mock.calls.filter(
+    (c) => (c[1] as { id?: string } | undefined)?.id === 'hash-migration',
+  );
+}
+
+describe('useSyncState -- Einmal-Hinweis "hash-migration" (D-06, UI-SPEC S5)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    mockFullSync.mockReset();
+    mockToast.loading.mockReset();
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    mockToast.error.mockReset();
+    mockToast.info.mockReset();
+    mockListen.mockReset();
+    listenHandlers.clear();
+    listenUnlistens.clear();
+    setDefaultListenImpl();
+    mockFullSync.mockResolvedValue(makeFullSyncResult());
+    mockRepush.mockReset();
+    mockRepush.mockResolvedValue(false);
+    mockMemberSync.mockReset();
+  });
+
+  it('Flag true + triggerFullSync(false): genau ein Hinweis-Toast mit exaktem S5-Text, VOR api.fullSync', async () => {
+    const { result } = await renderSyncState();
+    mockToast.info.mockReset();
+    mockFullSync.mockClear();
+    mockRepush.mockResolvedValue(true);
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(hashMigrationCalls()).toHaveLength(1);
+    expect(mockToast.info).toHaveBeenCalledWith('Einmaliger vollständiger Abgleich mit iCloud', {
+      id: 'hash-migration',
+      description: HASH_MIGRATION_DESCRIPTION,
+      duration: 10000,
+    });
+    // Reihenfolge: Hinweis vor dem eigentlichen Sync-Aufruf.
+    const hintOrder = mockToast.info.mock.invocationCallOrder[0];
+    const syncOrder = mockFullSync.mock.invocationCallOrder[0];
+    expect(hintOrder).toBeLessThan(syncOrder);
+  });
+
+  it('Flag true + stiller Auto-Start (Mount): derselbe Hinweis erscheint', async () => {
+    mockRepush.mockResolvedValue(true);
+    const { result } = renderHook(() => useSyncState(), { wrapper: SyncProvider });
+    await waitFor(() => expect(hashMigrationCalls().length).toBeGreaterThan(0));
+    await waitFor(() => expect(result.current.isSyncing).toBe(false));
+    expect(mockToast.info).toHaveBeenCalledWith(
+      'Einmaliger vollständiger Abgleich mit iCloud',
+      expect.objectContaining({ id: 'hash-migration', description: HASH_MIGRATION_DESCRIPTION }),
+    );
+  });
+
+  it('Flag false: kein Hinweis-Toast', async () => {
+    const { result } = await renderSyncState();
+    mockRepush.mockResolvedValue(false);
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(hashMigrationCalls()).toHaveLength(0);
+  });
+
+  it('Flag-Abfrage schlaegt fehl: kein Hinweis, kein Fehler-Toast, full_sync laeuft trotzdem', async () => {
+    const { result } = await renderSyncState();
+    mockFullSync.mockClear();
+    mockToast.error.mockReset();
+    mockRepush.mockRejectedValue('DB gesperrt');
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(hashMigrationCalls()).toHaveLength(0);
+    expect(mockToast.error).not.toHaveBeenCalled();
+    expect(mockFullSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('triggerMemberSync fragt das Flag nie ab', async () => {
+    const { result } = await renderSyncState();
+    mockRepush.mockClear();
+    mockRepush.mockResolvedValue(true);
+    mockMemberSync.mockResolvedValue({
+      succeeded: 1,
+      failed: [],
+      skippedNoFeed: 0,
+      feedWarnings: [],
+    });
+
+    await act(async () => {
+      await result.current.triggerMemberSync(1);
+    });
+
+    expect(mockMemberSync).toHaveBeenCalledTimes(1);
+    expect(mockRepush).not.toHaveBeenCalled();
+    expect(hashMigrationCalls()).toHaveLength(0);
   });
 });

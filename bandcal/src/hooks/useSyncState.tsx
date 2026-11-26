@@ -228,6 +228,23 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       { id: 'sync' },
     );
     try {
+      // D-06/UI-SPEC S5: einmaliger Hinweis, solange der Re-Push nach dem Update
+      // aussteht (Backend-Flag `repush_pending`, erst von einem vollstaendigen
+      // full_sync-Push geloescht). Auch am stillen Auto-Start sichtbar (`silent`
+      // unterdrueckt nur den fatalError-Toast). Schlaegt die Abfrage fehl, laeuft
+      // der Sync ohne Hinweis und ohne Fehler-Toast weiter. Der isSyncingRef-Guard
+      // oben verhindert einen zweiten parallelen Lauf (StrictMode-Doppeleffekt),
+      // der Hinweis erscheint also hoechstens einmal pro Lauf.
+      const repushPending = await api.getCaldavRepushPending().catch(() => false);
+      if (repushPending) {
+        toast.info('Einmaliger vollständiger Abgleich mit iCloud', {
+          id: 'hash-migration',
+          description:
+            'Nach dem Update werden alle Termine und Sperrtermine einmal neu zu iCloud übertragen. Dieser Sync dauert deshalb länger als gewöhnlich.',
+          duration: 10000,
+        });
+      }
+
       const result: FullSyncResult = await api.fullSync(notify);
 
       // B3: caldavSyncError-Ableitung aus Result-Daten -- laeuft in JEDEM Pfad

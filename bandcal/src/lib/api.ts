@@ -781,6 +781,9 @@ export const api = {
    *  5-Command-Kette im Frontend restlos. notify=true sendet auch die drei
    *  Mail-Loops (NEW/UPDATED/CANCELLED). */
   fullSync: (notify: boolean): Promise<FullSyncResult> => invoke('full_sync', { notify }),
+  /** D-06: true, solange nach dem Update noch kein vollstaendiger CalDAV-Re-Push
+   *  durchgelaufen ist (nur full_sync loescht das Flag). */
+  getCaldavRepushPending: (): Promise<boolean> => invoke('get_caldav_repush_pending'),
 };
 
 // ---------------------------------------------------------------------------
