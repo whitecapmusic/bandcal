@@ -471,7 +471,20 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
 
             // Get DTEND (or compute default)
             let end_at = match event.get_end() {
-                Some(dtend) => date_perhaps_time_to_utc(dtend, true),
+                Some(dtend) => {
+                    let converted = date_perhaps_time_to_utc(dtend, true);
+                    // D-13 / EVT-05: ein ganztaegiger VEVENT mit DTEND == DTSTART
+                    // (RFC-widrig, aber im Wild vorhanden) landet durch die
+                    // exklusive-Ende-Regel (-1 Tag) am Vortag und endet damit vor
+                    // seinem Beginn. Auf den Starttag T23:59:59.000Z normalisieren
+                    // (gleiches Format wie der Zweig ohne DTEND). Beide Werte sind
+                    // kanonisch `.000Z`, der String-Vergleich ist also korrekt.
+                    if all_day && converted < start_at {
+                        format!("{}T23:59:59.000Z", &start_at[..10])
+                    } else {
+                        converted
+                    }
+                }
                 None => {
                     if all_day {
                         // All-day without DTEND: same day at 23:59:59
@@ -957,6 +970,45 @@ mod tests {
             ev.start_at,
             ev.end_at
         );
+    }
+
+    fn all_day_ics(dtstart: &str, dtend: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\n\
+             VERSION:2.0\r\n\
+             PRODID:-//test//test//EN\r\n\
+             BEGIN:VEVENT\r\n\
+             UID:all-day-{dtstart}-{dtend}\r\n\
+             DTSTART;VALUE=DATE:{dtstart}\r\n\
+             DTEND;VALUE=DATE:{dtend}\r\n\
+             SUMMARY:Ganztaegig\r\n\
+             END:VEVENT\r\n\
+             END:VCALENDAR\r\n"
+        )
+    }
+
+    /// D-13 / EVT-05: DTEND == DTSTART (all-day) must map to the start day, not
+    /// to the previous day (the exclusive-end -1 day rule would make the event
+    /// end before it starts and `create_event` would reject the forward).
+    #[test]
+    fn evt05_ics_all_day_dtend_equals_dtstart_same_day() {
+        let ev = parse_ics_event(&all_day_ics("20261126", "20261126")).expect("VEVENT must parse");
+        assert!(ev.all_day);
+        assert_eq!(ev.start_at, "2026-11-26T00:00:00.000Z");
+        assert_eq!(ev.end_at, "2026-11-26T23:59:59.000Z");
+    }
+
+    /// D-13: the normal exclusive DTEND keeps its -1 day mapping.
+    #[test]
+    fn evt05_ics_all_day_exclusive_dtend_unchanged() {
+        let one_day =
+            parse_ics_event(&all_day_ics("20261126", "20261127")).expect("VEVENT must parse");
+        assert_eq!(one_day.start_at, "2026-11-26T00:00:00.000Z");
+        assert_eq!(one_day.end_at, "2026-11-26T23:59:59.000Z");
+
+        let two_days =
+            parse_ics_event(&all_day_ics("20261126", "20261128")).expect("VEVENT must parse");
+        assert_eq!(two_days.end_at, "2026-11-27T23:59:59.000Z");
     }
 
     /// D-07 (CAL-03): extract_uid_from_ics is the fallback identifier for
