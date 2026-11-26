@@ -289,7 +289,10 @@ export interface EventSendStatus {
   method: string | null; // 'REQUEST' | 'CANCEL' | null
 }
 
+// snake_case mirrors serde in commands/mail.rs (kein rename_all)
 export interface SendProgress {
+  /** MAIL-10: Event, zu dem dieser Fortschritt gehört (globaler Event-Bus). */
+  event_id: number;
   current: number;
   total: number;
   member_name: string;
@@ -299,6 +302,8 @@ export interface SendProgress {
 export interface SendResult {
   succeeded: number;
   failed: number;
+  /** MAIL-06: Empfänger, die den aktuellen Stand schon hatten (serde default 0). */
+  skipped: number;
   errors: string[];
 }
 

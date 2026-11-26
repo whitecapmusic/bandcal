@@ -1,0 +1,113 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { SendDialog } from '@/components/events/SendDialog';
+import { mockEvent, mockSendStatus } from '@/__tests__/fixtures/fixtures';
+import type { SendProgress, SendResult } from '@/lib/api';
+
+// MAIL-10: send_progress ist ein globaler Tauri-Bus. Der Dialog darf nur auf
+// Fortschritt seines eigenen Termins reagieren. Getestet wird die Naht: der
+// echte Dialog mit echtem Listener-Callback und einem Event-Payload.
+
+const mockCheckSendConflicts = vi.fn();
+const mockGetEventSendStatus = vi.fn();
+const mockSendEventInvitation = vi.fn();
+const mockListen = vi.fn();
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (...args: unknown[]) => mockListen(...args) as Promise<() => void>,
+}));
+
+vi.mock('sonner', () => ({
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
+}));
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      checkSendConflicts: (...args: unknown[]) =>
+        mockCheckSendConflicts(...args) as Promise<unknown>,
+      getEventSendStatus: (...args: unknown[]) =>
+        mockGetEventSendStatus(...args) as Promise<unknown>,
+      sendEventInvitation: (...args: unknown[]) =>
+        mockSendEventInvitation(...args) as Promise<unknown>,
+    },
+  };
+});
+
+const EVENT = { ...mockEvent, id: 7 };
+
+let progressHandler: ((ev: { payload: SendProgress }) => void) | null = null;
+let unlistenSpy: ReturnType<typeof vi.fn>;
+let resolveSend: ((r: SendResult) => void) | null = null;
+
+function emit(payload: Partial<SendProgress>) {
+  act(() => {
+    progressHandler?.({
+      payload: {
+        event_id: 7,
+        current: 0,
+        total: 0,
+        member_name: '',
+        success: true,
+        ...payload,
+      },
+    });
+  });
+}
+
+async function renderAndStartSend() {
+  const onSent = vi.fn();
+  const onOpenChange = vi.fn();
+  render(<SendDialog open onOpenChange={onOpenChange} event={EVENT} onSent={onSent} />);
+  const sendBtn = await screen.findByRole('button', { name: /^Senden$/ });
+  await waitFor(() => expect(sendBtn).not.toBeDisabled());
+  fireEvent.click(sendBtn);
+  await waitFor(() => expect(progressHandler).not.toBeNull());
+  return { onSent, onOpenChange };
+}
+
+async function finishSend(result: SendResult) {
+  await act(async () => {
+    resolveSend?.(result);
+    await Promise.resolve();
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  progressHandler = null;
+  resolveSend = null;
+  unlistenSpy = vi.fn();
+  mockListen.mockImplementation((_name: string, cb: typeof progressHandler) => {
+    progressHandler = cb;
+    return Promise.resolve(unlistenSpy);
+  });
+  mockCheckSendConflicts.mockResolvedValue([]);
+  mockGetEventSendStatus.mockResolvedValue(mockSendStatus);
+  mockSendEventInvitation.mockImplementation(
+    () =>
+      new Promise<SendResult>((resolve) => {
+        resolveSend = resolve;
+      }),
+  );
+});
+
+describe('SendDialog MAIL-10 event filter', () => {
+  it('ignores send_progress of a foreign event and shows its own', async () => {
+    await renderAndStartSend();
+
+    // Fremdes Event: darf nichts verändern
+    emit({ event_id: 99, current: 1, total: 3, member_name: 'Fremd' });
+    expect(screen.queryByText(/1\/3 gesendet/)).not.toBeInTheDocument();
+    expect(screen.getByText(/0\/0 gesendet/)).toBeInTheDocument();
+
+    // Eigenes Event: wird angezeigt
+    emit({ event_id: 7, current: 1, total: 3, member_name: 'Anna' });
+    expect(screen.getByText(/1\/3 gesendet/)).toBeInTheDocument();
+
+    await finishSend({ succeeded: 3, failed: 0, skipped: 0, errors: [] });
+  });
+});

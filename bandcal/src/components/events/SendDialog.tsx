@@ -90,6 +90,9 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     // Register Tauri event listener for send progress
     const unlisten = await listen<SendProgress>('send_progress', (ev) => {
       const p = ev.payload;
+      // [MAIL-10] send_progress ist ein globaler Bus: Fortschritt fremder
+      // Termine (z.B. Mail-Phase von full_sync) darf diesen Dialog nicht bewegen.
+      if (p.event_id !== event.id) return;
       setProgress({ current: p.current, total: p.total, memberName: p.member_name });
     });
     unlistenRef.current = unlisten;
