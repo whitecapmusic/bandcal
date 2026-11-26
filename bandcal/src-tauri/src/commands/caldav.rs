@@ -5742,4 +5742,518 @@ mod tests {
             assert_ne!(fp2, fp3);
         });
     }
+
+    // ----- CAL-05 seam tests: sync_*_inner gegen einen lokalen Fake-CalDAV-Server -----
+
+    struct FakeState {
+        ctag: Option<String>,
+        propfind_status: u16,
+        report_body: String,
+    }
+
+    /// Minimaler HTTP/1.1-Server (nur std, keine neue Abhaengigkeit): PROPFIND ->
+    /// 207 mit konfigurierbarem getctag (oder Fehlerstatus), REPORT -> 207 mit
+    /// konfigurierbarem Body. Zaehlt die Requests je Methode.
+    struct FakeCaldav {
+        port: u16,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        state: Arc<std::sync::Mutex<FakeState>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl FakeCaldav {
+        fn start() -> Self {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let state = Arc::new(std::sync::Mutex::new(FakeState {
+                ctag: None,
+                propfind_status: 207,
+                report_body: Self::report(&[]),
+            }));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (req2, state2, stop2) = (requests.clone(), state.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let (req3, state3) = (req2.clone(), state2.clone());
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let n = stream.read(&mut chunk).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let method = head.split_whitespace().next().unwrap_or("").to_string();
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < header_end + content_len {
+                            let n = stream.read(&mut chunk).unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        req3.lock().unwrap().push(method.clone());
+                        let (status, body) = {
+                            let st = state3.lock().unwrap();
+                            match method.as_str() {
+                                "PROPFIND" if st.propfind_status == 207 => {
+                                    let inner = match &st.ctag {
+                                        Some(c) => format!("<cs:getctag>{}</cs:getctag>", c),
+                                        None => "<d:displayname>Band</d:displayname>".to_string(),
+                                    };
+                                    (
+                                        207u16,
+                                        format!(
+                                            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
+                                             xmlns:cs=\"http://calendarserver.org/ns/\"><d:response>\
+                                             <d:href>/cal/</d:href><d:propstat><d:prop>{}</d:prop>\
+                                             <d:status>HTTP/1.1 200 OK</d:status></d:propstat>\
+                                             </d:response></d:multistatus>",
+                                            inner
+                                        ),
+                                    )
+                                }
+                                "PROPFIND" => (st.propfind_status, "boom".to_string()),
+                                "REPORT" => (207u16, st.report_body.clone()),
+                                _ => (405u16, String::new()),
+                            }
+                        };
+                        let reason = if status == 207 {
+                            "Multi-Status"
+                        } else {
+                            "Error"
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Type: application/xml\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            status,
+                            reason,
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    });
+                }
+            });
+            FakeCaldav {
+                port,
+                requests,
+                state,
+                stop,
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+
+        /// (PROPFIND-Anzahl, REPORT-Anzahl) seit Serverstart.
+        fn counts(&self) -> (usize, usize) {
+            let r = self.requests.lock().unwrap();
+            (
+                r.iter().filter(|m| *m == "PROPFIND").count(),
+                r.iter().filter(|m| *m == "REPORT").count(),
+            )
+        }
+
+        fn set_ctag(&self, ctag: Option<&str>) {
+            self.state.lock().unwrap().ctag = ctag.map(str::to_string);
+        }
+
+        fn set_propfind_status(&self, status: u16) {
+            self.state.lock().unwrap().propfind_status = status;
+        }
+
+        fn set_report(&self, entries: &[(&str, &str)]) {
+            self.state.lock().unwrap().report_body = Self::report(entries);
+        }
+
+        /// REPORT-Body mit (uid, titel)-Eintraegen, Start in 30 Tagen. Ein Eintrag
+        /// mit uid "garbage" traegt unparsebare calendar-data.
+        fn report(entries: &[(&str, &str)]) -> String {
+            let start = chrono::Utc::now() + chrono::Duration::days(30);
+            let end = start + chrono::Duration::hours(2);
+            let fmt = |d: chrono::DateTime<chrono::Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
+            let mut body = String::from(
+                "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
+                 xmlns:c=\"urn:ietf:params:xml:ns:caldav\">",
+            );
+            for (uid, title) in entries {
+                let data = if *uid == "garbage" {
+                    "THIS IS NOT ICS".to_string()
+                } else {
+                    format!(
+                        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+                         UID:{}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:{}\r\nDTEND:{}\r\n\
+                         SUMMARY:{}\r\nEND:VEVENT\r\nEND:VCALENDAR",
+                        uid,
+                        fmt(start),
+                        fmt(end),
+                        title
+                    )
+                };
+                body.push_str(&format!(
+                    "<d:response><d:href>/cal/{uid}.ics</d:href><d:propstat><d:prop>\
+                     <d:getetag>\"e-{uid}\"</d:getetag><c:calendar-data>{data}</c:calendar-data>\
+                     </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                ));
+            }
+            body.push_str("</d:multistatus>");
+            body
+        }
+    }
+
+    impl Drop for FakeCaldav {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        }
+    }
+
+    /// Verbindet die Test-DB mit dem Fake-Server (Event-Kalender /cal/, Blocker-
+    /// Kalender /block/, Klartext-Passwort = erlaubter Uebergangsfall).
+    async fn seed_caldav_settings(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        sqlx::query(
+            "UPDATE settings SET caldav_connected = 1, caldav_server_url = ?, \
+             caldav_calendar_path = '/cal/', caldav_blocker_calendar_path = '/block/', \
+             caldav_username = 'user', caldav_password = 'secret' WHERE id = 1",
+        )
+        .bind(fake.base_url())
+        .execute(pool)
+        .await
+        .expect("seed settings");
+    }
+
+    fn no_cancel() -> Arc<AtomicBool> {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    async fn icloud_uids(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT uid FROM icloud_events ORDER BY uid")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// CAL-05 Seam: sync_caldav_inner gegen den Fake-Server. Unveraenderter
+    /// Kalender = genau ein PROPFIND, kein REPORT; jede Abweichung (neuer CTag,
+    /// anderer Tag, anderer Kalender) importiert Aenderungen und Loeschungen.
+    #[test]
+    fn cal05_unchanged_calendar_single_propfind() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let cancel = no_cancel();
+            let cal_url = format!("{}/cal/", fake.base_url());
+
+            // Lauf 1: nichts gespeichert -> PROPFIND + REPORT, CTag gemerkt.
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A alt"), ("ev-b", "B")]);
+            let day_before = ctag_today(chrono::Utc::now());
+            let r1 = sync_caldav_inner(&pool, &cancel).await.expect("run 1");
+            assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+            assert_eq!(fake.counts(), (1, 1));
+            assert_eq!(icloud_uids(&pool).await, vec!["ev-a", "ev-b"]);
+            let stored = load_ctag(&pool, CtagKind::Events).await.unwrap().unwrap();
+            assert_eq!(stored.ctag, "c1");
+            assert_eq!(stored.calendar, cal_url);
+            assert!(stored.day == day_before || stored.day == ctag_today(chrono::Utc::now()));
+
+            // Lauf 2: gleicher CTag, gleicher Tag -> genau EIN PROPFIND, kein REPORT.
+            // Der DB-only-Rest laeuft trotzdem: ein >30 Tage alter Cache-Eintrag
+            // wird durch den 30-Tage-Cleanup entfernt.
+            let old = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(40));
+            sqlx::query(
+                "INSERT INTO icloud_events (uid, etag, title, start_at, end_at, all_day) \
+                 VALUES ('ev-old', 'e', 'Alt', ?, ?, 0)",
+            )
+            .bind(&old)
+            .bind(&old)
+            .execute(&pool)
+            .await
+            .unwrap();
+            // Eine in der Zwischenzeit entfernte Remote-Zeile (nicht im naechsten REPORT)
+            // darf bei einem Skip NICHT angefasst werden -- der Skip ueberspringt den Zombie-Cleanup.
+            let r2 = sync_caldav_inner(&pool, &cancel).await.expect("run 2");
+            assert!(r2.errors.is_empty(), "{:?}", r2.errors);
+            assert_eq!(
+                fake.counts(),
+                (2, 1),
+                "zweiter Lauf: ein PROPFIND, kein REPORT"
+            );
+            assert_eq!(icloud_uids(&pool).await, vec!["ev-a", "ev-b"]);
+
+            // Lauf 3: neuer CTag, A geaendert, B auf iCloud geloescht -> voller Pull
+            // importiert die Aenderung UND die Loeschung.
+            fake.set_ctag(Some("c2"));
+            fake.set_report(&[("ev-a", "A neu")]);
+            sync_caldav_inner(&pool, &cancel).await.expect("run 3");
+            assert_eq!(fake.counts(), (3, 2));
+            assert_eq!(icloud_uids(&pool).await, vec!["ev-a"]);
+            let title: String =
+                sqlx::query_scalar("SELECT title FROM icloud_events WHERE uid = 'ev-a'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(title, "A neu");
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .ctag,
+                "c2"
+            );
+
+            // Lauf 4: gleicher CTag, aber gespeicherter Tag ist gestern -> voller Pull.
+            store_ctag(&pool, CtagKind::Events, "c2", &cal_url, "2000-01-01")
+                .await
+                .unwrap();
+            fake.set_report(&[("ev-a", "A tag")]);
+            sync_caldav_inner(&pool, &cancel).await.expect("run 4");
+            assert_eq!(fake.counts(), (4, 3), "anderer Tag -> REPORT");
+
+            // Lauf 5: gleicher CTag, aber der gespeicherte CTag gehoert zu einem
+            // anderen Kalender -> voller Pull.
+            store_ctag(
+                &pool,
+                CtagKind::Events,
+                "c2",
+                "http://other/cal/",
+                &ctag_today(chrono::Utc::now()),
+            )
+            .await
+            .unwrap();
+            fake.set_report(&[("ev-a", "A cal")]);
+            sync_caldav_inner(&pool, &cancel).await.expect("run 5");
+            assert_eq!(fake.counts(), (5, 4), "anderer Kalender -> REPORT");
+
+            // Lauf 6: danach ist der Zustand wieder gueltig -> Skip.
+            sync_caldav_inner(&pool, &cancel).await.expect("run 6");
+            assert_eq!(fake.counts(), (6, 4), "wieder gleicher Zustand -> Skip");
+        });
+    }
+
+    /// CAL-05 Fehlerrichtungen: PROPFIND-Fehler und fehlender getctag fuehren zum
+    /// vollen REPORT und speichern nie einen CTag; ein PROPFIND-Fehler laesst den
+    /// Sync nicht scheitern.
+    #[test]
+    fn cal05_propfind_error_or_missing_ctag_never_skips() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let cancel = no_cancel();
+            fake.set_report(&[("ev-a", "A")]);
+
+            // PROPFIND liefert 500: Sync laeuft voll durch.
+            fake.set_propfind_status(500);
+            for n in 1..=2usize {
+                let r = sync_caldav_inner(&pool, &cancel).await.expect("run");
+                assert!(r.errors.is_empty(), "{:?}", r.errors);
+                assert_eq!(fake.counts(), (n, n), "REPORT trotz PROPFIND-Fehler");
+            }
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+
+            // PROPFIND ok, aber kein getctag: nie skippen, nie speichern.
+            fake.set_propfind_status(207);
+            fake.set_ctag(None);
+            for n in 3..=4usize {
+                sync_caldav_inner(&pool, &cancel).await.expect("run");
+                assert_eq!(fake.counts(), (n, n));
+            }
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+
+            // Mit CTag: erst voller Pull (speichert), dann Skip.
+            fake.set_ctag(Some("c9"));
+            sync_caldav_inner(&pool, &cancel).await.expect("run");
+            assert_eq!(fake.counts(), (5, 5));
+            sync_caldav_inner(&pool, &cancel).await.expect("run");
+            assert_eq!(fake.counts(), (6, 5));
+        });
+    }
+
+    /// CAL-05: ein Lauf, der nicht alles abgeglichen hat (ausgesetzte Loesch-
+    /// Erkennung wegen unparsebarer Eintraege; Abbruch), speichert keinen CTag --
+    /// der naechste Lauf macht wieder einen vollen REPORT.
+    #[test]
+    fn cal05_unclean_run_stores_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_ctag(Some("c1"));
+
+            // 1 von 2 Eintraegen unparsebar (50 % > 10 %) -> Loesch-Erkennung ausgesetzt.
+            fake.set_report(&[("ev-a", "A"), ("garbage", "x")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("run");
+            assert!(r.sync_warning.is_some(), "Warnung erwartet");
+            assert_eq!(fake.counts(), (1, 1));
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("run");
+            assert_eq!(fake.counts(), (2, 2), "kein Skip nach unsauberem Lauf");
+
+            // Abbruch: Cancel-Flag gesetzt -> abgebrochen, nichts gespeichert.
+            fake.set_report(&[("ev-a", "A")]);
+            let cancelled = Arc::new(AtomicBool::new(true));
+            let r = sync_caldav_inner(&pool, &cancelled).await.expect("run");
+            assert!(r.cancelled);
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+
+            // Sauberer Lauf speichert, der naechste skippt.
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("run");
+            assert!(load_ctag(&pool, CtagKind::Events).await.unwrap().is_some());
+            let before = fake.counts();
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("run");
+            assert_eq!(fake.counts(), (before.0 + 1, before.1));
+        });
+    }
+
+    /// D-14 Seam: sync_caldav_blockers_inner. Unveraenderter Blocker-Kalender =
+    /// ein PROPFIND, kein REPORT, kein Cleanup; neuer CTag oder geaendertes
+    /// Mitglieder-Kuerzel-Set (gleicher CTag!) -> voller Pull.
+    #[test]
+    fn cal05_unchanged_blocker_calendar_single_propfind() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query("INSERT INTO members (id, name, email, active) VALUES (1, 'Max Muster', 'max@example.com', 1)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let cancel = no_cancel();
+            let cal_url = format!("{}/block/", fake.base_url());
+            let caldav_blockers = |pool: sqlx::SqlitePool| async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT feed_uid FROM blockers WHERE source = 'caldav' ORDER BY feed_uid, member_id",
+                )
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+            };
+
+            // Lauf 1: "MM" matcht Max Muster, "AB" noch niemanden.
+            fake.set_ctag(Some("b1"));
+            fake.set_report(&[("blk-1", "MM"), ("blk-2", "AB")]);
+            let r1 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 1");
+            assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+            assert_eq!(r1.warnings.len(), 1, "AB ohne Kuerzel-Match -> Warnung");
+            assert_eq!(fake.counts(), (1, 1));
+            assert_eq!(caldav_blockers(pool.clone()).await, vec!["blk-1"]);
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap().unwrap();
+            assert!(stored.ctag.starts_with("b1|"), "{}", stored.ctag);
+            assert_eq!(stored.calendar, cal_url);
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events).await.unwrap(),
+                None,
+                "Blocker-Pull darf die Events-Spalten nicht anfassen"
+            );
+
+            // Lauf 2: unveraendert -> ein PROPFIND, kein REPORT, kein Cleanup:
+            // ein von Hand eingefuegter caldav-Blocker bleibt unangetastet.
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, NULL, 'stale', 'caldav', '2099-01-01T00:00:00.000Z', '2099-01-01T01:00:00.000Z', 'Stale')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let r2 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 2");
+            assert!(r2.errors.is_empty() && !r2.cancelled);
+            assert_eq!(fake.counts(), (2, 1), "ein PROPFIND, kein REPORT");
+            assert_eq!(caldav_blockers(pool.clone()).await, vec!["blk-1", "stale"]);
+
+            // Lauf 3: GLEICHER CTag, aber neues aktives Mitglied "AB" -> voller Pull
+            // (die Zuordnung haengt an den Kuerzeln), blk-2 wird importiert, stale
+            // faellt durch die Reconciliation weg.
+            sqlx::query("INSERT INTO members (id, name, email, active) VALUES (2, 'Anna Beispiel', 'anna@example.com', 1)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 3");
+            assert_eq!(fake.counts(), (3, 2), "Mitglieder-Aenderung -> REPORT");
+            assert_eq!(caldav_blockers(pool.clone()).await, vec!["blk-1", "blk-2"]);
+
+            // Lauf 4: Zustand gueltig -> Skip. Lauf 5: neuer CTag -> voller Pull.
+            sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 4");
+            assert_eq!(fake.counts(), (4, 2));
+            fake.set_ctag(Some("b2"));
+            fake.set_report(&[("blk-1", "MM")]);
+            sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 5");
+            assert_eq!(fake.counts(), (5, 3));
+            assert_eq!(
+                caldav_blockers(pool.clone()).await,
+                vec!["blk-1"],
+                "Remote-Loeschung von blk-2 wird beim vollen Pull uebernommen"
+            );
+
+            // PROPFIND-Fehler -> voller Pull, nichts gespeichert/geskippt.
+            fake.set_propfind_status(500);
+            sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 6");
+            assert_eq!(fake.counts(), (6, 4));
+        });
+    }
+
+    /// CAL-05: neue Verbindungsdaten (Verbindungstest speichert Server/Account)
+    /// verwerfen den CTag-Zustand beider Kalender -- ein CTag der alten Verbindung
+    /// darf nie fuer die neue gelten.
+    #[test]
+    fn cal05_new_connection_data_clears_both_ctags() {
+        block_on(async {
+            let pool = setup_pool().await;
+            store_ctag(&pool, CtagKind::Events, "e", "cal-e", "2026-11-26")
+                .await
+                .unwrap();
+            store_ctag(&pool, CtagKind::Blockers, "b", "cal-b", "2026-11-26")
+                .await
+                .unwrap();
+            persist_caldav_connection(
+                &pool,
+                "https://p01-caldav.icloud.com/1/calendars/",
+                "/1/principal/",
+                "https://caldav.icloud.com",
+                "user@icloud.com",
+                "app-pass",
+            )
+            .await
+            .unwrap();
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+            assert_eq!(load_ctag(&pool, CtagKind::Blockers).await.unwrap(), None);
+        });
+    }
 }
