@@ -11,6 +11,7 @@ import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
 import { SettingsProvider } from '../../hooks/useSettings';
 import { api, type StartupStatus } from '../../lib/api';
 import { fallbackBannerText } from '../../lib/startupBanner';
+import { isAnyDialogOpen } from '../../lib/shortcuts';
 
 // Nav paths matching sidebar order: Dashboard, Mitglieder, Sperrtermine, Termine, Kalender, Einstellungen
 const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/settings'];
@@ -60,23 +61,34 @@ function AppShellInner() {
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
       if ((e.target as HTMLElement).isContentEditable) return;
 
-      if (e.key === 'n' || e.key === 'N') {
+      const isNew = e.key === 'n' || e.key === 'N';
+      const isSync = e.key === 's' || e.key === 'S';
+      const num = Number(e.key);
+      const isNav = e.key.length === 1 && num >= 1 && num <= 6;
+      if (!isNew && !isSync && !isNav) return;
+
+      // UI-01 (D-04/D-08): bei offenem Dialog bleibt das Kuerzel stumm inert
+      // (kein Toast, UI-SPEC S3). preventDefault verhindert Browser-Defaults
+      // wie Ctrl+S/Ctrl+N. Entscheidung zur Tastenzeit aus dem DOM.
+      if (isAnyDialogOpen()) {
+        e.preventDefault();
+        return;
+      }
+
+      if (isNew) {
         e.preventDefault();
         void navigate('/events?new=true');
         return;
       }
 
-      if (e.key === 's' || e.key === 'S') {
+      if (isSync) {
         e.preventDefault();
         void triggerFullSync(false);
         return;
       }
 
-      const num = Number(e.key);
-      if (num >= 1 && num <= 6) {
-        e.preventDefault();
-        void navigate(NAV_PATHS[num - 1]);
-      }
+      e.preventDefault();
+      void navigate(NAV_PATHS[num - 1]);
     }
 
     window.addEventListener('keydown', handleKeyDown);
