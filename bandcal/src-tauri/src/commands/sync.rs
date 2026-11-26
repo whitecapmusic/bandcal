@@ -12,7 +12,7 @@
 use crate::commands::blockers::{sync_all_feeds_inner, SyncError};
 use crate::commands::caldav::{
     apply_icloud_changes_inner, push_blockers_to_caldav_inner, push_events_to_caldav_inner,
-    sync_caldav_blockers_inner, sync_caldav_inner,
+    sync_caldav_blockers_inner, sync_caldav_inner, PushCaldavResponse,
 };
 use crate::commands::mail::{send_cancel_inner, send_invitation_inner};
 use crate::commands::settings::get_settings_inner;
@@ -102,6 +102,13 @@ pub struct FullSyncResult {
     pub icloud_deleted: usize,
     pub events_pushed: usize,
     pub blockers_pushed: usize,
+    /// D-01: Nenner fuer "86 von 522 Terminen gepusht" -- `Some` nur, wenn der
+    /// Event-Push INNERHALB seiner Item-Schleife abgebrochen wurde (siehe
+    /// `PushCaldavResponse.total`); sonst `None`. JSON: `eventsPushTotal`.
+    pub events_push_total: Option<usize>,
+    /// D-01: wie `events_push_total`, fuer den Blocker-Segment-Push.
+    /// JSON: `blockersPushTotal`.
+    pub blockers_push_total: Option<usize>,
     pub blockers_pulled: usize,
     /// Nicht-fatale Fehler aus Import/Apply/Push/Pull (D-09: blockieren die
     /// Mail-Phase NICHT).
@@ -156,6 +163,34 @@ pub(crate) fn compute_success(r: &FullSyncResult) -> bool {
         && r.sync_errors.is_empty()
         && r.email_errors.is_empty()
         && r.icloud_sync_warning.is_none()
+}
+
+/// D-01: uebernimmt ein Event-Push-Ergebnis (abgebrochen ODER abgeschlossen)
+/// in `result` -- EINE Stelle fuer beide Zweige, damit der Nenner (`total`)
+/// auf dem Abbruchpfad nicht verloren gehen kann. Liefert `r.cancelled`.
+fn apply_events_push(result: &mut FullSyncResult, r: PushCaldavResponse) -> bool {
+    let cancelled = r.cancelled;
+    result.events_pushed = r.pushed;
+    result.events_push_total = r.total;
+    result.icloud_deleted += r.deleted;
+    result.icloud_errors.extend(r.errors);
+    if cancelled {
+        result.cancelled = true;
+    }
+    cancelled
+}
+
+/// D-01: Gegenstueck zu `apply_events_push` fuer den Blocker-Segment-Push.
+fn apply_blockers_push(result: &mut FullSyncResult, r: PushCaldavResponse) -> bool {
+    let cancelled = r.cancelled;
+    result.blockers_pushed = r.pushed;
+    result.blockers_push_total = r.total;
+    result.icloud_deleted += r.deleted;
+    result.icloud_errors.extend(r.errors);
+    if cancelled {
+        result.cancelled = true;
+    }
+    cancelled
 }
 
 // ---------------------------------------------------------------------------
@@ -292,18 +327,11 @@ pub(crate) async fn full_sync_inner(
 
     // Push events to iCloud (non-fatal, D-09) + cancel propagation.
     match push_events_to_caldav_inner(db, cancel, app).await {
-        Ok(r) if r.cancelled => {
-            log::info!("full_sync: Event-Push abgebrochen");
-            result.events_pushed = r.pushed;
-            result.icloud_deleted += r.deleted;
-            result.icloud_errors.extend(r.errors);
-            result.cancelled = true;
-            return Ok(result);
-        }
         Ok(r) => {
-            result.events_pushed = r.pushed;
-            result.icloud_deleted += r.deleted;
-            result.icloud_errors.extend(r.errors);
+            if apply_events_push(&mut result, r) {
+                log::info!("full_sync: Event-Push abgebrochen");
+                return Ok(result);
+            }
         }
         Err(e) => {
             log::warn!("full_sync: Event-Push-Fehler: {}", e);
@@ -313,18 +341,11 @@ pub(crate) async fn full_sync_inner(
 
     // Push blockers to iCloud (non-fatal, D-09) + cancel propagation.
     match push_blockers_to_caldav_inner(db, cancel, app).await {
-        Ok(r) if r.cancelled => {
-            log::info!("full_sync: Blocker-Push abgebrochen");
-            result.blockers_pushed = r.pushed;
-            result.icloud_deleted += r.deleted;
-            result.icloud_errors.extend(r.errors);
-            result.cancelled = true;
-            return Ok(result);
-        }
         Ok(r) => {
-            result.blockers_pushed = r.pushed;
-            result.icloud_deleted += r.deleted;
-            result.icloud_errors.extend(r.errors);
+            if apply_blockers_push(&mut result, r) {
+                log::info!("full_sync: Blocker-Push abgebrochen");
+                return Ok(result);
+            }
         }
         Err(e) => {
             log::warn!("full_sync: Blocker-Push-Fehler: {}", e);
@@ -905,5 +926,73 @@ mod tests {
             compute_success(&r),
             "feed_warnings/icloud_warnings duerfen success NICHT auf false kippen"
         );
+    }
+
+    // ----- D-01: Push-Nenner im FullSyncResult -----
+
+    #[test]
+    fn d01_full_sync_result_camel_case_totals() {
+        // Pinnt den JSON-Vertrag, den die TS-Seite (05-17) spiegelt.
+        let v = serde_json::to_value(FullSyncResult::default()).unwrap();
+        let obj = v.as_object().expect("FullSyncResult ist ein JSON-Objekt");
+        assert!(obj.contains_key("eventsPushTotal"));
+        assert!(obj.contains_key("blockersPushTotal"));
+        assert!(obj["eventsPushTotal"].is_null());
+        assert!(obj["blockersPushTotal"].is_null());
+    }
+
+    #[test]
+    fn d01_cancelled_event_push_sets_total() {
+        let mut result = FullSyncResult::default();
+        let r = PushCaldavResponse {
+            pushed: 86,
+            cancelled: true,
+            total: Some(522),
+            ..Default::default()
+        };
+        let cancelled = apply_events_push(&mut result, r);
+        assert!(cancelled);
+        assert!(result.cancelled);
+        assert_eq!(result.events_pushed, 86);
+        assert_eq!(result.events_push_total, Some(522));
+        assert_eq!(result.blockers_push_total, None);
+    }
+
+    #[test]
+    fn d01_cancelled_blocker_push_sets_total() {
+        let mut result = FullSyncResult::default();
+        let r = PushCaldavResponse {
+            pushed: 10,
+            deleted: 2,
+            errors: vec!["x".to_string()],
+            cancelled: true,
+            total: Some(40),
+        };
+        assert!(apply_blockers_push(&mut result, r));
+        assert!(result.cancelled);
+        assert_eq!(result.blockers_pushed, 10);
+        assert_eq!(result.blockers_push_total, Some(40));
+        assert_eq!(result.icloud_deleted, 2);
+        assert_eq!(result.icloud_errors, vec!["x".to_string()]);
+        assert_eq!(result.events_push_total, None);
+    }
+
+    #[test]
+    fn d01_completed_push_has_no_total() {
+        let mut result = FullSyncResult::default();
+        let cancelled = apply_events_push(
+            &mut result,
+            PushCaldavResponse {
+                pushed: 522,
+                ..Default::default()
+            },
+        );
+        assert!(!cancelled);
+        assert!(!result.cancelled);
+        assert_eq!(result.events_pushed, 522);
+        assert_eq!(result.events_push_total, None);
+        let cancelled = apply_blockers_push(&mut result, PushCaldavResponse::default());
+        assert!(!cancelled);
+        assert_eq!(result.blockers_push_total, None);
     }
 }
