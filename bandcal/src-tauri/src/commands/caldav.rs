@@ -1683,22 +1683,32 @@ pub async fn select_caldav_blocker_calendar(
 /// Disconnect CalDAV: clear all cached data and reset settings.
 #[tauri::command]
 pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
+    disconnect_caldav_inner(&state.db).await
+}
+
+/// Body of `disconnect_caldav` (without the Tauri State wrapper, testable).
+pub(crate) async fn disconnect_caldav_inner(db: &sqlx::SqlitePool) -> Result<()> {
     log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
 
     // Clear cached events and forwards
-    sqlx::query("DELETE FROM icloud_events")
-        .execute(&state.db)
-        .await?;
+    sqlx::query("DELETE FROM icloud_events").execute(db).await?;
     sqlx::query("DELETE FROM icloud_event_forwards")
-        .execute(&state.db)
+        .execute(db)
+        .await?;
+    // Review WR-02: auch die durch einen Kalenderwechsel abgetrennten Forward-Links
+    // (CAL-09) gehoeren zum alten Konto. Bleiben sie stehen, schliesst
+    // PUSH_EVENT_SELECT_SQL diese Events nach einer neuen Verbindung dauerhaft vom
+    // Push aus und der Auto-Import blockiert die UID.
+    sqlx::query("DELETE FROM icloud_event_forwards_detached")
+        .execute(db)
         .await?;
     // Clear push log entries
     sqlx::query("DELETE FROM caldav_push_log")
-        .execute(&state.db)
+        .execute(db)
         .await?;
     // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
-    clear_ctag(&state.db, CtagKind::Events).await?;
-    clear_ctag(&state.db, CtagKind::Blockers).await?;
+    clear_ctag(db, CtagKind::Events).await?;
+    clear_ctag(db, CtagKind::Blockers).await?;
 
     // Reset all CalDAV settings to defaults
     // D-11a: bewusst kein encrypt_secret -- caldav_password bleibt ein reiner
@@ -1721,7 +1731,7 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
          caldav_connected = 0 \
          WHERE id = 1",
     )
-    .execute(&state.db)
+    .execute(db)
     .await?;
 
     Ok(())
@@ -7140,6 +7150,39 @@ mod tests {
             assert_eq!(fake.counts(), (3, 3));
             let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap().unwrap();
             assert!(stored.ctag.starts_with("b1|"), "{}", stored.ctag);
+        });
+    }
+
+    /// WR-02: disconnect clears the detached forward links (CAL-09), so a
+    /// formerly forwarded event is pushed again after reconnecting elsewhere.
+    #[test]
+    fn wr02_disconnect_clears_detached_forwards() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(&pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+            insert_icloud(&pool, 1, "ic-a", "Gig", CAL13_START, CAL13_END, "e1").await;
+            insert_forward(&pool, 1, 10, "Gig", CAL13_START, CAL13_END, "e1", false).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                1
+            );
+            assert!(
+                load_events_for_push(&pool).await.unwrap().is_empty(),
+                "detached forward is excluded from the push"
+            );
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                0
+            );
+            let events = load_events_for_push(&pool).await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].0.id, 10);
         });
     }
 }
