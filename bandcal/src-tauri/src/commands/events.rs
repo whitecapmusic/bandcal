@@ -491,41 +491,72 @@ pub async fn get_event_members_batch(
 /// command refuses with an error that asks the user to use the "Termin
 /// absagen und löschen" action instead. The frontend routes the button to
 /// `cancel_and_delete_event` automatically when REQUEST mails have been sent;
-/// the guard here is the backend safety net.
+/// the guard here is the backend safety net. Der Guard sitzt in
+/// `delete_event_hard_inner` (vor den Remote-Aufrufen UND in der lokalen
+/// Transaktion), nicht mehr hier.
 #[tauri::command]
 pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     log::info!("Event geloescht (hard-delete): {}", id);
 
-    // Guard: refuse hard-delete if a REQUEST mail has ever been sent.
-    // H-2: propagate DB errors with `?` (fail-closed). A swallowed error here
-    // (formerly `.unwrap_or(0)`) would be read as "0 mails sent" and let an
-    // audited event be hard-deleted — the exact opposite of the guard's intent.
-    let request_sent_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM event_send_log \
-         WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
-    )
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-
-    if request_sent_count > 0 {
-        return Err(crate::error::AppError::Other(
-            "Termin wurde bereits versendet. Bitte 'Termin absagen und löschen' nutzen, \
-             damit die Teilnehmer eine Absage-E-Mail erhalten."
-                .to_string(),
-        ));
-    }
-
     delete_event_hard_inner(&state.db, id).await
 }
 
-/// Hard-delete implementation, callable internally without Tauri State wrapper
-/// and without the REQUEST guard. Used by `delete_event` (after guard) and
-/// would be available to `cancel_and_delete_event` if/when we ever wanted
-/// to fully purge a CANCELLED row — currently `cancel_and_delete_event`
-/// keeps the events row as CANCELLED (audit trail + suppression FK), so this
-/// is only invoked from the public `delete_event` path.
+/// Anzahl erfolgreich versendeter REQUEST-Mails eines Termins (Guard-Abfrage von
+/// `delete_event`).
+///
+/// H-2: DB-Fehler werden mit `?` weitergereicht (fail-closed). Ein verschluckter
+/// Fehler (frueher `.unwrap_or(0)`) wuerde als "0 Mails versendet" gelesen und
+/// liesse einen bereits versendeten Termin hart loeschen -- das genaue Gegenteil
+/// des Guards. Generisch ueber den Executor, damit derselbe Guard sowohl auf dem
+/// Pool (Vorab-Pruefung) als auch innerhalb der Loesch-Transaktion laeuft.
+async fn count_sent_requests<'e, E>(executor: E, event_id: i64) -> Result<i64>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM event_send_log \
+         WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
+    )
+    .bind(event_id)
+    .fetch_one(executor)
+    .await?;
+    Ok(count)
+}
+
+/// Fehlermeldung des REQUEST-Guards (Pre-Check und In-Transaktions-Re-Check).
+fn request_already_sent_error() -> crate::error::AppError {
+    crate::error::AppError::Other(
+        "Termin wurde bereits versendet. Bitte 'Termin absagen und löschen' nutzen, \
+         damit die Teilnehmer eine Absage-E-Mail erhalten."
+            .to_string(),
+    )
+}
+
+/// Hard-delete implementation, callable internally without Tauri State wrapper.
+/// Used by `delete_event`; `cancel_and_delete_event` keeps the events row as
+/// CANCELLED (audit trail + suppression FK), so this is only invoked from the
+/// public `delete_event` path.
+///
+/// Drei Schritte (EVT-04):
+/// 1. Der REQUEST-Guard wird VOR jedem Remote-Aufruf geprueft -- eine Ablehnung
+///    hier beruehrt weder Server noch lokale Daten.
+/// 2. Die Remote-DELETEs (iCloud-Quelle, gepushte Kopie) bleiben best-effort und
+///    laufen vor der lokalen Transaktion. Sie merken sich nur, ob sie wirklich
+///    gelungen sind.
+/// 3. `finish_hard_delete` loescht lokal atomar in EINER Transaktion und prueft
+///    den Guard als erste Anweisung erneut. Kommt zwischen Pre-Check und
+///    Transaktion doch noch ein REQUEST dazu (Race), bleibt der Termin bestehen
+///    und der bereits geaenderte Remote-Zustand wird dort geheilt.
 async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
+    // 0. Guard vor allen Remote-Aufrufen (Fail-closed, siehe count_sent_requests).
+    if count_sent_requests(db, id).await? > 0 {
+        return Err(request_already_sent_error());
+    }
+
+    let mut source_icloud_event_id: Option<i64> = None;
+    let mut source_remote_deleted = false;
+    let mut push_remote_deleted = false;
+
     // 1. Check if this event was forwarded from an iCloud event
     let forward_row =
         sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
@@ -535,6 +566,7 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
 
     if let Some(fwd) = forward_row {
         let icloud_event_id: i64 = fwd.get("icloud_event_id");
+        source_icloud_event_id = Some(icloud_event_id);
 
         // 2. Look up the source iCloud event's href and etag
         let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
@@ -567,6 +599,7 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
                                         .await
                                         {
                                             Ok(()) => {
+                                                source_remote_deleted = true;
                                                 log::info!(
                                                     "iCloud-Quell-Event geloescht via CalDAV: {}",
                                                     absolute_url
@@ -613,18 +646,6 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
                 }
             }
         }
-
-        // 2d. Clean up icloud_event_forwards entry
-        sqlx::query("DELETE FROM icloud_event_forwards WHERE bandcal_event_id = ?")
-            .bind(id)
-            .execute(db)
-            .await?;
-
-        // 2e. Clean up icloud_events cache entry
-        sqlx::query("DELETE FROM icloud_events WHERE id = ?")
-            .bind(icloud_event_id)
-            .execute(db)
-            .await?;
     }
 
     // 3. If this event was pushed to iCloud, send HTTP DELETE to remove remote copy
@@ -676,6 +697,7 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
                                     .await
                                     {
                                         Ok(()) => {
+                                            push_remote_deleted = true;
                                             log::info!(
                                                 "Gepushtes Event von iCloud geloescht: {}",
                                                 absolute_url
@@ -715,17 +737,100 @@ async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
         }
     }
 
+    finish_hard_delete(
+        db,
+        id,
+        source_icloud_event_id,
+        source_remote_deleted,
+        push_remote_deleted,
+    )
+    .await
+}
+
+/// Lokaler Teil des Hard-Deletes in EINER Transaktion (EVT-04).
+///
+/// Erste Anweisung ist der REQUEST-Guard auf der Transaktion. Der Pre-Check in
+/// `delete_event_hard_inner` verhindert Remote-Aenderungen im Normalfall; dieser
+/// Re-Check schliesst das Fenster, in dem zwischen Pre-Check und Transaktion
+/// doch noch ein REQUEST versendet wurde.
+///
+/// Lehnt der Re-Check ab, bleibt der Termin bestehen. Was die Remote-DELETEs
+/// davor schon veraendert haben, wird in derselben Transaktion geheilt, damit
+/// der naechste Sync einen konsistenten Zustand vorfindet:
+/// - `push_remote_deleted`: Die gepushte Kopie ist auf dem Server weg. Die
+///   `caldav_push_log`-Zeile des Termins wird geloescht. `run_event_push` (05-13)
+///   ueberspringt einen Termin nur mit vorhandener Zeile (gleicher Hash, ETag,
+///   erwarteter href); ohne Zeile gilt er als nie gepusht und der naechste
+///   `full_sync` legt ihn per PUT unter seiner stabilen `<uid>.ics`-URL neu an.
+/// - `source_remote_deleted`: Die iCloud-Quelle ist auf dem Server weg. Die
+///   `icloud_events`-Zeile wird geloescht, der FK (ON DELETE CASCADE, FKs sind
+///   an) entfernt die Weiterleitung. Der Termin ist damit ein normaler lokaler
+///   BandCal-Termin: der Zombie-Kaskadenpfad (INNER JOIN auf
+///   `icloud_event_forwards`) kann ihn nie mehr automatisch absagen, und der
+///   Push-Select schliesst ihn nicht mehr aus, sodass er beim naechsten
+///   `full_sync` in den Push-Kalender geht. `suppressed_at` wird bewusst nicht
+///   benutzt -- die Zombie-Kaskade filtert nicht darauf.
+/// - Ist ein Flag `false`, bleiben die zugehoerigen Zeilen unberuehrt: das
+///   Remote-Objekt existiert noch, der lokale Zustand ist weiter konsistent.
+///
+/// Gemeinsames, unveraendertes Restrisiko mit dem erfolgreichen Hard-Delete: Liefert
+/// iCloud die geloeschte Quelle waehrend der Propagationsverzoegerung noch in einem
+/// REPORT, kann der Auto-Import ein Duplikat anlegen.
+pub(crate) async fn finish_hard_delete(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    source_icloud_event_id: Option<i64>,
+    source_remote_deleted: bool,
+    push_remote_deleted: bool,
+) -> Result<()> {
+    let mut tx = db.begin().await?;
+
+    if count_sent_requests(&mut *tx, id).await? > 0 {
+        if push_remote_deleted {
+            sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if source_remote_deleted {
+            if let Some(icloud_event_id) = source_icloud_event_id {
+                sqlx::query("DELETE FROM icloud_events WHERE id = ?")
+                    .bind(icloud_event_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        return Err(request_already_sent_error());
+    }
+
+    // 2d. Clean up icloud_event_forwards entry
+    sqlx::query("DELETE FROM icloud_event_forwards WHERE bandcal_event_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 2e. Clean up icloud_events cache entry
+    if let Some(icloud_event_id) = source_icloud_event_id {
+        sqlx::query("DELETE FROM icloud_events WHERE id = ?")
+            .bind(icloud_event_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
     // 3b. Clean up caldav_push_log entry
     sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
 
     // 4. Delete the BandCal event (ON DELETE CASCADE handles event_members)
     sqlx::query("DELETE FROM events WHERE id = ?")
         .bind(id)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
+
+    tx.commit().await?;
 
     Ok(())
 }
@@ -1765,6 +1870,197 @@ mod tests {
                     .await
                     .expect("count");
             assert_eq!(n, 1, "event_members untouched by rejected update");
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // EVT-04: lokale DELETEs in einer Transaktion + Heilung bei spaetem Reject
+    // ---------------------------------------------------------------------
+
+    /// Seeds: Event `id` (mit Mitglied), iCloud-Quelle, Weiterleitung, push_log-Zeile.
+    /// Liefert die id der iCloud-Quelle.
+    async fn evt04_seed(pool: &sqlx::SqlitePool, id: i64) -> i64 {
+        insert_link(pool, id, 7).await;
+        let icloud_id: i64 = sqlx::query_scalar(
+            "INSERT INTO icloud_events (uid, title, start_at, end_at) \
+             VALUES (?, 'Quelle', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z') \
+             RETURNING id",
+        )
+        .bind(format!("ic-uid-{}", id))
+        .fetch_one(pool)
+        .await
+        .expect("insert icloud_event");
+        sqlx::query(
+            "INSERT INTO icloud_event_forwards (icloud_event_id, bandcal_event_id) VALUES (?, ?)",
+        )
+        .bind(icloud_id)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("insert forward");
+        sqlx::query(
+            "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
+             VALUES ('event', ?, ?, 'https://example.test/cal/x.ics', '\"e1\"')",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .execute(pool)
+        .await
+        .expect("insert push_log");
+        icloud_id
+    }
+
+    async fn evt04_mark_request_sent(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query(
+            "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status, error) \
+             VALUES (?, 7, 0, 'REQUEST', 'sent', NULL)",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("insert send log");
+    }
+
+    /// (events, forwards, icloud_events, push_log-Event-Zeilen).
+    async fn evt04_counts(pool: &sqlx::SqlitePool) -> (i64, i64, i64, i64) {
+        let one = |sql: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(pool)
+                .await
+                .expect("count")
+        };
+        (
+            one("SELECT COUNT(*) FROM events").await,
+            one("SELECT COUNT(*) FROM icloud_event_forwards").await,
+            one("SELECT COUNT(*) FROM icloud_events").await,
+            one("SELECT COUNT(*) FROM caldav_push_log WHERE item_type = 'event'").await,
+        )
+    }
+
+    #[test]
+    fn evt04_hard_delete_removes_all_local_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let icloud_id = evt04_seed(&pool, 1).await;
+            assert_eq!(evt04_counts(&pool).await, (1, 1, 1, 1));
+
+            finish_hard_delete(&pool, 1, Some(icloud_id), true, true)
+                .await
+                .expect("hard delete");
+
+            assert_eq!(evt04_counts(&pool).await, (0, 0, 0, 0));
+            let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_members")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(members, 0, "event_members cascade");
+        });
+    }
+
+    #[test]
+    fn evt04_hard_delete_rolls_back_when_statement_fails() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let icloud_id = evt04_seed(&pool, 1).await;
+            // Dritte Anweisung der Transaktion scheitert: Tabelle existiert nicht.
+            sqlx::query("DROP TABLE caldav_push_log")
+                .execute(&pool)
+                .await
+                .expect("drop");
+
+            let r = finish_hard_delete(&pool, 1, Some(icloud_id), false, false).await;
+            assert!(r.is_err(), "failing statement must surface as Err");
+
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            let forwards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM icloud_event_forwards")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            let sources: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM icloud_events")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(
+                (events, forwards, sources),
+                (1, 1, 1),
+                "earlier DELETEs (forward, icloud_events) must be rolled back"
+            );
+        });
+    }
+
+    #[test]
+    fn evt04_reject_without_remote_changes_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let icloud_id = evt04_seed(&pool, 1).await;
+            evt04_mark_request_sent(&pool, 1).await;
+
+            let r = finish_hard_delete(&pool, 1, Some(icloud_id), false, false).await;
+            let msg = r.expect_err("sent REQUEST must reject").to_string();
+            assert!(msg.contains("absagen"), "guard message expected: {msg}");
+            assert_eq!(evt04_counts(&pool).await, (1, 1, 1, 1));
+
+            // Dasselbe ueber den Pre-Check in delete_event_hard_inner (kein Remote-Aufruf).
+            let r = delete_event_hard_inner(&pool, 1).await;
+            assert!(r.is_err(), "pre-check must reject too");
+            assert_eq!(evt04_counts(&pool).await, (1, 1, 1, 1));
+        });
+    }
+
+    #[test]
+    fn evt04_reject_after_push_delete_removes_push_log_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let icloud_id = evt04_seed(&pool, 1).await;
+            evt04_mark_request_sent(&pool, 1).await;
+
+            let r = finish_hard_delete(&pool, 1, Some(icloud_id), false, true).await;
+            assert!(r.is_err(), "late reject");
+
+            let (events, forwards, sources, push_log) = evt04_counts(&pool).await;
+            assert_eq!(events, 1, "event stays");
+            assert_eq!(
+                (forwards, sources),
+                (1, 1),
+                "source was not deleted remotely: forward and cache stay"
+            );
+            assert_eq!(
+                push_log, 0,
+                "pushed copy is gone remotely: push_log row must be removed so the next sync PUTs again"
+            );
+        });
+    }
+
+    #[test]
+    fn evt04_reject_after_source_delete_detaches_forward() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let icloud_id = evt04_seed(&pool, 1).await;
+            evt04_mark_request_sent(&pool, 1).await;
+            sqlx::query("UPDATE events SET status = 'CONFIRMED' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("status");
+
+            let r = finish_hard_delete(&pool, 1, Some(icloud_id), true, false).await;
+            assert!(r.is_err(), "late reject");
+
+            let (events, forwards, sources, push_log) = evt04_counts(&pool).await;
+            assert_eq!(events, 1, "event stays");
+            assert_eq!(sources, 0, "source cache row removed");
+            assert_eq!(
+                forwards, 0,
+                "forward removed via FK cascade -> zombie cascade can never cancel the event"
+            );
+            assert_eq!(push_log, 1, "pushed copy was not deleted: row stays");
+            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("status");
+            assert_eq!(status, "CONFIRMED", "status unchanged");
         });
     }
 }
