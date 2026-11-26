@@ -2,14 +2,32 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { toast } from 'sonner';
 import { CancelDialog } from '@/components/events/CancelDialog';
-import { mockEvent } from '@/__tests__/fixtures/fixtures';
-import type { SendProgress, SendResult } from '@/lib/api';
+import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
+import { showApiError } from '@/lib/errors';
+import type { BandEvent, EventSendStatus, SendProgress, SendResult, Settings } from '@/lib/api';
 
 // MAIL-10 / MAIL-06: CancelDialog ignoriert send_progress fremder Termine und
 // meldet keine "0/0 Absagen gesendet" mehr (UI-SPEC S4).
+// EVT-06: Variantenmatrix V1a/V1b/V2/V3, Modus "Nur Mail", Fehlerpfad (D-09).
 
 const mockSendEventCancel = vi.fn();
+const mockUpdateEventStatus = vi.fn();
+const mockListEvents = vi.fn();
 const mockListen = vi.fn();
+
+// Einstellungen pro Test steuerbar (Variante hängt an SMTP/Sync/Typ).
+const settingsHolder = vi.hoisted(() => ({ current: null as unknown }));
+
+vi.mock('@/hooks/useSettings', () => ({
+  useSettings: () => ({
+    settings: settingsHolder.current,
+    loading: false,
+    refreshSettings: vi.fn(),
+    applyLocalSettingsPatch: vi.fn(),
+  }),
+}));
+
+vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: (...args: unknown[]) => mockListen(...args) as Promise<() => void>,
@@ -26,11 +44,13 @@ vi.mock('@/lib/api', async (importOriginal) => {
     api: {
       ...original.api,
       sendEventCancel: (...args: unknown[]) => mockSendEventCancel(...args) as Promise<unknown>,
+      updateEventStatus: (...args: unknown[]) => mockUpdateEventStatus(...args) as Promise<unknown>,
+      listEvents: (...args: unknown[]) => mockListEvents(...args) as Promise<unknown>,
     },
   };
 });
 
-const EVENT = { ...mockEvent, id: 7 };
+const EVENT: BandEvent = { ...mockEvent, id: 7, event_type: 'Probe', status: 'CONFIRMED' };
 
 let progressHandler: ((ev: { payload: SendProgress }) => void) | null = null;
 let resolveCancel: ((r: SendResult) => void) | null = null;
@@ -60,6 +80,9 @@ async function finishCancel(result: SendResult) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  settingsHolder.current = { ...mockSettings };
+  mockUpdateEventStatus.mockResolvedValue(undefined);
+  mockListEvents.mockResolvedValue([EVENT]);
   progressHandler = null;
   resolveCancel = null;
   mockListen.mockImplementation((_name: string, cb: typeof progressHandler) => {
@@ -107,5 +130,297 @@ describe('CancelDialog 0/0 result (UI-SPEC S4)', () => {
     await finishCancel({ succeeded: 2, failed: 0, skipped: 0, errors: [] });
     expect(toast.success).toHaveBeenCalledWith('2/2 Absagen gesendet', { duration: 4000 });
     expect(toast.info).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// EVT-06: Variantenmatrix (UI-SPEC S4). Jede Variante prüft ihren eigenen Text
+// und ihre Schaltflächen, nicht nur "irgendein Dialog erscheint".
+// ---------------------------------------------------------------------------
+
+const SENT: EventSendStatus = {
+  last_sent_at: '2026-01-01T10:00:00.000Z',
+  has_pending_update: false,
+  method: 'REQUEST',
+  recipients: [
+    {
+      member_id: 1,
+      member_name: 'Anna',
+      status: 'sent',
+      sent_at: '2026-01-01T10:00:00.000Z',
+      error: null,
+    },
+  ],
+};
+const NOT_SENT: EventSendStatus = {
+  last_sent_at: null,
+  has_pending_update: false,
+  method: null,
+  recipients: [
+    { member_id: 1, member_name: 'Anna', status: 'ausstehend', sent_at: null, error: null },
+  ],
+};
+
+const CATCH_UP_SETTINGS: Partial<Settings> = {
+  smtp_host: 'smtp.testband.de',
+  auto_send_mail_on_sync: 1,
+  caldav_connected: 1,
+  enabled_event_types: 'gig, Probe',
+};
+
+interface RenderOpts {
+  event?: BandEvent;
+  sendStatus?: EventSendStatus;
+  eventMemberIds?: number[];
+  settings?: Partial<Settings> | null;
+}
+
+function renderDialog(opts: RenderOpts = {}) {
+  if (opts.settings === null) settingsHolder.current = null;
+  else if (opts.settings) settingsHolder.current = { ...mockSettings, ...opts.settings };
+  const onCancelled = vi.fn();
+  const onOpenChange = vi.fn();
+  render(
+    <CancelDialog
+      open
+      onOpenChange={onOpenChange}
+      event={opts.event ?? EVENT}
+      onCancelled={onCancelled}
+      sendStatus={opts.sendStatus}
+      eventMemberIds={opts.eventMemberIds}
+    />,
+  );
+  return { onCancelled, onOpenChange };
+}
+
+const SYNC_TEXT = /geht erst beim nächsten „Synchronisieren & E-Mails senden“/;
+const NO_SYNC_TEXT = /auch nicht beim Sync/;
+const btn = (name: string) => screen.queryByRole('button', { name });
+
+describe('CancelDialog variants (EVT-06)', () => {
+  it('V1a: invited, SMTP, sync catch-up path -> 3 stacked buttons, sync wording, reason field', () => {
+    renderDialog({ sendStatus: SENT, eventMemberIds: [1], settings: CATCH_UP_SETTINGS });
+    expect(screen.getByText('Termin absagen?')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        '„Bandprobe“ wird auf „Abgesagt“ gesetzt. Das lässt sich nicht rückgängig machen.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText(SYNC_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(NO_SYNC_TEXT)).not.toBeInTheDocument();
+    expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+    expect(btn('Absagen, E-Mail jetzt nicht')).toBeInTheDocument();
+    expect(btn('Termin behalten')).toBeInTheDocument();
+    expect(btn('Termin absagen')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Absagegrund/)).toBeInTheDocument();
+  });
+
+  it('V1b: invited, SMTP, no sync catch-up path -> 3 buttons, "auch nicht beim Sync"', () => {
+    renderDialog({ sendStatus: SENT, eventMemberIds: [1] }); // caldav_connected 0
+    expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+    expect(btn('Absagen, E-Mail jetzt nicht')).toBeInTheDocument();
+    expect(btn('Termin behalten')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Absagegrund/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ['no members', { eventMemberIds: [] as number[] }, {}],
+    ['members unknown', { eventMemberIds: undefined }, {}],
+    ['event type not enabled', { eventMemberIds: [1] }, { enabled_event_types: 'gig' }],
+    ['auto-send off', { eventMemberIds: [1] }, { auto_send_mail_on_sync: 0 }],
+    ['CalDAV not connected', { eventMemberIds: [1] }, { caldav_connected: 0 }],
+  ])(
+    'catch-up path needs every condition (%s) -> V1b wording, never a sync promise',
+    (_name, props, over) => {
+      renderDialog({ sendStatus: SENT, settings: { ...CATCH_UP_SETTINGS, ...over }, ...props });
+      expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
+      expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    },
+  );
+
+  it('unknown inputs never over-promise: sendStatus and settings unknown -> V1 buttons, V1b text', () => {
+    renderDialog({ settings: null, eventMemberIds: [1] });
+    expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+    expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+  });
+
+  it('V2: invited but SMTP host empty -> 2 buttons, V2 text, no reason field', () => {
+    renderDialog({ sendStatus: SENT, settings: { smtp_host: '  ' } });
+    expect(
+      screen.getByText(
+        'Der E-Mail-Versand ist nicht eingerichtet. Die Mitglieder erhalten deshalb keine Absage per E-Mail.',
+      ),
+    ).toBeInTheDocument();
+    expect(btn('Termin behalten')).toBeInTheDocument();
+    expect(btn('Termin absagen')).toBeInTheDocument();
+    expect(btn('Absagen und E-Mail senden')).not.toBeInTheDocument();
+    expect(btn('Absagen, E-Mail jetzt nicht')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Absagegrund/)).not.toBeInTheDocument();
+  });
+
+  it('V3: no recipient with status sent -> 2 buttons, V3 text, no reason field', () => {
+    renderDialog({ sendStatus: NOT_SENT });
+    expect(
+      screen.getByText(
+        'Für diesen Termin wurde noch keine Einladung versendet. Es geht deshalb keine Absage-E-Mail raus.',
+      ),
+    ).toBeInTheDocument();
+    expect(btn('Termin behalten')).toBeInTheDocument();
+    expect(btn('Termin absagen')).toBeInTheDocument();
+    expect(btn('Absagen und E-Mail senden')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Absagegrund/)).not.toBeInTheDocument();
+  });
+
+  it('mailOnly (event already CANCELLED): own title, description, buttons, reason field, no old du-sentence', () => {
+    renderDialog({
+      event: { ...EVENT, status: 'CANCELLED' },
+      settings: CATCH_UP_SETTINGS,
+      eventMemberIds: [1],
+    });
+    expect(screen.getByText('Absage-E-Mail senden')).toBeInTheDocument();
+    expect(screen.queryByText('Termin absagen?')).not.toBeInTheDocument();
+    expect(screen.getByText(/„Bandprobe“ ist bereits abgesagt\./)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /„Jetzt nicht“ lässt die Absage-E-Mail ausstehend\. Sie geht erst beim nächsten/,
+      ),
+    ).toBeInTheDocument();
+    expect(btn('Jetzt nicht')).toBeInTheDocument();
+    expect(btn('Absage senden')).toBeInTheDocument();
+    expect(btn('Termin behalten')).not.toBeInTheDocument();
+    expect(btn('Absagen, E-Mail jetzt nicht')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Absagegrund/)).toBeInTheDocument();
+    expect(screen.queryByText(/Möchtest du/)).not.toBeInTheDocument();
+  });
+
+  it('mailOnly without catch-up path uses the V1b paragraph', () => {
+    renderDialog({ event: { ...EVENT, status: 'CANCELLED' } });
+    expect(screen.getByText(/Beim Sync wird sie nicht verschickt/)).toBeInTheDocument();
+  });
+
+  it('mailOnly: "Absage senden" calls only sendEventCancel and shows "Sende…" while running', async () => {
+    const { onCancelled } = renderDialog({ event: { ...EVENT, status: 'CANCELLED' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Absage senden' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Sende…' })).toBeDisabled());
+    expect(mockSendEventCancel).toHaveBeenCalledWith(7, undefined);
+    expect(mockUpdateEventStatus).not.toHaveBeenCalled();
+    await finishCancel({ succeeded: 1, failed: 0, skipped: 0, errors: [] });
+    expect(onCancelled).toHaveBeenCalledTimes(1);
+  });
+
+  it('info box sits inside the dialog description (screen readers hear the mail consequence first)', () => {
+    renderDialog({ sendStatus: SENT });
+    const dialog = screen.getByRole('alertdialog');
+    const describedBy = dialog.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    const description = document.getElementById(describedBy!);
+    expect(description).toHaveTextContent(/verschickt die Absage sofort/);
+    expect(description).toHaveTextContent(/Das lässt sich nicht rückgängig machen/);
+  });
+
+  it('"Absagen, E-Mail jetzt nicht" sets the status only: no mail, success toast, close', async () => {
+    const { onCancelled, onOpenChange } = renderDialog({ sendStatus: SENT });
+    fireEvent.click(screen.getByRole('button', { name: 'Absagen, E-Mail jetzt nicht' }));
+    await waitFor(() => expect(onCancelled).toHaveBeenCalledTimes(1));
+    expect(mockUpdateEventStatus).toHaveBeenCalledWith(7, 'CANCELLED');
+    expect(mockSendEventCancel).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledWith('Termin abgesagt.', { duration: 4000 });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('V2/V3 "Termin absagen" calls only updateEventStatus', async () => {
+    const { onCancelled } = renderDialog({ sendStatus: NOT_SENT });
+    fireEvent.click(screen.getByRole('button', { name: 'Termin absagen' }));
+    await waitFor(() => expect(onCancelled).toHaveBeenCalledTimes(1));
+    expect(mockUpdateEventStatus).toHaveBeenCalledWith(7, 'CANCELLED');
+    expect(mockSendEventCancel).not.toHaveBeenCalled();
+    expect(toast.success).toHaveBeenCalledWith('Termin abgesagt.', { duration: 4000 });
+  });
+
+  it('no-mail path error: showApiError, dialog stays open, no success reported', async () => {
+    mockUpdateEventStatus.mockRejectedValue('Datenbank gesperrt');
+    const { onCancelled, onOpenChange } = renderDialog({ sendStatus: SENT });
+    fireEvent.click(screen.getByRole('button', { name: 'Absagen, E-Mail jetzt nicht' }));
+    await waitFor(() =>
+      expect(showApiError).toHaveBeenCalledWith(
+        'Datenbank gesperrt',
+        'Termin konnte nicht abgesagt werden',
+      ),
+    );
+    expect(onCancelled).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(screen.getByText('Termin absagen?')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Absagen, E-Mail jetzt nicht' })).toBeEnabled(),
+    );
+  });
+
+  it('initial focus is on the harmless button (Termin behalten / Jetzt nicht)', async () => {
+    const { unmount } = render(
+      <CancelDialog open onOpenChange={vi.fn()} event={EVENT} onCancelled={vi.fn()} />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Termin behalten' })).toHaveFocus(),
+    );
+    unmount();
+    render(
+      <CancelDialog
+        open
+        onOpenChange={vi.fn()}
+        event={{ ...EVENT, status: 'CANCELLED' }}
+        onCancelled={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Jetzt nicht' })).toHaveFocus());
+  });
+});
+
+describe('CancelDialog send failure (D-09)', () => {
+  async function failSend(listEvents: () => Promise<BandEvent[]>) {
+    mockListEvents.mockImplementation(listEvents);
+    mockSendEventCancel.mockRejectedValue('SMTP-Host nicht erreichbar');
+    const handlers = renderDialog({ sendStatus: SENT });
+    fireEvent.click(screen.getByRole('button', { name: 'Absagen und E-Mail senden' }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    return handlers;
+  }
+
+  it('event still not CANCELLED -> "Der Termin wurde nicht abgesagt.", dialog stays open', async () => {
+    const { onCancelled, onOpenChange } = await failSend(() => Promise.resolve([EVENT]));
+    expect(toast.error).toHaveBeenCalledWith('Absage fehlgeschlagen: SMTP-Host nicht erreichbar', {
+      description: 'Der Termin wurde nicht abgesagt.',
+      duration: Infinity,
+    });
+    expect(onCancelled).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByText('Termin absagen?')).toBeInTheDocument();
+  });
+
+  it('event CANCELLED after the failure -> catch-up hint, list reload, dialog closes', async () => {
+    const { onCancelled, onOpenChange } = await failSend(() =>
+      Promise.resolve([{ ...EVENT, status: 'CANCELLED' as const }]),
+    );
+    expect(toast.error).toHaveBeenCalledWith('Absage fehlgeschlagen: SMTP-Host nicht erreichbar', {
+      description:
+        'Der Termin ist abgesagt. Die Absage-E-Mail lässt sich über „Absage senden“ am Termin nachholen.',
+      duration: Infinity,
+    });
+    expect(onCancelled).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('status cannot be re-read -> no claim about the status, dialog stays open', async () => {
+    const { onCancelled, onOpenChange } = await failSend(() =>
+      Promise.reject(new Error('offline')),
+    );
+    expect(toast.error).toHaveBeenCalledWith('Absage fehlgeschlagen: SMTP-Host nicht erreichbar', {
+      duration: Infinity,
+    });
+    expect(onCancelled).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
 });
