@@ -189,12 +189,29 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     // Wenn nach einem await ein NEUERER Call gestartet wurde, return früh ohne Setter.
     const myId = ++loadSeqRef.current;
     try {
+      // [PERF-01] Blocker + Mitglieder brauchen keine Event-IDs -> sofort starten,
+      // parallel zu listEvents. Eigene Fehlerisolation pro Call (kein Abbruch der
+      // uebrigen Loads); der Toast kommt nur, wenn dieser Load noch der aktuelle ist.
+      const blockersP = api.listBlockers(undefined, false).catch((err) => {
+        if (myId === loadSeqRef.current) {
+          showApiError(err, 'Sperrtermine konnten nicht geladen werden');
+        }
+        return [] as Blocker[];
+      });
+      const membersP = api.listMembers().catch((err) => {
+        if (myId === loadSeqRef.current) {
+          showApiError(err, 'Mitglieder konnten nicht geladen werden');
+        }
+        return [] as Member[];
+      });
+
       const list = await api.listEvents();
       if (myId !== loadSeqRef.current) return [];
       setEvents(list);
 
-      // Load member IDs per event in ONE batch call (FE-PERF-03 / D-14),
-      // plus blockers + members in parallel.
+      // [PERF-01] Die drei ID-basierten Batch-Loads starten gemeinsam (Latenz = max,
+      // nicht Summe). allSettled: ein Fehler bricht die anderen nicht ab. Bei leerer
+      // Liste kein Batch-Call mit leerer ID-Liste.
       let map: Record<number, number[]> = {};
       // [D-06a / AUD-008] Ein fehlgeschlagener Batch-Load darf memberMap nie
       // ueberschreiben — sonst loescht das naechste Speichern eines VOELLIG
@@ -202,30 +219,67 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       // (stiller Datenverlust). Bei Fehlschlag bleibt der bisherige
       // memberMap-State unangetastet (kein setMemberMap weiter unten).
       let batchLoadFailed = false;
+      let batchError: PromiseRejectedResult | null = null;
+      let cMap = new Map<number, EventConflict[]>();
+      let conflictsError: PromiseRejectedResult | null = null;
+      let sMap = new Map<number, EventSendStatus>();
+      let statusError: PromiseRejectedResult | null = null;
+
       if (list.length > 0) {
-        try {
-          const ids = list.map((e) => e.id);
-          const record = await api.getEventMembersBatch(ids);
-          if (myId !== loadSeqRef.current) return [];
+        const ids = list.map((e) => e.id);
+        const [membersR, conflictsR, statusR] = await Promise.allSettled([
+          api.getEventMembersBatch(ids),
+          api.getConflictsForEvents(ids),
+          api.getSendStatusesBatch(ids),
+        ]);
+        if (membersR.status === 'fulfilled') {
           // Tauri JSON serialization gibt string-keys zurück (HashMap<i64, ...> → Record<string, ...>).
-          map = Object.fromEntries(Object.entries(record).map(([k, v]) => [Number(k), v]));
-        } catch (err) {
-          if (myId !== loadSeqRef.current) return [];
+          map = Object.fromEntries(Object.entries(membersR.value).map(([k, v]) => [Number(k), v]));
+        } else {
           batchLoadFailed = true;
-          showApiError(err, 'Teilnehmer konnten nicht geladen werden');
+          batchError = membersR;
+        }
+        // Batch-load conflicts for ALL events (including past and cancelled per design decision)
+        if (conflictsR.status === 'fulfilled') {
+          // Build Map<eventId, EventConflict[]> for O(1) lookup by event
+          for (const conflict of conflictsR.value) {
+            const existing = cMap.get(conflict.eventId);
+            if (existing) {
+              existing.push(conflict);
+            } else {
+              cMap.set(conflict.eventId, [conflict]);
+            }
+          }
+        } else {
+          conflictsError = conflictsR;
+          cMap = new Map();
+        }
+        // Batch-load send statuses for all events
+        if (statusR.status === 'fulfilled') {
+          for (const [idStr, status] of Object.entries(statusR.value)) {
+            sMap.set(Number(idStr), status);
+          }
+        } else {
+          statusError = statusR;
+          sMap = new Map();
         }
       }
-      const [blkrs, mbrs] = await Promise.all([
-        api.listBlockers(undefined, false).catch((err) => {
-          showApiError(err, 'Sperrtermine konnten nicht geladen werden');
-          return [] as Blocker[];
-        }),
-        api.listMembers().catch((err) => {
-          showApiError(err, 'Mitglieder konnten nicht geladen werden');
-          return [] as Member[];
-        }),
-      ]);
+
+      const [blkrs, mbrs] = await Promise.all([blockersP, membersP]);
+      // [PERF-01 / T-05-12] Ein einziger loadSeqRef-Check nach dem gemeinsamen Await:
+      // ueberlappende loadEvents-Calls -> nur der neueste setzt State und toastet.
       if (myId !== loadSeqRef.current) return [];
+
+      if (batchError) {
+        showApiError(batchError.reason, 'Teilnehmer konnten nicht geladen werden');
+      }
+      if (conflictsError) {
+        showApiError(conflictsError.reason, 'Konflikte konnten nicht geladen werden');
+      }
+      if (statusError) {
+        showApiError(statusError.reason, 'Sendestatus konnte nicht geladen werden');
+      }
+
       // [D-06a] Kein unbedingtes setMemberMap mehr — bei Batch-Fehlschlag bleibt
       // der vorherige State erhalten statt mit einer leeren Map ueberschrieben
       // zu werden. Blocker/Members-Laden laeuft bewusst IMMER weiter (kein
@@ -235,50 +289,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       }
       setBlockers(blkrs);
       setMembers(mbrs);
-
-      // Batch-load conflicts for ALL events (including past and cancelled per design decision)
-      if (list.length > 0) {
-        try {
-          const eventIds = list.map((e) => e.id);
-          const allConflicts = await api.getConflictsForEvents(eventIds);
-          if (myId !== loadSeqRef.current) return [];
-          // Build Map<eventId, EventConflict[]> for O(1) lookup by event
-          const cMap = new Map<number, EventConflict[]>();
-          for (const conflict of allConflicts) {
-            const existing = cMap.get(conflict.eventId);
-            if (existing) {
-              existing.push(conflict);
-            } else {
-              cMap.set(conflict.eventId, [conflict]);
-            }
-          }
-          setConflictMap(cMap);
-        } catch (err) {
-          showApiError(err, 'Konflikte konnten nicht geladen werden');
-          setConflictMap(new Map());
-        }
-      } else {
-        setConflictMap(new Map());
-      }
-
-      // Batch-load send statuses for all events
-      if (list.length > 0) {
-        try {
-          const eventIds = list.map((e) => e.id);
-          const statusRecord = await api.getSendStatusesBatch(eventIds);
-          if (myId !== loadSeqRef.current) return [];
-          const sMap = new Map<number, EventSendStatus>();
-          for (const [idStr, status] of Object.entries(statusRecord)) {
-            sMap.set(Number(idStr), status);
-          }
-          setSendStatusMap(sMap);
-        } catch (err) {
-          showApiError(err, 'Sendestatus konnte nicht geladen werden');
-          setSendStatusMap(new Map());
-        }
-      } else {
-        setSendStatusMap(new Map());
-      }
+      setConflictMap(cMap);
+      setSendStatusMap(sMap);
 
       // Increment refreshCounter so SendStatusBadges re-fetch on every reload,
       // including after sending emails (where event.updated_at doesn't change).
