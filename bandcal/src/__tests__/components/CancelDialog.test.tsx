@@ -206,6 +206,17 @@ function renderDialog(opts: RenderOpts = {}) {
 
 const SYNC_TEXT = /geht erst beim nächsten „Synchronisieren & E-Mails senden“/;
 const NO_SYNC_TEXT = /auch nicht beim Sync/;
+// [WR-02] „unbekannt“: weder Zusage noch Verneinung des Sync-Mailwegs.
+const NEUTRAL_TEXT = /lässt sich gerade nicht feststellen/;
+const NO_SYNC_MAILONLY = /Beim Sync wird sie nicht verschickt/;
+
+/** Zusage oder Verneinung des Sync-Wegs darf bei „unbekannt“ nirgends stehen. */
+function expectNeutral() {
+  expect(screen.getByText(NEUTRAL_TEXT)).toBeInTheDocument();
+  expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+  expect(screen.queryByText(NO_SYNC_TEXT)).not.toBeInTheDocument();
+  expect(screen.queryByText(NO_SYNC_MAILONLY)).not.toBeInTheDocument();
+}
 const btn = (name: string) => screen.queryByRole('button', { name });
 
 describe('CancelDialog variants (EVT-06)', () => {
@@ -238,7 +249,6 @@ describe('CancelDialog variants (EVT-06)', () => {
 
   it.each([
     ['no members', { eventMemberIds: [] as number[] }, {}],
-    ['members unknown', { eventMemberIds: undefined }, {}],
     ['event type not enabled', { eventMemberIds: [1] }, { enabled_event_types: 'gig' }],
     ['auto-send off', { eventMemberIds: [1] }, { auto_send_mail_on_sync: 0 }],
     ['CalDAV not connected', { eventMemberIds: [1] }, { caldav_connected: 0 }],
@@ -251,11 +261,61 @@ describe('CancelDialog variants (EVT-06)', () => {
     },
   );
 
-  it('unknown inputs never over-promise: sendStatus and settings unknown -> V1 buttons, V1b text', () => {
+  it('unknown inputs neither promise nor deny: sendStatus and settings unknown -> V1 buttons, neutral text', () => {
     renderDialog({ settings: null, eventMemberIds: [1] });
     expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
-    expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
-    expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    expect(btn('Absagen, E-Mail jetzt nicht')).toBeInTheDocument();
+    expectNeutral();
+  });
+
+  // [WR-02] Unbekannt (undefined) ist nicht „leer“ ([]): Bei unbekannten Mitgliedern
+  // darf der Dialog den Sync-Weg nicht verneinen, obwohl der Termin Mitglieder haben kann.
+  describe('WR-02 unknown vs. known-empty/known-false', () => {
+    it('members unknown (all else known, catch-up on) -> neutral, no denial, no promise', () => {
+      renderDialog({ sendStatus: SENT, settings: CATCH_UP_SETTINGS, eventMemberIds: undefined });
+      expectNeutral();
+      expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+      expect(screen.getByLabelText(/Absagegrund/)).toBeInTheDocument();
+    });
+
+    it('members known empty ([]) -> still the V1b denial', () => {
+      renderDialog({ sendStatus: SENT, settings: CATCH_UP_SETTINGS, eventMemberIds: [] });
+      expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
+      expect(screen.queryByText(NEUTRAL_TEXT)).not.toBeInTheDocument();
+    });
+
+    it('cancel mode, sendStatus unknown (catch-up on, members known) -> no sync promise', () => {
+      renderDialog({ settings: CATCH_UP_SETTINGS, eventMemberIds: [1] });
+      expectNeutral();
+      expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+    });
+
+    it('a known missing condition denies even while members are unknown (no CalDAV)', () => {
+      renderDialog({
+        sendStatus: SENT,
+        settings: { ...CATCH_UP_SETTINGS, caldav_connected: 0 },
+        eventMemberIds: undefined,
+      });
+      expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
+      expect(screen.queryByText(NEUTRAL_TEXT)).not.toBeInTheDocument();
+    });
+
+    it('known inputs keep today variants: V1a with everything known', () => {
+      renderDialog({ sendStatus: SENT, settings: CATCH_UP_SETTINGS, eventMemberIds: [1] });
+      expect(screen.getByText(SYNC_TEXT)).toBeInTheDocument();
+      expect(screen.queryByText(NEUTRAL_TEXT)).not.toBeInTheDocument();
+    });
+
+    it('mailOnly: cancel owed but members unknown -> neutral', () => {
+      renderDialog({
+        event: { ...EVENT, status: 'CANCELLED' },
+        sendStatus: CANCEL_OWED,
+        settings: CATCH_UP_SETTINGS,
+        eventMemberIds: undefined,
+      });
+      expectNeutral();
+      expect(btn('Absage senden')).toBeInTheDocument();
+    });
   });
 
   // [WR-01] „Eingeladen“ kommt aus has_sent_request (irgendein Mitglied, gesendeter
@@ -400,10 +460,9 @@ describe('CancelDialog variants (EVT-06)', () => {
       expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
     });
 
-    it('sendStatus unknown -> no promise (fail closed)', () => {
+    it('sendStatus unknown -> neither promise nor denial', () => {
       renderDialog({ event: CANCELLED, ...ALL_SETTINGS });
-      expect(screen.getByText(/Beim Sync wird sie nicht verschickt/)).toBeInTheDocument();
-      expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+      expectNeutral();
     });
 
     it('invited, cancel still owed, catch-up settings -> promise shown', () => {
@@ -598,9 +657,8 @@ describe('EventModalDialogs passes sendStatus and eventMemberIds to CancelDialog
     expect(screen.getByText(/noch keine Einladung versendet/)).toBeInTheDocument();
   });
 
-  it('unknown sendStatus (null) and members stay fail-closed', () => {
+  it('unknown sendStatus (null) and members -> neutral, neither promise nor denial', () => {
     renderModalDialogs({ event: EVENT, sendStatus: null });
-    expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
-    expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    expectNeutral();
   });
 });

@@ -190,6 +190,8 @@ describe('useEventForm', () => {
         expect(result.current.recipientIds).toEqual([3, 4]);
       });
       expect(mockGetEventMembers).toHaveBeenCalledWith(mockEvent.id);
+      // WR-02: loaded recipients are exposed as known.
+      expect(result.current.recipientsLoaded).toBe(true);
 
       await act(async () => {
         await result.current.handleSave();
@@ -224,6 +226,8 @@ describe('useEventForm', () => {
       // with an unverified (possibly stale/empty) recipient list.
       expect(result.current.saveError).toContain('Teilnehmer');
       expect(mockUpdateEvent).not.toHaveBeenCalled();
+      // WR-02: a failed load stays "unknown" (not "empty") for the CancelDialog.
+      expect(result.current.recipientsLoaded).toBe(false);
     });
 
     it('keeps edits when eventMemberIds identity changes (EVT-03)', async () => {

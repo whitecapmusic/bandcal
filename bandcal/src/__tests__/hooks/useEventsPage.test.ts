@@ -96,6 +96,25 @@ describe('useEventsPage', () => {
     expect(mockListMembers).toHaveBeenCalledTimes(1);
   });
 
+  it('WR-02: after a successful batch a memberless event is known-empty ([]), after a failed first batch it is unknown (undefined)', async () => {
+    // The backend batch omits events without members.
+    mockListEvents.mockResolvedValue([mockEvent, { ...mockEvent, id: 2 }]);
+    mockGetEventMembersBatch.mockResolvedValue({ '1': [1, 2] });
+    const ok = renderHook(() => useEventsPage(), { wrapper });
+    await waitFor(() => {
+      expect(ok.result.current.memberMap[1]).toEqual([1, 2]);
+    });
+    expect(ok.result.current.memberMap[2]).toEqual([]);
+
+    mockGetEventMembersBatch.mockRejectedValue(new Error('network down'));
+    const failed = renderHook(() => useEventsPage(), { wrapper });
+    await waitFor(() => {
+      expect(failed.result.current.events).toHaveLength(2);
+    });
+    expect(failed.result.current.memberMap[1]).toBeUndefined();
+    expect(failed.result.current.memberMap[2]).toBeUndefined();
+  });
+
   it('starts all follow-up loads before any resolves (PERF-01)', async () => {
     const events = deferred<unknown[]>();
     const members = deferred<Record<string, number[]>>();

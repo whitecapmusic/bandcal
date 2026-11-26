@@ -61,6 +61,8 @@ export interface UseEventFormReturn {
   recipientIds: number[];
   setRecipientIds: (ids: number[]) => void;
   originalRecipientIds: number[];
+  /** false = Teilnehmerkreis unbekannt (Laden fehlgeschlagen/ausstehend), nicht „leer“. */
+  recipientsLoaded: boolean;
 
   // All-day toggle
   allDay: boolean;
@@ -564,6 +566,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     recipientIds,
     setRecipientIds,
     originalRecipientIds,
+    recipientsLoaded,
 
     allDay,
     setAllDay,

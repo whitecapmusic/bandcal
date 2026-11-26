@@ -15,6 +15,8 @@ const mockListEvents = vi.fn();
 const mockUpdateEventStatus = vi.fn();
 const mockSendEventCancel = vi.fn();
 const mockListen = vi.fn();
+const mockMembersBatch = vi.fn();
+const catchUpHolder = vi.hoisted(() => ({ on: false }));
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: (...args: unknown[]) => mockListen(...args) as Promise<() => void>,
@@ -29,7 +31,13 @@ vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
 // SMTP gesetzt, Sync-Nachholweg aus (caldav_connected 0): V1b, ohne Provider-Aufwand.
 vi.mock('@/hooks/useSettings', () => ({
   useSettings: () => ({
-    settings: { ...mockSettings, smtp_host: 'smtp.testband.de' },
+    settings: {
+      ...mockSettings,
+      smtp_host: 'smtp.testband.de',
+      ...(catchUpHolder.on
+        ? { auto_send_mail_on_sync: 1, caldav_connected: 1, enabled_event_types: 'gig' }
+        : {}),
+    },
     loading: false,
     refreshSettings: vi.fn(),
     applyLocalSettingsPatch: vi.fn(),
@@ -44,7 +52,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     api: {
       ...original.api,
       listEvents: (...args: unknown[]) => mockListEvents(...args) as Promise<unknown>,
-      getEventMembersBatch: () => Promise.resolve({ '1': [1] }),
+      getEventMembersBatch: (...args: unknown[]) => mockMembersBatch(...args) as Promise<unknown>,
       listBlockers: () => Promise.resolve([]),
       listMembers: () => Promise.resolve([mockMember]),
       getConflictsForEvents: () => Promise.resolve([]),
@@ -105,6 +113,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockListEvents.mockResolvedValue([CONFIRMED]);
   mockListen.mockImplementation(() => Promise.resolve(vi.fn()));
+  mockMembersBatch.mockResolvedValue({ '1': [1] });
+  catchUpHolder.on = false;
   mockUpdateEventStatus.mockResolvedValue(undefined);
 });
 
@@ -151,5 +161,24 @@ describe('Events cancel flow (EVT-06 seam)', () => {
     await waitFor(() => expect(mockListEvents.mock.calls.length).toBeGreaterThan(listCallsBefore));
     // der Status wird allein über sendEventCancel gesetzt
     expect(mockUpdateEventStatus).not.toHaveBeenCalled();
+  });
+
+  // [WR-02] Ein fehlgeschlagener Mitglieder-Batch ist „unbekannt“, nicht „keine
+  // Mitglieder“: Der Dialog darf den Sync-Weg weder zusagen noch verneinen.
+  it('member batch failed -> the dialog neither promises nor denies the sync path', async () => {
+    catchUpHolder.on = true;
+    mockMembersBatch.mockRejectedValue(new Error('offline'));
+    await renderEventsAndChooseAbgesagt();
+    await screen.findByText('Termin absagen?');
+    expect(screen.getByText(/lässt sich gerade nicht feststellen/)).toBeInTheDocument();
+    expect(screen.queryByText(/auch nicht beim Sync/)).not.toBeInTheDocument();
+  });
+
+  it('member batch ok (known members) -> the known V1a promise', async () => {
+    catchUpHolder.on = true;
+    await renderEventsAndChooseAbgesagt();
+    await screen.findByText('Termin absagen?');
+    expect(screen.getByText(/geht erst beim nächsten „Synchronisieren/)).toBeInTheDocument();
+    expect(screen.queryByText(/lässt sich gerade nicht feststellen/)).not.toBeInTheDocument();
   });
 });

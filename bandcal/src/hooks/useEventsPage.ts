@@ -236,6 +236,10 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         if (membersR.status === 'fulfilled') {
           // Tauri JSON serialization gibt string-keys zurück (HashMap<i64, ...> → Record<string, ...>).
           map = Object.fromEntries(Object.entries(membersR.value).map(([k, v]) => [Number(k), v]));
+          // Das Backend lässt Termine ohne Mitglieder aus: Nach einem erfolgreichen Batch
+          // heißt „kein Eintrag“ deshalb „keine Mitglieder“ (bekannt leer). Fehlt der
+          // Eintrag danach (Batch fehlgeschlagen), bleibt er `undefined` = unbekannt.
+          for (const e of list) map[e.id] ??= [];
         } else {
           batchLoadFailed = true;
           batchError = membersR;

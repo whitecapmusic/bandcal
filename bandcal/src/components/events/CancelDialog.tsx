@@ -17,8 +17,13 @@ interface CancelDialogProps {
   eventMemberIds?: number[];
 }
 
-/** Varianten des Modus „Absagen + Mail“ (UI-SPEC S4). */
-type CancelVariant = 'V1a' | 'V1b' | 'V2' | 'V3';
+/**
+ * Varianten des Modus „Absagen + Mail“ (UI-SPEC S4). `VU` = „unbekannt“: eine
+ * Eingabe, ohne die der Dialog über den Sync-Mailweg nichts sagen kann.
+ */
+type CancelVariant = 'V1a' | 'V1b' | 'V2' | 'V3' | 'VU';
+
+type Tri = 'yes' | 'no' | 'unknown';
 
 export function CancelDialog({
   open,
@@ -33,50 +38,77 @@ export function CancelDialog({
   const mode: 'cancel' | 'mailOnly' = event.status === 'CANCELLED' ? 'mailOnly' : 'cancel';
   const { settings } = useSettings();
 
-  // [T-05-33] Der Text darf nie mehr versprechen, als der Code tut. Unbekannte
-  // Eingaben zählen deshalb so, dass nichts zugesagt wird:
-  //  - Sendestatus unbekannt = eingeladen (V1: das Backend sendet nur an Eingeladene)
-  //  - Einstellungen unbekannt = SMTP „da“ (V1 statt V2), aber kein Sync-Nachholweg
-  //  - Mitglieder unbekannt = kein Sync-Nachholweg
-  const invited = sendStatus === undefined || sendStatus.has_sent_request;
+  // [T-05-33] Der Text darf nie mehr versprechen, als der Code tut, und nie
+  // etwas verneinen, was der Code tut. „Unbekannt“ (undefined/null) ist deshalb
+  // weder „ja“ noch „nein“: Ein Satz über den Sync-Mailweg erscheint nur, wenn
+  // alle Eingaben dafür bekannt sind, sonst gilt der neutrale Text (VU).
+  //  - Sendestatus unbekannt (undefined) -> unbekannt, ob eingeladen wurde
+  //  - Einstellungen unbekannt (null) -> Sync-Nachholweg unbekannt
+  //  - Mitglieder unbekannt (undefined; [] = bekannt leer) -> Nachholweg unbekannt
+  // „Nein“ steht fest, sobald EINE bekannte Bedingung fehlt, auch wenn andere
+  // Eingaben unbekannt sind (z. B. kein CalDAV: dann gibt es keinen Sync-Weg).
   const smtpConfigured = settings !== null && settings.smtp_host.trim() !== '';
   const smtpMissing = settings !== null && !smtpConfigured;
+  // Eingeladen = es existiert eine gesendete Einladung an IRGENDEIN Mitglied
+  // (auch an später entfernte oder deaktivierte). Das ist die Bedingung der
+  // Absage-Wege (sync.rs: EXISTS REQUEST gesendet; Direktversand: Mitglieder
+  // mit gesendetem REQUEST). `recipients` taugt dafür nicht: es listet nur
+  // aktuelle aktive Zugewiesene mit ihrer letzten Zeile.
+  const invitedKnown = sendStatus !== undefined;
+  const notInvited = sendStatus !== undefined && !sendStatus.has_sent_request;
   // Nachholweg Sync = full_sync(notify=true) über den Header-Dialog. Gleiche
   // Normalisierung der Eventtypen wie sync.rs (trim + lowercase), sonst verspräche
   // oder verneinte der Text einen Nachholweg, den das Backend anders entscheidet.
-  const catchUpPath =
-    settings !== null &&
-    settings.auto_send_mail_on_sync === 1 &&
-    smtpConfigured &&
-    settings.caldav_connected === 1 &&
-    settings.enabled_event_types
-      .split(',')
-      .map((t) => t.trim().toLowerCase())
-      .filter(Boolean)
-      .includes(event.event_type.trim().toLowerCase()) &&
-    (eventMemberIds?.length ?? 0) > 0;
+  const catchUpPath: Tri = (() => {
+    if (settings !== null) {
+      const typeEnabled = settings.enabled_event_types
+        .split(',')
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean)
+        .includes(event.event_type.trim().toLowerCase());
+      if (
+        settings.auto_send_mail_on_sync !== 1 ||
+        !smtpConfigured ||
+        settings.caldav_connected !== 1 ||
+        !typeEnabled
+      ) {
+        return 'no';
+      }
+    }
+    if (eventMemberIds !== undefined && eventMemberIds.length === 0) return 'no';
+    return settings === null || eventMemberIds === undefined ? 'unknown' : 'yes';
+  })();
   // [EVT-06 / T-05-33] Der Sync holt eine Absage nur nach, wenn eine Einladung
   // versendet wurde UND für die aktuelle Sequenz noch keine Absage ging
   // (sync.rs: REQUEST gesendet AND sequence > MAX(CANCEL gesendet)). Das Absagen
   // erhöht die Sequenz, eine gesendete Absage trägt sie. has_pending_update
-  // (neueste Sequenz > höchste gesendete) bildet genau das ab: nie eingeladen
-  // (nichts gesendet) und „Absage bereits gesendet“ ergeben false. Unbekannt
-  // (kein Sendestatus) sagt nichts zu.
-  const catchUpPending = sendStatus !== undefined && sendStatus.has_pending_update;
+  // (neueste Sequenz > höchste gesendete) bildet das zweite ab: „Absage bereits
+  // gesendet“ ergibt false. Unbekannt (kein Sendestatus) sagt nichts zu.
+  const catchUpPending: Tri =
+    sendStatus === undefined
+      ? 'unknown'
+      : sendStatus.has_sent_request && sendStatus.has_pending_update
+        ? 'yes'
+        : 'no';
   const variant: CancelVariant =
     mode === 'mailOnly'
-      ? catchUpPath && catchUpPending
-        ? 'V1a'
-        : 'V1b'
-      : !invited
+      ? catchUpPath === 'no' || catchUpPending === 'no'
+        ? 'V1b'
+        : catchUpPath === 'yes' && catchUpPending === 'yes'
+          ? 'V1a'
+          : 'VU'
+      : notInvited
         ? 'V3'
         : smtpMissing
           ? 'V2'
-          : catchUpPath
-            ? 'V1a'
-            : 'V1b';
+          : catchUpPath === 'no'
+            ? 'V1b'
+            : catchUpPath === 'yes' && invitedKnown
+              ? 'V1a'
+              : 'VU';
   // Mail-Weg (und damit Absagegrund) nur dort, wo eine Mail ihn tragen kann.
-  const canSendMail = mode === 'mailOnly' || variant === 'V1a' || variant === 'V1b';
+  const canSendMail =
+    mode === 'mailOnly' || variant === 'V1a' || variant === 'V1b' || variant === 'VU';
 
   const [cancelReason, setCancelReason] = useState('');
   const [isCancelling, setIsCancelling] = useState(false);
@@ -407,9 +439,16 @@ export function CancelDialog({
   );
 }
 
+/** „Unbekannt“-Texte (VU): weder Zusage noch Verneinung eines späteren Mailwegs. */
+const NEUTRAL_CANCEL =
+  '„Absagen, E-Mail jetzt nicht“ setzt den Termin nur auf „Abgesagt“. Ob BandCal die Absage-E-Mail später beim Sync verschickt, lässt sich gerade nicht feststellen. Über „Absage senden“ am Termin lässt sie sich bei Bedarf verschicken.';
+const NEUTRAL_MAIL_ONLY =
+  '„Jetzt nicht“ verschickt keine Absage-E-Mail. Ob BandCal sie später beim Sync nachholt, lässt sich gerade nicht feststellen. Über „Absage senden“ am Termin lässt sie sich bei Bedarf verschicken.';
+
 /** Absätze der Info-Box je Modus und Variante (UI-SPEC S4, wörtlich). */
 function infoParagraphsFor(mode: 'cancel' | 'mailOnly', variant: CancelVariant): string[] {
   if (mode === 'mailOnly') {
+    if (variant === 'VU') return [NEUTRAL_MAIL_ONLY];
     return variant === 'V1a'
       ? [
           '„Jetzt nicht“ lässt die Absage-E-Mail ausstehend. Sie geht erst beim nächsten „Synchronisieren & E-Mails senden“ oder über „Absage senden“ am Termin raus.',
@@ -431,6 +470,8 @@ function infoParagraphsFor(mode: 'cancel' | 'mailOnly', variant: CancelVariant):
         sendNow,
         '„Absagen, E-Mail jetzt nicht“ setzt den Termin nur auf „Abgesagt“. Es wird keine Absage-E-Mail verschickt, auch nicht beim Sync. Sie lässt sich nur über „Absage senden“ am Termin nachholen.',
       ];
+    case 'VU':
+      return [sendNow, NEUTRAL_CANCEL];
     case 'V2':
       return [
         'Der E-Mail-Versand ist nicht eingerichtet. Die Mitglieder erhalten deshalb keine Absage per E-Mail.',
