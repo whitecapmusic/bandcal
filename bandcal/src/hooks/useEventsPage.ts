@@ -172,7 +172,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   const [popupEvent, setPopupEvent] = useState<BandEvent | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
 
-  // Cancel dialog state -- shown automatically when status changes to CANCELLED
+  // Cancel dialog state -- opened when the user picks "Abgesagt" on the status badge
+  // (the status itself is only set by the dialog buttons, EVT-06).
   const [cancelDialogEvent, setCancelDialogEvent] = useState<BandEvent | null>(null);
 
   // Send dialog state -- lifted from EventDetailPopup to avoid Radix-Popover
@@ -239,7 +240,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
           batchLoadFailed = true;
           batchError = membersR;
         }
-        // Batch-load conflicts for ALL events (including past and cancelled per design decision)
+        // Batch-load conflicts for the listed events. Cancelled events are excluded
+        // server-side (BLOCK-09, conflicts.rs), so they never show a conflict.
         if (conflictsR.status === 'fulfilled') {
           // Build Map<eventId, EventConflict[]> for O(1) lookup by event
           for (const conflict of conflictsR.value) {
@@ -336,21 +338,17 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   }
 
   async function handleStatusChange(id: number, status: EventStatus) {
-    // Capture the event from current state BEFORE the reload — if loadEvents()
-    // is preempted (race) or the event disappears from the filtered list, the
-    // cancel-prompt would otherwise be silently swallowed.
-    const eventBeforeReload = events.find((e) => e.id === id) ?? null;
+    // [EVT-06 / D-05] „Abgesagt“ ist final und kann Mails auslösen: der Status
+    // wird NICHT hier gesetzt, sondern erst durch eine Schaltfläche im einen
+    // Absage-Dialog (CancelDialog). Hier wird nur der Dialog geöffnet.
+    if (status === 'CANCELLED') {
+      const event = events.find((e) => e.id === id) ?? null;
+      if (event) setCancelDialogEvent(event);
+      return;
+    }
     try {
       await api.updateEventStatus(id, status);
-      const updatedEvents = await loadEvents();
-
-      // Prompt to send cancel emails immediately when an event is marked cancelled
-      if (status === 'CANCELLED') {
-        const cancelledEvent = updatedEvents.find((e) => e.id === id) ?? eventBeforeReload;
-        if (cancelledEvent) {
-          setCancelDialogEvent(cancelledEvent);
-        }
-      }
+      await loadEvents();
     } catch (err) {
       showApiError(err, 'Status konnte nicht geaendert werden');
     }
@@ -412,7 +410,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
 
   // FEM02: Calendar-Popover triggers CancelDialog via parent (same pattern as
   // handleRequestSend). Converges on the same cancelDialogEvent state used by
-  // the status-auto-cancel path in handleStatusChange.
+  // the badge path in handleStatusChange.
   function handleRequestCancel(event: BandEvent) {
     setPopupEvent(null);
     setPopupAnchor(null);

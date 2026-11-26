@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { DropdownMenu, AlertDialog } from 'radix-ui';
+import { DropdownMenu } from 'radix-ui';
 import { ChevronDown } from 'lucide-react';
 import {
   type EventStatus,
@@ -20,8 +20,6 @@ interface StatusBadgeProps {
 }
 
 export function StatusBadge({ status, eventType, onStatusChange, disabled }: StatusBadgeProps) {
-  const [pendingStatus, setPendingStatus] = useState<EventStatus | null>(null);
-  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const { theme } = useTheme();
   const isDark = theme === 'dark';
@@ -30,26 +28,11 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
   const isFinal = status === 'CANCELLED';
   const badgeColor = getStatusColor(status, isDark);
 
+  // [EVT-06 / D-05] Auch „Abgesagt“ geht direkt an den Aufrufer: der eine
+  // Absage-Dialog (CancelDialog) liegt eine Ebene höher und setzt den Status erst
+  // nach der Bestätigung dort.
   function handleSelect(newStatus: EventStatus) {
-    if (newStatus === 'CANCELLED') {
-      setPendingStatus(newStatus);
-      setCancelConfirmOpen(true);
-    } else {
-      onStatusChange(newStatus);
-    }
-  }
-
-  function handleConfirmCancel() {
-    if (pendingStatus) {
-      onStatusChange(pendingStatus);
-      setPendingStatus(null);
-    }
-    setCancelConfirmOpen(false);
-  }
-
-  function handleAbortCancel() {
-    setPendingStatus(null);
-    setCancelConfirmOpen(false);
+    onStatusChange(newStatus);
   }
 
   return (
@@ -99,41 +82,6 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
           </TooltipContent>
         </Tooltip>
       </TooltipProvider>
-
-      {/* Abgesagt confirmation dialog -- final, cannot be undone */}
-      <AlertDialog.Root open={cancelConfirmOpen} onOpenChange={setCancelConfirmOpen}>
-        <AlertDialog.Portal>
-          <AlertDialog.Overlay className="fixed inset-0 z-[300] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[300] -translate-x-1/2 -translate-y-1/2 w-[380px] rounded-lg border border-border bg-card p-6 shadow-xl">
-            <AlertDialog.Title className="text-base font-semibold mb-2">
-              Termin wirklich absagen?
-            </AlertDialog.Title>
-            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Diese Aktion kann nicht rückgängig gemacht werden.
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Cancel asChild>
-                <button
-                  type="button"
-                  onClick={handleAbortCancel}
-                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
-                >
-                  Abbrechen
-                </button>
-              </AlertDialog.Cancel>
-              <AlertDialog.Action asChild>
-                <button
-                  type="button"
-                  onClick={handleConfirmCancel}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-                >
-                  Absagen
-                </button>
-              </AlertDialog.Action>
-            </div>
-          </AlertDialog.Content>
-        </AlertDialog.Portal>
-      </AlertDialog.Root>
     </>
   );
 }

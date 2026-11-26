@@ -2,16 +2,23 @@ import { useState, useRef, useEffect } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { listen } from '@tauri-apps/api/event';
 import { toast } from 'sonner';
-import { api, type BandEvent, type SendProgress } from '@/lib/api';
+import { api, type BandEvent, type EventSendStatus, type SendProgress } from '@/lib/api';
 
 interface CancelDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   event: BandEvent;
   onCancelled: () => void;
+  /** Sendestatus des Termins (Events-Route: sendStatusMap). Unbekannt = undefined. */
+  sendStatus?: EventSendStatus;
+  /** Mitglieder-IDs des Termins (Events-Route: memberMap). Unbekannt = undefined. */
+  eventMemberIds?: number[];
 }
 
 export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelDialogProps) {
+  // [EVT-06 / D-05] Ein Dialog, zwei Modi: Der Termin ist noch nicht abgesagt
+  // (Badge-Absage) oder bereits CANCELLED (nur die Absage-Mail nachholen).
+  const mode: 'cancel' | 'mailOnly' = event.status === 'CANCELLED' ? 'mailOnly' : 'cancel';
   const [cancelReason, setCancelReason] = useState('');
   const [isCancelling, setIsCancelling] = useState(false);
   const [progress, setProgress] = useState<{
@@ -43,6 +50,40 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
       }
     };
   }, []);
+
+  /**
+   * [D-09 / Pitfall 10] Fehler beim Absagen mit Mailversand. Das Backend setzt
+   * CANCELLED erst nach dem SMTP-Gate; ein späterer Fehler lässt den Status
+   * stehen. Deshalb wird der Status frisch gelesen, bevor irgendetwas über ihn
+   * behauptet wird.
+   */
+  async function reportSendFailure(err: unknown) {
+    const headline = `Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`;
+    if (mode === 'mailOnly') {
+      // Der Termin war schon abgesagt, es gibt nichts über den Status zu sagen.
+      toast.error(headline, { duration: Infinity });
+      return;
+    }
+    const fresh = await api.listEvents().catch(() => null);
+    const current = fresh?.find((e) => e.id === event.id);
+    if (!current) {
+      // Status nicht lesbar: keine Aussage darüber, Dialog bleibt offen.
+      toast.error(headline, { duration: Infinity });
+    } else if (current.status === 'CANCELLED') {
+      toast.error(headline, {
+        description:
+          'Der Termin ist abgesagt. Die Absage-E-Mail lässt sich über „Absage senden“ am Termin nachholen.',
+        duration: Infinity,
+      });
+      onCancelled();
+      onOpenChange(false);
+    } else {
+      toast.error(headline, {
+        description: 'Der Termin wurde nicht abgesagt.',
+        duration: Infinity,
+      });
+    }
+  }
 
   async function handleCancel() {
     setIsCancelling(true);
@@ -100,9 +141,7 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
       onOpenChange(false);
     } catch (err) {
       setLiveStatus('Absage fehlgeschlagen');
-      toast.error(`Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
-        duration: Infinity,
-      });
+      await reportSendFailure(err);
     } finally {
       setIsCancelling(false);
       if (unlistenRef.current) {
@@ -136,12 +175,13 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
           </div>
 
           <AlertDialog.Title className="text-base font-semibold mb-1">
-            Termin absagen
+            {mode === 'cancel' ? 'Termin absagen?' : 'Absage-E-Mail senden'}
           </AlertDialog.Title>
 
-          <AlertDialog.Description className="text-sm text-muted-foreground mt-2">
-            Möchtest du den Termin &lsquo;{event.title}&rsquo; absagen? Eine Absage-E-Mail wird an
-            alle Empfänger gesendet.
+          <AlertDialog.Description className="text-sm text-muted-foreground mt-2 break-words">
+            {mode === 'cancel'
+              ? `„${event.title}“ wird auf „Abgesagt“ gesetzt. Das lässt sich nicht rückgängig machen.`
+              : `„${event.title}“ ist bereits abgesagt. Die Absage-E-Mail geht an alle Mitglieder, die für diesen Termin eine Einladung erhalten haben.`}
           </AlertDialog.Description>
 
           <div className="mt-4 space-y-3">
@@ -205,17 +245,26 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
                 disabled={isCancelling}
                 className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50"
               >
-                Abbrechen
+                {mode === 'cancel' ? 'Termin behalten' : 'Jetzt nicht'}
               </button>
             </AlertDialog.Cancel>
             <AlertDialog.Action asChild>
               <button
                 type="button"
-                onClick={() => void handleCancel()}
+                onClick={(e) => {
+                  // Radix schließt den Dialog sonst bei jedem Action-Klick: beim Senden
+                  // und nach einem Fehler muss er offen bleiben (Pitfall 4).
+                  e.preventDefault();
+                  void handleCancel();
+                }}
                 disabled={isCancelling}
                 className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50"
               >
-                {isCancelling ? 'Sende...' : 'Absagen'}
+                {isCancelling
+                  ? 'Sende…'
+                  : mode === 'cancel'
+                    ? 'Absagen und E-Mail senden'
+                    : 'Absage senden'}
               </button>
             </AlertDialog.Action>
           </div>

@@ -250,7 +250,7 @@ export default function Events({ defaultView }: EventsProps) {
         />
       )}
 
-      {/* Cancel dialog -- auto-shown after status change to CANCELLED */}
+      {/* Cancel dialog -- the one place that sets CANCELLED (badge) or sends the cancel mail (EVT-06) */}
       {page.cancelDialogEvent && (
         <CancelDialog
           open={page.cancelDialogEvent !== null}
@@ -258,6 +258,8 @@ export default function Events({ defaultView }: EventsProps) {
             if (!open) page.setCancelDialogEvent(null);
           }}
           event={page.cancelDialogEvent}
+          sendStatus={page.sendStatusMap.get(page.cancelDialogEvent.id)}
+          eventMemberIds={page.memberMap[page.cancelDialogEvent.id]}
           onCancelled={() => {
             page.setCancelDialogEvent(null);
             void page.loadEvents();

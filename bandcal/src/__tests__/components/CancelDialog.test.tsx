@@ -46,7 +46,7 @@ function emit(payload: Partial<SendProgress>) {
 async function renderAndStartCancel() {
   const onCancelled = vi.fn();
   render(<CancelDialog open onOpenChange={vi.fn()} event={EVENT} onCancelled={onCancelled} />);
-  fireEvent.click(screen.getByRole('button', { name: 'Absagen' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Absagen und E-Mail senden' }));
   await waitFor(() => expect(progressHandler).not.toBeNull());
   return { onCancelled };
 }
