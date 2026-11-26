@@ -115,6 +115,31 @@ async fn find_pushed_events_in_window(
     Ok(rows)
 }
 
+/// Zombie-cascade candidates: BandCal events forwarded from an iCloud source event
+/// that lies inside the sync window but is missing from the current REPORT
+/// (`uids_json` = JSON array of the live source UIDs). Extracted from
+/// `sync_caldav_inner` unchanged so the EVT-04 healing seam (05-02: a rejected
+/// hard delete removes the forward + source row of an already-deleted source)
+/// can be tested against the real query.
+pub(crate) async fn zombie_forward_candidates(
+    db: &sqlx::SqlitePool,
+    start_rfc: &str,
+    end_rfc: &str,
+    uids_json: &str,
+) -> Result<Vec<i64>> {
+    let find_forwarded_sql = "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief \
+         INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id \
+         WHERE ie.start_at >= ? AND ie.start_at <= ? \
+         AND ie.uid NOT IN (SELECT value FROM json_each(?))";
+    let ids = sqlx::query_scalar::<_, i64>(find_forwarded_sql)
+        .bind(start_rfc)
+        .bind(end_rfc)
+        .bind(uids_json)
+        .fetch_all(db)
+        .await?;
+    Ok(ids)
+}
+
 /// D-02 (CAL-02, Defense-in-Depth Teil a): loescht die `icloud_event_forwards`,
 /// deren zugehoerige `icloud_events`-Row vom 30-Tage-Cleanup gleich mitentfernt
 /// wird. Muss VOR dem bestehenden `DELETE FROM icloud_events WHERE start_at <
@@ -532,18 +557,14 @@ pub async fn sync_caldav_inner(
         //   4. caldav_push_log nur loeschen NACH erfolgreichem CalDAV-DELETE
         //      (oder bei 404 "schon weg") - bei Fehler vorher behalten
         //   5. event_members + event_send_log BLEIBEN -> Mail-Loop braucht sie
-        let find_forwarded_sql = "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief              INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id              WHERE ie.start_at >= ? AND ie.start_at <= ?              AND ie.uid NOT IN (SELECT value FROM json_each(?))";
-        let find_fwd_query = sqlx::query_scalar::<_, i64>(find_forwarded_sql)
-            .bind(&start_rfc)
-            .bind(&end_rfc)
-            .bind(&uids_json);
-        let forwarded_event_ids: Vec<i64> = match find_fwd_query.fetch_all(db).await {
-            Ok(ids) => ids,
-            Err(e) => {
-                errors.push(format!("Zombie-Forward-Lookup-Fehler: {}", e));
-                vec![]
-            }
-        };
+        let forwarded_event_ids: Vec<i64> =
+            match zombie_forward_candidates(db, &start_rfc, &end_rfc, &uids_json).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    errors.push(format!("Zombie-Forward-Lookup-Fehler: {}", e));
+                    vec![]
+                }
+            };
 
         // CalDAV-Credentials einmal pro Sync laden (None = nicht verbunden,
         // dann skippen wir den Remote-DELETE).
@@ -2532,8 +2553,7 @@ pub(crate) async fn run_event_push<R: caldav::push::PushRemote>(
     let orphans = sqlx::query(
         "SELECT item_id FROM caldav_push_log \
          WHERE item_type = 'event' \
-         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED') \
-         AND item_id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
+         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED')",
     )
     .fetch_all(db)
     .await?;
@@ -4951,6 +4971,109 @@ mod tests {
         });
     }
 
+    /// Seeds a forwarded event (icloud source row + forward) and, optionally, the
+    /// push_log row of its earlier push to the push calendar.
+    async fn cal11_seed_forwarded(pool: &sqlx::SqlitePool, id: i64, status: &str, pushed: bool) {
+        insert_event(
+            pool,
+            id,
+            status,
+            "Weitergeleitet",
+            CAL13_START,
+            CAL13_END,
+            0,
+        )
+        .await;
+        insert_icloud(
+            pool,
+            id,
+            &format!("ic-src-{}", id),
+            "Quelle",
+            CAL13_START,
+            CAL13_END,
+            "src-etag",
+        )
+        .await;
+        insert_forward(
+            pool,
+            id,
+            id,
+            "Quelle",
+            CAL13_START,
+            CAL13_END,
+            "src-etag",
+            false,
+        )
+        .await;
+        if pushed {
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
+                 VALUES ('event', ?, ?, ?, 'old-etag')",
+            )
+            .bind(id)
+            .bind(format!("uid-{}@bandcal.app", id))
+            .bind(format!("{}uid-{}.ics", CAL13_BASE, id))
+            .execute(pool)
+            .await
+            .expect("seed push_log");
+        }
+    }
+
+    /// CAL-11 / T-05-25: a CANCELLED event that was pushed earlier and is linked
+    /// in icloud_event_forwards is deleted remotely (push_log href only); the
+    /// forward's iCloud source row stays untouched.
+    #[test]
+    fn cal11_cancelled_forwarded_pushed_event_is_orphan() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal11_seed_forwarded(&pool, 1, "CANCELLED", true).await;
+
+            let remote = FakeRemote::new();
+            let r = cal13_push(&pool, &remote, false).await;
+            assert_eq!(
+                remote.calls(),
+                vec![FakeCall::Delete("event".to_string(), 1)],
+                "only the pushed copy is deleted"
+            );
+            assert_eq!((r.pushed, r.deleted), (0, 1));
+
+            // The iCloud source of the forward and the link survive.
+            let (etag, uid): (String, String) =
+                sqlx::query_as("SELECT etag, uid FROM icloud_events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("icloud source row still there");
+            assert_eq!((etag.as_str(), uid.as_str()), ("src-etag", "ic-src-1"));
+            let forwards: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(forwards, 1);
+        });
+    }
+
+    /// A non-cancelled forwarded event with a push_log row is not an orphan.
+    #[test]
+    fn cal11_active_forwarded_event_not_orphaned() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal11_seed_forwarded(&pool, 1, "CONFIRMED", true).await;
+
+            let remote = FakeRemote::new();
+            let r = cal13_push(&pool, &remote, false).await;
+            assert!(remote.calls().is_empty(), "calls: {:?}", remote.calls());
+            assert_eq!((r.pushed, r.deleted), (0, 0));
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM caldav_push_log WHERE item_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(rows, 1);
+        });
+    }
+
     async fn cal13_mark_request_sent(pool: &sqlx::SqlitePool, event_id: i64) {
         sqlx::query("INSERT OR IGNORE INTO members (id, name, email, active) VALUES (7, 'M7', 'm7@test.local', 1)")
             .execute(pool)
@@ -4991,6 +5114,40 @@ mod tests {
                 vec![1],
                 "healed (row dropped) event must be PUT again"
             );
+        });
+    }
+
+    /// EVT-04 seam (05-02 source healing): after a rejected hard delete whose
+    /// iCloud source was already deleted remotely, forward + icloud row are gone,
+    /// so the zombie cascade no longer picks the event as a cancellation candidate.
+    #[test]
+    fn evt04_healed_forward_not_zombie_candidate() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal11_seed_forwarded(&pool, 1, "CONFIRMED", false).await;
+            let (win_start, win_end) = ("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
+
+            // Control: while the forward is intact and the source UID is absent
+            // from the REPORT, the event IS a candidate.
+            let before = zombie_forward_candidates(&pool, win_start, win_end, "[]")
+                .await
+                .unwrap();
+            assert_eq!(before, vec![1]);
+
+            cal13_mark_request_sent(&pool, 1).await;
+            let r =
+                crate::commands::events::finish_hard_delete(&pool, 1, Some(1), true, false).await;
+            assert!(r.is_err(), "hard delete is rejected after a sent REQUEST");
+
+            let after = zombie_forward_candidates(&pool, win_start, win_end, "[]")
+                .await
+                .unwrap();
+            assert!(!after.contains(&1), "healed event must not be a candidate");
+            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(status, "CONFIRMED", "event itself is untouched");
         });
     }
 }
