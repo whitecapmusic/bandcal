@@ -1315,4 +1315,118 @@ mod tests {
             assert!(caldav.starts_with(crate::crypto::ENC_PREFIX));
         });
     }
+
+    /// UAT T3 (Phase 04): eine Vor-0.4-DB mit Klartext-Zugangsdaten durchlaeuft
+    /// den echten Startpfad (`open_and_migrate`, z. B. Neustart nach Import).
+    /// Danach darf der Klartext weder in der DB-Datei noch in `-wal`/`-shm`
+    /// stehen.
+    ///
+    /// Deterministisch statt vom Zufall abhaengig (ob `close()` das WAL loescht):
+    /// Die Quelle wird mit `wal_autocheckpoint=0` geseedet, ihre Hauptdatei- und
+    /// WAL-Bytes werden bei NOCH OFFENEM Pool gelesen und als Ziel abgelegt
+    /// (Technik wie `write_hot_wal_fixture` in commands/settings.rs). Das Ziel
+    /// traegt den Klartext damit nachweislich NUR in einem heissen `-wal`.
+    #[test]
+    fn startup_sweep_leaves_no_cleartext_in_live_db_bytes() {
+        const SMTP_PLAIN: &str = "T3-smtp-klartext-4711";
+        const CALDAV_PLAIN: &str = "T3-caldav-klartext-4711";
+
+        fn contains(raw: &[u8], needle: &str) -> bool {
+            raw.windows(needle.len()).any(|w| w == needle.as_bytes())
+        }
+
+        block_on(async {
+            // 1. Quelle: migrierte DB, Verbindung offen halten.
+            let src = temp_db_path("t3_sweep_src");
+            let (seed_pool, _) = open_and_migrate(&src, false)
+                .await
+                .expect("Quelle migrieren");
+            seed_pool.close().await;
+
+            let raw = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&src)
+                        .create_if_missing(false)
+                        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+                )
+                .await
+                .expect("Rohverbindung");
+            sqlx::query("PRAGMA wal_autocheckpoint=0")
+                .execute(&raw)
+                .await
+                .expect("Autocheckpoint aus");
+            sqlx::query("UPDATE settings SET smtp_password = ?, caldav_password = ? WHERE id = 1")
+                .bind(SMTP_PLAIN)
+                .bind(CALDAV_PLAIN)
+                .execute(&raw)
+                .await
+                .expect("Klartext seeden");
+            let src_wal = PathBuf::from(format!("{}-wal", src.display()));
+            let main_bytes = std::fs::read(&src).expect("Hauptdatei lesen");
+            let wal_bytes = std::fs::read(&src_wal).expect("heisses WAL lesen");
+            raw.close().await;
+
+            // 2. Ziel: Hauptdatei ohne Klartext + heisses -wal MIT Klartext.
+            let target = temp_db_path("t3_sweep_target");
+            let target_wal = PathBuf::from(format!("{}-wal", target.display()));
+            let target_shm = PathBuf::from(format!("{}-shm", target.display()));
+            std::fs::write(&target, &main_bytes).expect("Ziel-Hauptdatei");
+            std::fs::write(&target_wal, &wal_bytes).expect("Ziel-WAL");
+
+            // Negativkontrolle: ohne sie waere der Test auch ohne Fix gruen.
+            assert!(
+                !contains(&main_bytes, SMTP_PLAIN),
+                "Testvoraussetzung: Klartext darf nicht in der Hauptdatei stehen"
+            );
+            assert!(
+                contains(&wal_bytes, SMTP_PLAIN) && contains(&wal_bytes, CALDAV_PLAIN),
+                "Testvoraussetzung: Klartext muss im heissen -wal stehen"
+            );
+
+            // 3. Echter Startpfad + sauberes Schliessen.
+            let (pool, _) = open_and_migrate(&target, false).await.expect("Neustart");
+            let row =
+                sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("lesen");
+            let smtp: String = row.get("smtp_password");
+            let caldav: String = row.get("caldav_password");
+            let enc_ok = smtp.starts_with(crate::crypto::ENC_PREFIX)
+                && caldav.starts_with(crate::crypto::ENC_PREFIX);
+
+            // Zustand der App im LAUFENDEN Betrieb (Pool noch offen): hier
+            // haengt der Klartext deterministisch in den alten WAL-Frames --
+            // ob `close()` das WAL spaeter loescht, ist nicht garantiert
+            // (Crash, zweiter Leser, Checkpoint busy).
+            let mut hits = Vec::new();
+            let scan = |phase: &str, hits: &mut Vec<String>| {
+                for p in [&target, &target_wal, &target_shm] {
+                    if let Ok(bytes) = std::fs::read(p) {
+                        for needle in [SMTP_PLAIN, CALDAV_PLAIN] {
+                            if contains(&bytes, needle) {
+                                hits.push(format!("{} in {} ({})", needle, p.display(), phase));
+                            }
+                        }
+                    }
+                }
+            };
+            scan("Pool offen", &mut hits);
+            pool.close().await;
+            scan("nach close", &mut hits);
+            for p in [&src, &src_wal, &target, &target_wal, &target_shm] {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_file(PathBuf::from(format!("{}-shm", src.display())));
+
+            assert!(enc_ok, "beide Werte muessen nach dem Sweep enc:v1: tragen");
+            assert!(
+                hits.is_empty(),
+                "Klartext-Reste nach dem Start-Sweep: {:?}",
+                hits
+            );
+        });
+    }
 }
