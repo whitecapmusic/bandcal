@@ -186,7 +186,6 @@ pub(crate) struct StoredCtag {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtagKind {
     Events,
-    #[allow(dead_code)] // TODO(05-16 Task 2): Blocker-Pull nutzt die Variante
     Blockers,
 }
 
@@ -253,6 +252,79 @@ pub(crate) async fn load_ctag(db: &sqlx::SqlitePool, kind: CtagKind) -> Result<O
     })
 }
 
+/// CTag-Zustand speichern (UPDATE der Singleton-Zeile, alle Werte gebunden).
+pub(crate) async fn store_ctag(
+    db: &sqlx::SqlitePool,
+    kind: CtagKind,
+    ctag: &str,
+    calendar: &str,
+    day: &str,
+) -> Result<()> {
+    let (c_ctag, c_cal, c_day) = kind.columns();
+    let sql =
+        format!("UPDATE caldav_sync_state SET {c_ctag} = ?, {c_cal} = ?, {c_day} = ? WHERE id = 1");
+    sqlx::query(&sql)
+        .bind(ctag)
+        .bind(calendar)
+        .bind(day)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// CTag-Zustand eines Kalenders verwerfen (Trennen, Kalenderwechsel, neue
+/// Verbindungsdaten): der naechste Lauf macht zwingend einen vollen REPORT.
+pub(crate) async fn clear_ctag(db: &sqlx::SqlitePool, kind: CtagKind) -> Result<()> {
+    let (c_ctag, c_cal, c_day) = kind.columns();
+    let sql = format!(
+        "UPDATE caldav_sync_state SET {c_ctag} = NULL, {c_cal} = NULL, {c_day} = NULL WHERE id = 1"
+    );
+    sqlx::query(&sql).execute(db).await?;
+    Ok(())
+}
+
+/// Ende eines vollen Pulls: den VOR dem REPORT gelesenen CTag nur dann
+/// speichern, wenn der Lauf sauber war (`clean`) und ein CTag vorliegt. Bei
+/// `clean == false` (Fehler, Abbruch, ausgesetzte Loesch-Erkennung) bleibt der
+/// bisherige Zustand unveraendert -- der naechste Lauf macht einen vollen REPORT.
+pub(crate) async fn finish_ctag(
+    db: &sqlx::SqlitePool,
+    kind: CtagKind,
+    ctag: Option<&str>,
+    calendar: &str,
+    day: &str,
+    clean: bool,
+) -> Result<()> {
+    match ctag {
+        Some(ctag) if clean && !ctag.is_empty() => store_ctag(db, kind, ctag, calendar, day).await,
+        _ => Ok(()),
+    }
+}
+
+/// Fingerprint der aktiven Mitglieder (`id:Kuerzel`, nach id sortiert). Der
+/// Blocker-Pull ordnet Kalender-Eintraege ueber die Kuerzel aktiver Mitglieder
+/// zu -- aendert sich diese Menge (neues/umbenanntes/(de)aktiviertes Mitglied),
+/// muss ein unveraenderter CTag trotzdem einen vollen Pull ausloesen.
+async fn blocker_members_fingerprint(db: &sqlx::SqlitePool) -> Result<String> {
+    let rows = sqlx::query("SELECT id, name FROM members WHERE active = 1 ORDER BY id")
+        .fetch_all(db)
+        .await?;
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let id: i64 = r.get("id");
+            let name: String = r.get("name");
+            format!("{}:{}", id, crate::caldav::push::derive_initials(&name))
+        })
+        .collect();
+    Ok(parts.join(","))
+}
+
+/// Pull-Schluessel des Blocker-Kalenders: CTag plus Mitglieder-Fingerprint.
+fn blockers_pull_key(ctag: &str, members_fingerprint: &str) -> String {
+    format!("{}|{}", ctag, members_fingerprint)
+}
+
 /// Ergebnis des REPORT-/Upsert-/Zombie-Abschnitts eines Event-Pulls (CAL-05).
 /// Die Antwort fuer den Aufrufer entsteht erst nach dem DB-only-Rest von
 /// `sync_caldav_inner`.
@@ -265,7 +337,6 @@ struct EventPullOutcome {
     sync_warning: Option<String>,
     /// true = der Abschnitt hat nicht alles abgeglichen (Abbruch, ausgesetzte
     /// Loesch-Erkennung, weiche Kaskaden-Fehler). Dann darf kein CTag gemerkt werden.
-    #[allow(dead_code)] // TODO(05-16 Task 2): steuert das Speichern des CTags
     incomplete: bool,
 }
 
@@ -994,6 +1065,7 @@ pub async fn sync_caldav_inner(
     let zombie_deleted = outcome.deleted;
     let mut errors = outcome.errors;
     let sync_warning = outcome.sync_warning;
+    let pull_incomplete = outcome.incomplete;
     if outcome.cancelled {
         return Ok(SyncCaldavResponse {
             synced,
@@ -1050,6 +1122,26 @@ pub async fn sync_caldav_inner(
     );
     for err in &errors {
         log::error!("CalDAV Sync-Fehler: {}", err);
+    }
+
+    // CAL-05: den VOR dem REPORT gelesenen CTag nur nach einem sauberen vollen
+    // Pull merken (keine Fehler, nicht abgebrochen, Loesch-Erkennung nicht
+    // ausgesetzt, keine weichen Kaskaden-Fehler). Ein uebersprungener Lauf laesst
+    // den gespeicherten Zustand unveraendert. Speicherfehler brechen den Sync nie ab.
+    if !skip_pull {
+        let clean = !pull_incomplete && errors.is_empty() && !cancel.load(Ordering::SeqCst);
+        if let Err(e) = finish_ctag(
+            db,
+            CtagKind::Events,
+            current_ctag.as_deref(),
+            &calendar_url,
+            &today,
+            clean,
+        )
+        .await
+        {
+            log::warn!("CalDAV Sync: CTag konnte nicht gespeichert werden: {}", e);
+        }
     }
 
     Ok(SyncCaldavResponse {
@@ -1245,6 +1337,10 @@ pub(crate) async fn persist_caldav_connection(
     .bind(&encrypted)
     .execute(db)
     .await?;
+    // CAL-05: neue Verbindungsdaten (anderer Server/Account) -> keine CTags
+    // der alten Verbindung weiterverwenden.
+    clear_ctag(db, CtagKind::Events).await?;
+    clear_ctag(db, CtagKind::Blockers).await?;
     Ok(())
 }
 
@@ -1358,6 +1454,9 @@ pub async fn select_caldav_calendar(
             .execute(&state.db)
             .await?;
     }
+    // CAL-05: auch bei erneuter Auswahl desselben Kalenders -- der initiale Sync
+    // unten muss immer ein voller Pull sein.
+    clear_ctag(&state.db, CtagKind::Events).await?;
 
     // Update settings with selected calendar
     sqlx::query(
@@ -1409,6 +1508,8 @@ pub async fn select_caldav_blocker_calendar(
     .bind(&calendar_name)
     .execute(&state.db)
     .await?;
+    // D-14: anderer Blocker-Kalender -> der gespeicherte Blocker-CTag ist ungueltig.
+    clear_ctag(&state.db, CtagKind::Blockers).await?;
 
     Ok(())
 }
@@ -1429,6 +1530,9 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
     sqlx::query("DELETE FROM caldav_push_log")
         .execute(&state.db)
         .await?;
+    // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
+    clear_ctag(&state.db, CtagKind::Events).await?;
+    clear_ctag(&state.db, CtagKind::Blockers).await?;
 
     // Reset all CalDAV settings to defaults
     // D-11a: bewusst kein encrypt_secret -- caldav_password bleibt ein reiner
@@ -1569,6 +1673,49 @@ pub async fn sync_caldav_blockers_inner(
 
     // Build CalDAV client
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    // D-14 / CAL-05: CTag-Kurzschluss auch fuer den Blocker-Kalender. Der Pull-
+    // Schluessel enthaelt zusaetzlich den Mitglieder-Fingerprint, weil die
+    // Zuordnung ueber Mitglieds-Kuerzel laeuft. Jeder Fehler -> voller Pull.
+    let today = ctag_today(now);
+    let current_ctag: Option<String> =
+        match caldav::client::fetch_ctag(&client, &calendar_url, &username, &password).await {
+            Ok(ctag) => ctag,
+            Err(e) => {
+                log::warn!(
+                    "CalDAV Blocker-Sync: CTag-Abfrage fehlgeschlagen ({}), voller Pull",
+                    e
+                );
+                None
+            }
+        };
+    let pull_key: Option<String> = match (&current_ctag, blocker_members_fingerprint(db).await) {
+        (Some(ctag), Ok(fp)) => Some(blockers_pull_key(ctag, &fp)),
+        (_, Err(e)) => {
+            log::warn!(
+                "CalDAV Blocker-Sync: Mitglieder-Fingerprint nicht lesbar ({}), voller Pull",
+                e
+            );
+            None
+        }
+        (None, _) => None,
+    };
+    let stored_ctag = load_ctag(db, CtagKind::Blockers).await.unwrap_or_else(|e| {
+        log::warn!(
+            "CalDAV Blocker-Sync: gespeicherter CTag nicht lesbar ({}), voller Pull",
+            e
+        );
+        None
+    });
+    if ctag_short_circuit(
+        stored_ctag.as_ref(),
+        pull_key.as_deref(),
+        &calendar_url,
+        &today,
+    ) {
+        log::info!("CalDAV Blocker-Sync: CTag unverändert, Sperrtermin-Pull übersprungen");
+        return Ok(SyncCaldavResponse::default());
+    }
 
     // Fetch events from the blocker calendar
     let fetch_result = match caldav::client::fetch_events(
@@ -1776,6 +1923,30 @@ pub async fn sync_caldav_blockers_inner(
             Ok(r) => deleted = r.rows_affected() as usize,
             Err(e) => errors.push(format!("Blocker-Cleanup-Fehler: {}", e)),
         }
+    }
+
+    // D-14: den VOR dem REPORT gelesenen Pull-Schluessel nur nach einem sauberen
+    // vollen Lauf merken (keine Fehler, nicht abgebrochen, Loesch-Erkennung nicht
+    // ausgesetzt). Eigene Blocker-PUTs liefen im full_sync schon VOR diesem Pull,
+    // der gelesene CTag enthaelt sie also bereits.
+    let clean = !was_cancelled
+        && !suspend_deletion_detection
+        && errors.is_empty()
+        && !cancel.load(Ordering::SeqCst);
+    if let Err(e) = finish_ctag(
+        db,
+        CtagKind::Blockers,
+        pull_key.as_deref(),
+        &calendar_url,
+        &today,
+        clean,
+    )
+    .await
+    {
+        log::warn!(
+            "CalDAV Blocker-Sync: CTag konnte nicht gespeichert werden: {}",
+            e
+        );
     }
 
     log::info!(
@@ -5399,5 +5570,176 @@ mod tests {
         // Ein leerer CTag darf nie skippen, auch nicht gegen einen leeren gespeicherten.
         let empty = stored_ctag("", cal, today);
         assert!(!ctag_short_circuit(Some(&empty), Some(""), cal, today));
+    }
+
+    /// CAL-05: ein CTag wird nur nach einem sauberen Lauf gespeichert; ein
+    /// unsauberer Lauf laesst die vorherige Zeile unveraendert (beide Kalender),
+    /// ein fehlender/leerer CTag speichert nie.
+    #[test]
+    fn cal05_store_only_when_clean() {
+        block_on(async {
+            let pool = setup_pool().await;
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                assert_eq!(load_ctag(&pool, kind).await.unwrap(), None, "{:?}", kind);
+
+                // unsauber auf leerer Zeile -> nichts gespeichert
+                finish_ctag(&pool, kind, Some("c1"), "cal-a", "2026-11-26", false)
+                    .await
+                    .unwrap();
+                assert_eq!(load_ctag(&pool, kind).await.unwrap(), None, "{:?}", kind);
+
+                // sauber -> gespeichert
+                finish_ctag(&pool, kind, Some("c1"), "cal-a", "2026-11-26", true)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    load_ctag(&pool, kind).await.unwrap(),
+                    Some(stored_ctag("c1", "cal-a", "2026-11-26")),
+                    "{:?}",
+                    kind
+                );
+
+                // unsauber danach -> vorherige Zeile bleibt exakt erhalten
+                finish_ctag(&pool, kind, Some("c2"), "cal-b", "2026-11-27", false)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    load_ctag(&pool, kind).await.unwrap(),
+                    Some(stored_ctag("c1", "cal-a", "2026-11-26")),
+                    "{:?}",
+                    kind
+                );
+
+                // kein/leerer CTag speichert nie, auch nicht bei clean
+                finish_ctag(&pool, kind, None, "cal-b", "2026-11-27", true)
+                    .await
+                    .unwrap();
+                finish_ctag(&pool, kind, Some(""), "cal-b", "2026-11-27", true)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    load_ctag(&pool, kind).await.unwrap(),
+                    Some(stored_ctag("c1", "cal-a", "2026-11-26")),
+                    "{:?}",
+                    kind
+                );
+            }
+        });
+    }
+
+    /// CAL-05: `clear_ctag` setzt nur die Spalten seiner Art zurueck; die andere
+    /// Art und `repush_pending` bleiben unberuehrt.
+    #[test]
+    fn cal05_clear_resets_columns() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query("UPDATE caldav_sync_state SET repush_pending = 1 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            store_ctag(&pool, CtagKind::Events, "e1", "cal-e", "2026-11-26")
+                .await
+                .unwrap();
+            store_ctag(&pool, CtagKind::Blockers, "b1", "cal-b", "2026-11-26")
+                .await
+                .unwrap();
+
+            clear_ctag(&pool, CtagKind::Events).await.unwrap();
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Blockers).await.unwrap(),
+                Some(stored_ctag("b1", "cal-b", "2026-11-26")),
+                "Events-Clear darf Blocker-Spalten nicht anfassen"
+            );
+
+            store_ctag(&pool, CtagKind::Events, "e2", "cal-e", "2026-11-26")
+                .await
+                .unwrap();
+            clear_ctag(&pool, CtagKind::Blockers).await.unwrap();
+            assert_eq!(load_ctag(&pool, CtagKind::Blockers).await.unwrap(), None);
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events).await.unwrap(),
+                Some(stored_ctag("e2", "cal-e", "2026-11-26")),
+                "Blocker-Clear darf Events-Spalten nicht anfassen"
+            );
+
+            // Roh-Kontrolle: alle drei Spalten wirklich NULL.
+            let row = sqlx::query(
+                "SELECT blockers_ctag, blockers_ctag_calendar, blockers_ctag_day, repush_pending \
+                 FROM caldav_sync_state WHERE id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(row.get::<Option<String>, _>("blockers_ctag").is_none());
+            assert!(row
+                .get::<Option<String>, _>("blockers_ctag_calendar")
+                .is_none());
+            assert!(row.get::<Option<String>, _>("blockers_ctag_day").is_none());
+            assert_eq!(row.get::<i64, _>("repush_pending"), 1);
+        });
+    }
+
+    /// D-14: die Blocker-Entscheidung liest die blockers_*-Spalten, nicht die
+    /// events_*-Spalten; der Pull-Schluessel haengt zusaetzlich an den aktiven
+    /// Mitglieds-Kuerzeln (neues Mitglied -> voller Pull trotz gleichem CTag).
+    #[test]
+    fn cal05_blocker_short_circuit_decision_uses_blocker_columns() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let day = "2026-11-26";
+            sqlx::query("INSERT INTO members (id, name, email, active) VALUES (1, 'Max Muster', 'max@example.com', 1)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let fp1 = blocker_members_fingerprint(&pool).await.unwrap();
+            let key1 = blockers_pull_key("ctag-1", &fp1);
+
+            // Nur die Events-Spalten gefuellt: die Blocker-Entscheidung darf nicht skippen.
+            store_ctag(&pool, CtagKind::Events, &key1, "cal-b", day)
+                .await
+                .unwrap();
+            let blockers = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
+            assert!(!ctag_short_circuit(
+                blockers.as_ref(),
+                Some(&key1),
+                "cal-b",
+                day
+            ));
+
+            // Blocker-Spalten gefuellt: gleicher Schluessel/Kalender/Tag -> Skip.
+            store_ctag(&pool, CtagKind::Blockers, &key1, "cal-b", day)
+                .await
+                .unwrap();
+            let blockers = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
+            assert!(ctag_short_circuit(
+                blockers.as_ref(),
+                Some(&key1),
+                "cal-b",
+                day
+            ));
+
+            // Neues aktives Mitglied -> anderer Fingerprint -> kein Skip bei gleichem CTag.
+            sqlx::query("INSERT INTO members (id, name, email, active) VALUES (2, 'Anna Beispiel', 'anna@example.com', 1)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let fp2 = blocker_members_fingerprint(&pool).await.unwrap();
+            assert_ne!(fp1, fp2);
+            assert!(!ctag_short_circuit(
+                blockers.as_ref(),
+                Some(&blockers_pull_key("ctag-1", &fp2)),
+                "cal-b",
+                day
+            ));
+
+            // Deaktiviertes Mitglied faellt aus dem Fingerprint (auch das aendert die Zuordnung).
+            sqlx::query("UPDATE members SET active = 0 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let fp3 = blocker_members_fingerprint(&pool).await.unwrap();
+            assert_ne!(fp2, fp3);
+        });
     }
 }
