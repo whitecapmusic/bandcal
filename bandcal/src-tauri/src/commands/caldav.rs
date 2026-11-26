@@ -4396,4 +4396,165 @@ mod tests {
             );
         });
     }
+
+    // ----- D-06: additive migration 20261126120000 (existing DB with data) -----
+
+    const D06_MIGRATION_VERSION: i64 = 20261126120000;
+
+    /// Pool migrated only up to the version BEFORE the D-06 migration, i.e. the
+    /// state of an installed v0.3/v0.4 user DB.
+    async fn d06_pool_before_migration() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        let mut migrator = sqlx::migrate!("./migrations");
+        let older: Vec<_> = migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version < D06_MIGRATION_VERSION)
+            .cloned()
+            .collect();
+        assert!(
+            older.len() < migrator.migrations.len(),
+            "the D-06 migration must exist in ./migrations"
+        );
+        migrator.migrations = std::borrow::Cow::Owned(older);
+        migrator.run(&pool).await.expect("old migrations");
+        pool
+    }
+
+    async fn d06_flag(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query("SELECT repush_pending FROM caldav_sync_state WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .expect("caldav_sync_state(1) must exist")
+            .get::<i64, _>("repush_pending")
+    }
+
+    /// D-06 / T-05-41: the migration run by startup (full migrator on a DB that
+    /// already has data) keeps every push_log row and sets the re-push flag.
+    #[test]
+    fn d06_migration_keeps_segment_rows_and_sets_repush_flag() {
+        block_on(async {
+            let pool = d06_pool_before_migration().await;
+            for (ty, id) in [
+                ("blocker_segment", 111_i64),
+                ("blocker_segment", 222_i64),
+                ("event", 7_i64),
+            ] {
+                sqlx::query(
+                    "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag)                      VALUES (?, ?, ?, ?, 'etag')",
+                )
+                .bind(ty)
+                .bind(id)
+                .bind(format!("uid-{}-{}", ty, id))
+                .bind(format!("https://fake/{}-{}.ics", ty, id))
+                .execute(&pool)
+                .await
+                .expect("seed push_log");
+            }
+            assert!(
+                sqlx::query("SELECT 1 FROM caldav_sync_state")
+                    .fetch_optional(&pool)
+                    .await
+                    .is_err(),
+                "caldav_sync_state must not exist before the migration"
+            );
+
+            // Same code path as app startup: the complete migrator.
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("new migration on existing data");
+
+            let rows = sqlx::query(
+                "SELECT item_type, item_id, caldav_uid, caldav_href, content_hash                  FROM caldav_push_log ORDER BY item_type, item_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), 3, "no row may be removed");
+            let keys: Vec<(String, i64)> = rows
+                .iter()
+                .map(|r| (r.get("item_type"), r.get("item_id")))
+                .collect();
+            assert_eq!(
+                keys,
+                vec![
+                    ("blocker_segment".to_string(), 111),
+                    ("blocker_segment".to_string(), 222),
+                    ("event".to_string(), 7),
+                ]
+            );
+            for r in &rows {
+                let ty: String = r.get("item_type");
+                let id: i64 = r.get("item_id");
+                assert_eq!(
+                    r.get::<String, _>("caldav_uid"),
+                    format!("uid-{}-{}", ty, id)
+                );
+                assert_eq!(
+                    r.get::<String, _>("caldav_href"),
+                    format!("https://fake/{}-{}.ics", ty, id)
+                );
+                assert!(
+                    r.get::<Option<String>, _>("content_hash").is_none(),
+                    "content_hash must be NULL (= unknown -> push)"
+                );
+            }
+            assert_eq!(d06_flag(&pool).await, 1, "re-push flag for existing data");
+
+            let state = sqlx::query(
+                "SELECT events_ctag, events_ctag_calendar, events_ctag_day,                         blockers_ctag, blockers_ctag_calendar, blockers_ctag_day                  FROM caldav_sync_state",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(state.len(), 1, "singleton");
+            for col in [
+                "events_ctag",
+                "events_ctag_calendar",
+                "events_ctag_day",
+                "blockers_ctag",
+                "blockers_ctag_calendar",
+                "blockers_ctag_day",
+            ] {
+                assert!(state[0].get::<Option<String>, _>(col).is_none(), "{col}");
+            }
+        });
+    }
+
+    /// D-06: a DB without any event / segment push rows needs no re-push; legacy
+    /// single-blocker rows alone do not set the flag either.
+    #[test]
+    fn d06_fresh_install_repush_flag_zero() {
+        block_on(async {
+            let pool = setup_pool().await;
+            assert_eq!(d06_flag(&pool).await, 0);
+            let count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM caldav_sync_state")
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                .get("c");
+            assert_eq!(count, 1);
+            // CHECK (id = 1): a second row is impossible.
+            assert!(sqlx::query("INSERT INTO caldav_sync_state (id) VALUES (2)")
+                .execute(&pool)
+                .await
+                .is_err());
+
+            // Pre-existing DB with only legacy 'blocker' rows -> flag 0.
+            let pool2 = d06_pool_before_migration().await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href)                  VALUES ('blocker', 1, 'u', 'https://fake/u.ics')",
+            )
+            .execute(&pool2)
+            .await
+            .unwrap();
+            sqlx::migrate!("./migrations").run(&pool2).await.unwrap();
+            assert_eq!(d06_flag(&pool2).await, 0);
+        });
+    }
 }
