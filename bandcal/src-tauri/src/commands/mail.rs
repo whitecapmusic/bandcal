@@ -1778,6 +1778,39 @@ async fn apply_cancel_status_flip(db: &sqlx::SqlitePool, event_id: i64) -> Resul
     Ok(())
 }
 
+/// D-09: mirror of every input check `build_ics` can reject, so a cancel that
+/// cannot build its ICS is refused BEFORE the irreversible status flip.
+/// `build_ics` only fails on all-day values (`date_prefix` of start and end —
+/// the end-date `NaiveDate` parse after it re-parses the very same, already
+/// validated prefix); timed events go through the infallible `to_berlin_local`.
+/// Parity with `build_ics` is pinned by `d09_preflight_matches_build_ics`.
+fn validate_cancel_ics_inputs(start_at: &str, end_at: &str, all_day: bool) -> Result<()> {
+    if !all_day {
+        return Ok(());
+    }
+    crate::dateutil::date_prefix(start_at)
+        .map_err(|e| AppError::Other(format!("Der Termin hat ein ungültiges Start-Datum: {e}")))?;
+    crate::dateutil::date_prefix(end_at)
+        .map_err(|e| AppError::Other(format!("Der Termin hat ein ungültiges End-Datum: {e}")))?;
+    Ok(())
+}
+
+/// D-09 preflight + flip: validates everything `build_ics` needs from the event
+/// and only then calls `apply_cancel_status_flip`. A corrupt event returns `Err`
+/// and stays untouched (status AND sequence) — "Der Termin wurde nicht
+/// abgesagt." stays true for build_ics-class failures. CANCELLED is final, so
+/// the status must never flip for a cancel that cannot proceed. Post-flip
+/// per-recipient SMTP failures are unchanged (event stays CANCELLED).
+pub(crate) async fn validate_and_flip_cancel(db: &sqlx::SqlitePool, event_id: i64) -> Result<()> {
+    let (start_at, end_at, all_day): (String, String, i64) =
+        sqlx::query_as("SELECT start_at, end_at, all_day FROM events WHERE id = ?")
+            .bind(event_id)
+            .fetch_one(db)
+            .await?;
+    validate_cancel_ics_inputs(&start_at, &end_at, all_day == 1)?;
+    apply_cancel_status_flip(db, event_id).await
+}
+
 /// Send cancellation emails (METHOD:CANCEL) to all non-Manager active event members.
 ///
 /// Also updates the event status to 'CANCELLED' and increments SEQUENCE before sending.
@@ -1816,11 +1849,43 @@ pub(crate) async fn send_cancel_inner(
     shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
+    use tauri::Emitter;
+
+    // Thin AppHandle wrapper: all logic (incl. the send lock and the D-09
+    // preflight) lives in `send_cancel_core`, which tests drive without an
+    // AppHandle. The closure only forwards progress to the webview.
+    let emit = |p: &SendProgress| {
+        let _ = app.emit("send_progress", p.clone());
+    };
+    send_cancel_core(
+        db,
+        &emit,
+        event_id,
+        cancel_reason,
+        mutate_status_and_seq,
+        shared_mailer,
+        shared_settings,
+    )
+    .await
+}
+
+/// Body of `send_cancel_inner`, decoupled from `tauri::AppHandle` via `emit` so
+/// the real cancel path (preflight, flip, partition, send loop) is testable.
+/// The send lock is the FIRST statement (MAIL-04) — keep it that way, the test
+/// `mail04_entry_points_take_lock_before_guard_and_send` enforces the order.
+pub(crate) async fn send_cancel_core(
+    db: &sqlx::SqlitePool,
+    emit: &(dyn Fn(&SendProgress) + Send + Sync),
+    event_id: i64,
+    cancel_reason: Option<String>,
+    mutate_status_and_seq: bool,
+    shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+    shared_settings: Option<&crate::commands::settings::Settings>,
+) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::build_ics;
     use lettre::AsyncTransport;
     use sqlx::Row;
-    use tauri::Emitter;
 
     // MAIL-04: serialize guard check + SMTP send + send-log insert process-wide.
     let _send_guard = acquire_send_lock().await;
@@ -1912,7 +1977,9 @@ pub(crate) async fn send_cancel_inner(
         // attempts to members whose CANCEL previously failed — that is the
         // per-member duplicate guard below (`sequence_sent >= event_seq`),
         // which is untouched.
-        apply_cancel_status_flip(db, event_id).await?;
+        // D-09: validate everything build_ics needs BEFORE the irreversible
+        // flip, so a corrupt event stays unchanged ("nicht abgesagt").
+        validate_and_flip_cancel(db, event_id).await?;
     }
 
     // Reload the (now incremented, or already-bumped) sequence for ICS generation.
@@ -1938,10 +2005,13 @@ pub(crate) async fn send_cancel_inner(
         failed += 1;
         errors.push(format!("{}: {}", member.name, msg));
         done += 1;
-        let _ = app.emit(
-            "send_progress",
-            SendProgress::new(event_id, done, total, &member.name, false),
-        );
+        emit(&SendProgress::new(
+            event_id,
+            done,
+            total,
+            &member.name,
+            false,
+        ));
     }
 
     for member in to_send.iter() {
@@ -2061,10 +2131,13 @@ pub(crate) async fn send_cancel_inner(
         }
 
         done += 1;
-        let _ = app.emit(
-            "send_progress",
-            SendProgress::new(event_id, done, total, &member_name, log_status == "sent"),
-        );
+        emit(&SendProgress::new(
+            event_id,
+            done,
+            total,
+            &member_name,
+            log_status == "sent",
+        ));
     }
 
     Ok(SendResult {
@@ -2750,7 +2823,9 @@ mod tests {
         let src = include_str!("mail.rs");
         for entry in [
             "pub(crate) async fn send_invitation_inner(",
-            "pub(crate) async fn send_cancel_inner(",
+            // D-09: `send_cancel_inner` is a thin AppHandle wrapper; the real
+            // entry logic (lock, preflight, guard, send) lives in the core.
+            "pub(crate) async fn send_cancel_core(",
         ] {
             let start = src.find(entry).expect("entry point present");
             // Bound to the function body (first closing brace at column 0), so a
@@ -2774,7 +2849,260 @@ mod tests {
                 "{entry}: lock must precede the duplicate guard"
             );
             assert!(lock < send, "{entry}: lock must precede the SMTP send");
+            // First statement: nothing touching the DB or settings before the lock.
+            assert!(
+                !body[..lock].contains(".await") && !body[..lock].contains("sqlx::query"),
+                "{entry}: the lock must be the first statement"
+            );
         }
+
+        // The AppHandle wrapper must only delegate: no own guard/send logic that
+        // would bypass the lock in the core.
+        let start = src
+            .find("pub(crate) async fn send_cancel_inner(")
+            .expect("wrapper present");
+        let wrapper = &src[start..];
+        let wrapper = &wrapper[..wrapper.find("\n}\n").expect("end of wrapper")];
+        assert!(
+            wrapper.contains("send_cancel_core("),
+            "wrapper must delegate"
+        );
+        assert!(
+            !wrapper.contains(".send(email)") && !wrapper.contains("partition_recipients("),
+            "wrapper must not send or guard on its own"
+        );
+    }
+
+    // ----- D-09 preflight + the real cancel path (send_cancel_core) -----
+
+    async fn insert_all_day_event(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        status: &str,
+        seq: i64,
+        start_at: &str,
+        end_at: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, all_day, status, sequence) \
+             VALUES (?, ?, 'Ganztag', ?, ?, 1, ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .bind(start_at)
+        .bind(end_at)
+        .bind(status)
+        .bind(seq)
+        .execute(pool)
+        .await
+        .expect("insert all-day event");
+    }
+
+    async fn status_and_seq(pool: &sqlx::SqlitePool, id: i64) -> (String, i64) {
+        sqlx::query_as("SELECT status, sequence FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("reload event")
+    }
+
+    /// SMTP settings pointing at a closed local port: a mailer built from them
+    /// opens no connection until `send`, and a send fails fast (refused).
+    fn unreachable_smtp_settings() -> crate::commands::settings::Settings {
+        let mut s = settings_with_encryption("NONE");
+        s.smtp_host = "127.0.0.1".to_string();
+        s.smtp_port = 1;
+        s.organizer_email = "band@example.com".to_string();
+        s
+    }
+
+    #[test]
+    fn d09_preflight_rejects_corrupt_dates_without_flip() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CONFIRMED", 4, "kaputt", "2026-08-01").await;
+            insert_all_day_event(&pool, 2, "CONFIRMED", 7, "2026-08-01", "x").await;
+
+            for id in [1, 2] {
+                let r = validate_and_flip_cancel(&pool, id).await;
+                let err = r.expect_err("corrupt dates must be rejected before the flip");
+                assert!(
+                    err.to_string().contains("ungültiges"),
+                    "German date message expected, got {err}"
+                );
+            }
+            // Untouched: status AND sequence (a flip would give CANCELLED / +1).
+            assert_eq!(status_and_seq(&pool, 1).await, ("CONFIRMED".into(), 4));
+            assert_eq!(status_and_seq(&pool, 2).await, ("CONFIRMED".into(), 7));
+        });
+    }
+
+    #[test]
+    fn d09_preflight_valid_event_flips() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 2).await; // timed
+            insert_all_day_event(&pool, 2, "TENTATIVE", 5, "2026-08-01", "2026-08-03").await;
+
+            validate_and_flip_cancel(&pool, 1).await.expect("timed ok");
+            validate_and_flip_cancel(&pool, 2)
+                .await
+                .expect("all-day ok");
+
+            assert_eq!(status_and_seq(&pool, 1).await, ("CANCELLED".into(), 3));
+            assert_eq!(status_and_seq(&pool, 2).await, ("CANCELLED".into(), 6));
+        });
+    }
+
+    #[test]
+    fn d09_preflight_idempotent_on_cancelled() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CANCELLED", 5, "2026-08-01", "2026-08-01").await;
+
+            validate_and_flip_cancel(&pool, 1)
+                .await
+                .expect("already CANCELLED must stay Ok");
+            assert_eq!(status_and_seq(&pool, 1).await, ("CANCELLED".into(), 5));
+        });
+    }
+
+    /// The preflight mirrors `build_ics`; this pins the parity so a future
+    /// `build_ics` input check cannot silently drift away from the preflight.
+    #[test]
+    fn d09_preflight_matches_build_ics() {
+        let cases = [
+            ("2026-08-01", "2026-08-03", true),
+            ("2026-08-01T00:00:00.000Z", "2026-08-01T00:00:00.000Z", true),
+            ("kaputt", "2026-08-01", true),
+            ("2026-08-01", "x", true),
+            ("2026-13-45", "2026-08-01", true),
+            ("2026-08-01", "", true),
+            ("", "", true),
+            (
+                "2026-08-01T18:00:00.000Z",
+                "2026-08-01T20:00:00.000Z",
+                false,
+            ),
+            ("kaputt", "kaputt", false),
+        ];
+        for (start, end, all_day) in cases {
+            let ics = crate::ics::build_ics(
+                "CANCEL",
+                "u",
+                1,
+                "CANCELLED",
+                "T",
+                None,
+                None,
+                start,
+                end,
+                all_day,
+                "O",
+                "o@x.de",
+                &[],
+            );
+            let pre = validate_cancel_ics_inputs(start, end, all_day);
+            assert_eq!(
+                ics.is_err(),
+                pre.is_err(),
+                "build_ics/preflight disagree for ({start:?}, {end:?}, all_day={all_day})"
+            );
+        }
+    }
+
+    /// The seam: the production cancel path (not just the helper). Without the
+    /// preflight call in `send_cancel_core` the flip would run before `build_ics`
+    /// fails and the event would end up CANCELLED with sequence + 1.
+    #[test]
+    fn d09_send_cancel_path_corrupt_dates_leave_event_unchanged() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CONFIRMED", 4, "kaputt", "2026-08-01").await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_log_row(&pool, 1, 1, 4, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+
+            let settings = unreachable_smtp_settings();
+            let mailer = build_mailer(&settings).expect("mailer (no connection yet)");
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+
+            let r =
+                send_cancel_core(&pool, &emit, 1, None, true, Some(&mailer), Some(&settings)).await;
+
+            assert!(r.is_err(), "corrupt dates must fail the cancel, got {r:?}");
+            assert_eq!(status_and_seq(&pool, 1).await, ("CONFIRMED".into(), 4));
+            assert!(emitted.lock().unwrap().is_empty(), "no mail, no progress");
+        });
+    }
+
+    // ----- MAIL-06 on the production cancel path (skipped + total + progress) -----
+
+    #[test]
+    fn mail06_send_cancel_core_reports_skipped_and_correct_total() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CANCELLED", 3, "2026-08-01", "2026-08-01").await;
+            for (id, name, email) in [
+                (1, "Anna", "anna@band.de"),
+                (2, "Bert", "bert@band.de"),
+                (3, "Cora", "cora@band.de"),
+            ] {
+                insert_member(&pool, id, name, email, "Musiker", 1).await;
+                insert_event_member(&pool, 1, id).await;
+                insert_log_row(&pool, 1, id, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            }
+            // Anna already got the CANCEL at the current sequence -> skipped.
+            insert_log_row(&pool, 1, 1, 3, "CANCEL", "sent", "2026-11-26 11:00:00").await;
+
+            let settings = unreachable_smtp_settings();
+            let mailer = build_mailer(&settings).expect("mailer (no connection yet)");
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&mailer), Some(&settings))
+                .await
+                .expect("per-recipient SMTP failures are Ok(SendResult)");
+
+            // Bert + Cora are attempted (refused connection -> failed), Anna skipped.
+            assert_eq!((r.succeeded, r.failed, r.skipped), (0, 2, 1));
+            let ev = emitted.lock().unwrap();
+            assert_eq!(ev.len(), 2, "one progress per processed recipient");
+            assert!(ev.iter().all(|p| p.event_id == 1 && p.total == 2));
+            assert_eq!(
+                ev.iter().map(|p| p.current).collect::<Vec<_>>(),
+                vec![1, 2],
+                "current reaches total exactly once, never beyond"
+            );
+        });
+    }
+
+    #[test]
+    fn mail06_send_cancel_core_all_up_to_date_emits_no_progress() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CANCELLED", 3, "2026-08-01", "2026-08-01").await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_log_row(&pool, 1, 1, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            insert_log_row(&pool, 1, 1, 3, "CANCEL", "sent", "2026-11-26 11:00:00").await;
+
+            let settings = unreachable_smtp_settings();
+            let mailer = build_mailer(&settings).expect("mailer (no connection yet)");
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&mailer), Some(&settings))
+                .await
+                .expect("all up to date is Ok");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (0, 0, 1));
+            assert!(
+                emitted.lock().unwrap().is_empty(),
+                "no dangling 0/0 progress event"
+            );
+        });
     }
 
     // ----- MAIL-10: every send_progress payload carries event_id -----
