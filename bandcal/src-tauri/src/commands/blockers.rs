@@ -1225,10 +1225,20 @@ fn expand_blocker_instances(
     };
 
     // Parse start and end as dates for recurrence expansion
-    let start_date = NaiveDate::parse_from_str(&start_at[..10], "%Y-%m-%d")
-        .map_err(|e| AppError::Other(format!("Ungültiges Startdatum: {}", e)))?;
-    let end_date = NaiveDate::parse_from_str(&end_at[..10], "%Y-%m-%d")
-        .map_err(|e| AppError::Other(format!("Ungültiges Enddatum: {}", e)))?;
+    // MAIL-05: date_prefix prueft Laenge/Zeichengrenze statt ungeprueft `[..10]`
+    // zu schneiden (Panic bei kurzem oder mehrbyte-Eingabe).
+    let start_date = NaiveDate::parse_from_str(
+        crate::dateutil::date_prefix(start_at)
+            .map_err(|e| AppError::Other(format!("Ungültiges Startdatum: {}", e)))?,
+        "%Y-%m-%d",
+    )
+    .map_err(|e| AppError::Other(format!("Ungültiges Startdatum: {}", e)))?;
+    let end_date = NaiveDate::parse_from_str(
+        crate::dateutil::date_prefix(end_at)
+            .map_err(|e| AppError::Other(format!("Ungültiges Enddatum: {}", e)))?,
+        "%Y-%m-%d",
+    )
+    .map_err(|e| AppError::Other(format!("Ungültiges Enddatum: {}", e)))?;
 
     let duration = (end_date - start_date).num_days();
 
@@ -1517,6 +1527,26 @@ pub(crate) async fn list_blockers_inner(
     member_id: Option<i64>,
     include_past: Option<bool>,
 ) -> Result<Vec<Blocker>> {
+    // BLOCK-06: `end_at` ist Berlin-Pseudo-UTC im kanonischen Format
+    // `YYYY-MM-DDTHH:MM:SS.000Z`. Der Vergleichswert muss im selben Format und
+    // in derselben Zeitzone (Berlin-Wandzeit) vorliegen -- SQLites Uhrzeit-
+    // Funktion liefert UTC mit Leerzeichen statt 'T' und sortiert dadurch am
+    // selben Tag falsch ('T' > ' ').
+    let now_canonical = crate::dateutil::format_berlin_pseudo_utc(
+        chrono::Utc::now().with_timezone(&chrono_tz::Europe::Berlin),
+    );
+    list_blockers_inner_at(pool, member_id, include_past, &now_canonical).await
+}
+
+/// Kern von `list_blockers_inner` mit injizierbarem "jetzt" (kanonisches
+/// Berlin-Pseudo-UTC, z.B. `2026-11-26T15:00:00.000Z`). Der Vergleich ist `>=`:
+/// ein Blocker, der genau jetzt endet, wird noch gelistet.
+pub(crate) async fn list_blockers_inner_at(
+    pool: &sqlx::SqlitePool,
+    member_id: Option<i64>,
+    include_past: Option<bool>,
+    now_canonical: &str,
+) -> Result<Vec<Blocker>> {
     let include_past = include_past.unwrap_or(false);
 
     let query_str = match (member_id.is_some(), include_past) {
@@ -1532,7 +1562,7 @@ pub(crate) async fn list_blockers_inner(
              feed_uid, source, recurrence_group_id, created_at, \
              (source = 'manual' OR (source = 'feed' AND feed_id IS NULL)) AS deletable \
              FROM blockers \
-             WHERE member_id = ? AND end_at >= datetime('now') ORDER BY start_at ASC"
+             WHERE member_id = ? AND end_at >= ? ORDER BY start_at ASC"
         }
         (false, true) => {
             "SELECT id, member_id, start_at, end_at, title, note, manager_notes, all_day, \
@@ -1546,13 +1576,18 @@ pub(crate) async fn list_blockers_inner(
              feed_uid, source, recurrence_group_id, created_at, \
              (source = 'manual' OR (source = 'feed' AND feed_id IS NULL)) AS deletable \
              FROM blockers \
-             WHERE end_at >= datetime('now') ORDER BY start_at ASC"
+             WHERE end_at >= ? ORDER BY start_at ASC"
         }
     };
 
     let mut q = sqlx::query_as::<_, Blocker>(query_str);
     if let Some(mid) = member_id {
         q = q.bind(mid);
+    }
+    // now_canonical wird nur in den beiden gefilterten Zweigen (include_past ==
+    // false) als Parameter gebunden; die include_past-Zweige haben keinen Platzhalter.
+    if !include_past {
+        q = q.bind(now_canonical);
     }
     let blockers = q.fetch_all(pool).await?;
 
@@ -3530,6 +3565,127 @@ END:VCALENDAR\r\n";
         );
     }
 
+    /// MAIL-05 (blockers): ein zu kurzer oder an der Zeichengrenze mehrbytiger
+    /// Datumsstring darf `expand_blocker_instances` nicht panicen lassen, sondern
+    /// muss `Err` liefern (vorher ungeprueftes `[..10]`).
+    #[test]
+    fn mail05_blockers_corrupt_recurrence_dates_err() {
+        for (start, end) in [
+            ("2026-1", "2026-03-01T21:00:00.000Z"),
+            ("2026-03-01T19:00:00.000Z", "2026-0"),
+            // 'ä' (2 Byte) liegt auf Byte 9..11 -> Byte 10 ist keine Zeichengrenze.
+            ("2026-03-0ä-01", "2026-03-01T21:00:00.000Z"),
+            ("2026-03-01T19:00:00.000Z", "2026-03-0ä-01"),
+            ("", ""),
+        ] {
+            let r = expand_blocker_instances(
+                start,
+                end,
+                false,
+                Some(RecurrencePattern::Weekly),
+                Some(RecurrenceEnd::Count(3)),
+            );
+            assert!(r.is_err(), "({start:?}, {end:?}) must be Err, got {r:?}");
+        }
+    }
+
+    async fn seed_member_with_blocker_ending(pool: &sqlx::SqlitePool, end_at: &str, id: i64) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("member");
+        sqlx::query(
+            "INSERT INTO blockers (id, member_id, source, title, start_at, end_at)              VALUES (?, 1, 'manual', 'B', '2020-01-01T00:00:00.000Z', ?)",
+        )
+        .bind(id)
+        .bind(end_at)
+        .execute(pool)
+        .await
+        .expect("seed blocker");
+    }
+
+    /// BLOCK-06: Grenzfall mit injiziertem "jetzt" -- Ende == jetzt wird gelistet
+    /// (`>=`), eine Minute davor nicht, 2099 bleibt.
+    #[test]
+    fn block06_boundary_with_injected_now() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_with_blocker_ending(&pool, "2026-11-26T15:00:00.000Z", 1).await;
+            seed_member_with_blocker_ending(&pool, "2026-11-26T14:59:00.000Z", 2).await;
+            seed_member_with_blocker_ending(&pool, "2099-01-01T00:00:00.000Z", 3).await;
+
+            let now = "2026-11-26T15:00:00.000Z";
+            for member in [None, Some(1)] {
+                let ids: Vec<i64> = list_blockers_inner_at(&pool, member, Some(false), now)
+                    .await
+                    .expect("list")
+                    .iter()
+                    .map(|b| b.id)
+                    .collect();
+                assert!(ids.contains(&1), "end == now must be listed ({member:?})");
+                assert!(!ids.contains(&2), "end < now must be hidden ({member:?})");
+                assert!(ids.contains(&3), "2099 must be listed ({member:?})");
+            }
+
+            // include_past=true ignoriert den Filter (und bindet kein "jetzt").
+            let all = list_blockers_inner_at(&pool, None, Some(true), now)
+                .await
+                .expect("list all");
+            assert_eq!(all.len(), 3);
+        });
+    }
+
+    /// BLOCK-06: ein Blocker, der heute vor einer Minute endete (Berlin-
+    /// Pseudo-UTC), ist ausgeblendet; einer, der in einer Minute endet, nicht.
+    /// Das alte SQL (`end_at >= datetime('now')`) listete den ersten, weil 'T'
+    /// nach dem Leerzeichen sortiert. Blinder Fleck: in der ersten Minute nach
+    /// Mitternacht (Berlin) faellt `jetzt - 1 min` auf den Vortag; der Test
+    /// bleibt gueltig, trennt dann aber nicht mehr "gleicher Tag" vom Vortag.
+    #[test]
+    fn block06_same_day_past_blocker_hidden() {
+        use chrono::Duration;
+        block_on(async {
+            let pool = setup_pool().await;
+            let berlin_now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Berlin);
+            let ended =
+                crate::dateutil::format_berlin_pseudo_utc(berlin_now - Duration::minutes(1));
+            let ends_soon =
+                crate::dateutil::format_berlin_pseudo_utc(berlin_now + Duration::minutes(1));
+            seed_member_with_blocker_ending(&pool, &ended, 1).await;
+            seed_member_with_blocker_ending(&pool, &ends_soon, 2).await;
+
+            for member in [None, Some(1)] {
+                let ids: Vec<i64> = list_blockers_inner(&pool, member, None)
+                    .await
+                    .expect("list")
+                    .iter()
+                    .map(|b| b.id)
+                    .collect();
+                assert!(
+                    !ids.contains(&1),
+                    "ended 1 min ago must be hidden ({member:?})"
+                );
+                assert!(
+                    ids.contains(&2),
+                    "ends in 1 min must be listed ({member:?})"
+                );
+            }
+        });
+    }
+
+    /// BLOCK-06: Legacy-Zeilen weit in der Zukunft (2099) bleiben gelistet.
+    #[test]
+    fn block06_legacy_2099_still_listed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_with_blocker_ending(&pool, "2099-01-01T23:59:59.000Z", 1).await;
+            let blockers = list_blockers_inner(&pool, None, None).await.expect("list");
+            assert_eq!(blockers.len(), 1);
+        });
+    }
+
     /// BLOCK-02: `end_at <= start_at` wird abgelehnt (Backend), positive
     /// Gegenprobe `end_at > start_at` bleibt Ok.
     #[test]
@@ -3875,8 +4031,8 @@ END:VCALENDAR\r\n";
     /// wortgleich zum Loesch-Praedikat -- manual=1, Legacy-feed-NULL=1,
     /// live-feed-mit-feed_id=0, caldav=0. PFLICHT (Runde-6-Gegencheck):
     /// `end_at` weit in der Zukunft seeden, sonst haengt der `(false,false)`-
-    /// Default-Filter (`end_at >= datetime('now')`, Formatasymmetrie
-    /// `blockers.rs`) datumsabhaengig am Test statt am deletable-Praedikat.
+    /// Default-Filter (`end_at >= <jetzt kanonisch>`, siehe BLOCK-06)
+    /// datumsabhaengig am Test statt am deletable-Praedikat.
     #[test]
     fn list_blockers_marks_legacy_deletable() {
         block_on(async {
