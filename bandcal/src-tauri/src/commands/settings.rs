@@ -1526,14 +1526,71 @@ pub(crate) fn stage_import_source(
     Ok(part)
 }
 
-/// RED-Stub (BEFUND-02): reine Delegation an `std::fs::copy`.
+/// BEFUND-02: sichert eine SQLite-Datei `source` nach `dest` -- einschliesslich
+/// eines noch nicht gecheckpointeten WAL.
+///
+/// Ein reines `std::fs::copy` kopiert nur die `.sqlite`-Hauptdatei. Steht
+/// daneben ein heisses `-wal` (im Live-Test: 19 gegen 12 Migrationen), fehlen
+/// diese Daten in der Sicherung, und die Aufrufer loeschen das `-wal`
+/// anschliessend (`remove_wal_shm_siblings`) -- Datenverlust trotz "vorher
+/// automatisch gesichert".
+///
+/// - Ohne nichtleeres `-wal` ist die Hauptdatei vollstaendig: schneller Pfad
+///   per `std::fs::copy`, byte-identisch zum bisherigen Verhalten (auch fuer
+///   Nicht-SQLite-Inhalt und fehlende Dateien -> `NotFound`).
+/// - Mit nichtleerem `-wal` wird `source` kurz ueber eine EIGENE read-only-
+///   Verbindung geoeffnet und per `VACUUM INTO` als konsistenter Snapshot
+///   geschrieben. Read-only, damit die Quelle unveraendert bleibt (kein
+///   Checkpoint in eine fremde oder Import-Datei). Der Pool wird auf JEDEM
+///   Pfad geschlossen, sonst haelt Windows das Handle und ein spaeteres
+///   `rename`/`remove` scheitert. Bei einem Fehler wird `dest` entfernt: keine
+///   Teil-Sicherung.
 pub(crate) async fn copy_db_file_with_wal(
     source: &std::path::Path,
     dest: &std::path::Path,
 ) -> std::result::Result<(), sqlx::Error> {
-    std::fs::copy(source, dest)
-        .map(|_| ())
-        .map_err(sqlx::Error::Io)
+    let mut wal_name = source
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    wal_name.push("-wal");
+    let wal_path = source.with_file_name(wal_name);
+    let wal_hot = std::fs::metadata(&wal_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+
+    if !wal_hot {
+        return std::fs::copy(source, dest)
+            .map(|_| ())
+            .map_err(sqlx::Error::Io);
+    }
+
+    // L-5: VACUUM INTO scheitert an einem vorhandenen Ziel; fs::copy hat bisher
+    // ebenfalls ueberschrieben.
+    let _ = std::fs::remove_file(dest);
+
+    // filename() statt URI: keine Parameter-Injektion ueber `?`/`#` im Pfad.
+    let opts = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(source)
+        .read_only(true)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
+    let result: std::result::Result<(), sqlx::Error> = async {
+        sqlx::query("VACUUM INTO ?")
+            .bind(dest.to_string_lossy().to_string())
+            .execute(&pool)
+            .await?;
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    result
 }
 
 /// D-18: promotes an already-written `.part` snapshot to `target` via an
@@ -1854,7 +1911,8 @@ pub async fn apply_db_path_change(
 /// Aufrufer promotet ihn erst NACH `state.db.close()`. Schlägt die
 /// Sicherung der Zieldatei fehl, wird die bereits angelegte `.part`-Datei
 /// entfernt und ein sauberes `Err` bei weiterhin lebendem Pool
-/// zurückgegeben -- nichts wurde bis dahin verändert.
+/// zurückgegeben -- nichts wurde bis dahin verändert. Die Sicherung schließt
+/// ein heißes WAL der Standard-DB ein (BEFUND-02, `copy_db_file_with_wal`).
 pub(crate) async fn prepare_default_db_restore(
     pool: &sqlx::SqlitePool,
     data_dir: &std::path::Path,
