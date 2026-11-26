@@ -353,4 +353,94 @@ mod tests {
             assert_eq!(seq_200, 1, "event 200 sequence must be 1");
         });
     }
+
+    /// Helper (UI-02): Mitglied 1 mit 3 Blockern und 1 Feed.
+    async fn seed_member_with_blockers_and_feed(pool: &sqlx::SqlitePool) {
+        insert_member(pool, 1).await;
+        sqlx::query(
+            "INSERT INTO member_feeds (id, member_id, url, enabled)              VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("insert feed");
+        for i in 1..=3 {
+            sqlx::query(
+                "INSERT INTO blockers (member_id, source, title, start_at, end_at)                  VALUES (1, 'manual', ?, '2099-01-01T00:00:00.000Z', '2099-01-01T23:59:59.000Z')",
+            )
+            .bind(format!("B{i}"))
+            .execute(pool)
+            .await
+            .expect("insert blocker");
+        }
+    }
+
+    /// UI-02: nach `delete_member` bleiben weder Blocker noch Feeds des Mitglieds.
+    #[test]
+    fn ui02_delete_member_leaves_no_blockers_or_feeds() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_with_blockers_and_feed(&pool).await;
+
+            delete_member_inner(&pool, 1).await.expect("delete member");
+
+            let blockers: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count blockers");
+            let feeds: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count feeds");
+            assert_eq!(blockers, 0);
+            assert_eq!(feeds, 0);
+        });
+    }
+
+    /// UI-02: ein paralleler Single-Feed-Sync, der nach dem Loeschen einfuegt,
+    /// scheitert am Schema (FK ON, sqlx-Default) -- keine Geister-Blocker. Der
+    /// Sync-Pfad behandelt "FOREIGN KEY constraint failed" bereits
+    /// (blockers.rs). Schlaegt diese Zusicherung fehl, ist FK-Enforcement aus.
+    #[test]
+    fn ui02_insert_after_delete_member_fails_fk() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_with_blockers_and_feed(&pool).await;
+            delete_member_inner(&pool, 1).await.expect("delete member");
+
+            let blocker_err = sqlx::query(
+                "INSERT INTO blockers (member_id, source, title, start_at, end_at)                  VALUES (1, 'feed', 'Ghost', '2099-01-01T00:00:00.000Z', '2099-01-01T23:59:59.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect_err("blocker insert for deleted member must fail");
+            assert!(
+                blocker_err
+                    .to_string()
+                    .contains("FOREIGN KEY constraint failed"),
+                "got: {blocker_err}"
+            );
+
+            let feed_err = sqlx::query(
+                "INSERT INTO member_feeds (member_id, url, enabled)                  VALUES (1, 'https://feed.test/b.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect_err("feed insert for deleted member must fail");
+            assert!(
+                feed_err
+                    .to_string()
+                    .contains("FOREIGN KEY constraint failed"),
+                "got: {feed_err}"
+            );
+
+            let ghosts: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            assert_eq!(ghosts, 0, "no blocker row for the deleted id may exist");
+        });
+    }
 }
