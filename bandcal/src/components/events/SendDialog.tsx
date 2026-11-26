@@ -104,12 +104,27 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     let apiSucceeded = false;
     try {
       const result = await api.sendEventInvitation(event.id);
-      const { succeeded, failed, errors } = result;
+      const { succeeded, failed, skipped, errors } = result;
       const total = succeeded + failed;
 
-      if (failed === 0) {
+      if (total === 0 && skipped > 0) {
+        // [MAIL-06 / UI-SPEC S6] Alle Empfänger hatten den Stand schon: nichts versendet.
+        setLiveStatus('Versand abgeschlossen: Alle Einladungen bereits aktuell');
+        toast.info('Alle Einladungen bereits aktuell', {
+          description:
+            'Alle Empfänger haben den aktuellen Stand schon erhalten. Es wurde keine E-Mail versendet.',
+          duration: 4000,
+        });
+      } else if (total === 0) {
+        // Kein Empfänger und nichts übersprungen: darf nicht „bereits aktuell“ behaupten.
+        setLiveStatus('Versand abgeschlossen: Keine Empfänger');
+        toast.info('Keine Empfänger. Es wurde keine E-Mail versendet.', { duration: 4000 });
+      } else if (failed === 0) {
         setLiveStatus(`Versand abgeschlossen: ${succeeded} von ${total} erfolgreich`);
-        toast.success(`${succeeded}/${total} Einladungen gesendet`, { duration: 4000 });
+        toast.success(`${succeeded}/${total} Einladungen gesendet`, {
+          ...(skipped > 0 ? { description: `${skipped} bereits aktuell, übersprungen` } : {}),
+          duration: 4000,
+        });
       } else if (succeeded > 0) {
         setLiveStatus(
           `Versand abgeschlossen: ${succeeded} von ${total} erfolgreich, ${failed} fehlgeschlagen`,
@@ -260,8 +275,14 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
                     />
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    {progress.current}/{progress.total} gesendet
-                    {progress.memberName ? ` — ${progress.memberName}` : ''}
+                    {progress.total === 0 ? (
+                      'Wird vorbereitet…'
+                    ) : (
+                      <>
+                        {progress.current}/{progress.total} gesendet
+                        {progress.memberName ? ` — ${progress.memberName}` : ''}
+                      </>
+                    )}
                   </p>
                 </div>
               )}

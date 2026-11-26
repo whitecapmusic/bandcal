@@ -58,6 +58,8 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
 
     const unlisten = await listen<SendProgress>('send_progress', (ev) => {
       const p = ev.payload;
+      // [MAIL-10] globaler Bus: Fortschritt fremder Termine ignorieren.
+      if (p.event_id !== event.id) return;
       setProgress({ current: p.current, total: p.total, memberName: p.member_name });
     });
     unlistenRef.current = unlisten;
@@ -70,7 +72,11 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
       const { succeeded, failed, errors } = result;
       const total = succeeded + failed;
 
-      if (failed === 0) {
+      if (total === 0) {
+        // [MAIL-06 / UI-SPEC S4] weder keine Empfänger noch „alle bereits informiert“ als 0/0 melden.
+        setLiveStatus('Absage abgeschlossen: Keine Absage-E-Mail nötig');
+        toast.info('Termin abgesagt. Es war keine Absage-E-Mail nötig.', { duration: 4000 });
+      } else if (failed === 0) {
         setLiveStatus(`Absage abgeschlossen: ${succeeded} von ${total} erfolgreich`);
         toast.success(`${succeeded}/${total} Absagen gesendet`, { duration: 4000 });
       } else if (succeeded > 0) {
@@ -178,8 +184,14 @@ export function CancelDialog({ open, onOpenChange, event, onCancelled }: CancelD
                   />
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {progress.current}/{progress.total} gesendet
-                  {progress.memberName ? ` — ${progress.memberName}` : ''}
+                  {progress.total === 0 ? (
+                    'Wird vorbereitet…'
+                  ) : (
+                    <>
+                      {progress.current}/{progress.total} gesendet
+                      {progress.memberName ? ` — ${progress.memberName}` : ''}
+                    </>
+                  )}
                 </p>
               </div>
             )}

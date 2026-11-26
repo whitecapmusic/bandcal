@@ -37,6 +37,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
+import { toast } from 'sonner';
+
 const EVENT = { ...mockEvent, id: 7 };
 
 let progressHandler: ((ev: { payload: SendProgress }) => void) | null = null;
@@ -100,14 +102,57 @@ describe('SendDialog MAIL-10 event filter', () => {
     await renderAndStartSend();
 
     // Fremdes Event: darf nichts verändern
+    expect(screen.getByText('Wird vorbereitet…')).toBeInTheDocument();
+    expect(screen.queryByText(/0\/0 gesendet/)).not.toBeInTheDocument();
     emit({ event_id: 99, current: 1, total: 3, member_name: 'Fremd' });
     expect(screen.queryByText(/1\/3 gesendet/)).not.toBeInTheDocument();
-    expect(screen.getByText(/0\/0 gesendet/)).toBeInTheDocument();
+    expect(screen.getByText('Wird vorbereitet…')).toBeInTheDocument();
 
     // Eigenes Event: wird angezeigt
     emit({ event_id: 7, current: 1, total: 3, member_name: 'Anna' });
     expect(screen.getByText(/1\/3 gesendet/)).toBeInTheDocument();
 
     await finishSend({ succeeded: 3, failed: 0, skipped: 0, errors: [] });
+  });
+});
+
+describe('SendDialog MAIL-06 result wording (UI-SPEC S6)', () => {
+  it('all skipped -> "Alle Einladungen bereits aktuell"', async () => {
+    await renderAndStartSend();
+    await finishSend({ succeeded: 0, failed: 0, skipped: 3, errors: [] });
+    expect(toast.info).toHaveBeenCalledWith('Alle Einladungen bereits aktuell', {
+      description:
+        'Alle Empfänger haben den aktuellen Stand schon erhalten. Es wurde keine E-Mail versendet.',
+      duration: 4000,
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Versand abgeschlossen: Alle Einladungen bereits aktuell',
+    );
+  });
+
+  it('no recipients -> "Keine Empfänger", never "bereits aktuell"', async () => {
+    await renderAndStartSend();
+    await finishSend({ succeeded: 0, failed: 0, skipped: 0, errors: [] });
+    expect(toast.info).toHaveBeenCalledTimes(1);
+    expect(toast.info).toHaveBeenCalledWith('Keine Empfänger. Es wurde keine E-Mail versendet.', {
+      duration: 4000,
+    });
+    expect(screen.getByRole('status')).not.toHaveTextContent('bereits aktuell');
+  });
+
+  it('partial -> success toast keeps counter and adds skipped description', async () => {
+    await renderAndStartSend();
+    await finishSend({ succeeded: 2, failed: 0, skipped: 1, errors: [] });
+    expect(toast.success).toHaveBeenCalledWith('2/2 Einladungen gesendet', {
+      description: '1 bereits aktuell, übersprungen',
+      duration: 4000,
+    });
+  });
+
+  it('plain success without skipped has no description', async () => {
+    await renderAndStartSend();
+    await finishSend({ succeeded: 2, failed: 0, skipped: 0, errors: [] });
+    expect(toast.success).toHaveBeenCalledWith('2/2 Einladungen gesendet', { duration: 4000 });
   });
 });
