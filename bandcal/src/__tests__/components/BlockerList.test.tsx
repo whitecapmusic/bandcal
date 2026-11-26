@@ -237,4 +237,50 @@ describe('BlockerList — Serien-Lösch-Dialog (D-03/C2, Runde 4/5)', () => {
     expect(screen.queryByRole('button', { name: 'Löschen' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Bearbeiten' })).toBeNull();
   });
+
+  it('D-02: Serien-Dialog stapelt Buttons untereinander in wachsendem Umfang, Abbrechen zuletzt', async () => {
+    const scope: BlockerSeriesScope = { thisMemberCount: 3, totalCount: 6, memberCount: 2 };
+    mockGetBlockerSeriesScope.mockResolvedValueOnce(scope);
+    renderList([seriesBlocker]);
+
+    const dialog = await openDeleteDialogFor('Probe');
+
+    expect(dialog.className).toContain('w-[420px]');
+    const buttons = within(dialog).getAllByRole('button');
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      'Nur diesen',
+      'Alle Wiederholungen (nur dieses Mitglied)',
+      'Für alle Mitglieder löschen',
+      'Abbrechen',
+    ]);
+    for (const b of buttons) {
+      expect(b.className).toContain('w-full');
+    }
+    // die drei Lösch-Optionen verlieren font-medium, Abbrechen bleibt neutral
+    for (const b of buttons.slice(0, 3)) {
+      expect(b.className).not.toContain('font-medium');
+      expect(b.className).toContain('bg-destructive');
+    }
+    const container = buttons[0].parentElement!;
+    expect(container.className).toContain('flex flex-col gap-2');
+    expect(container.className).not.toContain('justify-end');
+    // alle vier teilen sich denselben Container (eine Spalte)
+    expect(buttons.every((b) => b.parentElement === container)).toBe(true);
+  });
+
+  it('D-02: Nicht-Serie behält die horizontale Reihe mit genau einem Löschen-Button', async () => {
+    renderList([legacyFeedBlocker]);
+    fireEvent.click(screen.getByRole('button', { name: /Alter Feed-Termin/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Löschen' }));
+    const dialog = await screen.findByRole('alertdialog');
+
+    const buttons = within(dialog).getAllByRole('button');
+    expect(buttons.map((b) => b.textContent)).toEqual(['Abbrechen', 'Löschen']);
+    const container = buttons[0].parentElement!;
+    expect(container.className).toContain('justify-end');
+    expect(container.className).not.toContain('flex-col');
+    for (const b of buttons) {
+      expect(b.className).not.toContain('w-full');
+    }
+  });
 });

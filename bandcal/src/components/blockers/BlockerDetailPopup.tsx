@@ -7,6 +7,7 @@ import { de } from 'date-fns/locale';
 import { api, type Blocker, type BlockerSeriesScope } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
 import { seriesScopeDescription } from './seriesScopeDescription';
+import { cn } from '@/lib/utils';
 
 interface BlockerDetailPopupProps {
   blocker: Blocker | null;
@@ -138,6 +139,28 @@ export function BlockerDetailPopup({
     onClose();
     onDelete(b, true, true);
   }
+
+  // D-02: gleiche Logik wie BlockerList — ab zwei Lösch-Optionen untereinander, Abbrechen zuletzt.
+  const showThisMemberOption = seriesScope === null || seriesScope.thisMemberCount > 1;
+  const showAllMembersOption = seriesScope === null || seriesScope.memberCount > 1;
+  const stackedDeleteOptions = showThisMemberOption || showAllMembersOption;
+  const deleteOptionClass = cn(
+    'px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors',
+    stackedDeleteOptions ? 'w-full' : 'font-medium',
+  );
+  const cancelButton = (
+    <AlertDialog.Cancel asChild>
+      <button
+        type="button"
+        className={cn(
+          'px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors',
+          stackedDeleteOptions && 'w-full',
+        )}
+      >
+        Abbrechen
+      </button>
+    </AlertDialog.Cancel>
+  );
 
   return (
     <>
@@ -276,46 +299,34 @@ export function BlockerDetailPopup({
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
               {seriesScopeDescription(seriesScope)}
             </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Cancel asChild>
-                <button
-                  type="button"
-                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
-                >
-                  Abbrechen
-                </button>
-              </AlertDialog.Cancel>
+            <div
+              className={stackedDeleteOptions ? 'flex flex-col gap-2' : 'flex justify-end gap-2'}
+            >
+              {!stackedDeleteOptions && cancelButton}
               <AlertDialog.Action asChild>
-                <button
-                  type="button"
-                  onClick={handleDeleteSingle}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-                >
+                <button type="button" onClick={handleDeleteSingle} className={deleteOptionClass}>
                   Nur diesen
                 </button>
               </AlertDialog.Action>
-              {(seriesScope === null || seriesScope.thisMemberCount > 1) && (
+              {showThisMemberOption && (
                 <AlertDialog.Action asChild>
-                  <button
-                    type="button"
-                    onClick={handleDeleteAll}
-                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
-                  >
+                  <button type="button" onClick={handleDeleteAll} className={deleteOptionClass}>
                     Alle Wiederholungen (nur dieses Mitglied)
                   </button>
                 </AlertDialog.Action>
               )}
-              {(seriesScope === null || seriesScope.memberCount > 1) && (
+              {showAllMembersOption && (
                 <AlertDialog.Action asChild>
                   <button
                     type="button"
                     onClick={handleDeleteAllMembers}
-                    className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                    className={deleteOptionClass}
                   >
                     Für alle Mitglieder löschen
                   </button>
                 </AlertDialog.Action>
               )}
+              {stackedDeleteOptions && cancelButton}
             </div>
           </AlertDialog.Content>
         </AlertDialog.Portal>

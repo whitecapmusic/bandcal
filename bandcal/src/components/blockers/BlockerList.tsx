@@ -15,6 +15,7 @@ import { type Blocker, type BlockerSeriesScope, type Member, api } from '@/lib/a
 import { BlockerListRow } from './BlockerListRow';
 import { showApiError } from '@/lib/errors';
 import { seriesScopeDescription } from './seriesScopeDescription';
+import { cn } from '@/lib/utils';
 
 export interface BlockerListHandle {
   scrollToDate: (date: Date) => void;
@@ -147,6 +148,30 @@ export const BlockerList = memo(
 
     const activeMembers = members.filter((m) => m.active === 1);
 
+    // D-02: bei zwei oder mehr Lösch-Optionen (Serie) stehen die Buttons untereinander,
+    // Reihenfolge nach wachsendem Umfang, Abbrechen zuletzt (Radix fokussiert Cancel trotzdem).
+    const isSeriesTarget = Boolean(deleteTarget?.recurrence_group_id);
+    const showThisMemberOption = seriesScope === null || seriesScope.thisMemberCount > 1;
+    const showAllMembersOption = seriesScope === null || seriesScope.memberCount > 1;
+    const stackedDeleteOptions = isSeriesTarget && (showThisMemberOption || showAllMembersOption);
+    const deleteOptionClass = cn(
+      'px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors',
+      stackedDeleteOptions ? 'w-full' : 'font-medium',
+    );
+    const cancelButton = (
+      <AlertDialog.Cancel asChild>
+        <button
+          type="button"
+          className={cn(
+            'px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors',
+            stackedDeleteOptions && 'w-full',
+          )}
+        >
+          Abbrechen
+        </button>
+      </AlertDialog.Cancel>
+    );
+
     return (
       <div className="flex flex-col h-full">
         {/* List header / filters */}
@@ -225,7 +250,7 @@ export const BlockerList = memo(
         <AlertDialog.Root open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
           <AlertDialog.Portal>
             <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-            <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
+            <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[420px] rounded-lg border border-border bg-card p-6 shadow-xl">
               <AlertDialog.Title className="text-base font-semibold mb-2">
                 Blocker löschen?
               </AlertDialog.Title>
@@ -234,38 +259,33 @@ export const BlockerList = memo(
                   ? seriesScopeDescription(seriesScope)
                   : 'Der Blocker wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'}
               </AlertDialog.Description>
-              <div className="flex justify-end gap-2">
-                <AlertDialog.Cancel asChild>
-                  <button
-                    type="button"
-                    className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors"
-                  >
-                    Abbrechen
-                  </button>
-                </AlertDialog.Cancel>
+              <div
+                className={stackedDeleteOptions ? 'flex flex-col gap-2' : 'flex justify-end gap-2'}
+              >
+                {!stackedDeleteOptions && cancelButton}
                 {deleteTarget?.recurrence_group_id ? (
                   <>
                     <button
                       type="button"
                       onClick={() => void handleDeleteConfirm(false, false)}
-                      className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                      className={deleteOptionClass}
                     >
                       Nur diesen
                     </button>
-                    {(seriesScope === null || seriesScope.thisMemberCount > 1) && (
+                    {showThisMemberOption && (
                       <button
                         type="button"
                         onClick={() => void handleDeleteConfirm(true, false)}
-                        className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                        className={deleteOptionClass}
                       >
                         Alle Wiederholungen (nur dieses Mitglied)
                       </button>
                     )}
-                    {(seriesScope === null || seriesScope.memberCount > 1) && (
+                    {showAllMembersOption && (
                       <button
                         type="button"
                         onClick={() => void handleDeleteConfirm(true, true)}
-                        className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                        className={deleteOptionClass}
                       >
                         Für alle Mitglieder löschen
                       </button>
@@ -276,12 +296,13 @@ export const BlockerList = memo(
                     <button
                       type="button"
                       onClick={() => void handleDeleteConfirm(false, false)}
-                      className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                      className={deleteOptionClass}
                     >
                       Löschen
                     </button>
                   </AlertDialog.Action>
                 )}
+                {stackedDeleteOptions && cancelButton}
               </div>
             </AlertDialog.Content>
           </AlertDialog.Portal>
