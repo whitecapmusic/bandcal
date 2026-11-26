@@ -78,6 +78,11 @@ pub struct SendResult {
     pub succeeded: usize,
     pub failed: usize,
     pub errors: Vec<String>,
+    /// MAIL-06: recipients the duplicate guard skipped (already up to date).
+    /// Not part of `total` in progress events. `default` keeps older payloads
+    /// without the field deserializable.
+    #[serde(default)]
+    pub skipped: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +303,77 @@ pub(crate) fn guard_decision(r: std::result::Result<bool, sqlx::Error>) -> Guard
         Ok(false) => GuardDecision::Send,
         Err(e) => GuardDecision::Fail(format!("Versandstatus konnte nicht geprüft werden: {e}")),
     }
+}
+
+/// Owned recipient of an invitation / removed-member CANCEL (`SqliteRow` is not
+/// `Clone`, which `partition_recipients` needs).
+#[derive(Clone)]
+struct EventRecipient {
+    id: i64,
+    name: String,
+    email: String,
+    role: String,
+}
+
+fn event_recipients(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<EventRecipient> {
+    use sqlx::Row;
+    rows.iter()
+        .map(|m| EventRecipient {
+            id: m.get("id"),
+            name: m.get("name"),
+            email: m.get("email"),
+            role: m.get("role"),
+        })
+        .collect()
+}
+
+/// MAIL-06: split `recipients` by the duplicate guard BEFORE any send, so the
+/// progress `total` equals recipients minus skipped and the bar reaches 100 %.
+/// Returns `(to_send, skipped, guard_failed)`:
+/// - `to_send`: guard said Send,
+/// - `skipped`: count already sent at `>= min_seq` (reported, not in `total`),
+/// - `guard_failed`: the guard query errored — fail-closed (MAIL-04), the caller
+///   counts them as failed (never sent, never skipped) with the German message.
+///
+/// Must run under `SEND_LOCK` (same protection as the old inline guard).
+pub(crate) async fn partition_recipients<T: Clone>(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+    min_seq: i64,
+    method: &str,
+    recipients: &[T],
+    member_id_of: impl Fn(&T) -> i64,
+) -> (Vec<T>, usize, Vec<(T, String)>) {
+    let mut to_send = Vec::new();
+    let mut skipped = 0usize;
+    let mut guard_failed = Vec::new();
+    for r in recipients {
+        let member_id = member_id_of(r);
+        match guard_decision(recipient_already_sent(db, event_id, member_id, min_seq, method).await)
+        {
+            GuardDecision::Skip => {
+                log::debug!(
+                    "Ueberspringe {} fuer member_id={}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                    method,
+                    member_id,
+                    min_seq,
+                    event_id
+                );
+                skipped += 1;
+            }
+            GuardDecision::Send => to_send.push(r.clone()),
+            GuardDecision::Fail(msg) => {
+                log::error!(
+                    "Duplikat-Pruefung ({}) fehlgeschlagen fuer member_id={}: {}",
+                    method,
+                    member_id,
+                    msg
+                );
+                guard_failed.push((r.clone(), msg));
+            }
+        }
+    }
+    (to_send, skipped, guard_failed)
 }
 
 /// Build the plain-text email body in German.
@@ -1165,6 +1241,11 @@ pub(crate) async fn send_invitation_inner(
     .fetch_all(db)
     .await?;
 
+    // `SqliteRow` is not `Clone`; `partition_recipients` needs an owned,
+    // cloneable recipient (MAIL-06).
+    let members = event_recipients(&members);
+    let removed_members = event_recipients(&removed_members);
+
     log::info!(
         "send_invitation_inner: {} removed members will receive CANCEL, {} active members will receive REQUEST (event {})",
         removed_members.len(),
@@ -1201,16 +1282,49 @@ pub(crate) async fn send_invitation_inner(
         }
     };
 
-    let total = members.len() + removed_members.len();
+    // MAIL-06: partition up front (still under SEND_LOCK) so `total` only counts
+    // recipients that will really be processed — skipped ones (already up to
+    // date) are reported separately and never inflate/stall the progress bar.
+    let (cancel_to_send, cancel_skipped, cancel_guard_failed) =
+        partition_recipients(db, event_id, event_seq, "CANCEL", &removed_members, |m| {
+            m.id
+        })
+        .await;
+    let (request_to_send, request_skipped, request_guard_failed) =
+        partition_recipients(db, event_id, event_seq, "REQUEST", &members, |m| m.id).await;
+    let skipped = cancel_skipped + request_skipped;
+    let total = cancel_to_send.len()
+        + cancel_guard_failed.len()
+        + request_to_send.len()
+        + request_guard_failed.len();
     log::info!(
-        "E-Mail-Einladung senden: Event {} an {} Empfaenger",
+        "E-Mail-Einladung senden: Event {} an {} Empfaenger ({} bereits aktuell uebersprungen)",
         event_id,
-        total
+        total,
+        skipped
     );
 
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    // Running progress counter: every processed recipient emits exactly one
+    // send_progress, so `done` reaches `total` exactly once.
+    let mut done = 0usize;
+
+    // MAIL-04: a failing guard query fails the recipient closed (never sent,
+    // never skipped) — it is part of `total` and counts as failed.
+    for (member, msg) in cancel_guard_failed
+        .iter()
+        .chain(request_guard_failed.iter())
+    {
+        failed += 1;
+        errors.push(format!("{}: {}", member.name, msg));
+        done += 1;
+        let _ = app.emit(
+            "send_progress",
+            SendProgress::new(event_id, done, total, &member.name, false),
+        );
+    }
     // D-04: Both CANCEL and REQUEST bundles aggregate into the same
     // succeeded/failed/errors counters. Final SendResult is the union.
 
@@ -1228,41 +1342,11 @@ pub(crate) async fn send_invitation_inner(
     // Sent BEFORE the REQUEST bundle so a removed member is informed first.
     // Shares the same SEQUENCE (event_seq) as the REQUEST bundle (D-02) and
     // the same SMTP gate (single test_connection above, D-03).
-    for (rm_idx, member) in removed_members.iter().enumerate() {
-        let member_id: i64 = member.get("id");
-        let member_name: String = member.get("name");
-        let member_email: String = member.get("email");
-
-        // Per-member duplicate guard: skip if CANCEL already sent at >= this sequence
-        // MAIL-04: a failing guard query fails the recipient closed (never a resend).
-        match guard_decision(
-            recipient_already_sent(db, event_id, member_id, event_seq, "CANCEL").await,
-        ) {
-            GuardDecision::Skip => {
-                log::debug!(
-                    "Ueberspringe CANCEL (removed member) {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                    member_email,
-                    event_seq,
-                    event_id
-                );
-                continue;
-            }
-            GuardDecision::Send => {}
-            GuardDecision::Fail(msg) => {
-                log::error!(
-                    "Duplikat-Pruefung (CANCEL removed-member) fehlgeschlagen fuer member_id={}: {}",
-                    member_id,
-                    msg
-                );
-                failed += 1;
-                errors.push(format!("{}: {}", member_name, msg));
-                let _ = app.emit(
-                    "send_progress",
-                    SendProgress::new(event_id, rm_idx + 1, total, &member_name, false),
-                );
-                continue;
-            }
-        }
+    for member in cancel_to_send.iter() {
+        let member_id: i64 = member.id;
+        let member_name: String = member.name.clone();
+        let member_email: String = member.email.clone();
+        // Duplicate guard already ran in `partition_recipients` (MAIL-04/MAIL-06).
 
         // MAIL-01 / Landmine L-1: the removed member is by definition NOT in
         // `all_members` (it was selected via the event_members-anti-join,
@@ -1286,7 +1370,7 @@ pub(crate) async fn send_invitation_inner(
         removed_attendees.push(AttendeeInfo {
             email: member_email.clone(),
             name: member_name.clone(),
-            role: member.get::<String, _>("role"),
+            role: member.role.clone(),
         });
 
         // Build CANCEL ICS — same argument shape as send_event_cancel.
@@ -1404,59 +1488,18 @@ pub(crate) async fn send_invitation_inner(
             }
         }
 
+        done += 1;
         let _ = app.emit(
             "send_progress",
-            SendProgress::new(
-                event_id,
-                rm_idx + 1,
-                total,
-                &member_name,
-                log_status == "sent",
-            ),
+            SendProgress::new(event_id, done, total, &member_name, log_status == "sent"),
         );
     }
 
-    for (i, member) in members.iter().enumerate() {
-        let member_id: i64 = member.get("id");
-        let member_name: String = member.get("name");
-        let member_email: String = member.get("email");
-
-        // Per-member duplicate guard: skip if already sent at this or higher sequence
-        // MAIL-04: a failing guard query fails the recipient closed (never a resend).
-        match guard_decision(
-            recipient_already_sent(db, event_id, member_id, event_seq, "REQUEST").await,
-        ) {
-            GuardDecision::Skip => {
-                log::debug!(
-                    "Ueberspringe {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                    member_email,
-                    event_seq,
-                    event_id
-                );
-                continue;
-            }
-            GuardDecision::Send => {}
-            GuardDecision::Fail(msg) => {
-                log::error!(
-                    "Duplikat-Pruefung (REQUEST) fehlgeschlagen fuer member_id={}: {}",
-                    member_id,
-                    msg
-                );
-                failed += 1;
-                errors.push(format!("{}: {}", member_name, msg));
-                let _ = app.emit(
-                    "send_progress",
-                    SendProgress::new(
-                        event_id,
-                        removed_members.len() + i + 1,
-                        total,
-                        &member_name,
-                        false,
-                    ),
-                );
-                continue;
-            }
-        }
+    for member in request_to_send.iter() {
+        let member_id: i64 = member.id;
+        let member_name: String = member.name.clone();
+        let member_email: String = member.email.clone();
+        // Duplicate guard already ran in `partition_recipients` (MAIL-04/MAIL-06).
 
         // Build ICS for this send
         let ics = build_ics(
@@ -1488,15 +1531,10 @@ pub(crate) async fn send_invitation_inner(
                 );
                 failed += 1;
                 errors.push(format!("{}: {}", member_name, msg));
+                done += 1;
                 let _ = app.emit(
                     "send_progress",
-                    SendProgress::new(
-                        event_id,
-                        removed_members.len() + i + 1,
-                        total,
-                        &member_name,
-                        false,
-                    ),
+                    SendProgress::new(event_id, done, total, &member_name, false),
                 );
                 continue;
             }
@@ -1601,15 +1639,10 @@ pub(crate) async fn send_invitation_inner(
         }
 
         // Emit progress event
+        done += 1;
         let _ = app.emit(
             "send_progress",
-            SendProgress::new(
-                event_id,
-                removed_members.len() + i + 1,
-                total,
-                &member_name,
-                log_status == "sent",
-            ),
+            SendProgress::new(event_id, done, total, &member_name, log_status == "sent"),
         );
     }
 
@@ -1623,6 +1656,7 @@ pub(crate) async fn send_invitation_inner(
         succeeded,
         failed,
         errors,
+        skipped,
     })
 }
 
@@ -1631,6 +1665,7 @@ pub(crate) async fn send_invitation_inner(
 /// so it can be returned from `expanded_cancel_recipients_and_attendees`
 /// without tying its lifetime to the query, and so it can be constructed
 /// and asserted on directly in DB-only regression tests.
+#[derive(Clone)]
 struct CancelRecipient {
     id: i64,
     name: String,
@@ -1886,48 +1921,34 @@ pub(crate) async fn send_cancel_inner(
         .fetch_one(db)
         .await?;
 
-    let total = members.len();
+    // MAIL-06: partition up front (under SEND_LOCK) — `total` excludes skipped
+    // recipients, guard errors count as failed and are part of `total`.
+    let (to_send, skipped, guard_failed) =
+        partition_recipients(db, event_id, event_seq, "CANCEL", &members, |m| m.id).await;
+    let total = to_send.len() + guard_failed.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut done = 0usize;
 
     let reason_str = cancel_reason.as_deref();
 
-    for (i, member) in members.iter().enumerate() {
+    // MAIL-04: guard query failed -> failed closed (never sent, never skipped).
+    for (member, msg) in guard_failed.iter() {
+        failed += 1;
+        errors.push(format!("{}: {}", member.name, msg));
+        done += 1;
+        let _ = app.emit(
+            "send_progress",
+            SendProgress::new(event_id, done, total, &member.name, false),
+        );
+    }
+
+    for member in to_send.iter() {
         let member_id: i64 = member.id;
         let member_name: String = member.name.clone();
         let member_email: String = member.email.clone();
-
-        // Per-member duplicate guard: skip if already sent CANCEL at this or higher sequence
-        // MAIL-04: a failing guard query fails the recipient closed (never a resend).
-        match guard_decision(
-            recipient_already_sent(db, event_id, member_id, event_seq, "CANCEL").await,
-        ) {
-            GuardDecision::Skip => {
-                log::debug!(
-                    "Ueberspringe CANCEL {}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                    member_email,
-                    event_seq,
-                    event_id
-                );
-                continue;
-            }
-            GuardDecision::Send => {}
-            GuardDecision::Fail(msg) => {
-                log::error!(
-                    "Duplikat-Pruefung (CANCEL) fehlgeschlagen fuer member_id={}: {}",
-                    member_id,
-                    msg
-                );
-                failed += 1;
-                errors.push(format!("{}: {}", member_name, msg));
-                let _ = app.emit(
-                    "send_progress",
-                    SendProgress::new(event_id, i + 1, total, &member_name, false),
-                );
-                continue;
-            }
-        }
+        // Duplicate guard already ran in `partition_recipients` (MAIL-04/MAIL-06).
 
         let ics = build_ics(
             "CANCEL",
@@ -2039,9 +2060,10 @@ pub(crate) async fn send_cancel_inner(
             }
         }
 
+        done += 1;
         let _ = app.emit(
             "send_progress",
-            SendProgress::new(event_id, i + 1, total, &member_name, log_status == "sent"),
+            SendProgress::new(event_id, done, total, &member_name, log_status == "sent"),
         );
     }
 
@@ -2049,6 +2071,7 @@ pub(crate) async fn send_cancel_inner(
         succeeded,
         failed,
         errors,
+        skipped,
     })
 }
 
@@ -2730,14 +2753,22 @@ mod tests {
             "pub(crate) async fn send_cancel_inner(",
         ] {
             let start = src.find(entry).expect("entry point present");
+            // Bound to the function body (first closing brace at column 0), so a
+            // later occurrence elsewhere in the file can never satisfy the order.
             let body = &src[start..];
+            let body = &body[..body.find("\n}\n").expect("end of function")];
             let lock = body
                 .find("acquire_send_lock().await")
                 .unwrap_or_else(|| panic!("{entry} must take the send lock"));
+            // MAIL-06: the duplicate guard now runs in `partition_recipients`
+            // (built on `recipient_already_sent` + `guard_decision`).
             let guard = body
-                .find("recipient_already_sent(")
-                .expect("guard query present");
-            let send = body.find("mailer.send").expect("SMTP send present");
+                .find("partition_recipients(")
+                .unwrap_or_else(|| panic!("{entry} must run the duplicate guard"));
+            // rustfmt splits `mailer.send(..)` over two lines, so match the call
+            // itself (`.send(email)`), never a `mailer.send` literal — that would
+            // only ever match this test's own source text.
+            let send = body.find(".send(email)").expect("SMTP send present");
             assert!(
                 lock < guard,
                 "{entry}: lock must precede the duplicate guard"
@@ -2776,6 +2807,96 @@ mod tests {
             vec!["pub struct SendProgress {", "impl SendProgress {"],
             "emit sites must go through SendProgress::new"
         );
+    }
+
+    // ----- MAIL-06: partition recipients up front (skipped + correct total) -----
+
+    /// Seed event 1 (sequence 2) with members 1..=3; member 1 already received a
+    /// REQUEST at the current sequence.
+    async fn seed_three_recipients_one_sent(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 1, "CONFIRMED", 2).await;
+        for (id, name, email) in [
+            (1, "Anna", "anna@band.de"),
+            (2, "Bert", "bert@band.de"),
+            (3, "Cora", "cora@band.de"),
+        ] {
+            insert_member(pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(pool, 1, id).await;
+        }
+        insert_log_row(pool, 1, 1, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+    }
+
+    #[test]
+    fn mail06_partition_counts_skipped() {
+        block_on(async {
+            let pool = mem_pool().await;
+            seed_three_recipients_one_sent(&pool).await;
+
+            let (to_send, skipped, guard_failed) =
+                partition_recipients(&pool, 1, 2, "REQUEST", &[1i64, 2, 3], |m| *m).await;
+
+            // 2 sent + 1 skipped -> total (to_send + guard_failed) is 2, not 3.
+            assert_eq!(to_send, vec![2, 3]);
+            assert_eq!(skipped, 1);
+            assert!(guard_failed.is_empty());
+            assert_eq!(to_send.len() + guard_failed.len(), 2);
+
+            // A higher sequence invalidates the earlier send: nobody is skipped.
+            let (to_send, skipped, guard_failed) =
+                partition_recipients(&pool, 1, 3, "REQUEST", &[1i64, 2, 3], |m| *m).await;
+            assert_eq!((to_send.len(), skipped, guard_failed.len()), (3, 0, 0));
+
+            // Everybody up to date: boundary — nothing to send, nothing failed.
+            insert_log_row(&pool, 1, 2, 2, "REQUEST", "sent", "2026-11-26 10:00:01").await;
+            insert_log_row(&pool, 1, 3, 2, "REQUEST", "sent", "2026-11-26 10:00:02").await;
+            let (to_send, skipped, guard_failed) =
+                partition_recipients(&pool, 1, 2, "REQUEST", &[1i64, 2, 3], |m| *m).await;
+            assert_eq!((to_send.len(), skipped, guard_failed.len()), (0, 3, 0));
+        });
+    }
+
+    #[test]
+    fn mail06_partition_guard_error_is_failed() {
+        block_on(async {
+            let pool = mem_pool().await;
+            pool.close().await;
+
+            let (to_send, skipped, guard_failed) =
+                partition_recipients(&pool, 1, 2, "REQUEST", &[1i64, 2, 3], |m| *m).await;
+
+            // Fail-closed: never sent, never skipped — all three count as failed.
+            assert!(to_send.is_empty());
+            assert_eq!(skipped, 0);
+            assert_eq!(guard_failed.len(), 3);
+            for (_, msg) in &guard_failed {
+                assert!(
+                    msg.starts_with("Versandstatus konnte nicht geprüft werden"),
+                    "German error text expected, got {msg:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn mail06_partition_empty() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let none: [i64; 0] = [];
+            let (to_send, skipped, guard_failed) =
+                partition_recipients(&pool, 1, 2, "REQUEST", &none, |m| *m).await;
+            assert!(to_send.is_empty());
+            assert_eq!(skipped, 0);
+            assert!(guard_failed.is_empty());
+        });
+    }
+
+    #[test]
+    fn mail06_send_result_deserializes_without_skipped() {
+        let r: SendResult = serde_json::from_str(r#"{"succeeded":2,"failed":1,"errors":["x"]}"#)
+            .expect("old payload without skipped must still deserialize");
+        assert_eq!((r.succeeded, r.failed, r.skipped), (2, 1, 0));
+        let v = serde_json::to_value(&r).expect("serialize");
+        assert_eq!(v["skipped"], 0, "skipped is always serialized: {v}");
     }
 
     // ----- MAIL-07: same-second log rows resolve to the highest id -----
