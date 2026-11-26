@@ -63,6 +63,66 @@ fn validate_event_status(
     Ok(())
 }
 
+/// EVT-05: fail-closed Eingabepruefung fuer create_event / update_event.
+///
+/// Laeuft VOR `db.begin()`, damit eine abgelehnte Anfrage nichts schreibt.
+/// Gibt das (ggf. normalisierte) `end_at` zurueck.
+///
+/// - Titel darf nach `trim()` nicht leer sein.
+/// - `start_at` und `end_at` muessen strikt RFC 3339 sein. Bewusst NICHT
+///   `normalize_datetime_to_canonical`: das gibt bei Parse-Fehlern die Eingabe
+///   unveraendert zurueck und wuerde Muell durchlassen.
+/// - D-13: `end >= start` genuegt (nur `end < start` wird abgelehnt). iCloud
+///   liefert Nulldauer-Termine (DTEND == DTSTART), die weiterleitbar sind.
+/// - D-13 Altlast: ein ganztaegiger iCloud-Termin mit DTEND == DTSTART wurde vor
+///   dem Fix in `parse_ics_event` als `<Starttag - 1>T23:59:59.000Z` gecacht
+///   (icloud_events behaelt den Wert bis zum naechsten vollen REPORT) und per
+///   BatchForwardDialog an `create_event` weitergereicht. Dieses exakte Muster
+///   wird auf `<Starttag>T23:59:59.000Z` normalisiert statt abgelehnt.
+fn validate_event_input(
+    title: &str,
+    start_at: &str,
+    end_at: &str,
+    all_day: bool,
+) -> crate::error::Result<String> {
+    use chrono::DateTime;
+
+    if title.trim().is_empty() {
+        return Err(crate::error::AppError::Other(
+            "Titel darf nicht leer sein".to_string(),
+        ));
+    }
+
+    let parse = |value: &str| {
+        DateTime::parse_from_rfc3339(value).map_err(|_| {
+            crate::error::AppError::Other(format!(
+                "Ungültiges Datum: {}",
+                value.chars().take(40).collect::<String>()
+            ))
+        })
+    };
+    let start = parse(start_at)?;
+    let end = parse(end_at)?;
+
+    if end >= start {
+        return Ok(end_at.to_string());
+    }
+
+    if all_day {
+        let start_day = start.naive_utc().date();
+        if let Some(previous_day) = start_day.pred_opt() {
+            let legacy_end = format!("{}T23:59:59.000Z", previous_day.format("%Y-%m-%d"));
+            if normalize_datetime_to_canonical(end_at) == legacy_end {
+                return Ok(format!("{}T23:59:59.000Z", start_day.format("%Y-%m-%d")));
+            }
+        }
+    }
+
+    Err(crate::error::AppError::Other(
+        "Ende darf nicht vor dem Beginn liegen".to_string(),
+    ))
+}
+
 /// List all events ordered by start_at ascending.
 #[tauri::command]
 pub async fn list_events(state: State<'_, AppState>) -> Result<Vec<Event>> {
@@ -93,17 +153,58 @@ pub async fn create_event(
     status: String,
     recipient_ids: Vec<i64>,
 ) -> Result<i64> {
+    create_event_inner(
+        &state.db,
+        title,
+        start_at,
+        end_at,
+        location,
+        description,
+        manager_notes,
+        all_day,
+        event_type,
+        status,
+        recipient_ids,
+    )
+    .await
+}
+
+/// Inner impl callable without Tauri `State` (for tests).
+#[allow(clippy::too_many_arguments)]
+async fn create_event_inner(
+    db: &sqlx::SqlitePool,
+    title: String,
+    start_at: String,
+    end_at: String,
+    location: Option<String>,
+    description: Option<String>,
+    manager_notes: Option<String>,
+    all_day: bool,
+    event_type: String,
+    status: String,
+    recipient_ids: Vec<i64>,
+) -> Result<i64> {
     log::info!("Event erstellt: {} ({})", title, event_type);
 
     validate_event_status(&status, &event_type, None)?;
+    // EVT-05: VOR db.begin(), damit eine abgelehnte Anfrage nichts schreibt.
+    let end_at = validate_event_input(&title, &start_at, &end_at, all_day)?;
 
     // Normalize datetimes to canonical .000Z format before DB write
     let start_at = normalize_datetime_to_canonical(&start_at);
     let end_at = normalize_datetime_to_canonical(&end_at);
 
+    // Doppelte Empfaenger-IDs ([3,3,5]) wuerden am UNIQUE-Index von
+    // event_members scheitern und die ganze Transaktion abbrechen.
+    let recipient_ids: Vec<i64> = recipient_ids
+        .into_iter()
+        .collect::<std::collections::BTreeSet<i64>>()
+        .into_iter()
+        .collect();
+
     let uid = Uuid::new_v4().to_string();
 
-    let mut tx = state.db.begin().await?;
+    let mut tx = db.begin().await?;
 
     let result = sqlx::query(
         "INSERT INTO events (uid, title, start_at, end_at, location, description, manager_notes, all_day, event_type, status) \
@@ -160,14 +261,59 @@ pub async fn update_event(
     status: String,
     recipient_ids: Vec<i64>,
 ) -> Result<()> {
+    update_event_inner(
+        &state.db,
+        id,
+        title,
+        start_at,
+        end_at,
+        location,
+        description,
+        manager_notes,
+        all_day,
+        event_type,
+        status,
+        recipient_ids,
+    )
+    .await
+}
+
+/// Inner impl callable without Tauri `State` (for tests).
+#[allow(clippy::too_many_arguments)]
+async fn update_event_inner(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    title: String,
+    start_at: String,
+    end_at: String,
+    location: Option<String>,
+    description: Option<String>,
+    manager_notes: Option<String>,
+    all_day: bool,
+    event_type: String,
+    status: String,
+    recipient_ids: Vec<i64>,
+) -> Result<()> {
     log::info!("Event aktualisiert: {}", id);
+
+    // EVT-05: Eingabepruefung VOR db.begin() -- eine abgelehnte Anfrage
+    // laesst events und event_members unveraendert.
+    let end_at = validate_event_input(&title, &start_at, &end_at, all_day)?;
+
+    // Doppelte Empfaenger-IDs zusammenfuehren (sonst UNIQUE-Verletzung und
+    // falscher ics_changed-Vergleich weiter unten).
+    let recipient_ids: Vec<i64> = recipient_ids
+        .into_iter()
+        .collect::<std::collections::BTreeSet<i64>>()
+        .into_iter()
+        .collect();
 
     // M-5: read the old row and recipients INSIDE the transaction so the diff
     // (and the SEQUENCE bump it drives) is computed against the same snapshot
     // that the UPDATE writes. Reading on &state.db before begin() left a TOCTOU
     // window where a concurrent writer (e.g. a CalDAV sync) could change the row
     // between read and write, yielding a stale diff / wrong sequence increment.
-    let mut tx = state.db.begin().await?;
+    let mut tx = db.begin().await?;
 
     let existing = sqlx::query(
         "SELECT title, start_at, end_at, location, description, all_day, status \
@@ -1218,6 +1364,407 @@ mod tests {
             let pool = setup_pool().await;
             let result = update_event_status_inner(&pool, 12345, "CONFIRMED".to_string()).await;
             assert!(result.is_err(), "missing event id must error");
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // EVT-05: fail-closed Eingabepruefung (D-13: end >= start erlaubt)
+    // ---------------------------------------------------------------------
+
+    async fn evt05_create(
+        pool: &sqlx::SqlitePool,
+        title: &str,
+        start_at: &str,
+        end_at: &str,
+        all_day: bool,
+        recipient_ids: Vec<i64>,
+    ) -> Result<i64> {
+        create_event_inner(
+            pool,
+            title.to_string(),
+            start_at.to_string(),
+            end_at.to_string(),
+            None,
+            None,
+            None,
+            all_day,
+            "Gig".to_string(),
+            "TENTATIVE".to_string(),
+            recipient_ids,
+        )
+        .await
+    }
+
+    async fn evt05_event_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(pool)
+            .await
+            .expect("count events")
+    }
+
+    async fn evt05_seed_member(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query("INSERT OR IGNORE INTO members (id, name, email, active) VALUES (?, ?, ?, 1)")
+            .bind(id)
+            .bind(format!("M{}", id))
+            .bind(format!("m{}@test.local", id))
+            .execute(pool)
+            .await
+            .expect("insert member");
+    }
+
+    #[test]
+    fn evt05_rejects_blank_title() {
+        block_on(async {
+            let pool = setup_pool().await;
+            for title in ["", "   ", "\t\n"] {
+                let r = evt05_create(
+                    &pool,
+                    title,
+                    "2026-11-26T18:00:00.000Z",
+                    "2026-11-26T20:00:00.000Z",
+                    false,
+                    vec![],
+                )
+                .await;
+                let msg = r.expect_err("blank title must be rejected").to_string();
+                assert!(msg.contains("Titel"), "German message expected: {msg}");
+            }
+            assert_eq!(evt05_event_count(&pool).await, 0, "nothing written");
+        });
+    }
+
+    #[test]
+    fn evt05_rejects_bad_date_format() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let good = "2026-11-26T18:00:00.000Z";
+            for bad in [
+                "",
+                "garbage",
+                "2026-11-26",
+                "26.11.2026 18:00",
+                "2026-13-40T00:00:00Z",
+            ] {
+                assert!(
+                    evt05_create(&pool, "Gig", bad, good, false, vec![])
+                        .await
+                        .is_err(),
+                    "bad start {bad:?} must be rejected"
+                );
+                assert!(
+                    evt05_create(&pool, "Gig", good, bad, false, vec![])
+                        .await
+                        .is_err(),
+                    "bad end {bad:?} must be rejected"
+                );
+            }
+            // Fehlermeldung kuerzt den Wert auf 40 Zeichen.
+            let long = "x".repeat(200);
+            let msg = evt05_create(&pool, "Gig", &long, good, false, vec![])
+                .await
+                .expect_err("long garbage")
+                .to_string();
+            assert!(msg.contains("Ungültiges Datum"), "{msg}");
+            assert!(msg.len() < 120, "value must be truncated: {msg}");
+            assert_eq!(evt05_event_count(&pool).await, 0, "nothing written");
+        });
+    }
+
+    #[test]
+    fn evt05_rejects_end_before_start() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // eine Sekunde davor
+            let r = evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T18:00:00.000Z",
+                "2026-11-26T17:59:59.000Z",
+                false,
+                vec![],
+            )
+            .await;
+            assert!(r.is_err(), "end 1s before start must be rejected");
+            // Ganztaegig: Ende zwei Tage vor Start (kein Legacy-Muster)
+            let r = evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T00:00:00.000Z",
+                "2026-11-24T23:59:59.000Z",
+                true,
+                vec![],
+            )
+            .await;
+            assert!(r.is_err(), "all-day end two days before start rejected");
+            // Legacy-Muster gilt nur fuer ganztaegige Termine
+            let r = evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T00:00:00.000Z",
+                "2026-11-25T23:59:59.000Z",
+                false,
+                vec![],
+            )
+            .await;
+            assert!(r.is_err(), "legacy pattern is all-day only");
+            assert_eq!(evt05_event_count(&pool).await, 0, "nothing written");
+        });
+    }
+
+    #[test]
+    fn evt05_accepts_zero_duration_timed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let id = evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T18:00:00.000Z",
+                "2026-11-26T18:00:00.000Z",
+                false,
+                vec![],
+            )
+            .await
+            .expect("start == end is valid for timed events (D-13)");
+            assert!(id > 0);
+        });
+    }
+
+    #[test]
+    fn evt05_accepts_all_day_same_day() {
+        block_on(async {
+            let pool = setup_pool().await;
+            evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T00:00:00.000Z",
+                "2026-11-26T23:59:59.000Z",
+                true,
+                vec![],
+            )
+            .await
+            .expect("all-day same day");
+            evt05_create(
+                &pool,
+                "Gig2",
+                "2026-11-26T00:00:00.000Z",
+                "2026-11-26T00:00:00.000Z",
+                true,
+                vec![],
+            )
+            .await
+            .expect("all-day start == end");
+            assert_eq!(evt05_event_count(&pool).await, 2);
+        });
+    }
+
+    /// D-13: ein vor dem ICS-Fix gecachter ganztaegiger iCloud-Termin mit
+    /// DTEND == DTSTART hat `end = Vortag T23:59:59.000Z`. Das wird per
+    /// BatchForwardDialog an create_event gereicht und darf nicht abgelehnt werden.
+    #[test]
+    fn evt05_normalises_legacy_all_day_previous_day_end() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let id = evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T00:00:00.000Z",
+                "2026-11-25T23:59:59.000Z",
+                true,
+                vec![],
+            )
+            .await
+            .expect("legacy artefact must be accepted (D-13)");
+            let end: String = sqlx::query_scalar("SELECT end_at FROM events WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+            assert_eq!(end, "2026-11-26T23:59:59.000Z", "normalised to start day");
+
+            // Monatsgrenze: Vortag ist der letzte Tag des Vormonats
+            let id2 = evt05_create(
+                &pool,
+                "Gig2",
+                "2026-12-01T00:00:00.000Z",
+                "2026-11-30T23:59:59.000Z",
+                true,
+                vec![],
+            )
+            .await
+            .expect("legacy artefact across month boundary");
+            let end2: String = sqlx::query_scalar("SELECT end_at FROM events WHERE id = ?")
+                .bind(id2)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+            assert_eq!(end2, "2026-12-01T23:59:59.000Z");
+        });
+    }
+
+    #[test]
+    fn evt05_accepts_frontend_all_day_format() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let id = evt05_create(
+                &pool,
+                "Festival",
+                "2026-11-26T00:00:00.000Z",
+                "2026-11-28T23:59:59.000Z",
+                true,
+                vec![],
+            )
+            .await
+            .expect("frontend all-day format");
+            let row = sqlx::query("SELECT start_at, end_at FROM events WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+            assert_eq!(row.get::<String, _>("start_at"), "2026-11-26T00:00:00.000Z");
+            assert_eq!(row.get::<String, _>("end_at"), "2026-11-28T23:59:59.000Z");
+            // Timed buildLocalISO-Format
+            evt05_create(
+                &pool,
+                "Probe",
+                "2026-11-26T19:00:00.000Z",
+                "2026-11-26T21:30:00.000Z",
+                false,
+                vec![],
+            )
+            .await
+            .expect("frontend timed format");
+        });
+    }
+
+    #[test]
+    fn evt05_dedupes_recipient_ids() {
+        block_on(async {
+            let pool = setup_pool().await;
+            evt05_seed_member(&pool, 3).await;
+            evt05_seed_member(&pool, 5).await;
+            let id = evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T18:00:00.000Z",
+                "2026-11-26T20:00:00.000Z",
+                false,
+                vec![3, 3, 5],
+            )
+            .await
+            .expect("duplicate recipients must not abort the transaction");
+            let n: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_members WHERE event_id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            assert_eq!(n, 2, "exactly two event_members rows");
+
+            // Gleiche Luecke im Update-Pfad
+            update_event_inner(
+                &pool,
+                id,
+                "Gig".to_string(),
+                "2026-11-26T18:00:00.000Z".to_string(),
+                "2026-11-26T20:00:00.000Z".to_string(),
+                None,
+                None,
+                None,
+                false,
+                "Gig".to_string(),
+                "TENTATIVE".to_string(),
+                vec![5, 5, 3, 3],
+            )
+            .await
+            .expect("update with duplicate recipients");
+            let n: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_members WHERE event_id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            assert_eq!(n, 2);
+            let seq: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("seq");
+            assert_eq!(seq, 0, "same recipient set must not bump the sequence");
+        });
+    }
+
+    #[test]
+    fn evt05_rejected_update_leaves_row_unchanged() {
+        block_on(async {
+            let pool = setup_pool().await;
+            evt05_seed_member(&pool, 3).await;
+            let id = evt05_create(
+                &pool,
+                "Gig",
+                "2026-11-26T18:00:00.000Z",
+                "2026-11-26T20:00:00.000Z",
+                false,
+                vec![3],
+            )
+            .await
+            .expect("create");
+
+            let before = sqlx::query(
+                "SELECT title, start_at, end_at, sequence, updated_at FROM events WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+
+            for (title, start, end) in [
+                ("  ", "2026-11-26T18:00:00.000Z", "2026-11-26T20:00:00.000Z"),
+                ("Neu", "nonsense", "2026-11-26T20:00:00.000Z"),
+                (
+                    "Neu",
+                    "2026-11-26T18:00:00.000Z",
+                    "2026-11-26T17:00:00.000Z",
+                ),
+            ] {
+                let r = update_event_inner(
+                    &pool,
+                    id,
+                    title.to_string(),
+                    start.to_string(),
+                    end.to_string(),
+                    None,
+                    None,
+                    None,
+                    false,
+                    "Gig".to_string(),
+                    "TENTATIVE".to_string(),
+                    vec![],
+                )
+                .await;
+                assert!(r.is_err(), "{title:?}/{start}/{end} must be rejected");
+            }
+
+            let after = sqlx::query(
+                "SELECT title, start_at, end_at, sequence, updated_at FROM events WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+            for col in ["title", "start_at", "end_at", "updated_at"] {
+                assert_eq!(before.get::<String, _>(col), after.get::<String, _>(col));
+            }
+            assert_eq!(
+                before.get::<i64, _>("sequence"),
+                after.get::<i64, _>("sequence")
+            );
+            let n: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_members WHERE event_id = ?")
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            assert_eq!(n, 1, "event_members untouched by rejected update");
         });
     }
 }
