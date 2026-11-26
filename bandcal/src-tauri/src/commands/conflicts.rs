@@ -197,7 +197,8 @@ pub(crate) async fn get_conflicts_for_events_inner(
            AND b.start_at < e.end_at \
            AND b.end_at > e.start_at \
            AND m.active = 1 \
-           AND m.role != 'Manager'",
+           AND m.role != 'Manager' \
+           AND e.status != 'CANCELLED'",
         placeholders
     );
 
@@ -319,6 +320,54 @@ mod tests {
                 std::collections::HashSet::from([musiker_id])
             );
             assert_eq!(live_member_ids, batch_member_ids);
+        });
+    }
+
+    /// BLOCK-09: Ein abgesagtes Event darf in keiner Ansicht ein Konflikt-Badge
+    /// tragen (Liste, Popup, Kalender, Dashboard lesen alle diese Abfrage).
+    #[test]
+    fn block09_cancelled_event_has_no_conflicts() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (_m, _musiker, event_id) =
+                seed_manager_and_musiker_with_overlapping_blockers(&pool).await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = ?")
+                .bind(event_id)
+                .execute(&pool)
+                .await
+                .expect("cancel event");
+
+            let conflicts = get_conflicts_for_events_inner(&pool, vec![event_id])
+                .await
+                .expect("get_conflicts_for_events_inner");
+            assert!(
+                conflicts.is_empty(),
+                "CANCELLED event must have no conflicts, got {}",
+                conflicts.len()
+            );
+        });
+    }
+
+    /// BLOCK-09: Die uebrigen Status behalten ihre Konflikte.
+    #[test]
+    fn block09_confirmed_event_keeps_conflicts() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (_m, musiker_id, event_id) =
+                seed_manager_and_musiker_with_overlapping_blockers(&pool).await;
+            for status in ["TENTATIVE", "NEGOTIATING", "CONFIRMED"] {
+                sqlx::query("UPDATE events SET status = ? WHERE id = ?")
+                    .bind(status)
+                    .bind(event_id)
+                    .execute(&pool)
+                    .await
+                    .expect("set status");
+                let conflicts = get_conflicts_for_events_inner(&pool, vec![event_id])
+                    .await
+                    .expect("get_conflicts_for_events_inner");
+                assert_eq!(conflicts.len(), 1, "status {status} keeps its conflict");
+                assert_eq!(conflicts[0].member_id, musiker_id);
+            }
         });
     }
 
