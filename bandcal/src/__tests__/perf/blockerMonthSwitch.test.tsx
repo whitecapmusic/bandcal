@@ -1,0 +1,167 @@
+import { Profiler, act } from 'react';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
+import { makeBlockerDataset } from '@/__tests__/fixtures/blockerDataset';
+import { parseLocalISO } from '@/lib/dates';
+import Sperrtermine from '@/routes/Sperrtermine';
+
+// parseLocalISO zaehlen, ohne das Verhalten zu aendern (Original wird durchgereicht).
+vi.mock('@/lib/dates', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/dates')>();
+  return { ...original, parseLocalISO: vi.fn(original.parseLocalISO) };
+});
+
+const dataset = makeBlockerDataset();
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      listBlockers: () => Promise.resolve(dataset.blockers),
+      listMembers: () => Promise.resolve(dataset.members),
+      listEvents: () => Promise.resolve([]),
+      getBlockerSeriesScope: () => Promise.resolve(null),
+      deleteBlocker: () => Promise.resolve(null),
+    },
+  };
+});
+
+// Kein SyncProvider noetig: Sperrtermine nutzt nur triggerFullSync.
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ triggerFullSync: vi.fn(() => Promise.resolve()) }),
+}));
+
+const WARMUP_SWITCHES = 2;
+const MEASURED_SWITCHES = 7;
+
+interface SwitchSample {
+  parseCalls: number;
+  actualDuration: number;
+  wallMs: number;
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** Rendert die echte Route und misst MEASURED_SWITCHES Monatswechsel nach einem Warm-up. */
+async function measureMonthSwitches(): Promise<SwitchSample[]> {
+  let profilerSum = 0;
+  const onRender = (_id: string, _phase: string, actualDuration: number) => {
+    profilerSum += actualDuration;
+  };
+
+  render(
+    <MemoryRouter>
+      <Profiler id="sperrtermine" onRender={onRender}>
+        <Sperrtermine />
+      </Profiler>
+    </MemoryRouter>,
+  );
+
+  // Warten, bis Daten geladen und die Liste Zeilen zeigt.
+  // Billiger DOM-Check statt Text-Query: bei ~1500 Zeilen waere findAllByText selbst der Engpass.
+  await waitFor(() => expect(document.querySelector('[data-date]')).not.toBeNull(), {
+    timeout: 15000,
+  });
+  // getByLabelText statt getByRole: die Rollen-Query berechnet den Accessibility-Tree des
+  // gesamten DOMs und brauchte bei ~1500 Zeilen ~50 s (der Button hat aria-label 'Nächster Monat').
+  const nextButton = screen.getByLabelText('Nächster Monat');
+
+  const parseMock = vi.mocked(parseLocalISO);
+  const samples: SwitchSample[] = [];
+
+  for (let i = 0; i < WARMUP_SWITCHES + MEASURED_SWITCHES; i++) {
+    const callsBefore = parseMock.mock.calls.length;
+    profilerSum = 0;
+    const t0 = performance.now();
+    act(() => {
+      fireEvent.click(nextButton);
+    });
+    const wallMs = performance.now() - t0;
+    if (i >= WARMUP_SWITCHES) {
+      samples.push({
+        parseCalls: parseMock.mock.calls.length - callsBefore,
+        actualDuration: profilerSum,
+        wallMs,
+      });
+    }
+  }
+  return samples;
+}
+
+beforeAll(() => {
+  // react-resizable-panels braucht ResizeObserver, den jsdom nicht liefert.
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  }
+});
+
+let warnCalls = 0;
+
+beforeEach(() => {
+  // BlockerList parst den dateKey ohne Z und warnt dabei pro Gruppe (bestehendes Verhalten).
+  // Der Aufruf bleibt echt, nur die Ausgabe wird unterdrueckt und mitgezaehlt.
+  warnCalls = 0;
+  vi.spyOn(console, 'warn').mockImplementation(() => {
+    warnCalls++;
+  });
+  // Nur Date einfrieren: Timer, Promises und requestAnimationFrame bleiben echt,
+  // damit React und findBy* normal laufen. Juni 2026 liegt im Datensatz (ab 2026-01-01).
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-06-15T12:00:00'));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('Sperrtermine Monatswechsel (D-03 Messung)', () => {
+  it('dataset has the Phase-3 shape', () => {
+    const { blockers, members } = makeBlockerDataset();
+    const manual = blockers.filter((b) => b.source === 'manual');
+    const feed = blockers.filter((b) => b.source === 'feed');
+    const seriesSizes = new Map<string, number>();
+    for (const b of manual) {
+      const key = b.recurrence_group_id ?? '';
+      seriesSizes.set(key, (seriesSizes.get(key) ?? 0) + 1);
+    }
+    expect(blockers).toHaveLength(1471);
+    expect(manual).toHaveLength(1364);
+    expect(feed).toHaveLength(107);
+    expect(Math.max(...seriesSizes.values())).toBe(730);
+    expect([...seriesSizes.values()].sort((a, b) => b - a)).toEqual([730, 260, 200, 90, 50, 34]);
+    expect(members).toHaveLength(5);
+    // deterministisch: zweimal erzeugt -> identisch
+    expect(makeBlockerDataset()).toEqual(makeBlockerDataset());
+  });
+
+  it('measures the month switch', async () => {
+    const samples = await measureMonthSwitches();
+    const parse = samples.map((s) => s.parseCalls);
+    const duration = samples.map((s) => s.actualDuration);
+    const wall = samples.map((s) => s.wallMs);
+    const fmt = (v: number[]) =>
+      `median ${median(v).toFixed(1)} / max ${Math.max(...v).toFixed(1)}`;
+    console.log(
+      [
+        `[perf] Monatswechsel x${MEASURED_SWITCHES} (nach ${WARMUP_SWITCHES} Warm-up), ${dataset.blockers.length} Blocker`,
+        `[perf] parseLocalISO per switch: ${fmt(parse)}`,
+        `[perf] Profiler actualDuration ms: ${fmt(duration)}`,
+        `[perf] wall ms: ${fmt(wall)}`,
+        `[perf] console.warn calls (gesamt, inkl. Laden): ${warnCalls}`,
+      ].join('\n'),
+    );
+    expect(samples).toHaveLength(MEASURED_SWITCHES);
+  }, 60000);
+});
