@@ -173,16 +173,35 @@ pub async fn caldav_request(
         log::error!("CalDAV 401 -- App-Passwort ungueltig");
         Err(CaldavError::Unauthorized)
     } else {
-        log::error!(
-            "CalDAV-Fehler {}: {}",
-            status,
-            text.chars().take(500).collect::<String>()
-        );
-        Err(CaldavError::Other(format!(
-            "CalDAV-Fehler {}: {}",
-            status, text
-        )))
+        log::error!("CalDAV-Fehler {}: {}", status, cap_error_body(&text));
+        Err(CaldavError::Other(format_request_error(status, &text)))
     }
+}
+
+/// Maximale Anzahl Zeichen des Server-Bodys in einer Fehlermeldung (CAL-10).
+const MAX_ERROR_BODY_CHARS: usize = 500;
+
+/// Kappt einen Server-Body fuer Fehlertexte auf hoechstens 500 Unicode-Skalarwerte
+/// (CAL-10). Zaehlt Zeichen, nicht Bytes, trennt also nie ein Multibyte-Zeichen.
+/// Kein Suffix: die Kappe ist exakt und testbar. `read_body_capped` begrenzt das
+/// Lesen (25 MB), diese Funktion begrenzt nur die Meldung, die im Toast landet.
+pub(crate) fn cap_error_body(body: &str) -> String {
+    body.chars().take(MAX_ERROR_BODY_CHARS).collect()
+}
+
+/// Generischer CalDAV-Anfragefehler: Status-Praefix zuerst, danach der gekappte Body.
+fn format_request_error(status: impl std::fmt::Display, body: &str) -> String {
+    format!("CalDAV-Fehler {}: {}", status, cap_error_body(body))
+}
+
+/// CalDAV-PUT-Fehler: Status-Praefix zuerst, danach der gekappte Body.
+fn format_put_error(status: impl std::fmt::Display, body: &str) -> String {
+    format!("CalDAV PUT-Fehler {}: {}", status, cap_error_body(body))
+}
+
+/// CalDAV-DELETE-Fehler: Status-Praefix zuerst, danach der gekappte Body.
+fn format_delete_error(status: impl std::fmt::Display, body: &str) -> String {
+    format!("CalDAV DELETE-Fehler {}: {}", status, cap_error_body(body))
 }
 
 // ---------------------------------------------------------------------------
@@ -748,7 +767,7 @@ pub async fn caldav_put(
         let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
             .unwrap_or_else(|_| "Keine Details".to_string());
-        Err(format!("CalDAV PUT-Fehler {}: {}", status, text))
+        Err(format_put_error(status, &text))
     }
 }
 
@@ -817,7 +836,7 @@ pub async fn caldav_delete(
         let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
             .unwrap_or_else(|_| "Keine Details".to_string());
-        Err(format!("CalDAV DELETE-Fehler {}: {}", status, text))
+        Err(format_delete_error(status, &text))
     }
 }
 
@@ -839,6 +858,53 @@ pub fn build_caldav_client() -> Result<reqwest::Client, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CAL-10: Grenzen 0/499/500/501 — 499 und 500 unveraendert, 501 auf exakt 500
+    /// gekappt, leer bleibt leer; ein 500-Zeichen-Body wird nicht als gekappt markiert.
+    #[test]
+    fn cal10_cap_boundaries() {
+        assert_eq!(cap_error_body(""), "");
+        for n in [499usize, 500] {
+            let body = "a".repeat(n);
+            assert_eq!(cap_error_body(&body), body, "{n} Zeichen unveraendert");
+        }
+        let capped = cap_error_body(&"a".repeat(501));
+        assert_eq!(capped.chars().count(), 500);
+        assert_eq!(capped, "a".repeat(500));
+        // Nachbarschaft: genau 500 Zeichen -> kein Kuerzungs-Marker im Endstring
+        let msg = format_request_error(502, &"a".repeat(500));
+        assert_eq!(msg, format!("CalDAV-Fehler 502: {}", "a".repeat(500)));
+        // Leerer Body: Praefix bleibt intakt
+        assert_eq!(format_put_error(500, ""), "CalDAV PUT-Fehler 500: ");
+    }
+
+    /// CAL-10: die Kappe zaehlt Unicode-Skalarwerte, nie Bytes.
+    #[test]
+    fn cal10_cap_counts_chars_not_bytes() {
+        let body = "ä".repeat(600); // 1200 Bytes
+        let capped = cap_error_body(&body);
+        assert_eq!(capped.chars().count(), 500);
+        assert_eq!(capped, "ä".repeat(500));
+        assert_eq!(capped.len(), 1000);
+    }
+
+    /// CAL-10: alle drei Produktiv-Formatter kappen und setzen den Status zuerst.
+    #[test]
+    fn cal10_status_prefix_precedes_body() {
+        let big = "x".repeat(5000);
+        let put = format_put_error(412, &big);
+        assert!(put.starts_with("CalDAV PUT-Fehler 412: "));
+        assert_eq!(put.chars().count(), "CalDAV PUT-Fehler 412: ".len() + 500);
+        let del = format_delete_error(404, &big);
+        assert!(del.starts_with("CalDAV DELETE-Fehler 404: "));
+        assert_eq!(
+            del.chars().count(),
+            "CalDAV DELETE-Fehler 404: ".len() + 500
+        );
+        let req = format_request_error(500, &big);
+        assert!(req.starts_with("CalDAV-Fehler 500: "));
+        assert_eq!(req.chars().count(), "CalDAV-Fehler 500: ".len() + 500);
+    }
 
     /// M-11: the typed CalDAV error distinguishes auth failures structurally,
     /// while `Display`/`From` preserve the German text for `Result<_, String>`

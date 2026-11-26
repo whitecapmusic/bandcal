@@ -243,10 +243,13 @@ pub fn build_segment_ics(
     ics.push_str(&format!("DTSTAMP:{}\r\n", dtstamp));
 
     if all_day {
-        let start_date_str = &start_at[..10];
+        // MAIL-05: fail-closed statt ungeprueftem Byte-Slice
+        let start_date_str = crate::dateutil::date_prefix(start_at)
+            .map_err(|e| format!("build_segment_ics: Startdatum: {}", e))?;
         let dtstart = start_date_str.replace('-', "");
 
-        let end_date_str = &end_at[..10];
+        let end_date_str = crate::dateutil::date_prefix(end_at)
+            .map_err(|e| format!("build_segment_ics: Enddatum: {}", e))?;
         let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").map_err(|e| {
             format!(
                 "build_segment_ics: ungültiges Enddatum '{}': {}",
@@ -385,10 +388,21 @@ pub fn build_event_ics(event: &Event, member_names: &[String]) -> Result<String,
 
     if is_all_day {
         // All-day: VALUE=DATE format (RFC 5545 §3.3.4)
-        let start_date_str = &event.start_at[..10];
+        // MAIL-05: fail-closed statt ungeprueftem Byte-Slice
+        let start_date_str = crate::dateutil::date_prefix(&event.start_at).map_err(|e| {
+            format!(
+                "build_event_ics: Startdatum für Event {} (uid={}): {}",
+                event.id, event.uid, e
+            )
+        })?;
         let dtstart_date = start_date_str.replace('-', "");
 
-        let end_date_str = &event.end_at[..10];
+        let end_date_str = crate::dateutil::date_prefix(&event.end_at).map_err(|e| {
+            format!(
+                "build_event_ics: Enddatum für Event {} (uid={}): {}",
+                event.id, event.uid, e
+            )
+        })?;
         let end_date = NaiveDate::parse_from_str(end_date_str, "%Y-%m-%d").map_err(|e| {
             format!(
                 "build_event_ics: ungültiges Enddatum '{}' für Event {} (uid={}): {}",
@@ -656,6 +670,32 @@ mod tests {
         .expect("valid date must build");
         // single all-day blocker: end 2026-06-01 + 1 day = 2026-06-02
         assert!(ics.contains("DTEND;VALUE=DATE:20260602"), "ics: {}", ics);
+    }
+
+    /// MAIL-05: corrupt segment dates (short / multibyte straddling byte 10 /
+    /// non-date) return Err instead of panicking on the byte slice.
+    #[test]
+    fn mail05_build_segment_ics_corrupt_date_errs() {
+        for bad in ["2026-1", "", "2026-01-0ä-01T00:00:00Z", "abcdefghijk"] {
+            let as_start = build_segment_ics("u", "RL", bad, "2026-06-01T00:00:00.000Z", true);
+            assert!(as_start.is_err(), "start {bad:?} must error");
+            let as_end = build_segment_ics("u", "RL", "2026-06-01T00:00:00.000Z", bad, true);
+            assert!(as_end.is_err(), "end {bad:?} must error");
+        }
+    }
+
+    /// MAIL-05: same for whole-event all-day builder, incl. multibyte char at byte 9-10.
+    #[test]
+    fn mail05_build_event_ics_corrupt_date_errs() {
+        for bad in ["2026-1", "", "2026-01-0ä-01T00:00:00Z", "abcdefghijk"] {
+            let ev = all_day_event(bad, "2026-06-01T00:00:00.000Z");
+            assert!(
+                build_event_ics(&ev, &[]).is_err(),
+                "start {bad:?} must error"
+            );
+            let ev = all_day_event("2026-06-01T00:00:00.000Z", bad);
+            assert!(build_event_ics(&ev, &[]).is_err(), "end {bad:?} must error");
+        }
     }
 
     /// H-9: unparseable segment end date returns Err.
