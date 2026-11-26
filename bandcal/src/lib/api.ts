@@ -287,6 +287,13 @@ export interface EventSendStatus {
   has_pending_update: boolean;
   recipients: RecipientStatus[];
   method: string | null; // 'REQUEST' | 'CANCEL' | null
+  /**
+   * true = für den Termin existiert eine gesendete Einladung (REQUEST, status sent)
+   * an IRGENDEIN Mitglied, auch an später entfernte oder deaktivierte. Spiegelt die
+   * Bedingung der Absage-Wege (Sync-Nachholweg, Direktversand); `recipients` zeigt
+   * dagegen nur aktuelle aktive Zugewiesene mit ihrer letzten Zeile.
+   */
+  has_sent_request: boolean;
 }
 
 // snake_case mirrors serde in commands/mail.rs (kein rename_all)

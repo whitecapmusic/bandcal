@@ -38,8 +38,7 @@ export function CancelDialog({
   //  - Sendestatus unbekannt = eingeladen (V1: das Backend sendet nur an Eingeladene)
   //  - Einstellungen unbekannt = SMTP „da“ (V1 statt V2), aber kein Sync-Nachholweg
   //  - Mitglieder unbekannt = kein Sync-Nachholweg
-  const invited =
-    sendStatus === undefined || sendStatus.recipients.some((r) => r.status === 'sent');
+  const invited = sendStatus === undefined || sendStatus.has_sent_request;
   const smtpConfigured = settings !== null && settings.smtp_host.trim() !== '';
   const smtpMissing = settings !== null && !smtpConfigured;
   // Nachholweg Sync = full_sync(notify=true) über den Header-Dialog. Gleiche

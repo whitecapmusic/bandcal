@@ -39,6 +39,14 @@ pub struct EventSendStatus {
     pub has_pending_update: bool,
     pub recipients: Vec<RecipientStatus>,
     pub method: Option<String>,
+    /// WR-01 (Phase 05 review): true iff a REQUEST with status 'sent' exists for
+    /// the event, for ANY member (also since-removed or deactivated ones). This
+    /// is exactly the invitation condition the cancel paths use (sync.rs
+    /// catch-up EXISTS, direct cancel recipient expansion), unlike `recipients`,
+    /// which only lists current active non-manager assignees with their latest
+    /// row. The CancelDialog derives "invited" from it. snake_case like the rest
+    /// of the struct (no `rename_all`).
+    pub has_sent_request: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -867,18 +875,26 @@ pub(crate) async fn get_event_send_status_inner(
         }
     };
 
+    let has_sent_request: bool = sqlx::query_scalar(
+        "SELECT EXISTS (            SELECT 1 FROM event_send_log            WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'          )",
+    )
+    .bind(event_id)
+    .fetch_one(db)
+    .await?;
+
     Ok(EventSendStatus {
         last_sent_at: last_sent_at_global,
         has_pending_update,
         recipients,
         method: last_method,
+        has_sent_request,
     })
 }
 
 /// Get send statuses for multiple events in a single batch call.
 ///
 /// Instead of N individual `get_event_send_status` IPC calls (one per event),
-/// this command fetches all statuses in just two SQL queries total.
+/// this command fetches all statuses in just three SQL queries total.
 /// Returns a HashMap of event_id -> EventSendStatus.
 #[tauri::command]
 pub async fn get_send_statuses_batch(
@@ -1006,11 +1022,24 @@ pub(crate) async fn get_send_statuses_batch_inner(
         pending_map.insert(eid, last_seq_sent >= 0 && sequence > last_seq_sent);
     }
 
+    // --- Query 3: events with a sent REQUEST for ANY member (WR-01) ---
+    let sql_sent_request = format!(
+        "SELECT DISTINCT event_id FROM event_send_log          WHERE event_id IN ({placeholders}) AND method = 'REQUEST' AND status = 'sent'",
+        placeholders = placeholders,
+    );
+    let mut q3 = sqlx::query_scalar::<_, i64>(&sql_sent_request);
+    for &id in &event_ids {
+        q3 = q3.bind(id);
+    }
+    let sent_request_ids: std::collections::HashSet<i64> =
+        q3.fetch_all(db).await?.into_iter().collect();
+
     // --- Combine into final result ---
     let mut result: HashMap<i64, EventSendStatus> = HashMap::new();
     for &eid in &event_ids {
         let data = per_event.remove(&eid);
         let has_pending_update = pending_map.get(&eid).copied().unwrap_or(false);
+        let has_sent_request = sent_request_ids.contains(&eid);
 
         match data {
             Some(d) => {
@@ -1021,6 +1050,7 @@ pub(crate) async fn get_send_statuses_batch_inner(
                         has_pending_update,
                         recipients: d.recipients,
                         method: d.last_method,
+                        has_sent_request,
                     },
                 );
             }
@@ -1032,6 +1062,7 @@ pub(crate) async fn get_send_statuses_batch_inner(
                         has_pending_update,
                         recipients: Vec::new(),
                         method: None,
+                        has_sent_request,
                     },
                 );
             }
@@ -3263,6 +3294,99 @@ mod tests {
             assert_eq!(batch[&1].recipients[0].status, "sent");
             assert_eq!(batch[&2].recipients[0].status, "failed");
         });
+    }
+
+    // ----- WR-01 (Phase 05 review): has_sent_request mirrors the cancel paths -----
+
+    /// Single + batch variant must agree; asserts both for the given event.
+    async fn assert_has_sent_request(pool: &sqlx::SqlitePool, event_id: i64, expected: bool) {
+        let single = get_event_send_status_inner(pool, event_id)
+            .await
+            .expect("single status");
+        assert_eq!(
+            single.has_sent_request, expected,
+            "single, event {event_id}"
+        );
+        let batch = get_send_statuses_batch_inner(pool, vec![event_id])
+            .await
+            .expect("batch status");
+        assert_eq!(
+            batch[&event_id].has_sent_request, expected,
+            "batch, event {event_id}"
+        );
+    }
+
+    #[test]
+    fn wr01_has_sent_request_only_with_sent_request_row() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await; // nothing logged
+            insert_event(&pool, 2, "CONFIRMED", 1).await; // failed REQUEST only
+            insert_event(&pool, 3, "CONFIRMED", 1).await; // sent CANCEL only
+            insert_event(&pool, 4, "CONFIRMED", 1).await; // sent REQUEST
+            insert_member(&pool, 1, "Anna", "anna@band.de", "member", 1).await;
+            for e in 1..=4 {
+                insert_event_member(&pool, e, 1).await;
+            }
+            let ts = "2026-11-26 10:00:00";
+            insert_log_row(&pool, 2, 1, 1, "REQUEST", "failed", ts).await;
+            insert_log_row(&pool, 3, 1, 1, "CANCEL", "sent", ts).await;
+            insert_log_row(&pool, 4, 1, 1, "REQUEST", "sent", ts).await;
+
+            assert_has_sent_request(&pool, 1, false).await;
+            assert_has_sent_request(&pool, 2, false).await;
+            assert_has_sent_request(&pool, 3, false).await;
+            assert_has_sent_request(&pool, 4, true).await;
+        });
+    }
+
+    #[test]
+    fn wr01_has_sent_request_survives_removed_deactivated_and_failed_latest() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "member", 1).await;
+            insert_member(&pool, 2, "Bert", "bert@band.de", "member", 0).await;
+            // Event 1: invited member Anna was removed from the event afterwards,
+            // Bert (never invited) is the only current assignee.
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_event_member(&pool, 1, 2).await;
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            // Event 2: invited member is deactivated (filtered from `recipients`).
+            insert_event(&pool, 2, "CONFIRMED", 1).await;
+            insert_event_member(&pool, 2, 2).await;
+            insert_log_row(&pool, 2, 2, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            // Event 3: earlier sent REQUEST, latest row is a failed update REQUEST.
+            insert_event(&pool, 3, "CONFIRMED", 2).await;
+            insert_event_member(&pool, 3, 1).await;
+            insert_log_row(&pool, 3, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            insert_log_row(&pool, 3, 1, 2, "REQUEST", "failed", "2026-11-26 11:00:00").await;
+
+            for e in 1..=3 {
+                assert_has_sent_request(&pool, e, true).await;
+            }
+            // Documents WHY the recipient list is the wrong source: it does not
+            // show a sent row for events 1 and 2, and event 3's latest is failed.
+            let s1 = get_event_send_status_inner(&pool, 1).await.expect("s1");
+            assert!(s1.recipients.iter().all(|r| r.status != "sent"));
+            let s3 = get_event_send_status_inner(&pool, 3).await.expect("s3");
+            assert!(s3.recipients.iter().all(|r| r.status != "sent"));
+        });
+    }
+
+    #[test]
+    fn wr01_send_status_serializes_has_sent_request_snake_case() {
+        let v = serde_json::to_value(EventSendStatus {
+            last_sent_at: None,
+            has_pending_update: false,
+            recipients: Vec::new(),
+            method: None,
+            has_sent_request: true,
+        })
+        .expect("serialize");
+        assert_eq!(
+            v["has_sent_request"], true,
+            "api.ts reads has_sent_request: {v}"
+        );
     }
 
     // ----- MAIL-08: per-recipient [AKTUALISIERT] decision -----

@@ -145,6 +145,7 @@ describe('CancelDialog 0/0 result (UI-SPEC S4)', () => {
 const SENT: EventSendStatus = {
   last_sent_at: '2026-01-01T10:00:00.000Z',
   has_pending_update: false,
+  has_sent_request: true,
   method: 'REQUEST',
   recipients: [
     {
@@ -159,6 +160,7 @@ const SENT: EventSendStatus = {
 const NOT_SENT: EventSendStatus = {
   last_sent_at: null,
   has_pending_update: false,
+  has_sent_request: false,
   method: null,
   recipients: [
     { member_id: 1, member_name: 'Anna', status: 'ausstehend', sent_at: null, error: null },
@@ -254,6 +256,74 @@ describe('CancelDialog variants (EVT-06)', () => {
     expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
     expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
     expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+  });
+
+  // [WR-01] „Eingeladen“ kommt aus has_sent_request (irgendein Mitglied, gesendeter
+  // REQUEST), nicht aus der Empfängerliste (nur aktuelle aktive Zugewiesene, letzte Zeile).
+  describe('WR-01 invited comes from has_sent_request, not from the recipient list', () => {
+    const PENDING_ONLY: EventSendStatus['recipients'] = [
+      { member_id: 2, member_name: 'Bert', status: 'ausstehend', sent_at: null, error: null },
+    ];
+
+    it('invited member was removed/deactivated (only never-invited assignee listed) -> not V3', () => {
+      renderDialog({
+        sendStatus: { ...NOT_SENT, has_sent_request: true, recipients: PENDING_ONLY },
+        settings: CATCH_UP_SETTINGS,
+        eventMemberIds: [2],
+      });
+      expect(screen.queryByText(/noch keine Einladung versendet/)).not.toBeInTheDocument();
+      expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+      expect(btn('Termin absagen')).not.toBeInTheDocument();
+      // der Sync sendet die Absage an den Entfernten tatsächlich: Zusage stimmt
+      expect(screen.getByText(SYNC_TEXT)).toBeInTheDocument();
+    });
+
+    it('latest row of the invited member is a failed update after an earlier success -> not V3', () => {
+      renderDialog({
+        sendStatus: {
+          ...SENT,
+          has_sent_request: true,
+          recipients: [
+            {
+              member_id: 1,
+              member_name: 'Anna',
+              status: 'failed',
+              sent_at: '2026-01-02T10:00:00.000Z',
+              error: 'SMTP',
+            },
+          ],
+        },
+      });
+      expect(screen.queryByText(/noch keine Einladung versendet/)).not.toBeInTheDocument();
+      expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+    });
+
+    it('never invited (has_sent_request false) -> V3', () => {
+      renderDialog({ sendStatus: NOT_SENT });
+      expect(screen.getByText(/noch keine Einladung versendet/)).toBeInTheDocument();
+      expect(btn('Absagen und E-Mail senden')).not.toBeInTheDocument();
+    });
+
+    it('the backend flag wins over a recipient list that shows a sent row', () => {
+      renderDialog({ sendStatus: { ...SENT, has_sent_request: false } });
+      expect(screen.getByText(/noch keine Einladung versendet/)).toBeInTheDocument();
+      expect(btn('Termin absagen')).toBeInTheDocument();
+    });
+
+    it('mailOnly: invited member removed, cancel owed -> sync promise (the sync does send)', () => {
+      renderDialog({
+        event: { ...EVENT, status: 'CANCELLED' },
+        sendStatus: {
+          ...NOT_SENT,
+          has_sent_request: true,
+          has_pending_update: true,
+          recipients: PENDING_ONLY,
+        },
+        settings: CATCH_UP_SETTINGS,
+        eventMemberIds: [2],
+      });
+      expect(screen.getByText(SYNC_TEXT)).toBeInTheDocument();
+    });
   });
 
   it('V2: invited but SMTP host empty -> 2 buttons, V2 text, no reason field', () => {

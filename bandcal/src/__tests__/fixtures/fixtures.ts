@@ -107,4 +107,5 @@ export const mockSendStatus: EventSendStatus = {
   has_pending_update: false,
   recipients: [],
   method: null,
+  has_sent_request: false,
 };
