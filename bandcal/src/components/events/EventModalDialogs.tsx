@@ -1,7 +1,7 @@
 import { AlertDialog } from 'radix-ui';
 import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
-import type { BandEvent } from '@/lib/api';
+import type { BandEvent, EventSendStatus } from '@/lib/api';
 
 interface EventModalDialogsProps {
   isEdit: boolean;
@@ -25,6 +25,10 @@ interface EventModalDialogsProps {
   cancelDialogOpen: boolean;
   onCancelDialogOpenChange: (open: boolean) => void;
   onCancelled: () => void;
+  /** Sendestatus des Termins (useEventForm.sendStatus). null/undefined = unbekannt. */
+  sendStatus?: EventSendStatus | null;
+  /** Gespeicherte Mitglieder-IDs des Termins (useEventForm.originalRecipientIds). */
+  eventMemberIds?: number[];
 }
 
 export function EventModalDialogs({
@@ -41,6 +45,8 @@ export function EventModalDialogs({
   cancelDialogOpen,
   onCancelDialogOpenChange,
   onCancelled,
+  sendStatus,
+  eventMemberIds,
 }: EventModalDialogsProps) {
   // Title + description + button label switch based on whether the event has
   // already been sent. The cancel-and-delete path also flips the event to
@@ -107,6 +113,8 @@ export function EventModalDialogs({
           onOpenChange={onCancelDialogOpenChange}
           event={event}
           onCancelled={onCancelled}
+          sendStatus={sendStatus ?? undefined}
+          eventMemberIds={eventMemberIds}
         />
       )}
     </>

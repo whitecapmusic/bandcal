@@ -56,9 +56,17 @@ export function CancelDialog({
       .filter(Boolean)
       .includes(event.event_type.trim().toLowerCase()) &&
     (eventMemberIds?.length ?? 0) > 0;
+  // [EVT-06 / T-05-33] Der Sync holt eine Absage nur nach, wenn eine Einladung
+  // versendet wurde UND für die aktuelle Sequenz noch keine Absage ging
+  // (sync.rs: REQUEST gesendet AND sequence > MAX(CANCEL gesendet)). Das Absagen
+  // erhöht die Sequenz, eine gesendete Absage trägt sie. has_pending_update
+  // (neueste Sequenz > höchste gesendete) bildet genau das ab: nie eingeladen
+  // (nichts gesendet) und „Absage bereits gesendet“ ergeben false. Unbekannt
+  // (kein Sendestatus) sagt nichts zu.
+  const catchUpPending = sendStatus !== undefined && sendStatus.has_pending_update;
   const variant: CancelVariant =
     mode === 'mailOnly'
-      ? catchUpPath
+      ? catchUpPath && catchUpPending
         ? 'V1a'
         : 'V1b'
       : !invited

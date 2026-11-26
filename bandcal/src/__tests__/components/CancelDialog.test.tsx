@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { toast } from 'sonner';
 import { CancelDialog } from '@/components/events/CancelDialog';
+import { EventModalDialogs } from '@/components/events/EventModalDialogs';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
 import { showApiError } from '@/lib/errors';
 import type { BandEvent, EventSendStatus, SendProgress, SendResult, Settings } from '@/lib/api';
@@ -28,6 +29,9 @@ vi.mock('@/hooks/useSettings', () => ({
 }));
 
 vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
+
+// SendDialog ist hier nicht Gegenstand (EventModalDialogs rendert ihn bei isEdit).
+vi.mock('@/components/events/SendDialog', () => ({ SendDialog: () => null }));
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: (...args: unknown[]) => mockListen(...args) as Promise<() => void>,
@@ -161,6 +165,11 @@ const NOT_SENT: EventSendStatus = {
   ],
 };
 
+// Termin abgesagt, Einladung ging, Absage steht noch aus (Sequenz > höchste gesendete).
+const CANCEL_OWED: EventSendStatus = { ...SENT, has_pending_update: true };
+// Absage für die aktuelle Sequenz bereits gesendet (zuletzt gesendet = CANCEL, nichts offen).
+const CANCEL_SENT: EventSendStatus = { ...SENT, method: 'CANCEL', has_pending_update: false };
+
 const CATCH_UP_SETTINGS: Partial<Settings> = {
   smtp_host: 'smtp.testband.de',
   auto_send_mail_on_sync: 1,
@@ -277,6 +286,7 @@ describe('CancelDialog variants (EVT-06)', () => {
   it('mailOnly (event already CANCELLED): own title, description, buttons, reason field, no old du-sentence', () => {
     renderDialog({
       event: { ...EVENT, status: 'CANCELLED' },
+      sendStatus: CANCEL_OWED,
       settings: CATCH_UP_SETTINGS,
       eventMemberIds: [1],
     });
@@ -299,6 +309,48 @@ describe('CancelDialog variants (EVT-06)', () => {
   it('mailOnly without catch-up path uses the V1b paragraph', () => {
     renderDialog({ event: { ...EVENT, status: 'CANCELLED' } });
     expect(screen.getByText(/Beim Sync wird sie nicht verschickt/)).toBeInTheDocument();
+  });
+
+  // [Gap-Fix wave-4] Der Sync holt eine Absage nur nach, wenn eine Einladung ging
+  // UND für die aktuelle Sequenz noch keine Absage (sync.rs). Alles andere darf
+  // der mailOnly-Text nicht versprechen, auch wenn alle Einstellungen passen.
+  describe('mailOnly sync promise follows what the sync really sends', () => {
+    const CANCELLED = { ...EVENT, status: 'CANCELLED' as const };
+    const ALL_SETTINGS = { settings: CATCH_UP_SETTINGS, eventMemberIds: [1] };
+
+    it('never invited (nothing sent, no pending update) -> no promise', () => {
+      renderDialog({ event: CANCELLED, sendStatus: NOT_SENT, ...ALL_SETTINGS });
+      expect(screen.getByText(/Beim Sync wird sie nicht verschickt/)).toBeInTheDocument();
+      expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    });
+
+    it('cancel already sent for the current sequence (no pending update) -> no promise', () => {
+      renderDialog({ event: CANCELLED, sendStatus: CANCEL_SENT, ...ALL_SETTINGS });
+      expect(screen.getByText(/Beim Sync wird sie nicht verschickt/)).toBeInTheDocument();
+      expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    });
+
+    it('sendStatus unknown -> no promise (fail closed)', () => {
+      renderDialog({ event: CANCELLED, ...ALL_SETTINGS });
+      expect(screen.getByText(/Beim Sync wird sie nicht verschickt/)).toBeInTheDocument();
+      expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    });
+
+    it('invited, cancel still owed, catch-up settings -> promise shown', () => {
+      renderDialog({ event: CANCELLED, sendStatus: CANCEL_OWED, ...ALL_SETTINGS });
+      expect(screen.getByText(SYNC_TEXT)).toBeInTheDocument();
+      expect(screen.queryByText(/Beim Sync wird sie nicht verschickt/)).not.toBeInTheDocument();
+    });
+
+    it('invited, cancel owed, but catch-up settings missing -> no promise', () => {
+      renderDialog({
+        event: CANCELLED,
+        sendStatus: CANCEL_OWED,
+        eventMemberIds: [1],
+        settings: { ...CATCH_UP_SETTINGS, caldav_connected: 0 },
+      });
+      expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    });
   });
 
   it('mailOnly: "Absage senden" calls only sendEventCancel and shows "Sende…" while running', async () => {
@@ -422,5 +474,63 @@ describe('CancelDialog send failure (D-09)', () => {
     });
     expect(onCancelled).not.toHaveBeenCalled();
     expect(onOpenChange).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// [Gap-Fix wave-4] Modal-Weg: EventModalDialogs muss Sendestatus und Mitglieder
+// an den CancelDialog durchreichen, sonst zeigt er immer die V1b-Verneinung.
+// ---------------------------------------------------------------------------
+
+describe('EventModalDialogs passes sendStatus and eventMemberIds to CancelDialog', () => {
+  function renderModalDialogs(props: {
+    event: BandEvent;
+    sendStatus?: EventSendStatus | null;
+    eventMemberIds?: number[];
+  }) {
+    settingsHolder.current = { ...mockSettings, ...CATCH_UP_SETTINGS };
+    render(
+      <EventModalDialogs
+        isEdit
+        event={props.event}
+        deleteConfirmOpen={false}
+        onDeleteConfirmOpenChange={vi.fn()}
+        onDelete={vi.fn().mockResolvedValue(undefined)}
+        sendDialogOpen={false}
+        onSendDialogOpenChange={vi.fn()}
+        onSent={vi.fn()}
+        cancelDialogOpen
+        onCancelDialogOpenChange={vi.fn()}
+        onCancelled={vi.fn()}
+        sendStatus={props.sendStatus}
+        eventMemberIds={props.eventMemberIds}
+      />,
+    );
+  }
+
+  it('cancel mode: invited + members known + catch-up settings -> sync wording, not the V1b negation', () => {
+    renderModalDialogs({ event: EVENT, sendStatus: SENT, eventMemberIds: [1] });
+    expect(screen.getByText(SYNC_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(NO_SYNC_TEXT)).not.toBeInTheDocument();
+  });
+
+  it('mailOnly: cancel owed + members known -> promise shown', () => {
+    renderModalDialogs({
+      event: { ...EVENT, status: 'CANCELLED' },
+      sendStatus: CANCEL_OWED,
+      eventMemberIds: [1],
+    });
+    expect(screen.getByText(SYNC_TEXT)).toBeInTheDocument();
+  });
+
+  it('never invited (V3) is recognised through the modal path', () => {
+    renderModalDialogs({ event: EVENT, sendStatus: NOT_SENT, eventMemberIds: [1] });
+    expect(screen.getByText(/noch keine Einladung versendet/)).toBeInTheDocument();
+  });
+
+  it('unknown sendStatus (null) and members stay fail-closed', () => {
+    renderModalDialogs({ event: EVENT, sendStatus: null });
+    expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
   });
 });
