@@ -43,10 +43,34 @@ pub struct EventSendStatus {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SendProgress {
+    /// MAIL-10: the `send_progress` event bus is global (a manual dialog and the
+    /// `full_sync` mail phase share it) — dialogs filter on this id. Keep the
+    /// struct snake_case (no `rename_all`): the frontend reads `event_id`.
+    pub event_id: i64,
     pub current: usize,
     pub total: usize,
     pub member_name: String,
     pub success: bool,
+}
+
+impl SendProgress {
+    /// Single constructor for every `send_progress` payload, so no emit site
+    /// can forget the `event_id` (MAIL-10).
+    pub(crate) fn new(
+        event_id: i64,
+        current: usize,
+        total: usize,
+        member_name: &str,
+        success: bool,
+    ) -> Self {
+        Self {
+            event_id,
+            current,
+            total,
+            member_name: member_name.to_string(),
+            success,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1234,12 +1258,7 @@ pub(crate) async fn send_invitation_inner(
                 errors.push(format!("{}: {}", member_name, msg));
                 let _ = app.emit(
                     "send_progress",
-                    SendProgress {
-                        current: rm_idx + 1,
-                        total,
-                        member_name: member_name.clone(),
-                        success: false,
-                    },
+                    SendProgress::new(event_id, rm_idx + 1, total, &member_name, false),
                 );
                 continue;
             }
@@ -1387,12 +1406,13 @@ pub(crate) async fn send_invitation_inner(
 
         let _ = app.emit(
             "send_progress",
-            SendProgress {
-                current: rm_idx + 1,
+            SendProgress::new(
+                event_id,
+                rm_idx + 1,
                 total,
-                member_name: member_name.clone(),
-                success: log_status == "sent",
-            },
+                &member_name,
+                log_status == "sent",
+            ),
         );
     }
 
@@ -1426,12 +1446,13 @@ pub(crate) async fn send_invitation_inner(
                 errors.push(format!("{}: {}", member_name, msg));
                 let _ = app.emit(
                     "send_progress",
-                    SendProgress {
-                        current: removed_members.len() + i + 1,
+                    SendProgress::new(
+                        event_id,
+                        removed_members.len() + i + 1,
                         total,
-                        member_name: member_name.clone(),
-                        success: false,
-                    },
+                        &member_name,
+                        false,
+                    ),
                 );
                 continue;
             }
@@ -1469,12 +1490,13 @@ pub(crate) async fn send_invitation_inner(
                 errors.push(format!("{}: {}", member_name, msg));
                 let _ = app.emit(
                     "send_progress",
-                    SendProgress {
-                        current: removed_members.len() + i + 1,
+                    SendProgress::new(
+                        event_id,
+                        removed_members.len() + i + 1,
                         total,
-                        member_name: member_name.clone(),
-                        success: false,
-                    },
+                        &member_name,
+                        false,
+                    ),
                 );
                 continue;
             }
@@ -1581,12 +1603,13 @@ pub(crate) async fn send_invitation_inner(
         // Emit progress event
         let _ = app.emit(
             "send_progress",
-            SendProgress {
-                current: removed_members.len() + i + 1,
+            SendProgress::new(
+                event_id,
+                removed_members.len() + i + 1,
                 total,
-                member_name: member_name.clone(),
-                success: log_status == "sent",
-            },
+                &member_name,
+                log_status == "sent",
+            ),
         );
     }
 
@@ -1900,12 +1923,7 @@ pub(crate) async fn send_cancel_inner(
                 errors.push(format!("{}: {}", member_name, msg));
                 let _ = app.emit(
                     "send_progress",
-                    SendProgress {
-                        current: i + 1,
-                        total,
-                        member_name: member_name.clone(),
-                        success: false,
-                    },
+                    SendProgress::new(event_id, i + 1, total, &member_name, false),
                 );
                 continue;
             }
@@ -2023,12 +2041,7 @@ pub(crate) async fn send_cancel_inner(
 
         let _ = app.emit(
             "send_progress",
-            SendProgress {
-                current: i + 1,
-                total,
-                member_name: member_name.clone(),
-                success: log_status == "sent",
-            },
+            SendProgress::new(event_id, i + 1, total, &member_name, log_status == "sent"),
         );
     }
 
@@ -2731,6 +2744,38 @@ mod tests {
             );
             assert!(lock < send, "{entry}: lock must precede the SMTP send");
         }
+    }
+
+    // ----- MAIL-10: every send_progress payload carries event_id -----
+
+    #[test]
+    fn mail10_send_progress_serializes_event_id() {
+        let v = serde_json::to_value(SendProgress::new(42, 1, 3, "Anna", true))
+            .expect("serialize SendProgress");
+        assert_eq!(v["event_id"], 42, "snake_case key event_id expected: {v}");
+        assert_eq!(v["current"], 1);
+        assert_eq!(v["total"], 3);
+        assert_eq!(v["member_name"], "Anna");
+        assert_eq!(v["success"], true);
+    }
+
+    /// Seam guard: the constructor test above stays green if an emit site builds
+    /// the struct literal itself and forgets `event_id`. In the production
+    /// source only the struct definition and `impl` may spell `SendProgress {`.
+    #[test]
+    fn mail10_no_send_progress_literal_outside_constructor() {
+        let src = include_str!("mail.rs");
+        let prod = &src[..src.find("#[cfg(test)]").expect("test module marker")];
+        let hits: Vec<&str> = prod
+            .lines()
+            .filter(|l| l.contains("SendProgress {"))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            hits,
+            vec!["pub struct SendProgress {", "impl SendProgress {"],
+            "emit sites must go through SendProgress::new"
+        );
     }
 
     // ----- MAIL-07: same-second log rows resolve to the highest id -----
