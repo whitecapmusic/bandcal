@@ -1272,6 +1272,8 @@ pub async fn sync_caldav_inner(
 /// Assigns all active members and creates forward tracking snapshots.
 async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     // Find iCloud events not yet forwarded to BandCal.
+    // CAL-09: UIDs of forwards detached by a calendar switch are excluded too
+    // (icloud_uid is NOT NULL, so the NOT IN has no NULL trap).
     // The NOT IN against icloud_event_forwards also covers the cancel-and-delete
     // suppression case: a suppressed forward link (suppressed_at IS NOT NULL)
     // still has a row in icloud_event_forwards, so the broader filter already
@@ -1279,7 +1281,7 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     let rows = sqlx::query(
         "SELECT id, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
-         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)",
+         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)          AND uid NOT IN (SELECT icloud_uid FROM icloud_event_forwards_detached)",
     )
     .fetch_all(db)
     .await?;
@@ -2853,11 +2855,13 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
 /// Push SELECT of the event push: non-cancelled future events that are not
 /// forwarded iCloud events (those live in the user's own calendar already).
+/// CAL-09: forwards detached by a calendar switch count as forwarded too --
+/// their source lives in the previous calendar and must not be pushed as a copy.
 const PUSH_EVENT_SELECT_SQL: &str =
     "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
      all_day, event_type, status, sequence, created_at, updated_at \
      FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now') \
-     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)";
+     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)      AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards_detached)";
 
 /// Loads the events to push together with their participant names.
 ///
@@ -6648,6 +6652,200 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(status, "CONFIRMED");
+        });
+    }
+
+    #[test]
+    fn cal09_auto_import_skips_detached_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_forwarded(&pool, 1, "uid-a", 10, false).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+            // Dieselbe UID im neuen Kalender, Re-Attach NICHT gelaufen (z. B. Fehler).
+            insert_icloud(
+                &pool,
+                5,
+                "uid-a",
+                "Gig",
+                "2026-06-01T10:00:00.000Z",
+                "2026-06-01T11:00:00.000Z",
+                "etag-new",
+            )
+            .await;
+            // Kontrolle: eine unbekannte UID wird weiterhin importiert.
+            insert_icloud(
+                &pool,
+                6,
+                "uid-other",
+                "Anderes",
+                "2026-06-03T10:00:00.000Z",
+                "2026-06-03T11:00:00.000Z",
+                "etag-o",
+            )
+            .await;
+
+            let imported = auto_import_icloud_events(&pool).await.expect("auto import");
+            assert_eq!(imported, 1, "only the unknown UID is imported");
+            assert_eq!(
+                count_table(&pool, "events").await,
+                2,
+                "no duplicate for uid-a"
+            );
+            let titles: Vec<String> = sqlx::query_scalar(
+                "SELECT i.title FROM icloud_event_forwards f \
+                 JOIN icloud_events i ON i.id = f.icloud_event_id",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(titles, vec!["Anderes"]);
+        });
+    }
+
+    #[test]
+    fn cal09_push_select_excludes_detached() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // Drei Zukunfts-Events: 1 regulaer, 2 abgetrennter Forward, 3 aktiver Forward.
+            cal13_seed_events(&pool, 3).await;
+            insert_icloud(&pool, 2, "uid-3", "Gig 3", CAL13_START, CAL13_END, "e3").await;
+            insert_forward(&pool, 2, 3, "Gig 3", CAL13_START, CAL13_END, "e3", false).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at) \
+                 VALUES (2, 'uid-2', '2026-11-26T00:00:00.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let ids: Vec<i64> = load_events_for_push(&pool)
+                .await
+                .expect("load")
+                .into_iter()
+                .map(|(e, _)| e.id)
+                .collect();
+            assert_eq!(ids, vec![1], "detached and active forwards are not pushed");
+        });
+    }
+
+    async fn event_status(pool: &sqlx::SqlitePool, id: i64) -> String {
+        sqlx::query_scalar("SELECT status FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("status")
+    }
+
+    /// Ein abgetrennter Forward ohne Treffer im neuen Kalender sagt das BandCal-
+    /// Event nie ab -- weder ueber apply_icloud_changes_inner noch ueber den echten
+    /// Sync (Zombie-Kaskade) gegen einen Kalender ohne die UID.
+    #[test]
+    fn cal09_unmatched_detached_never_cancels() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            // Event im Sync-Fenster (30 Tage voraus, wie der Fake-REPORT).
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = format_utc_canonical(s);
+            let end = format_utc_canonical(s + chrono::Duration::hours(2));
+            insert_event(&pool, 10, "CONFIRMED", "Gig", &start, &end, 0).await;
+            insert_icloud(&pool, 1, "uid-gone", "Gig", &start, &end, "e1").await;
+            insert_forward(&pool, 1, 10, "Gig", &start, &end, "e1", false).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+
+            let (_, cancelled) = apply_icloud_changes_inner(&pool).await.expect("apply");
+            assert_eq!(cancelled, 0);
+            assert_eq!(event_status(&pool, 10).await, "CONFIRMED");
+
+            // Echter Sync: neuer Kalender kennt uid-gone nicht -> Event bleibt,
+            // Zeile bleibt abgetrennt.
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 10).await, "CONFIRMED");
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                1
+            );
+            assert_eq!(
+                count_table(&pool, "events").await,
+                2,
+                "only ev-other imported"
+            );
+        });
+    }
+
+    #[test]
+    fn cal09_detach_rolls_back_on_failure() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_forwarded(&pool, 1, "uid-a", 10, false).await;
+            // Das Verschieben gelingt, das anschliessende DELETE scheitert -> alles
+            // muss zurueckgerollt werden (auch die schon eingefuegte Detached-Zeile).
+            sqlx::query(
+                "CREATE TRIGGER cal09_block_delete BEFORE DELETE ON icloud_events \
+                 BEGIN SELECT RAISE(ABORT, 'cal09 forced failure'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let res = detach_forwards_for_calendar_switch(&pool).await;
+            assert!(res.is_err(), "failing statement must surface as Err");
+            assert_eq!(count_table(&pool, "icloud_events").await, 1);
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                0,
+                "partial detach must be rolled back"
+            );
+
+            // Fehlende Zieltabelle: ebenfalls Err, Quellzeilen unveraendert.
+            sqlx::query("DROP TRIGGER cal09_block_delete")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE icloud_event_forwards_detached")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(detach_forwards_for_calendar_switch(&pool).await.is_err());
+            assert_eq!(count_table(&pool, "icloud_events").await, 1);
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+        });
+    }
+
+    #[test]
+    fn cal09_event_delete_cascades_detached() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_forwarded(&pool, 1, "uid-a", 10, false).await;
+            seed_forwarded(&pool, 2, "uid-b", 11, false).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                2
+            );
+
+            sqlx::query("DELETE FROM events WHERE id = 10")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let left: Vec<i64> =
+                sqlx::query_scalar("SELECT bandcal_event_id FROM icloud_event_forwards_detached")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(left, vec![11]);
         });
     }
 }
