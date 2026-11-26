@@ -113,18 +113,26 @@ export default function Dashboard() {
       if (loadingRef.current) return;
       loadingRef.current = true;
       try {
-        // Fetch stats and events separately so one failure doesn't block the other
+        // [PERF-02] Stats und Events sind unabhaengig -> beide Calls sofort starten
+        // (Wartezeit = max statt Summe). Jeder behaelt seinen eigenen try/catch, damit
+        // ein Fehler den anderen nicht blockiert. Die No-op-Handler markieren die
+        // Promises als behandelt, falls eines ablehnt, waehrend das andere noch awaited wird.
+        const statsP = api.getDashboardStats();
+        const eventsP = api.listEvents();
+        statsP.catch(() => undefined);
+        eventsP.catch(() => undefined);
+
         let statsResult: DashboardStats | null = null;
         let allEvents: BandEvent[] = [];
 
         try {
-          statsResult = await api.getDashboardStats();
+          statsResult = await statsP;
         } catch (err) {
           showApiError(err, 'Dashboard-Statistiken konnten nicht geladen werden');
         }
 
         try {
-          allEvents = await api.listEvents();
+          allEvents = await eventsP;
         } catch (err) {
           showApiError(err, 'Termine konnten nicht geladen werden');
         }
