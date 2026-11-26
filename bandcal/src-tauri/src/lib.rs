@@ -18,6 +18,44 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::Manager;
 
+/// BEFUND-01: Zeigt das beim Start versteckte Hauptfenster `main`.
+///
+/// `reload`: Webview zuvor neu laden. Noetig, wenn ein Startdialog lief -- das
+/// versteckte Webview hat dann schon geladen und seine ersten invoke()-Aufrufe
+/// (Einstellungen, Termine, ...) mit `state not managed` verloren; ohne Reload
+/// bliebe die UI leer bzw. voller Fehler-Toasts. Der Reload laeuft NACH
+/// `app.manage`, daher sieht die neue Seite einen vollstaendigen State.
+///
+/// Fehlerpfad: `show()` wird einmal wiederholt; scheitert auch das (oder fehlt
+/// das Fenster), kommt `Err` zurueck und der Aufrufer beendet die App mit
+/// Dialog statt als unsichtbarer Prozess weiterzulaufen. Ein fehlgeschlagener
+/// Reload ist dagegen nicht fatal (sichtbare App mit Toasts schlaegt Geisterprozess).
+fn reveal_main_window(app: &tauri::AppHandle, reload: bool) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "Hauptfenster `main` nicht gefunden".to_string())?;
+
+    if reload {
+        if let Err(e) = window.reload() {
+            log::error!("Webview-Reload vor dem Anzeigen fehlgeschlagen: {}", e);
+            if let Err(e2) = window.eval("window.location.reload()") {
+                log::error!("Webview-Reload (eval-Fallback) fehlgeschlagen: {}", e2);
+            }
+        }
+    }
+
+    if let Err(e) = window.show() {
+        log::error!("Hauptfenster show() fehlgeschlagen, zweiter Versuch: {}", e);
+        window
+            .show()
+            .map_err(|e2| format!("Hauptfenster konnte nicht angezeigt werden: {}", e2))?;
+    }
+    if let Err(e) = window.set_focus() {
+        log::warn!("Hauptfenster set_focus() fehlgeschlagen: {}", e);
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialize logging as the very first thing -- before Tauri builder.
@@ -50,10 +88,18 @@ pub fn run() {
             // Dialog-Arm den Fallback ausgeloest hat -- Quelle fuer den
             // ehrlichen Banner-Text (commands::startup::get_startup_status).
             let mut fallback_reason: Option<db::FallbackReason> = None;
+            // BEFUND-01: `true`, sobald mindestens ein Startdialog lief. Nur dann hat
+            // das (versteckte) Webview waehrend der Dialog-Nachrichtenschleife schon
+            // geladen und seine ersten invoke()-Aufrufe gegen den noch nicht
+            // verwalteten AppState abgesetzt -> es muss nach `app.manage` neu laden.
+            // Ohne Dialog blockiert `block_on` die Nachrichtenschleife bis zum Ende
+            // von `setup`, das Webview laedt dann erst nach `app.manage`.
+            let mut dialog_shown = false;
             let outcome = loop {
                 match tauri::async_runtime::block_on(setup_db(app, force_default)) {
                     Ok(outcome) => break outcome,
                     Err(StartupError::Database { message, db_path }) => {
+                        dialog_shown = true;
                         log::error!(
                             "Datenbank-Fehler beim Start: {} (Pfad: {})",
                             message,
@@ -103,6 +149,7 @@ pub fn run() {
                         }
                     }
                     Err(StartupError::UnreachablePath { requested }) => {
+                        dialog_shown = true;
                         log::error!(
                             "Benutzerdefinierter Datenbank-Pfad beim Start nicht erreichbar: {}",
                             requested.display()
@@ -128,6 +175,7 @@ pub fn run() {
                         reason,
                         problem,
                     }) => {
+                        dialog_shown = true;
                         log::error!(
                             "Konfigurationsdatei beim Start nicht verwendbar: {} ({:?}: {})",
                             path.display(),
@@ -181,6 +229,16 @@ pub fn run() {
 
             // Register the process plugin (for app restart after factory reset)
             app.handle().plugin(tauri_plugin_process::init())?;
+
+            // BEFUND-01: Das Hauptfenster startet versteckt (`visible: false` in
+            // tauri.conf.json) und wird erst hier -- nach erfolgreichem Setup und
+            // vollstaendig registriertem State/Plugins -- gezeigt. Scheitert das, darf
+            // die App nicht als unsichtbarer Geisterprozess weiterlaufen.
+            if let Err(e) = reveal_main_window(app.handle(), dialog_shown) {
+                log::error!("Hauptfenster konnte nicht angezeigt werden: {}", e);
+                native_dialog::show_variant_e(&e, &native_dialog::log_file_path());
+                std::process::exit(1);
+            }
 
             Ok(())
         })
