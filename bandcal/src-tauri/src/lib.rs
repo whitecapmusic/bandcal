@@ -308,6 +308,7 @@ pub fn run() {
             commands::caldav::push_events_to_caldav,
             commands::caldav::sync_caldav_blockers,
             commands::sync::full_sync,
+            commands::sync::get_caldav_repush_pending,
             commands::startup::get_startup_status,
             commands::startup::ack_credential_warning,
         ])

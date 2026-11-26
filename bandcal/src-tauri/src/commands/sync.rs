@@ -193,9 +193,52 @@ fn apply_blockers_push(result: &mut FullSyncResult, r: PushCaldavResponse) -> bo
     cancelled
 }
 
+/// D-06: ein Push-Schritt gilt als "durchgelaufen", wenn er als Ganzes `Ok`
+/// war und nicht abgebrochen wurde. Einzelne Item-Fehler in `errors` zaehlen
+/// bewusst NICHT (Praezisierung D-06: fehlgeschlagene Items holt der normale
+/// Hash-Vergleich nach, der Hinweis bleibt einmalig).
+fn push_step_completed(r: &Result<PushCaldavResponse>) -> bool {
+    matches!(r, Ok(resp) if !resp.cancelled)
+}
+
+/// D-06: setzt `caldav_sync_state.repush_pending` auf 0, aber nur, wenn BEIDE
+/// Push-Schritte durchgelaufen sind. Ein Fehler wird vom Aufrufer geloggt und
+/// laesst den Sync nicht scheitern (das Flag bleibt dann 1, der Hinweis
+/// erscheint erneut).
+async fn clear_repush_pending_if_completed(
+    db: &sqlx::SqlitePool,
+    events_completed: bool,
+    blockers_completed: bool,
+) -> Result<()> {
+    if !(events_completed && blockers_completed) {
+        return Ok(());
+    }
+    sqlx::query("UPDATE caldav_sync_state SET repush_pending = 0 WHERE id = 1")
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// D-06: liest das Re-Push-Flag fuer das Frontend (Hinweis-Toast, UI-SPEC S5).
+/// Fehlende Zeile -> `false`.
+pub(crate) async fn get_caldav_repush_pending_inner(db: &sqlx::SqlitePool) -> Result<bool> {
+    let row: Option<i64> =
+        sqlx::query_scalar("SELECT repush_pending FROM caldav_sync_state WHERE id = 1")
+            .fetch_optional(db)
+            .await?;
+    Ok(row.map(|v| v != 0).unwrap_or(false))
+}
+
 // ---------------------------------------------------------------------------
 // Public command
 // ---------------------------------------------------------------------------
+
+/// D-06: read-only; liefert, ob nach der Hash-Migration noch ein vollstaendiger
+/// Re-Push aussteht. Keine Parameter, kein Sende-Pfad (Phase-2 D-07).
+#[tauri::command]
+pub async fn get_caldav_repush_pending(state: State<'_, AppState>) -> Result<bool> {
+    get_caldav_repush_pending_inner(&state.db).await
+}
 
 #[tauri::command]
 pub async fn full_sync(
@@ -326,7 +369,11 @@ pub(crate) async fn full_sync_inner(
     }
 
     // Push events to iCloud (non-fatal, D-09) + cancel propagation.
-    match push_events_to_caldav_inner(db, cancel, app).await {
+    let events_push = push_events_to_caldav_inner(db, cancel, app).await;
+    // D-06: vor dem Verbrauch des Ergebnisses festhalten, ob der Schritt
+    // durchgelaufen ist (Ok und nicht abgebrochen).
+    let events_push_completed = push_step_completed(&events_push);
+    match events_push {
         Ok(r) => {
             if apply_events_push(&mut result, r) {
                 log::info!("full_sync: Event-Push abgebrochen");
@@ -340,7 +387,9 @@ pub(crate) async fn full_sync_inner(
     }
 
     // Push blockers to iCloud (non-fatal, D-09) + cancel propagation.
-    match push_blockers_to_caldav_inner(db, cancel, app).await {
+    let blockers_push = push_blockers_to_caldav_inner(db, cancel, app).await;
+    let blockers_push_completed = push_step_completed(&blockers_push);
+    match blockers_push {
         Ok(r) => {
             if apply_blockers_push(&mut result, r) {
                 log::info!("full_sync: Blocker-Push abgebrochen");
@@ -351,6 +400,26 @@ pub(crate) async fn full_sync_inner(
             log::warn!("full_sync: Blocker-Push-Fehler: {}", e);
             result.icloud_errors.push(format!("Blocker-Push: {}", e));
         }
+    }
+
+    // D-06: Re-Push-Hinweis erst nach einem vollstaendig durchgelaufenen,
+    // nicht abgebrochenen Push beider Schritte zuruecksetzen. Ein Abbruch oder
+    // ein als Ganzes fehlgeschlagener Schritt hat oben schon per `return`
+    // verlassen bzw. liefert hier `false` -- das Flag bleibt dann 1. Ein
+    // inzwischen gesetztes Cancel-Flag zaehlt ebenfalls als Abbruch (der Push
+    // kann ohne Konfiguration trivial durchlaufen, ohne es zu pruefen).
+    let not_cancelled = !cancel.load(Ordering::SeqCst);
+    if let Err(e) = clear_repush_pending_if_completed(
+        db,
+        events_push_completed && not_cancelled,
+        blockers_push_completed && not_cancelled,
+    )
+    .await
+    {
+        log::warn!(
+            "full_sync: Re-Push-Flag konnte nicht zurückgesetzt werden: {}",
+            e
+        );
     }
 
     // Pull blockers from iCloud blocker calendar (non-fatal, D-09).
@@ -994,5 +1063,131 @@ mod tests {
         let cancelled = apply_blockers_push(&mut result, PushCaldavResponse::default());
         assert!(!cancelled);
         assert_eq!(result.blockers_push_total, None);
+    }
+
+    // ----- D-06: repush_pending-Flag -----
+
+    async fn set_repush_flag(pool: &sqlx::SqlitePool, v: i64) {
+        sqlx::query("UPDATE caldav_sync_state SET repush_pending = ? WHERE id = 1")
+            .bind(v)
+            .execute(pool)
+            .await
+            .expect("flag setzen");
+    }
+
+    async fn read_repush_flag(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT repush_pending FROM caldav_sync_state WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .expect("flag lesen")
+    }
+
+    #[test]
+    fn d06_clean_sync_clears_repush_flag() {
+        block_on(async {
+            let pool = setup_pool().await;
+            set_repush_flag(&pool, 1).await;
+            let cancel = Arc::new(AtomicBool::new(false));
+
+            let result = full_sync_inner(&pool, None, &cancel, false)
+                .await
+                .expect("full_sync_inner liefert Ok");
+
+            assert!(!result.cancelled);
+            assert_eq!(
+                read_repush_flag(&pool).await,
+                0,
+                "ein durchgelaufener Push beider Schritte muss das Flag auf 0 setzen"
+            );
+        });
+    }
+
+    #[test]
+    fn d06_cancelled_sync_keeps_flag() {
+        block_on(async {
+            let pool = setup_pool().await;
+            set_repush_flag(&pool, 1).await;
+            let cancel = Arc::new(AtomicBool::new(true));
+
+            let result = full_sync_inner(&pool, None, &cancel, false)
+                .await
+                .expect("full_sync_inner liefert Ok");
+
+            assert!(result.cancelled);
+            assert_eq!(
+                read_repush_flag(&pool).await,
+                1,
+                "ein abgebrochener Sync darf das Flag nicht zuruecksetzen"
+            );
+        });
+    }
+
+    #[test]
+    fn d06_item_errors_still_count_as_completed() {
+        // D-06-Praezisierung: Item-Fehler blockieren den Reset nicht.
+        let with_errors: Result<PushCaldavResponse> = Ok(PushCaldavResponse {
+            pushed: 5,
+            errors: vec!["Termin X: HTTP 500".to_string()],
+            ..Default::default()
+        });
+        assert!(
+            push_step_completed(&with_errors),
+            "Ok mit nicht-leeren errors und cancelled=false gilt als durchgelaufen"
+        );
+        let clean: Result<PushCaldavResponse> = Ok(PushCaldavResponse::default());
+        assert!(push_step_completed(&clean));
+    }
+
+    #[test]
+    fn d06_err_step_keeps_flag() {
+        block_on(async {
+            let cancelled: Result<PushCaldavResponse> = Ok(PushCaldavResponse {
+                cancelled: true,
+                total: Some(10),
+                ..Default::default()
+            });
+            assert!(!push_step_completed(&cancelled), "Abbruch zaehlt nicht");
+            let failed: Result<PushCaldavResponse> =
+                Err(AppError::Other("Netzwerk weg".to_string()));
+            assert!(
+                !push_step_completed(&failed),
+                "ein als Ganzes fehlgeschlagener Schritt zaehlt nicht"
+            );
+
+            // Die Kombination der Schritt-Ergebnisse entscheidet ueber den Reset.
+            let pool = setup_pool().await;
+            set_repush_flag(&pool, 1).await;
+            clear_repush_pending_if_completed(&pool, true, push_step_completed(&failed))
+                .await
+                .expect("kein DB-Fehler");
+            assert_eq!(read_repush_flag(&pool).await, 1);
+            clear_repush_pending_if_completed(&pool, false, true)
+                .await
+                .expect("kein DB-Fehler");
+            assert_eq!(read_repush_flag(&pool).await, 1);
+            clear_repush_pending_if_completed(&pool, true, true)
+                .await
+                .expect("kein DB-Fehler");
+            assert_eq!(read_repush_flag(&pool).await, 0);
+        });
+    }
+
+    #[test]
+    fn d06_get_repush_pending_reads_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            set_repush_flag(&pool, 1).await;
+            assert!(get_caldav_repush_pending_inner(&pool).await.unwrap());
+            set_repush_flag(&pool, 0).await;
+            assert!(!get_caldav_repush_pending_inner(&pool).await.unwrap());
+            sqlx::query("DELETE FROM caldav_sync_state")
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert!(
+                !get_caldav_repush_pending_inner(&pool).await.unwrap(),
+                "fehlende Zeile -> false"
+            );
+        });
     }
 }
