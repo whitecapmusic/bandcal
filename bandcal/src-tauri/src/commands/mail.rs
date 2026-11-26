@@ -236,6 +236,26 @@ pub(crate) async fn recipient_already_sent(
     Ok(count > 0)
 }
 
+/// MAIL-08: did this member ever receive a *sent* REQUEST for this event?
+/// Drives the per-recipient `[AKTUALISIERT]` subject prefix. No sequence
+/// condition: any earlier successful REQUEST makes a re-send an update, and
+/// that stays true for every repeat (idempotent). Failed/pending rows and
+/// other members' rows do not count. Must run under `SEND_LOCK`.
+pub(crate) async fn recipient_had_request(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+    member_id: i64,
+) -> std::result::Result<bool, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM event_send_log          WHERE event_id = ? AND member_id = ? AND method = 'REQUEST' AND status = 'sent'",
+    )
+    .bind(event_id)
+    .bind(member_id)
+    .fetch_one(db)
+    .await?;
+    Ok(count > 0)
+}
+
 /// Outcome of the duplicate guard for one recipient.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GuardDecision {
@@ -1128,16 +1148,9 @@ pub(crate) async fn send_invitation_inner(
         event_id
     );
 
-    // Determine if this is an update (prior successful REQUEST send exists)
-    let prior_send = sqlx::query(
-        "SELECT COUNT(*) as cnt FROM event_send_log \
-         WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
-    )
-    .bind(event_id)
-    .fetch_one(db)
-    .await?;
-    let prior_count: i64 = prior_send.get("cnt");
-    let is_update = prior_count > 0;
+    // MAIL-08: the [AKTUALISIERT] decision is made per recipient inside the
+    // REQUEST loop (recipient_had_request) — an event-wide flag would prefix
+    // the first invitation of a newly added member.
 
     // Build SMTP transport (or reuse the shared one from full_sync).
     // M12: when `shared_mailer` is Some, the caller already built + tested it ONCE,
@@ -1440,6 +1453,32 @@ pub(crate) async fn send_invitation_inner(
             &settings.organizer_email,
             &attendees,
         )?;
+
+        // MAIL-08: per-recipient update decision, evaluated under the send lock.
+        // Only a previously *sent* REQUEST to this very member makes it an update.
+        let is_update = match recipient_had_request(db, event_id, member_id).await {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = format!("Versandstatus konnte nicht geprüft werden: {e}");
+                log::error!(
+                    "Update-Pruefung (REQUEST) fehlgeschlagen fuer member_id={}: {}",
+                    member_id,
+                    msg
+                );
+                failed += 1;
+                errors.push(format!("{}: {}", member_name, msg));
+                let _ = app.emit(
+                    "send_progress",
+                    SendProgress {
+                        current: removed_members.len() + i + 1,
+                        total,
+                        member_name: member_name.clone(),
+                        success: false,
+                    },
+                );
+                continue;
+            }
+        };
 
         let subject = build_subject("REQUEST", &event_type, &event_title, is_update);
         let plain = build_plain_text(
@@ -2701,6 +2740,74 @@ mod tests {
                 .expect("batch");
             assert_eq!(batch[&1].recipients[0].status, "sent");
             assert_eq!(batch[&2].recipients[0].status, "failed");
+        });
+    }
+
+    // ----- MAIL-08: per-recipient [AKTUALISIERT] decision -----
+
+    async fn mail08_fixture() -> sqlx::SqlitePool {
+        let pool = mem_pool().await;
+        insert_event(&pool, 1, "CONFIRMED", 2).await;
+        insert_member(&pool, 1, "Anna", "anna@band.de", "member", 1).await;
+        insert_member(&pool, 2, "Bert", "bert@band.de", "member", 1).await;
+        pool
+    }
+
+    #[test]
+    fn mail08_new_member_not_update() {
+        block_on(async {
+            let pool = mail08_fixture().await;
+            // Anna already got a sent REQUEST; Bert was added later and got none.
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            assert!(!recipient_had_request(&pool, 1, 2).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn mail08_previously_sent_member_is_update() {
+        block_on(async {
+            let pool = mail08_fixture().await;
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            assert!(recipient_had_request(&pool, 1, 1).await.unwrap());
+            // Idempotent: a further sent REQUEST (the update itself, higher
+            // sequence) keeps every repeat an update.
+            insert_log_row(&pool, 1, 1, 2, "REQUEST", "sent", "2026-11-26 11:00:00").await;
+            assert!(recipient_had_request(&pool, 1, 1).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn mail08_failed_request_row_not_update() {
+        block_on(async {
+            let pool = mail08_fixture().await;
+            insert_log_row(&pool, 1, 2, 1, "REQUEST", "failed", "2026-11-26 10:00:00").await;
+            // A CANCEL row must not count either.
+            insert_log_row(&pool, 1, 2, 1, "CANCEL", "sent", "2026-11-26 10:05:00").await;
+            assert!(!recipient_had_request(&pool, 1, 2).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn mail08_query_error_is_err() {
+        block_on(async {
+            let pool = mail08_fixture().await;
+            pool.close().await;
+            assert!(recipient_had_request(&pool, 1, 1).await.is_err());
+        });
+    }
+
+    #[test]
+    fn mail08_subject_for_mixed_recipients() {
+        block_on(async {
+            let pool = mail08_fixture().await;
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            let mut subjects = Vec::new();
+            for member_id in [1_i64, 2] {
+                let is_update = recipient_had_request(&pool, 1, member_id).await.unwrap();
+                subjects.push(build_subject("REQUEST", "gig", "Auftritt", is_update));
+            }
+            assert_eq!(subjects[0], "[AKTUALISIERT] [Gig] Auftritt");
+            assert_eq!(subjects[1], "[Gig] Auftritt");
         });
     }
 }
