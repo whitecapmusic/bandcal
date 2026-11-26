@@ -469,6 +469,9 @@ export interface PushCaldavResult {
   deleted: number;
   errors: string[];
   cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
+  /** D-01: Nenner der Push-Schleife (Anzahl zu pushender Eintraege), nur gesetzt,
+   *  wenn der Lauf innerhalb der Item-Schleife abgebrochen wurde. */
+  total?: number | null;
 }
 
 /** Phasen-Progress-Event von `full_sync` (D-01/D-02). Eigenstaendiges Event
@@ -496,6 +499,13 @@ export interface FullSyncResult {
   icloudDeleted: number;
   eventsPushed: number;
   blockersPushed: number;
+  /** D-01: Nenner fuer "X von Y Terminen gepusht" -- nur nicht-null fuer den Schritt,
+   *  der INNERHALB seiner Item-Schleife abgebrochen wurde. Spiegelt den serde-
+   *  camelCase-Schluessel von sync.rs (gepinnt durch
+   *  d01_full_sync_result_camel_case_totals). */
+  eventsPushTotal: number | null;
+  /** D-01/D-10: analog zu eventsPushTotal; zaehlt zusammengefasste Segmente. */
+  blockersPushTotal: number | null;
   blockersPulled: number;
   icloudErrors: string[];
   icloudSyncWarning?: string | null;

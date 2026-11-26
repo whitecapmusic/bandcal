@@ -5,6 +5,7 @@ import {
   useSyncState,
   formatSyncResult,
   collectFullSyncWarnings,
+  formatFullSyncPartialSummary,
 } from '@/hooks/useSyncState';
 import type { FullSyncResult } from '@/lib/api';
 
@@ -16,34 +17,43 @@ const LS_KEY = 'bandcal-last-sync-at';
 
 // vi.mock factories are hoisted above the module body -- mock fns referenced
 // inside them must be declared via vi.hoisted() so they exist by hoist-time.
-const { mockFullSync, mockToast, mockListen, listenHandlers, listenUnlistens } = vi.hoisted(() => {
-  const listenHandlers = new Map<string, (event: { payload: unknown }) => void>();
-  const listenUnlistens = new Map<string, ReturnType<typeof vi.fn>>();
-  return {
-    mockFullSync: vi.fn(),
-    mockToast: {
-      loading: vi.fn(),
-      success: vi.fn(),
-      warning: vi.fn(),
-      error: vi.fn(),
-      info: vi.fn(),
-    },
-    // 02-04/Task 1: Handler-Capture-Mock statt eines statischen Stubs -- erlaubt
-    // den drei SYNC-06/08-Tests, den registrierten Event-Handler direkt aufzurufen
-    // und die pro Event gespeicherte unlisten-Mock-Funktion zu assertieren.
-    mockListen: vi.fn(),
-    listenHandlers,
-    listenUnlistens,
-  };
-});
+const { mockFullSync, mockRepush, mockToast, mockListen, listenHandlers, listenUnlistens } =
+  vi.hoisted(() => {
+    const listenHandlers = new Map<string, (event: { payload: unknown }) => void>();
+    const listenUnlistens = new Map<string, ReturnType<typeof vi.fn>>();
+    return {
+      mockFullSync: vi.fn(),
+      // 05-17/D-06: Antwort von invoke('get_caldav_repush_pending').
+      mockRepush: vi.fn(),
+      mockToast: {
+        loading: vi.fn(),
+        success: vi.fn(),
+        warning: vi.fn(),
+        error: vi.fn(),
+        info: vi.fn(),
+      },
+      // 02-04/Task 1: Handler-Capture-Mock statt eines statischen Stubs -- erlaubt
+      // den drei SYNC-06/08-Tests, den registrierten Event-Handler direkt aufzurufen
+      // und die pro Event gespeicherte unlisten-Mock-Funktion zu assertieren.
+      mockListen: vi.fn(),
+      listenHandlers,
+      listenUnlistens,
+    };
+  });
 
-vi.mock('@/lib/api', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@/lib/api')>();
+// 05-17 (Naht-Test): gemockt wird auf invoke-Ebene, NICHT mehr der api-Wrapper --
+// so laufen die echten Wrapper (Command-Name, Parameter) und der echte Hook
+// gegeneinander, und die Result-Literale tragen exakt die JSON-Schluessel des
+// Rust-Backends (eventsPushTotal/blockersPushTotal, camelCase).
+vi.mock('@tauri-apps/api/core', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@tauri-apps/api/core')>();
   return {
     ...original,
-    api: {
-      ...original.api,
-      fullSync: (...args: unknown[]) => mockFullSync(...args) as Promise<unknown>,
+    invoke: (cmd: string, args?: unknown): Promise<unknown> => {
+      if (cmd === 'full_sync') return mockFullSync(args) as Promise<unknown>;
+      if (cmd === 'get_caldav_repush_pending') return mockRepush() as Promise<unknown>;
+      if (cmd === 'cancel_sync') return Promise.resolve();
+      return Promise.reject(new Error(`unerwarteter invoke im Test: ${cmd}`));
     },
   };
 });
@@ -81,6 +91,8 @@ function makeFullSyncResult(overrides: Partial<FullSyncResult> = {}): FullSyncRe
     icloudDeleted: 0,
     eventsPushed: 0,
     blockersPushed: 0,
+    eventsPushTotal: null,
+    blockersPushTotal: null,
     blockersPulled: 0,
     icloudErrors: [],
     icloudSyncWarning: null,
@@ -123,6 +135,8 @@ describe('useSyncState (full_sync)', () => {
     // Default: der stille Auto-Sync-Mount-Call resolved sauber und beeinflusst
     // die Assertions der Tests nicht (kein Fehler, kein Abbruch).
     mockFullSync.mockResolvedValue(makeFullSyncResult());
+    mockRepush.mockReset();
+    mockRepush.mockResolvedValue(false);
   });
 
   it('Test 1 (SYNC-07/D-12 positiv): success:true setzt "Letzter Sync" und laesst caldavSyncError leer', async () => {
@@ -236,6 +250,8 @@ describe('useSyncState (full_sync_progress-Listener -- SYNC-06/SYNC-08, 02-04 Ta
     listenUnlistens.clear();
     setDefaultListenImpl();
     mockFullSync.mockResolvedValue(makeFullSyncResult());
+    mockRepush.mockReset();
+    mockRepush.mockResolvedValue(false);
   });
 
   it('Test 6 (SYNC-06): full_sync_progress rendert Phasen-Label + Zaehler waehrend laufendem Sync, inkl. iCloud-Push-Zaehler (W1)', async () => {
@@ -369,6 +385,8 @@ describe('useSyncState -- collectFullSyncWarnings/formatSyncResult (B6/B7/B8, 03
     listenUnlistens.clear();
     setDefaultListenImpl();
     mockFullSync.mockResolvedValue(makeFullSyncResult());
+    mockRepush.mockReset();
+    mockRepush.mockResolvedValue(false);
   });
 
   it('collectFullSyncWarnings: Feed-Warnung erzeugt eine "Feed-Warnungen:"-Zeile', () => {
@@ -447,5 +465,166 @@ describe('useSyncState -- collectFullSyncWarnings/formatSyncResult (B6/B7/B8, 03
 
     expect(mockToast.success).toHaveBeenCalled();
     expect(mockToast.warning).not.toHaveBeenCalled();
+  });
+});
+
+describe('formatFullSyncPartialSummary (D-01, UI-SPEC S1)', () => {
+  it('Abbruch im Event-Push: "{n} von {total} Terminen gepusht"', () => {
+    const r = makeFullSyncResult({ eventsPushed: 86, eventsPushTotal: 522, cancelled: true });
+    expect(formatFullSyncPartialSummary(r)).toBe('86 von 522 Terminen gepusht');
+  });
+
+  it('abgeschlossener Event-Push + abgebrochener Blocker-Push: Zaehler + Verhaeltnis', () => {
+    const r = makeFullSyncResult({
+      eventsPushed: 522,
+      blockersPushed: 40,
+      blockersPushTotal: 310,
+      cancelled: true,
+    });
+    expect(formatFullSyncPartialSummary(r)).toBe(
+      '522 Termine gepusht, 40 von 310 Sperrzeiträumen gepusht',
+    );
+  });
+
+  it('abgeschlossener Blocker-Push nutzt den schlichten Zaehler', () => {
+    const r = makeFullSyncResult({ blockersPushed: 310, cancelled: true });
+    expect(formatFullSyncPartialSummary(r)).toBe('310 Sperrzeiträume gepusht');
+  });
+
+  it('Verhaeltnis auch bei n = 0, Singular beim Nenner 1: "0 von 1 Termin gepusht"', () => {
+    const r = makeFullSyncResult({ eventsPushed: 0, eventsPushTotal: 1, cancelled: true });
+    expect(formatFullSyncPartialSummary(r)).toBe('0 von 1 Termin gepusht');
+    const b = makeFullSyncResult({ blockersPushed: 0, blockersPushTotal: 1, cancelled: true });
+    expect(formatFullSyncPartialSummary(b)).toBe('0 von 1 Sperrzeitraum gepusht');
+  });
+
+  it('Singularformen: 1 Termin, 1 Sperrzeitraum, 1 Feed, 1 iCloud-Termin, 1 E-Mail', () => {
+    const r = makeFullSyncResult({
+      feedsSucceeded: 1,
+      icloudSynced: 1,
+      eventsPushed: 1,
+      blockersPushed: 1,
+      newEmailsSent: 1,
+    });
+    expect(formatFullSyncPartialSummary(r)).toBe(
+      '1 Termin gepusht, 1 Sperrzeitraum gepusht, 1 Feed synchronisiert, 1 iCloud-Termin importiert, 1 E-Mail bereits versendet',
+    );
+  });
+
+  it('Reihenfolge Events, Blocker, Feeds, iCloud, Mails; Mails summieren neu/update/cancel', () => {
+    const r = makeFullSyncResult({
+      feedsSucceeded: 4,
+      icloudSynced: 7,
+      eventsPushed: 2,
+      blockersPushed: 3,
+      newEmailsSent: 1,
+      updateEmailsSent: 1,
+      cancelEmailsSent: 1,
+    });
+    expect(formatFullSyncPartialSummary(r)).toBe(
+      '2 Termine gepusht, 3 Sperrzeiträume gepusht, 4 Feeds synchronisiert, 7 iCloud-Termine importiert, 3 E-Mails bereits versendet',
+    );
+  });
+
+  it('Mails werden bei Abbruch im Push immer genannt, wenn > 0', () => {
+    const r = makeFullSyncResult({
+      eventsPushed: 86,
+      eventsPushTotal: 522,
+      newEmailsSent: 3,
+      cancelled: true,
+    });
+    expect(formatFullSyncPartialSummary(r)).toBe(
+      '86 von 522 Terminen gepusht, 3 E-Mails bereits versendet',
+    );
+  });
+
+  it('nichts erledigt und kein Nenner: keine Description', () => {
+    expect(formatFullSyncPartialSummary(makeFullSyncResult({ cancelled: true }))).toBeUndefined();
+  });
+});
+
+describe('useSyncState -- Abbruch-Toast mit Verhaeltnis (D-01, Naht ueber invoke)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    mockFullSync.mockReset();
+    mockToast.loading.mockReset();
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    mockToast.error.mockReset();
+    mockToast.info.mockReset();
+    mockListen.mockReset();
+    listenHandlers.clear();
+    listenUnlistens.clear();
+    setDefaultListenImpl();
+    mockFullSync.mockResolvedValue(makeFullSyncResult());
+    mockRepush.mockReset();
+    mockRepush.mockResolvedValue(false);
+  });
+
+  it('full_sync-JSON mit eventsPushTotal erzeugt "86 von 522 Terminen gepusht, 3 E-Mails bereits versendet"', async () => {
+    const { result } = await renderSyncState();
+    localStorage.removeItem(LS_KEY); // der stille Auto-Start-Sync hat ihn gesetzt
+    // Roh-JSON in der Form, die das Rust-Backend (serde camelCase) liefert.
+    const wire: FullSyncResult = {
+      ...makeFullSyncResult(),
+      eventsPushed: 86,
+      eventsPushTotal: 522,
+      blockersPushed: 0,
+      blockersPushTotal: null,
+      newEmailsSent: 3,
+      cancelled: true,
+      success: false,
+    };
+    mockFullSync.mockResolvedValueOnce(wire);
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.info).toHaveBeenCalledWith('Sync abgebrochen', {
+      id: 'sync',
+      description: '86 von 522 Terminen gepusht, 3 E-Mails bereits versendet',
+      duration: 6000,
+    });
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+  });
+
+  it('Abbruch im Blocker-Push: Event-Push als Zaehler, Blocker als Verhaeltnis', async () => {
+    const { result } = await renderSyncState();
+    mockFullSync.mockResolvedValueOnce(
+      makeFullSyncResult({
+        cancelled: true,
+        success: false,
+        eventsPushed: 522,
+        blockersPushed: 40,
+        blockersPushTotal: 310,
+      }),
+    );
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.info).toHaveBeenCalledWith(
+      'Sync abgebrochen',
+      expect.objectContaining({
+        description: '522 Termine gepusht, 40 von 310 Sperrzeiträumen gepusht',
+      }),
+    );
+  });
+
+  it('Abbruch ohne Fortschritt: Toast ohne Description', async () => {
+    const { result } = await renderSyncState();
+    mockFullSync.mockResolvedValueOnce(makeFullSyncResult({ cancelled: true, success: false }));
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.info).toHaveBeenCalledWith('Sync abgebrochen', {
+      id: 'sync',
+      description: undefined,
+      duration: 6000,
+    });
   });
 });

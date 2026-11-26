@@ -77,17 +77,63 @@ function formatFullSyncCounters(result: FullSyncResult): string | undefined {
   return parts.length > 0 ? parts.join(', ') : undefined;
 }
 
-/** D-03: Teil-Zusammenfassung fuer den Abbruch-/Teil-Lauf-Toast -- z.B.
- *  "2 Termine gepusht, 3 E-Mails bereits versendet". Nur Zaehler > 0 nennen. */
-function formatFullSyncPartialSummary(result: FullSyncResult): string | undefined {
-  const parts: string[] = [];
-  const totalPushed = result.eventsPushed + result.blockersPushed;
-  if (totalPushed > 0) parts.push(`${totalPushed} Termine gepusht`);
-  if (result.feedsSucceeded > 0) parts.push(`${result.feedsSucceeded} Feeds synchronisiert`);
-  if (result.icloudSynced > 0) parts.push(`${result.icloudSynced} iCloud-Termine importiert`);
+/** D-01: ein Push-Schritt-Fragment. `total` ist nur fuer den Schritt gesetzt, der
+ *  innerhalb seiner Item-Schleife abgebrochen wurde -> Verhaeltnis "{n} von {total}"
+ *  (auch fuer n = 0). Sonst schlichter Zaehler, nur wenn n > 0. */
+function formatPushFragment(
+  done: number,
+  total: number | null | undefined,
+  forms: { singular: string; dative: string; plural: string },
+): string | undefined {
+  if (total != null) {
+    return `${done} von ${total} ${total === 1 ? forms.singular : forms.dative} gepusht`;
+  }
+  if (done > 0) {
+    return `${done} ${done === 1 ? forms.singular : forms.plural} gepusht`;
+  }
+  return undefined;
+}
+
+/** D-03/D-01: Teil-Zusammenfassung fuer den Abbruch-/Teil-Lauf-Toast, z.B.
+ *  "86 von 522 Terminen gepusht, 3 E-Mails bereits versendet" (UI-SPEC S1).
+ *  Reihenfolge: Event-Push, Blocker-Push, Feeds, iCloud-Import, Mails; nur
+ *  erreichte Schritte (Zaehler > 0 bzw. Nenner gesetzt) erzeugen ein Fragment. */
+export function formatFullSyncPartialSummary(result: FullSyncResult): string | undefined {
+  const parts: (string | undefined)[] = [
+    formatPushFragment(result.eventsPushed, result.eventsPushTotal, {
+      singular: 'Termin',
+      dative: 'Terminen',
+      plural: 'Termine',
+    }),
+    // D-10: Blocker werden als zusammengefasste Segmente gezaehlt.
+    formatPushFragment(result.blockersPushed, result.blockersPushTotal, {
+      singular: 'Sperrzeitraum',
+      dative: 'Sperrzeiträumen',
+      plural: 'Sperrzeiträume',
+    }),
+  ];
+  if (result.feedsSucceeded > 0) {
+    parts.push(
+      result.feedsSucceeded === 1
+        ? '1 Feed synchronisiert'
+        : `${result.feedsSucceeded} Feeds synchronisiert`,
+    );
+  }
+  if (result.icloudSynced > 0) {
+    parts.push(
+      result.icloudSynced === 1
+        ? '1 iCloud-Termin importiert'
+        : `${result.icloudSynced} iCloud-Termine importiert`,
+    );
+  }
   const totalEmails = result.newEmailsSent + result.updateEmailsSent + result.cancelEmailsSent;
-  if (totalEmails > 0) parts.push(`${totalEmails} E-Mails bereits versendet`);
-  return parts.length > 0 ? parts.join(', ') : undefined;
+  if (totalEmails > 0) {
+    parts.push(
+      totalEmails === 1 ? '1 E-Mail bereits versendet' : `${totalEmails} E-Mails bereits versendet`,
+    );
+  }
+  const present = parts.filter((p): p is string => p !== undefined);
+  return present.length > 0 ? present.join(', ') : undefined;
 }
 
 /** D-09: alle nicht-fatalen Teilfehler-Klassen fuer den Warn-Toast-Description-Text. */
