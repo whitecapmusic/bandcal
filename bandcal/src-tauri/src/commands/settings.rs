@@ -722,12 +722,11 @@ pub(crate) async fn update_setting_inner(
     Ok(())
 }
 
-/// CRED-01/D-12/D-10: the third D-12 read site in this file. `send_test_email`
-/// does NOT go through `mail.rs::build_mailer` -- it builds its own
-/// `lettre::Credentials` directly, so the decrypt-before-send fix has to live
-/// here, not in Plan 04-04. `raw` is the stored (possibly ciphertext) column
-/// value; this function decides empty/unreadable/ok and NEVER silently sends
-/// an empty password -- and never writes back to the column.
+/// CRED-01/D-12/D-10: decide empty/unreadable/ok for the stored (possibly
+/// ciphertext) SMTP password. NEVER silently sends an empty password -- and
+/// never writes back to the column. Used by `mail.rs::build_mailer`, the single
+/// transport builder shared with `send_test_email` (MAIL-09). `raw` is the stored
+/// column value.
 pub(crate) fn smtp_password_for_send(raw: &str) -> Result<String> {
     match crate::crypto::password_state(raw) {
         crate::crypto::PasswordState::Unset => {
@@ -746,22 +745,31 @@ pub(crate) fn smtp_password_for_send(raw: &str) -> Result<String> {
 
 /// Send a test email using the SMTP settings stored in the database.
 ///
-/// Reads SMTP configuration from the settings row, validates that required
-/// fields are non-empty, builds the lettre email and mailer, sends the email,
-/// and returns a success message string.
+/// Thin command wrapper; the logic lives in [`send_test_email_inner`] so it is
+/// testable without a Tauri `State`.
 ///
 /// On error, the AppError (Smtp/Address/Other variant) is serialized to a
 /// human-readable string via IPC for display in the frontend.
 #[tauri::command]
 pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> Result<String> {
+    send_test_email_inner(&state.db, &recipient).await
+}
+
+/// MAIL-09: reads the settings row, validates required fields, builds the message
+/// and sends it through `mail.rs::build_mailer` -- exactly the production
+/// transport path (encryption match, H-6 unknown-encryption rejection, and the
+/// Phase-4 D-10 credential handling via `smtp_password_for_send`). Read-only on
+/// the settings table: an unreadable stored password yields an error and the row
+/// stays byte-identical.
+pub(crate) async fn send_test_email_inner(
+    db: &sqlx::SqlitePool,
+    recipient: &str,
+) -> Result<String> {
     log::info!("Test-E-Mail senden an {}", recipient);
 
-    use lettre::{
-        message::header::ContentType, transport::smtp::authentication::Credentials,
-        AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-    };
+    use lettre::{message::header::ContentType, AsyncTransport, Message};
 
-    let settings = get_settings_inner(&state.db).await?;
+    let settings = get_settings_inner(db).await?;
 
     // Validate required fields before attempting connection
     if settings.smtp_host.trim().is_empty() {
@@ -772,10 +780,6 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
             "SMTP-Benutzername ist erforderlich".to_string(),
         ));
     }
-    // CRED-01/D-12/D-10: decrypt (or fail with a speaking German error)
-    // BEFORE building lettre::Credentials -- never send/compare the raw
-    // ciphertext, and never silently treat a ciphertext as "empty".
-    let password = smtp_password_for_send(&settings.smtp_password)?;
     if recipient.trim().is_empty() {
         return Err(AppError::Other(
             "Empfanger-E-Mail ist erforderlich".to_string(),
@@ -787,16 +791,13 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
         ));
     }
 
-    // Build From address — use organizer name if available
-    let from_addr = if settings.organizer_name.trim().is_empty() {
-        settings.organizer_email.parse()?
+    // Build From address — use organizer name if available. CR/LF are stripped
+    // from the display name (header-injection guard, ASVS V5).
+    let organizer_name = crate::ics::strip_crlf(settings.organizer_name.trim());
+    let from_addr = if organizer_name.is_empty() {
+        settings.organizer_email.trim().parse()?
     } else {
-        format!(
-            "{} <{}>",
-            settings.organizer_name.trim(),
-            settings.organizer_email.trim()
-        )
-        .parse()?
+        format!("{} <{}>", organizer_name, settings.organizer_email.trim()).parse()?
     };
 
     let email = Message::builder()
@@ -809,47 +810,21 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
                 .to_string(),
         )?;
 
-    let creds = Credentials::new(settings.smtp_user.clone(), password);
-
-    let host = settings.smtp_host.trim();
-    let port = settings.smtp_port as u16;
-    let encryption = settings.smtp_encryption.as_str();
-
-    // Build mailer based on encryption type (see RESEARCH.md Pattern 6).
-    // H-6: only an explicit "NONE" may use the unencrypted transport (with a
-    // warning); any unknown value is rejected rather than silently sending the
-    // test mail (and credentials) in the clear.
-    let mailer = match encryption {
-        "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(host)?
-            .port(port)
-            .credentials(creds)
-            .build(),
-        "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)?
-            .port(port)
-            .credentials(creds)
-            .build(),
-        "NONE" => {
-            log::warn!(
-                "SMTP-Test ohne Verschlüsselung (NONE) — Zugangsdaten werden im Klartext übertragen"
-            );
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
-                .port(port)
-                .credentials(creds)
-                .build()
-        }
-        other => {
-            return Err(AppError::Other(format!(
-                "Unbekannte SMTP-Verschlüsselung: '{}'. Erlaubt: SSL, STARTTLS, NONE",
-                other
-            )));
-        }
-    };
+    // MAIL-09 / D-12 / D-10: one transport builder for test and production mail.
+    // build_mailer decrypts the stored password via smtp_password_for_send (or
+    // fails with a speaking German error) -- never sends the ciphertext, never
+    // writes the settings row.
+    let mailer = crate::commands::mail::build_mailer(&settings)?;
 
     mailer.send(email).await?;
 
     Ok(format!(
         "Test-E-Mail von {} an {} gesendet ({}://{}:{})",
-        settings.organizer_email, recipient, settings.smtp_encryption, host, port
+        settings.organizer_email,
+        recipient,
+        settings.smtp_encryption,
+        settings.smtp_host.trim(),
+        settings.smtp_port as u16
     ))
 }
 
@@ -2682,6 +2657,85 @@ mod tests {
             "unreadable stored password must be reported, not silently emptied: {}",
             msg
         );
+    }
+
+    /// MAIL-09: Prepare a settings row that passes the field validation of
+    /// `send_test_email_inner`, so the failure under test comes from build_mailer.
+    async fn prepare_test_mail_row(pool: &sqlx::SqlitePool, password: &str, encryption: &str) {
+        sqlx::query(
+            "UPDATE settings SET smtp_host = 'smtp.example.com', smtp_user = 'user',              smtp_password = ?, smtp_encryption = ?, organizer_email = 'band@example.com',              organizer_name = 'Band' WHERE id = 1",
+        )
+        .bind(password)
+        .bind(encryption)
+        .execute(pool)
+        .await
+        .expect("prepare settings row");
+    }
+
+    #[test]
+    fn mail09_test_email_unknown_encryption_uses_build_mailer_error() {
+        // The old duplicated wording was identical to build_mailer's, so the
+        // behavior alone cannot tell the two apart: pin the structure as well --
+        // send_test_email_inner must delegate and must not build a transport itself.
+        let src = include_str!("settings.rs");
+        let start = src
+            .find("pub(crate) async fn send_test_email_inner")
+            .expect("inner fn present");
+        let end = src
+            .find("/// CRED-02: maximum accepted logo size")
+            .expect("end marker present");
+        let body = &src[start..end];
+        assert!(
+            body.contains("build_mailer("),
+            "send_test_email_inner must delegate to build_mailer"
+        );
+        assert!(
+            !body.contains("AsyncSmtpTransport"),
+            "no SMTP transport may be constructed in settings.rs any more"
+        );
+
+        block_on(async {
+            let pool = mem_pool().await;
+            let pw = crate::crypto::encrypt_secret("smtp-geheim").expect("encrypt");
+            prepare_test_mail_row(&pool, &pw, "garbage").await;
+
+            let settings = get_settings_inner(&pool).await.expect("settings");
+            let expected = crate::commands::mail::build_mailer(&settings)
+                .err()
+                .expect("build_mailer must reject unknown encryption")
+                .to_string();
+            assert!(expected.contains("Unbekannte SMTP-Verschlüsselung"));
+
+            let err = send_test_email_inner(&pool, "empfaenger@example.com")
+                .await
+                .expect_err("unknown encryption must be rejected before any send");
+            assert_eq!(err.to_string(), expected);
+        });
+    }
+
+    #[test]
+    fn mail09_undecryptable_password_leaves_row_unchanged() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let corrupt = format!("{}not-valid-base64!!!", crate::crypto::ENC_PREFIX);
+            prepare_test_mail_row(&pool, &corrupt, "SSL").await;
+
+            let err = send_test_email_inner(&pool, "empfaenger@example.com")
+                .await
+                .expect_err("unreadable password must yield an error");
+            assert!(
+                err.to_string().contains("nicht lesbar"),
+                "unreadable stored password must be reported: {}",
+                err
+            );
+
+            // Phase-4 D-10: the failed test mail must not touch the settings row.
+            let raw: String = sqlx::query_scalar("SELECT smtp_password FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("fetch raw column");
+            assert_eq!(raw, corrupt, "settings row must stay byte-identical");
+        });
     }
 
     #[test]
