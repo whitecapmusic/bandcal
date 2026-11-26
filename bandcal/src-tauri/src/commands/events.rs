@@ -547,7 +547,19 @@ fn request_already_sent_error() -> crate::error::AppError {
 ///    den Guard als erste Anweisung erneut. Kommt zwischen Pre-Check und
 ///    Transaktion doch noch ein REQUEST dazu (Race), bleibt der Termin bestehen
 ///    und der bereits geaenderte Remote-Zustand wird dort geheilt.
+///
+/// Review Backend-WR-01 (MAIL-04): Der gesamte Ablauf laeuft unter dem
+/// process-weiten `SEND_LOCK` (`acquire_send_lock`, bis nach `finish_hard_delete`
+/// gehalten). Ein laufender Versand (SMTP raus, `insert_send_log` noch nicht
+/// geschrieben) hat den Lock; der Delete wartet, bis dessen REQUEST-Zeile steht,
+/// und der Guard sieht den echten Zustand. Ohne den Lock committete das Loeschen
+/// zwischen Mail und Log, `insert_send_log` scheiterte am FK und der Empfaenger
+/// behielt eine Einladung ohne Absage. Deadlock-frei: `send_*_inner` und der
+/// `full_sync`-Mailpfad rufen nie in den Hard-Delete, und `finish_hard_delete`
+/// nimmt den Lock selbst nicht (tokio-Mutex ist nicht reentrant).
 async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
+    let _send_guard = crate::commands::mail::acquire_send_lock().await;
+
     // 0. Guard vor allen Remote-Aufrufen (Fail-closed, siehe count_sent_requests).
     if count_sent_requests(db, id).await? > 0 {
         return Err(request_already_sent_error());
@@ -2007,6 +2019,63 @@ mod tests {
             let r = delete_event_hard_inner(&pool, 1).await;
             assert!(r.is_err(), "pre-check must reject too");
             assert_eq!(evt04_counts(&pool).await, (1, 1, 1, 1));
+        });
+    }
+
+    /// Review Backend-WR-01: the hard delete waits for a send that holds the
+    /// send lock. While the "sender" holds it, the delete does not complete; the
+    /// sender then logs its REQUEST (as insert_send_log would after the SMTP
+    /// send) and releases the lock -- the delete now sees the REQUEST and rejects,
+    /// the event stays.
+    #[test]
+    fn mail04_hard_delete_waits_for_send_lock_and_sees_late_request() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_link(&pool, 1, 7).await;
+
+            let send_guard = crate::commands::mail::acquire_send_lock().await;
+            let mut delete = Box::pin(delete_event_hard_inner(&pool, 1));
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(300), &mut delete).await;
+            assert!(
+                early.is_err(),
+                "hard delete must block while a send holds the lock"
+            );
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(events, 1, "nothing deleted while the lock is held");
+
+            // The in-flight send finishes: mail out, send-log row written.
+            evt04_mark_request_sent(&pool, 1).await;
+            drop(send_guard);
+
+            let r = delete.await;
+            assert!(r.is_err(), "delete sees the REQUEST once the send settled");
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(events, 1, "event stays, so the cancel flow can still run");
+        });
+    }
+
+    /// Control: without a concurrent send the delete runs through. (No assertion
+    /// on the lock being free afterwards: the lock is process-wide and other
+    /// tests run in parallel and hold it.)
+    #[test]
+    fn mail04_hard_delete_without_send_completes() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_link(&pool, 1, 7).await;
+
+            delete_event_hard_inner(&pool, 1).await.expect("delete");
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(events, 0);
         });
     }
 
