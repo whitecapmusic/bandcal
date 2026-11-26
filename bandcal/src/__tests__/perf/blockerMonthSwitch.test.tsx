@@ -1,3 +1,17 @@
+/**
+ * Messharness fuer den Monatswechsel auf der Sperrtermine-Seite (D-03).
+ *
+ * Warum so und nicht mit einem Zeit-Assert: In jsdom sind Zeiten nur relativ und
+ * schwanken je Maschine und Lauf, die WebView-Zeit laesst sich hier gar nicht messen.
+ * Deterministisch ist dagegen die Anzahl der parseLocalISO-Aufrufe pro Monatswechsel;
+ * sie dient als Stellvertreter fuer die eigentliche Arbeit und traegt die strikte
+ * Annahme (<= 200). Die < 100 ms-Pruefung laeuft nur mit PERF=1 und bleibt ein
+ * Richtwert. Verbindlich ist die manuelle Pruefung in der echten App (siehe 05-12).
+ *
+ * Die strikte Annahme steht bewusst als it.fails: Sie ist heute rot-by-design und
+ * schlaegt erst nach der Optimierung an. Dann meldet vitest einen Fehler und zwingt
+ * 05-12, sie zu einem normalen it(...) umzustellen.
+ */
 import { Profiler, act } from 'react';
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -126,6 +140,13 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+// Die Messung dauert mehrere Sekunden: einmal ausfuehren, alle Tests lesen dasselbe Ergebnis.
+let samplesPromise: Promise<SwitchSample[]> | null = null;
+function getSamples(): Promise<SwitchSample[]> {
+  samplesPromise ??= measureMonthSwitches();
+  return samplesPromise;
+}
+
 describe('Sperrtermine Monatswechsel (D-03 Messung)', () => {
   it('dataset has the Phase-3 shape', () => {
     const { blockers, members } = makeBlockerDataset();
@@ -147,7 +168,7 @@ describe('Sperrtermine Monatswechsel (D-03 Messung)', () => {
   });
 
   it('measures the month switch', async () => {
-    const samples = await measureMonthSwitches();
+    const samples = await getSamples();
     const parse = samples.map((s) => s.parseCalls);
     const duration = samples.map((s) => s.actualDuration);
     const wall = samples.map((s) => s.wallMs);
@@ -164,4 +185,24 @@ describe('Sperrtermine Monatswechsel (D-03 Messung)', () => {
     );
     expect(samples).toHaveLength(MEASURED_SWITCHES);
   }, 60000);
+  // Erwartet rot (PERF-03/04 Ziel): heute ~10^5 Aufrufe pro Wechsel (42 Zellen x n x 2
+  // plus ein Parse-Durchlauf pro Listenzeile). 05-12 stellt das auf it(...) um.
+  it.fails(
+    'parses at most 200 dates per month switch (PERF-03/04 target)',
+    async () => {
+      const samples = await getSamples();
+      expect(median(samples.map((s) => s.parseCalls))).toBeLessThanOrEqual(200);
+    },
+    60000,
+  );
+
+  // jsdom-Zeit ist relativ, daher nur auf Anforderung (PERF=1 npm run test).
+  it.runIf(process.env.PERF === '1')(
+    'month switch renders under 100 ms (D-03)',
+    async () => {
+      const samples = await getSamples();
+      expect(median(samples.map((s) => s.actualDuration))).toBeLessThan(100);
+    },
+    60000,
+  );
 });
