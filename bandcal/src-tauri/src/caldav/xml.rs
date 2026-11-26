@@ -42,6 +42,15 @@ pub const PROPFIND_LIST_CALENDARS: &str = r#"<?xml version="1.0" encoding="utf-8
   </d:prop>
 </d:propfind>"#;
 
+/// PROPFIND (Depth 0) asking a single calendar collection only for its CTag
+/// (CAL-05). One tiny request instead of a 1-year REPORT.
+pub const PROPFIND_CTAG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+  <d:prop>
+    <cs:getctag/>
+  </d:prop>
+</d:propfind>"#;
+
 /// Build a REPORT request body with a calendar-query + time-range filter (Step 4).
 ///
 /// `start_utc` and `end_utc` must be in CalDAV format: `YYYYMMDDTHHMMSSZ`
@@ -254,6 +263,65 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
     }
 
     calendars
+}
+
+/// Extract the CTag (`getctag`, any namespace prefix) from a Depth-0 PROPFIND
+/// multistatus (CAL-05).
+///
+/// Returns `None` when the property is absent, empty, only present in a
+/// non-2xx `propstat` (e.g. a `404 Not Found` block) or the XML is broken --
+/// the caller then never short-circuits (a missing CTag must always lead to the
+/// full REPORT). The value is trimmed; the first non-empty 2xx value wins.
+pub fn parse_ctag(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut in_propstat = false;
+    let mut propstat_ctag = String::new();
+    let mut propstat_status = String::new();
+    let mut current_tag = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = local_name(&e);
+                if local == "propstat" {
+                    in_propstat = true;
+                    propstat_ctag.clear();
+                    propstat_status.clear();
+                }
+                current_tag = local;
+            }
+            Ok(Event::Text(e)) if in_propstat => {
+                if let Ok(text) = e.unescape() {
+                    match current_tag.as_str() {
+                        "getctag" => propstat_ctag.push_str(&text),
+                        "status" => propstat_status.push_str(text.trim()),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                current_tag.clear();
+                if local_name_end(&e) == "propstat" && in_propstat {
+                    in_propstat = false;
+                    // "HTTP/1.1 200 OK": the status code is the second token.
+                    // A missing status is tolerated, a non-2xx one is not.
+                    let status_ok = propstat_status.is_empty()
+                        || propstat_status
+                            .split_whitespace()
+                            .nth(1)
+                            .is_some_and(|code| code.starts_with('2'));
+                    let value = propstat_ctag.trim();
+                    if status_ok && !value.is_empty() {
+                        return Some(value.to_string());
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+
+    None
 }
 
 /// Parse calendar event data from a REPORT multistatus response.
@@ -490,5 +558,61 @@ END:VCALENDAR</c:calendar-data>
             "malformed XML must return Err, got {:?}",
             result
         );
+    }
+
+    /// CAL-05: iCloud-like Depth-0 multistatus with the `cs:` prefix -> CTag.
+    #[test]
+    fn cal05_parse_ctag_extracts_value() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<multistatus xmlns="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+  <response>
+    <href>/123456/calendars/ABC-DEF/</href>
+    <propstat>
+      <prop>
+        <cs:getctag>FT=-@RU=11111111-2222-3333-4444-555555555555@S=42</cs:getctag>
+      </prop>
+      <status>HTTP/1.1 200 OK</status>
+    </propstat>
+  </response>
+</multistatus>"#;
+        assert_eq!(
+            parse_ctag(xml).as_deref(),
+            Some("FT=-@RU=11111111-2222-3333-4444-555555555555@S=42")
+        );
+        // Whitespace around the value is trimmed; other prefixes work too.
+        let spaced = r#"<d:multistatus xmlns:d="DAV:" xmlns:x="http://calendarserver.org/ns/">
+<d:response><d:propstat><d:prop><x:getctag>
+   abc-1
+</x:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        assert_eq!(parse_ctag(spaced).as_deref(), Some("abc-1"));
+    }
+
+    /// CAL-05: absent / empty / non-2xx / broken -> None (never short-circuit).
+    #[test]
+    fn cal05_parse_ctag_absent_none() {
+        let no_prop = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat>
+<d:prop><d:displayname>Band</d:displayname></d:prop>
+<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(parse_ctag(no_prop), None);
+
+        let empty_selfclosing = r#"<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+<d:response><d:propstat><d:prop><cs:getctag/></d:prop>
+<d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(parse_ctag(empty_selfclosing), None);
+
+        let empty_text = r#"<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+<d:response><d:propstat><d:prop><cs:getctag>   </cs:getctag></d:prop>
+<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(parse_ctag(empty_text), None);
+
+        // A value inside a non-2xx propstat must be ignored.
+        let non_2xx = r#"<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+<d:response><d:propstat><d:prop><cs:getctag>stale</cs:getctag></d:prop>
+<d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(parse_ctag(non_2xx), None);
+
+        assert_eq!(parse_ctag(""), None);
+        assert_eq!(parse_ctag("<d:multistatus><d:response></d:nope>"), None);
     }
 }

@@ -321,6 +321,34 @@ pub async fn list_calendars(
 }
 
 // ---------------------------------------------------------------------------
+// Fetch CTag (CAL-05)
+// ---------------------------------------------------------------------------
+
+/// Read the CTag of one calendar collection via PROPFIND Depth 0 (CAL-05).
+///
+/// `Ok(None)` means the server answered but sent no (usable) CTag -- callers
+/// must treat that exactly like an error: no short-circuit, full REPORT.
+/// The response body goes through `caldav_request` and thus `read_body_capped`.
+pub async fn fetch_ctag(
+    client: &reqwest::Client,
+    calendar_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<Option<String>, CaldavError> {
+    let resp = caldav_request(
+        client,
+        propfind_method(),
+        calendar_url,
+        username,
+        password,
+        xml::PROPFIND_CTAG,
+        "0",
+    )
+    .await?;
+    Ok(xml::parse_ctag(&resp))
+}
+
+// ---------------------------------------------------------------------------
 // Fetch Events
 // ---------------------------------------------------------------------------
 

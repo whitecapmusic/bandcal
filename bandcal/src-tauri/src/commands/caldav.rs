@@ -171,83 +171,127 @@ fn deletion_detection_suspended(raw_count: usize, parsed_count: usize) -> bool {
     skip_ratio > 0.10
 }
 
-pub async fn sync_caldav_inner(
+/// CAL-05: persistierter CTag-Zustand eines Kalenders (`caldav_sync_state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredCtag {
+    pub ctag: String,
+    /// Kalender-Schluessel, auf den sich der CTag bezieht (aufgeloeste Kalender-URL).
+    pub calendar: String,
+    /// UTC-Datum (`YYYY-MM-DD`) des Laufs, der den CTag gespeichert hat.
+    pub day: String,
+}
+
+/// Welcher der beiden iCloud-Kalender (Spaltengruppe `events_ctag*` bzw.
+/// `blockers_ctag*` in `caldav_sync_state`, Migration 20261126120000, D-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CtagKind {
+    Events,
+    #[allow(dead_code)] // TODO(05-16 Task 2): Blocker-Pull nutzt die Variante
+    Blockers,
+}
+
+impl CtagKind {
+    /// `(ctag, calendar, day)`-Spaltennamen. Statische Namen, nie Nutzereingaben --
+    /// die Werte werden immer gebunden.
+    fn columns(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            CtagKind::Events => ("events_ctag", "events_ctag_calendar", "events_ctag_day"),
+            CtagKind::Blockers => (
+                "blockers_ctag",
+                "blockers_ctag_calendar",
+                "blockers_ctag_day",
+            ),
+        }
+    }
+}
+
+/// CAL-05: darf der REPORT uebersprungen werden? Nur wenn ALLES passt: ein
+/// gespeicherter Zustand existiert, der aktuelle CTag ist vorhanden und nicht
+/// leer und gleich dem gespeicherten, der Kalender ist derselbe und der Lauf
+/// ist am selben UTC-Tag (das Zeitfenster -7d..+365d gleitet taeglich, Pitfall 9).
+/// Alles andere -> voller REPORT (die sichere Richtung).
+pub(crate) fn ctag_short_circuit(
+    stored: Option<&StoredCtag>,
+    current: Option<&str>,
+    calendar_path: &str,
+    today: &str,
+) -> bool {
+    let (Some(stored), Some(current)) = (stored, current) else {
+        return false;
+    };
+    !current.is_empty()
+        && stored.ctag == current
+        && stored.calendar == calendar_path
+        && stored.day == today
+}
+
+/// UTC-Datum des Laufs -- aus demselben `now` wie das REPORT-Zeitfenster.
+fn ctag_today(now: chrono::DateTime<chrono::Utc>) -> String {
+    now.format("%Y-%m-%d").to_string()
+}
+
+/// Gespeicherten CTag-Zustand laden. `None` bei fehlender Zeile oder wenn eine
+/// der drei Spalten NULL/leer ist.
+pub(crate) async fn load_ctag(db: &sqlx::SqlitePool, kind: CtagKind) -> Result<Option<StoredCtag>> {
+    let (c_ctag, c_cal, c_day) = kind.columns();
+    let sql = format!(
+        "SELECT {c_ctag} AS ctag, {c_cal} AS calendar, {c_day} AS day          FROM caldav_sync_state WHERE id = 1"
+    );
+    let Some(row) = sqlx::query(&sql).fetch_optional(db).await? else {
+        return Ok(None);
+    };
+    let ctag: Option<String> = row.get("ctag");
+    let calendar: Option<String> = row.get("calendar");
+    let day: Option<String> = row.get("day");
+    Ok(match (ctag, calendar, day) {
+        (Some(ctag), Some(calendar), Some(day)) if !ctag.is_empty() => Some(StoredCtag {
+            ctag,
+            calendar,
+            day,
+        }),
+        _ => None,
+    })
+}
+
+/// Ergebnis des REPORT-/Upsert-/Zombie-Abschnitts eines Event-Pulls (CAL-05).
+/// Die Antwort fuer den Aufrufer entsteht erst nach dem DB-only-Rest von
+/// `sync_caldav_inner`.
+struct EventPullOutcome {
+    synced: usize,
+    /// Zombie-Loeschungen dieses Abschnitts (ohne den 30-Tage-Cleanup).
+    deleted: usize,
+    errors: Vec<String>,
+    cancelled: bool,
+    sync_warning: Option<String>,
+    /// true = der Abschnitt hat nicht alles abgeglichen (Abbruch, ausgesetzte
+    /// Loesch-Erkennung, weiche Kaskaden-Fehler). Dann darf kein CTag gemerkt werden.
+    #[allow(dead_code)] // TODO(05-16 Task 2): steuert das Speichern des CTags
+    incomplete: bool,
+}
+
+/// REPORT + Upsert + Zombie-Reconciliation des Event-Kalenders. Unveraenderter
+/// Code-Abschnitt aus `sync_caldav_inner`, herausgeloest (CAL-05), damit der
+/// CTag-Kurzschluss ihn als Ganzes ueberspringen kann.
+#[allow(clippy::too_many_arguments)]
+async fn pull_and_reconcile_events(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
-) -> Result<SyncCaldavResponse> {
-    log::info!("CalDAV Sync gestartet");
-
-    // Read CalDAV settings
-    let row = sqlx::query(
-        "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
-         caldav_username, caldav_password FROM settings WHERE id = 1",
-    )
-    .fetch_one(db)
-    .await?;
-
-    let connected: i64 = row.get("caldav_connected");
-    if connected == 0 {
-        return Ok(SyncCaldavResponse::default());
-    }
-
-    let server_url: String = row.get("caldav_server_url");
-    let calendar_path: String = row.get("caldav_calendar_path");
-    let username: String = row.get("caldav_username");
-    let raw_password: String = row.get("caldav_password");
-
-    if server_url.is_empty() || calendar_path.is_empty() {
-        return Ok(SyncCaldavResponse {
-            synced: 0,
-            deleted: 0,
-            errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
-            cancelled: false,
-            sync_warning: None,
-            warnings: Vec::new(),
-        });
-    }
-
-    // D-12/D-10: ein nicht entschluesselbares App-Passwort darf den Sync
-    // weder paniken lassen noch mit einem Leerpasswort weiterlaufen --
-    // dasselbe Teilergebnis-Muster wie der leere-URL-Fall oben.
-    let password = match crate::crypto::decrypt_secret(&raw_password) {
-        Ok(p) => p,
-        Err(()) => {
-            return Ok(SyncCaldavResponse {
-                synced: 0,
-                deleted: 0,
-                errors: vec![
-                    "Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar. \
-                     Bitte in den Einstellungen neu eingeben."
-                        .to_string(),
-                ],
-                cancelled: false,
-                sync_warning: None,
-                warnings: Vec::new(),
-            });
-        }
-    };
-
-    // Calculate time range: 7 days ago to 1 year from now
-    let now = chrono::Utc::now();
-    let start = now - chrono::Duration::days(7);
-    let end = now + chrono::Duration::days(365);
-
+    client: &reqwest::Client,
+    calendar_url: &str,
+    username: &str,
+    password: &str,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<EventPullOutcome> {
     let start_utc = start.format("%Y%m%dT%H%M%SZ").to_string();
     let end_utc = end.format("%Y%m%dT%H%M%SZ").to_string();
 
-    // Resolve calendar_path against server_url origin to avoid path duplication
-    let calendar_url =
-        caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
-
-    // Build CalDAV client
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
-
     // Fetch events
     let fetch_result = match caldav::client::fetch_events(
-        &client,
-        &calendar_url,
-        &username,
-        &password,
+        client,
+        calendar_url,
+        username,
+        password,
         &start_utc,
         &end_utc,
     )
@@ -297,17 +341,21 @@ pub async fn sync_caldav_inner(
 
     let mut synced = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    // CAL-05: weiche Fehler der Zombie-Kaskade (nur log::warn, kein `errors`-Eintrag),
+    // die beim naechsten Lauf erneut versucht werden muessen -- ein CTag-Skip
+    // wuerde diesen Retry verhindern, also darf der CTag dann nicht gespeichert werden.
+    let mut cascade_incomplete = false;
 
     // D-13 (Phase 14): cancel check before entering upsert loop
     if cancel.load(Ordering::SeqCst) {
         log::info!("CalDAV Sync abgebrochen durch Benutzer (vor Upsert-Loop)");
-        return Ok(SyncCaldavResponse {
+        return Ok(EventPullOutcome {
             synced: 0,
             deleted: 0,
             errors,
             cancelled: true,
             sync_warning,
-            warnings: Vec::new(),
+            incomplete: true,
         });
     }
 
@@ -320,13 +368,13 @@ pub async fn sync_caldav_inner(
                 synced,
                 events.len()
             );
-            return Ok(SyncCaldavResponse {
+            return Ok(EventPullOutcome {
                 synced,
                 deleted: 0,
                 errors,
                 cancelled: true,
                 sync_warning,
-                warnings: Vec::new(),
+                incomplete: true,
             });
         }
 
@@ -443,13 +491,13 @@ pub async fn sync_caldav_inner(
     // D-13 (Phase 14): cancel check before zombie-cleanup block
     if cancel.load(Ordering::SeqCst) {
         log::info!("CalDAV Sync abgebrochen durch Benutzer (vor Zombie-Cleanup)");
-        return Ok(SyncCaldavResponse {
+        return Ok(EventPullOutcome {
             synced,
             deleted: 0,
             errors,
             cancelled: true,
             sync_warning,
-            warnings: Vec::new(),
+            incomplete: true,
         });
     }
 
@@ -483,13 +531,13 @@ pub async fn sync_caldav_inner(
                         log::info!(
                             "CalDAV Sync abgebrochen durch Benutzer (Remote-Loeschungs-Loop)"
                         );
-                        return Ok(SyncCaldavResponse {
+                        return Ok(EventPullOutcome {
                             synced,
                             deleted: zombie_deleted,
                             errors,
                             cancelled: true,
                             sync_warning,
-                            warnings: Vec::new(),
+                            incomplete: true,
                         });
                     }
                     if !fetched_uid_set.contains(caldav_uid.as_str()) {
@@ -715,6 +763,7 @@ pub async fn sync_caldav_inner(
                         ev_id,
                         e
                     );
+                    cascade_incomplete = true;
                     continue;
                 }
             };
@@ -735,11 +784,16 @@ pub async fn sync_caldav_inner(
                     ev_id,
                     e
                 );
+                cascade_incomplete = true;
             }
 
             // 4) caldav_push_log nur loeschen wenn Remote-DELETE erfolgreich
             //    (oder es gab nie einen REQUEST-Push). Bei Fehler: behalten,
             //    naechster Sync nimmt einen erneuten Anlauf.
+            if !remote_delete_ok {
+                // Remote-DELETE/Lookup fehlgeschlagen: Retry beim naechsten Lauf noetig.
+                cascade_incomplete = true;
+            }
             if had_push_log && remote_delete_ok {
                 if let Err(e) = sqlx::query(
                     "DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
@@ -753,6 +807,7 @@ pub async fn sync_caldav_inner(
                         ev_id,
                         e
                     );
+                    cascade_incomplete = true;
                 }
             }
 
@@ -802,6 +857,152 @@ pub async fn sync_caldav_inner(
                 zombie_deleted
             );
         }
+    }
+
+    Ok(EventPullOutcome {
+        synced,
+        deleted: zombie_deleted,
+        errors,
+        cancelled: false,
+        sync_warning,
+        incomplete: suspend_deletion_detection || cascade_incomplete,
+    })
+}
+
+pub async fn sync_caldav_inner(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<SyncCaldavResponse> {
+    log::info!("CalDAV Sync gestartet");
+
+    // Read CalDAV settings
+    let row = sqlx::query(
+        "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
+         caldav_username, caldav_password FROM settings WHERE id = 1",
+    )
+    .fetch_one(db)
+    .await?;
+
+    let connected: i64 = row.get("caldav_connected");
+    if connected == 0 {
+        return Ok(SyncCaldavResponse::default());
+    }
+
+    let server_url: String = row.get("caldav_server_url");
+    let calendar_path: String = row.get("caldav_calendar_path");
+    let username: String = row.get("caldav_username");
+    let raw_password: String = row.get("caldav_password");
+
+    if server_url.is_empty() || calendar_path.is_empty() {
+        return Ok(SyncCaldavResponse {
+            synced: 0,
+            deleted: 0,
+            errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
+            cancelled: false,
+            sync_warning: None,
+            warnings: Vec::new(),
+        });
+    }
+
+    // D-12/D-10: ein nicht entschluesselbares App-Passwort darf den Sync
+    // weder paniken lassen noch mit einem Leerpasswort weiterlaufen --
+    // dasselbe Teilergebnis-Muster wie der leere-URL-Fall oben.
+    let password = match crate::crypto::decrypt_secret(&raw_password) {
+        Ok(p) => p,
+        Err(()) => {
+            return Ok(SyncCaldavResponse {
+                synced: 0,
+                deleted: 0,
+                errors: vec![
+                    "Das gespeicherte App-Passwort ist auf diesem Rechner nicht lesbar. \
+                     Bitte in den Einstellungen neu eingeben."
+                        .to_string(),
+                ],
+                cancelled: false,
+                sync_warning: None,
+                warnings: Vec::new(),
+            });
+        }
+    };
+
+    // Calculate time range: 7 days ago to 1 year from now
+    let now = chrono::Utc::now();
+    let start = now - chrono::Duration::days(7);
+    let end = now + chrono::Duration::days(365);
+
+    // Resolve calendar_path against server_url origin to avoid path duplication
+    let calendar_url =
+        caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
+
+    // Build CalDAV client
+    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+
+    // CAL-05: ein Depth-0-PROPFIND liest den CTag. Unveraendert (und gleicher
+    // Kalender, gleicher UTC-Tag) -> REPORT, Upsert und Zombie-Cleanup entfallen.
+    // Jeder Fehler/fehlende CTag -> voller Pull; ein PROPFIND-Fehler laesst den
+    // Sync nie scheitern.
+    let today = ctag_today(now);
+    let current_ctag: Option<String> =
+        match caldav::client::fetch_ctag(&client, &calendar_url, &username, &password).await {
+            Ok(ctag) => ctag,
+            Err(e) => {
+                log::warn!(
+                    "CalDAV Sync: CTag-Abfrage fehlgeschlagen ({}), voller Pull",
+                    e
+                );
+                None
+            }
+        };
+    let stored_ctag = load_ctag(db, CtagKind::Events).await.unwrap_or_else(|e| {
+        log::warn!(
+            "CalDAV Sync: gespeicherter CTag nicht lesbar ({}), voller Pull",
+            e
+        );
+        None
+    });
+    let skip_pull = ctag_short_circuit(
+        stored_ctag.as_ref(),
+        current_ctag.as_deref(),
+        &calendar_url,
+        &today,
+    );
+
+    let outcome = if skip_pull {
+        log::info!("CalDAV Sync: CTag unverändert, Event-Pull übersprungen");
+        EventPullOutcome {
+            synced: 0,
+            deleted: 0,
+            errors: Vec::new(),
+            cancelled: false,
+            sync_warning: None,
+            incomplete: false,
+        }
+    } else {
+        pull_and_reconcile_events(
+            db,
+            cancel,
+            &client,
+            &calendar_url,
+            &username,
+            &password,
+            start,
+            end,
+        )
+        .await?
+    };
+    let synced = outcome.synced;
+    let zombie_deleted = outcome.deleted;
+    let mut errors = outcome.errors;
+    let sync_warning = outcome.sync_warning;
+    if outcome.cancelled {
+        return Ok(SyncCaldavResponse {
+            synced,
+            deleted: zombie_deleted,
+            errors,
+            cancelled: true,
+            sync_warning,
+            warnings: Vec::new(),
+        });
     }
 
     // Delete cached events whose start_at < 30 days ago (cleanup)
@@ -5149,5 +5350,54 @@ mod tests {
                 .unwrap();
             assert_eq!(status, "CONFIRMED", "event itself is untouched");
         });
+    }
+
+    // ----- CAL-05: CTag-Kurzschluss -----
+
+    fn stored_ctag(ctag: &str, calendar: &str, day: &str) -> StoredCtag {
+        StoredCtag {
+            ctag: ctag.to_string(),
+            calendar: calendar.to_string(),
+            day: day.to_string(),
+        }
+    }
+
+    /// CAL-05: der Skip ist nur bei ALLEN Bedingungen erlaubt; jede einzelne
+    /// Abweichung (und jede fehlende Information) fuehrt zum vollen REPORT.
+    #[test]
+    fn cal05_short_circuit_requires_all_conditions() {
+        let stored = stored_ctag("ctag-1", "https://h/cal/", "2026-11-26");
+        let cal = "https://h/cal/";
+        let today = "2026-11-26";
+
+        assert!(ctag_short_circuit(
+            Some(&stored),
+            Some("ctag-1"),
+            cal,
+            today
+        ));
+        assert!(
+            !ctag_short_circuit(Some(&stored), Some("ctag-2"), cal, today),
+            "anderer CTag"
+        );
+        assert!(
+            !ctag_short_circuit(Some(&stored), Some("ctag-1"), "https://h/other/", today),
+            "anderer Kalender"
+        );
+        assert!(
+            !ctag_short_circuit(Some(&stored), Some("ctag-1"), cal, "2026-11-27"),
+            "anderer Tag (gleitendes Fenster)"
+        );
+        assert!(
+            !ctag_short_circuit(None, Some("ctag-1"), cal, today),
+            "nichts gespeichert"
+        );
+        assert!(
+            !ctag_short_circuit(Some(&stored), None, cal, today),
+            "kein aktueller CTag (PROPFIND-Fehler / kein getctag)"
+        );
+        // Ein leerer CTag darf nie skippen, auch nicht gegen einen leeren gespeicherten.
+        let empty = stored_ctag("", cal, today);
+        assert!(!ctag_short_circuit(Some(&empty), Some(""), cal, today));
     }
 }
