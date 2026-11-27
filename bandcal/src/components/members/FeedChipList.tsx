@@ -363,7 +363,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
               disabled={!validationResult || adding}
             >
               {adding ? <Loader2 size={14} className="animate-spin mr-1" /> : null}
-              Hinzufugen
+              Hinzufügen
             </Button>
             <Button type="button" variant="outline" size="sm" onClick={handleCancelAdd}>
               Abbrechen

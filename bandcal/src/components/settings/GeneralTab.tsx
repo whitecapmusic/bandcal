@@ -180,7 +180,7 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
             settingsKey="timezone"
             value={settings.timezone}
             placeholder="Europe/Berlin"
-            description="Wird fur die Darstellung von Terminen und iCalendar-Einladungen verwendet."
+            description="Wird für die Darstellung von Terminen und iCalendar-Einladungen verwendet."
           />
         </div>
       </section>
@@ -202,7 +202,7 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
             settingsKey="organizer_email"
             value={settings.organizer_email}
             placeholder="z.B. max@band.de"
-            description="Diese E-Mail wird als ORGANIZER in Kalendereinladungen verwendet und muss mit dem SMTP-Absender ubereinstimmen."
+            description="Diese E-Mail wird als ORGANIZER in Kalendereinladungen verwendet und muss mit dem SMTP-Absender übereinstimmen."
           />
           <SettingsField
             label="Bandname"
