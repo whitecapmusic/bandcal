@@ -240,7 +240,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             <Label className="text-sm font-medium text-foreground">E-Mail-Anbieter</Label>
             <Select value={selectedPreset} onValueChange={handlePresetChange}>
               <SelectTrigger>
-                <SelectValue placeholder="Anbieter auswahlen..." />
+                <SelectValue placeholder="Anbieter auswählen..." />
               </SelectTrigger>
               <SelectContent>
                 {smtpPresets.map((preset) => (
@@ -251,7 +251,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
               </SelectContent>
             </Select>
             <p className="text-xs text-muted-foreground">
-              Preset auswahlen, um Host, Port und Verschlusselung automatisch auszufullen.
+              Preset auswählen, um Host, Port und Verschlüsselung automatisch auszufüllen.
             </p>
           </div>
 
@@ -266,7 +266,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
 
           {/* Encryption */}
           <div className="space-y-1.5">
-            <Label className="text-sm font-medium text-foreground">Verschlusselung</Label>
+            <Label className="text-sm font-medium text-foreground">Verschlüsselung</Label>
             <Select value={smtpEncryption} onValueChange={handleEncryptionChange}>
               <SelectTrigger>
                 <SelectValue />
@@ -350,14 +350,14 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
           {/* Recipient field */}
           <div className="space-y-1.5">
             <Label htmlFor="test-recipient" className="text-sm font-medium text-foreground">
-              Empfanger
+              Empfänger
             </Label>
             <Input
               id="test-recipient"
               type="email"
               value={recipientEmail}
               onChange={(e) => setRecipientEmail(e.target.value)}
-              placeholder="empfanger@example.de"
+              placeholder="name@example.de"
               className="focus-visible:ring-[var(--color-mint)] focus-visible:ring-offset-0"
             />
           </div>
@@ -410,8 +410,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
               </p>
             ) : (
               <p className="text-xs text-muted-foreground">
-                Alle SMTP-Felder (Host, Port, Benutzer, Passwort) und ein Empfanger mussen
-                ausgefullt sein.
+                Alle SMTP-Felder (Host, Port, Benutzer, Passwort) und ein Empfänger müssen
+                ausgefüllt sein.
               </p>
             ))}
         </div>
