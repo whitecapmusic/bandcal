@@ -63,6 +63,7 @@ const SENT: EventSendStatus = {
 };
 
 const SYNC_TEXT = /geht erst beim nächsten „Synchronisieren & E-Mails senden“/;
+const NO_SYNC_TEXT = /auch nicht beim Sync/;
 const V2_TEXT =
   'Der E-Mail-Versand ist nicht eingerichtet. Die Mitglieder erhalten deshalb keine Absage per E-Mail.';
 
@@ -152,6 +153,31 @@ describe('Nahttest: Einstellungen -> CancelDialog-Variante ohne Neustart (G-05-2
     view.rerender(<Harness dialogOpen />);
     expect(await screen.findByText(SYNC_TEXT)).toBeInTheDocument();
     expect(screen.queryByText(V2_TEXT)).not.toBeInTheDocument();
+
+    expect(mockGetSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('Termin-Typ Probe abwählen -> V1b, wieder anhaken -> V1a (beide Richtungen, Provider einmal geladen)', async () => {
+    const view = await mountAndWaitForProvider();
+
+    fireEvent.click(screen.getByLabelText('Probe'));
+    await waitFor(() =>
+      expect(mockUpdateSetting).toHaveBeenCalledWith('enabled_event_types', 'gig'),
+    );
+
+    view.rerender(<Harness dialogOpen />);
+    expect(await screen.findByText(NO_SYNC_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(SYNC_TEXT)).not.toBeInTheDocument();
+    view.rerender(<Harness dialogOpen={false} />);
+
+    fireEvent.click(screen.getByLabelText('Probe'));
+    await waitFor(() =>
+      expect(mockUpdateSetting).toHaveBeenCalledWith('enabled_event_types', 'gig,probe'),
+    );
+
+    view.rerender(<Harness dialogOpen />);
+    expect(await screen.findByText(SYNC_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(NO_SYNC_TEXT)).not.toBeInTheDocument();
 
     expect(mockGetSettings).toHaveBeenCalledTimes(1);
   });

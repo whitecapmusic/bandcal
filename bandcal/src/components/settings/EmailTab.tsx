@@ -4,6 +4,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { Settings, api } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSettings } from '@/hooks/useSettings';
+import { settingsPatchFor } from '@/lib/settingsPatch';
 import { SettingsField } from './SettingsField';
 import { smtpPresets } from './SmtpPresets';
 import {
@@ -108,12 +109,15 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     // Persist to DB
     await api
       .updateSetting('smtp_host', preset.host)
+      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_host', preset.host)))
       .catch((err) => showApiError(err, 'SMTP-Host konnte nicht gespeichert werden'));
     await api
       .updateSetting('smtp_port', String(preset.port))
+      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_port', String(preset.port))))
       .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
     await api
       .updateSetting('smtp_encryption', preset.encryption)
+      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_encryption', preset.encryption)))
       .catch((err) => showApiError(err, 'Verschlüsselung konnte nicht gespeichert werden'));
     refresh();
   }
@@ -125,9 +129,11 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     setSmtpPort(suggestedPort);
     await api
       .updateSetting('smtp_encryption', enc)
+      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_encryption', enc)))
       .catch((err) => showApiError(err, 'Verschlüsselung konnte nicht gespeichert werden'));
     await api
       .updateSetting('smtp_port', suggestedPort)
+      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_port', suggestedPort)))
       .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
     refresh();
   }
@@ -159,9 +165,11 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
       const now = new Date().toISOString();
       await api
         .updateSetting('smtp_last_test_at', now)
+        .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_last_test_at', now)))
         .catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
       await api
         .updateSetting('smtp_last_test_ok', '1')
+        .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_last_test_ok', '1')))
         .catch((err) => showApiError(err, 'Einstellung konnte nicht gespeichert werden'));
       if (isMountedRef.current) refresh();
     } catch (err) {

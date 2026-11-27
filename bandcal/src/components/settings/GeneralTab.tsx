@@ -5,6 +5,8 @@ import { Settings, api } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
 import { SettingsField } from './SettingsField';
 import { useTheme } from '@/hooks/useTheme';
+import { useSettings } from '@/hooks/useSettings';
+import { settingsPatchFor } from '@/lib/settingsPatch';
 import { BackupSection } from './BackupSection';
 import { DatabasePathSection } from './DatabasePathSection';
 import { FactoryResetSection } from './FactoryResetSection';
@@ -229,6 +231,7 @@ const EVENT_TYPE_OPTIONS = [
 ] as const;
 
 function EventTypesSection({ settings, refresh }: { settings: Settings; refresh: () => void }) {
+  const { applyLocalSettingsPatch } = useSettings();
   const enabledSet = new Set(settings.enabled_event_types.split(',').filter(Boolean));
   // Gig is always enabled
   enabledSet.add('gig');
@@ -245,6 +248,7 @@ function EventTypesSection({ settings, refresh }: { settings: Settings; refresh:
     const value = Array.from(next).join(',');
     try {
       await api.updateSetting('enabled_event_types', value);
+      applyLocalSettingsPatch(settingsPatchFor('enabled_event_types', value));
       refresh();
     } catch (err) {
       showApiError(err, 'Termin-Typen');
