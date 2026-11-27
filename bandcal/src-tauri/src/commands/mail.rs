@@ -2944,7 +2944,9 @@ mod tests {
     /// the first duplicate-guard query and before the first SMTP send.
     #[test]
     fn mail04_entry_points_take_lock_before_guard_and_send() {
-        let src = include_str!("mail.rs");
+        // Normalise line endings: with core.autocrlf=true the working tree may be
+        // CRLF, and the "\n}\n" function-end search below would never match.
+        let src = include_str!("mail.rs").replace("\r\n", "\n");
         for entry in [
             "pub(crate) async fn send_invitation_inner(",
             // D-09: `send_cancel_inner` is a thin AppHandle wrapper; the real
