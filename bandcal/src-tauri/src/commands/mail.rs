@@ -2845,6 +2845,99 @@ mod tests {
         });
     }
 
+    /// Q1 (MAIL-04 seam): `Some(reason)` if `line` does not bind the send-lock
+    /// guard to a real name. Accepted: `let <ident> = ...acquire_send_lock().await;`
+    /// (optionally `let mut`), `<ident>` neither empty nor `_`. A `_`-prefixed
+    /// name like `_send_guard` IS a real binding (lives to end of scope); only
+    /// the bare `_` pattern drops the guard immediately.
+    fn named_lock_binding_error(line: &str) -> Option<String> {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("let ") else {
+            return Some(format!("no `let` binding: `{t}`"));
+        };
+        let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+        let ident: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != ':' && *c != '=')
+            .collect();
+        if ident.is_empty() || ident == "_" {
+            return Some(format!("guard bound to `{ident}` (dropped at once): `{t}`"));
+        }
+        if !t.ends_with("acquire_send_lock().await;") {
+            return Some(format!(
+                "does not end in `acquire_send_lock().await;`: `{t}`"
+            ));
+        }
+        None
+    }
+
+    fn assert_named_lock_binding(line: &str, ctx: &str) {
+        if let Some(why) = named_lock_binding_error(line) {
+            panic!("{ctx}: send lock must be held in a named binding -- {why}");
+        }
+    }
+
+    /// Pins the checker itself: it must reject `let _ =`, a bare expression and a
+    /// trailing-expression form, and accept the production form.
+    #[test]
+    fn q1hw_lock_binding_checker_rejects_dropping_forms() {
+        for bad in [
+            "    let _ = acquire_send_lock().await;",
+            "    acquire_send_lock().await;",
+            "    let _ = crate::commands::mail::acquire_send_lock().await;",
+            "    let = acquire_send_lock().await;",
+            "    let g = acquire_send_lock().await.clone();",
+        ] {
+            assert!(
+                named_lock_binding_error(bad).is_some(),
+                "must reject: {bad}"
+            );
+        }
+        for good in [
+            "    let _send_guard = acquire_send_lock().await;",
+            "    let _send_guard = crate::commands::mail::acquire_send_lock().await;",
+            "    let mut guard = acquire_send_lock().await;",
+        ] {
+            assert!(
+                named_lock_binding_error(good).is_none(),
+                "must accept: {good}"
+            );
+        }
+    }
+
+    /// Q1 / T-q1hw-03: EVERY production `acquire_send_lock().await` in mail.rs and
+    /// events.rs binds the guard to a real name. The scan is cut before the test
+    /// module (`#[cfg(test)]` + `mod tests`), so it never matches its own literals
+    /// or the lock probes in the tests. The count floor keeps the test from going
+    /// vacuous (today: mail.rs x2, events.rs x1).
+    #[test]
+    fn q1hw_send_lock_guards_are_held() {
+        let mut total = 0;
+        for (file, src) in [
+            ("mail.rs", include_str!("mail.rs")),
+            ("events.rs", include_str!("events.rs")),
+        ] {
+            let src = src.replace("\r\n", "\n");
+            let prod = src
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .expect("production part");
+            for (i, line) in prod.lines().enumerate() {
+                if line.trim_start().starts_with("//")
+                    || !line.contains("acquire_send_lock().await")
+                {
+                    continue;
+                }
+                total += 1;
+                assert_named_lock_binding(line, &format!("{file}:{}", i + 1));
+            }
+        }
+        assert!(
+            total >= 3,
+            "expected >= 3 production lock sites, found {total} (test would be vacuous)"
+        );
+    }
+
     /// Seam guard for MAIL-04: the protocol test above uses a stand-in flow, so
     /// it stays green if a production entry point drops the lock. This scans the
     /// production source: in both send entry points the lock must be taken before
@@ -2880,6 +2973,11 @@ mod tests {
                 "{entry}: lock must precede the duplicate guard"
             );
             assert!(lock < send, "{entry}: lock must precede the SMTP send");
+            // Q1: the guard must be BOUND to a real name. `let _ = ...await` and a
+            // bare expression drop the guard at once, leaving the lock useless.
+            let line_start = body[..lock].rfind('\n').map_or(0, |i| i + 1);
+            let line_end = body[lock..].find('\n').map_or(body.len(), |i| lock + i);
+            assert_named_lock_binding(&body[line_start..line_end], entry);
             // First statement: nothing touching the DB or settings before the lock.
             assert!(
                 !body[..lock].contains(".await") && !body[..lock].contains("sqlx::query"),

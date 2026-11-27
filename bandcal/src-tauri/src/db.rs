@@ -528,6 +528,11 @@ pub(crate) async fn open_and_migrate(
             db_path: db_path.to_path_buf(),
         })?
         .create_if_missing(true)
+        // Der sqlx-Default ist foreign_keys=ON; die Zeile macht die Abhaengigkeit
+        // explizit. Die UI-02-Kaskaden (members.rs) und die ON-DELETE-CASCADE-
+        // Beziehungen im Schema brauchen es, ein stilles Abschalten (andere
+        // sqlx-Version/Default) wuerde Waisen statt Kaskaden erzeugen.
+        .foreign_keys(true)
         .journal_mode(journal_mode);
 
     let db = SqlitePool::connect_with(options).await.map_err(|e| {
@@ -1525,6 +1530,42 @@ mod tests {
                 "Klartext-Reste nach dem Start-Sweep: {:?}",
                 hits
             );
+        });
+    }
+
+    /// Q1-Punkt 2: der App-Pool erzwingt Fremdschluessel auf JEDER Verbindung.
+    /// `PRAGMA foreign_keys` ist ein Per-Connection-Flag; deshalb werden zwei
+    /// Verbindungen gleichzeitig gehalten und beide gelesen. Grenze (ehrlich):
+    /// der Test kann die explizite `.foreign_keys(true)`-Zeile nicht vom
+    /// sqlx-Default (ebenfalls AN) unterscheiden -- er pinnt das Ergebnis,
+    /// nicht die Zeile. Rotlauf mit `.foreign_keys(false)` bricht ihn.
+    #[test]
+    fn q1hw_app_pool_enforces_foreign_keys() {
+        block_on(async {
+            let path = temp_db_path("q1hw_fk");
+            let (pool, _existed) = open_and_migrate(&path, false)
+                .await
+                .expect("open_and_migrate");
+
+            let mut c1 = pool.acquire().await.expect("conn 1");
+            let mut c2 = pool.acquire().await.expect("conn 2");
+            let fk1: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&mut *c1)
+                .await
+                .expect("pragma 1");
+            let fk2: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&mut *c2)
+                .await
+                .expect("pragma 2");
+            drop(c1);
+            drop(c2);
+            pool.close().await;
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+            assert_eq!(fk1, 1, "foreign_keys muss auf Verbindung 1 AN sein");
+            assert_eq!(fk2, 1, "foreign_keys muss auf Verbindung 2 AN sein");
         });
     }
 }

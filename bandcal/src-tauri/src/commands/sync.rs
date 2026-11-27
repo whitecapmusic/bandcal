@@ -1379,4 +1379,133 @@ mod tests {
             }
         });
     }
+
+    // ----- Q1 Punkt 4: has_pending_update gegen das CANCEL-Praedikat -----
+
+    /// Pin: fuer CANCELLED-Events (Typ Gig, aktivierter Typ, Mitglied 1 aktiv und
+    /// kein Manager) liefern `get_event_send_status_inner`, `get_send_statuses_
+    /// batch_inner` und die Sync-Auswahl `select_cancelled_mail_event_ids` fuer
+    /// "schuldet noch eine Mail" denselben Wert. Der Erwartungswert steht als
+    /// feste Spalte in der Tabelle, nie aus einer der Seiten abgeleitet.
+    ///
+    /// Faelle (event.sequence; Log-Zeilen method/status/sequence_sent):
+    ///   A seq 1; keine Zeilen -> false
+    ///   B seq 1; REQUEST sent 0 -> true
+    ///   C seq 1; REQUEST sent 0, CANCEL sent 1 -> false (trennscharf: bricht, wenn
+    ///     has_pending_update nur REQUEST-Zeilen zaehlt oder der Sync gegen
+    ///     MAX(REQUEST) vergleicht)
+    ///   D seq 1; REQUEST failed 0 -> false
+    ///   E seq 1; REQUEST sent 0, CANCEL failed 1 -> true (bricht, wenn eine Seite
+    ///     den Status-Filter `sent` verliert)
+    ///   F seq 2; REQUEST sent 0, REQUEST sent 1 -> true
+    ///   G seq 2; REQUEST sent 0, CANCEL sent 1 -> true (Re-Bump, z. B. members.rs)
+    ///
+    /// NICHT abgedeckt (kein Aequivalenz-Beweis): Fall H -- CANCELLED, REQUEST sent
+    /// mit sequence_sent == sequence, kein CANCEL. Dort waere der Sync true
+    /// (kein CANCEL gesendet), has_pending_update false. Heute unerreichbar, weil
+    /// jeder Wechsel nach CANCELLED die sequence erhoeht (events.rs ~348-356,
+    /// mail.rs ~1803, caldav.rs ~738/944/2491).
+    #[test]
+    fn q1hw_pending_update_matches_sync_cancel_predicate() {
+        type LogRow = (&'static str, &'static str, i64);
+        let cases: [(&str, i64, Vec<LogRow>, bool); 7] = [
+            ("A", 1, vec![], false),
+            ("B", 1, vec![("REQUEST", "sent", 0)], true),
+            (
+                "C",
+                1,
+                vec![("REQUEST", "sent", 0), ("CANCEL", "sent", 1)],
+                false,
+            ),
+            ("D", 1, vec![("REQUEST", "failed", 0)], false),
+            (
+                "E",
+                1,
+                vec![("REQUEST", "sent", 0), ("CANCEL", "failed", 1)],
+                true,
+            ),
+            (
+                "F",
+                2,
+                vec![("REQUEST", "sent", 0), ("REQUEST", "sent", 1)],
+                true,
+            ),
+            (
+                "G",
+                2,
+                vec![("REQUEST", "sent", 0), ("CANCEL", "sent", 1)],
+                true,
+            ),
+        ];
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) \
+                  VALUES (1, 'M1', 'm1@test.local', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+
+            for (i, (_, seq, rows, _)) in cases.iter().enumerate() {
+                let id = i as i64 + 1;
+                sqlx::query(
+                    "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
+                      VALUES (?, ?, 'E', '2099-01-01T10:00:00.000Z', '2099-01-01T12:00:00.000Z', 'Gig', 'CANCELLED', ?)",
+                )
+                .bind(id)
+                .bind(format!("uid-{}", id))
+                .bind(seq)
+                .execute(&pool)
+                .await
+                .expect("event");
+                sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, 1)")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("event_member");
+                for (method, status, seq_sent) in rows {
+                    sqlx::query(
+                        "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status) \
+                          VALUES (?, 1, ?, ?, ?)",
+                    )
+                    .bind(id)
+                    .bind(seq_sent)
+                    .bind(method)
+                    .bind(status)
+                    .execute(&pool)
+                    .await
+                    .expect("send log");
+                }
+            }
+
+            let ids: Vec<i64> = (1..=cases.len() as i64).collect();
+            let batch = crate::commands::mail::get_send_statuses_batch_inner(&pool, ids)
+                .await
+                .expect("batch");
+            let sync_ids = select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                .await
+                .expect("sync select");
+
+            for (i, (name, _, _, expected)) in cases.iter().enumerate() {
+                let id = i as i64 + 1;
+                let single = crate::commands::mail::get_event_send_status_inner(&pool, id)
+                    .await
+                    .expect("single");
+                assert_eq!(
+                    single.has_pending_update, *expected,
+                    "Fall {name}: get_event_send_status_inner.has_pending_update"
+                );
+                assert_eq!(
+                    batch[&id].has_pending_update, *expected,
+                    "Fall {name}: get_send_statuses_batch_inner.has_pending_update"
+                );
+                assert_eq!(
+                    sync_ids.contains(&id),
+                    *expected,
+                    "Fall {name}: select_cancelled_mail_event_ids"
+                );
+            }
+        });
+    }
 }
