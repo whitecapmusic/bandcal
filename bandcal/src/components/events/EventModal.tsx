@@ -224,7 +224,7 @@ export function EventModal(props: EventModalProps) {
                       value={form.managerNotes}
                       onChange={(e) => form.setManagerNotes(e.target.value)}
                       rows={3}
-                      placeholder="Interne Notizen (nur fuer dich, wird an iCloud gepusht)..."
+                      placeholder="Interne Notizen (nur für dich, wird an iCloud gepusht)..."
                       className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm placeholder:text-muted-foreground focus:outline-none focus:border-ring focus:ring-ring/50 focus:ring-[3px] resize-none"
                     />
                   </div>

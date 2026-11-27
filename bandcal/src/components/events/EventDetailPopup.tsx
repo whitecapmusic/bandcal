@@ -126,7 +126,7 @@ export function EventDetailPopup({
               type="button"
               onClick={onClose}
               className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-              aria-label="Schliessen"
+              aria-label="Schließen"
             >
               <X size={14} />
             </button>

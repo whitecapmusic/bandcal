@@ -354,7 +354,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       await api.updateEventStatus(id, status);
       await loadEvents();
     } catch (err) {
-      showApiError(err, 'Status konnte nicht geaendert werden');
+      showApiError(err, 'Status konnte nicht geändert werden');
     }
   }
 

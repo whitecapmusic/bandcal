@@ -78,7 +78,7 @@ export const BlockerListRow = memo(function BlockerListRow({
         {/* All-day badge */}
         {blocker.all_day === 1 && (
           <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground flex-shrink-0">
-            ganztaegig
+            ganztägig
           </span>
         )}
 
@@ -112,7 +112,7 @@ export const BlockerListRow = memo(function BlockerListRow({
               <span>
                 {isDeletable
                   ? 'Aus einem früheren Feed importiert — wird von keinem Sync mehr verwaltet, kann gelöscht werden'
-                  : 'Importiert aus Feed — nur ueber Feed-Sync aktualisierbar'}
+                  : 'Importiert aus Feed — nur über Feed-Sync aktualisierbar'}
               </span>
             </div>
           )}

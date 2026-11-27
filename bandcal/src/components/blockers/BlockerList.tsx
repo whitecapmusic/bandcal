@@ -142,7 +142,7 @@ export const BlockerList = memo(
         setDeleteTarget(null);
         onDeleted?.();
       } catch (err) {
-        showApiError(err, 'Blocker konnte nicht geloescht werden');
+        showApiError(err, 'Blocker konnte nicht gelöscht werden');
       }
     }
 

@@ -66,7 +66,7 @@ export function MemberDetailPanel({ member, feeds, onClose, onEdit }: MemberDeta
             type="button"
             onClick={onClose}
             className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground shrink-0 ml-2"
-            aria-label="Panel schliessen"
+            aria-label="Panel schließen"
           >
             <X size={16} />
           </button>

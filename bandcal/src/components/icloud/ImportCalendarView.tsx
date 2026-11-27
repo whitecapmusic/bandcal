@@ -399,12 +399,12 @@ export function ImportCalendarView({
                           </span>
                           {/* Change detection icon overlay */}
                           {eventChangeInfo?.changeType === 'modified' && (
-                            <span title="Aenderung erkannt" className="flex-shrink-0">
+                            <span title="Änderung erkannt" className="flex-shrink-0">
                               <TriangleAlert size={10} className="text-amber-300" />
                             </span>
                           )}
                           {eventChangeInfo?.changeType === 'deleted' && (
-                            <span title="Im Quellkalender geloescht" className="flex-shrink-0">
+                            <span title="Im Quellkalender gelöscht" className="flex-shrink-0">
                               <Trash2 size={10} className="text-red-300" />
                             </span>
                           )}

@@ -109,7 +109,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
       await api.deleteMemberFeed(feedId);
       onFeedsChanged();
     } catch (err) {
-      showApiError(err, 'Feed konnte nicht geloescht werden');
+      showApiError(err, 'Feed konnte nicht gelöscht werden');
     } finally {
       setDeleting(null);
     }

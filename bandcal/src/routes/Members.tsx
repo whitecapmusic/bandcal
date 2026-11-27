@@ -41,7 +41,7 @@ export default function Members() {
           try {
             feedsMap[m.id] = await api.listMemberFeeds(m.id);
           } catch (err) {
-            showApiError(err, `Feeds fuer ${m.name} konnten nicht geladen werden`);
+            showApiError(err, `Feeds für ${m.name} konnten nicht geladen werden`);
             feedsMap[m.id] = [];
           }
         }),

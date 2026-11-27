@@ -175,7 +175,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
                 <button
                   type="button"
                   className="p-1.5 rounded-md hover:bg-muted transition-colors text-muted-foreground"
-                  aria-label="Schliessen"
+                  aria-label="Schließen"
                 >
                   <X size={16} />
                 </button>
@@ -373,10 +373,10 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
           <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
             <AlertDialog.Title className="text-base font-semibold mb-2">
-              Anderungen verwerfen?
+              Änderungen verwerfen?
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Es gibt ungespeicherte Anderungen. Wenn du jetzt schliesst, gehen sie verloren.
+              Es gibt ungespeicherte Änderungen. Wenn du jetzt schließt, gehen sie verloren.
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>

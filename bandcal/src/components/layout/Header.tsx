@@ -123,7 +123,7 @@ export default function Header() {
               Synchronisieren und E-Mails versenden
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              Termine werden mit iCloud synchronisiert. Fuer neue und geaenderte Gig-Termine werden
+              Termine werden mit iCloud synchronisiert. Für neue und geänderte Gig-Termine werden
               automatisch E-Mail-Einladungen an alle zugewiesenen Mitglieder versendet.
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">

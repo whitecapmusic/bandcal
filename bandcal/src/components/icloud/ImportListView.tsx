@@ -139,13 +139,13 @@ export function ImportListView({
                   {changeInfo?.changeType === 'modified' && (
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-medium flex-shrink-0">
                       <TriangleAlert size={10} />
-                      Aenderung erkannt
+                      Änderung erkannt
                     </span>
                   )}
                   {changeInfo?.changeType === 'deleted' && (
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-500/15 text-red-600 dark:text-red-400 text-[10px] font-medium flex-shrink-0">
                       <Trash2 size={10} />
-                      Im Quellkalender geloescht
+                      Im Quellkalender gelöscht
                     </span>
                   )}
                 </div>

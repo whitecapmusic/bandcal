@@ -134,7 +134,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       if (response.syncWarning) {
         // BE-ERR-01 / D-07 (Phase 15): kein roter Fehler -- Auswahl OK,
         // nur initialer Sync gescheitert (Quick-56-Pattern).
-        toast.warning(`Bandkalender "${cal.displayName}" ausgewaehlt`, {
+        toast.warning(`Bandkalender "${cal.displayName}" ausgewählt`, {
           description: response.syncWarning,
           duration: Infinity,
         });
@@ -381,7 +381,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             <div className="flex items-center gap-2 rounded-md border border-green-600/30 bg-green-950/10 px-3 py-2.5">
               <Check size={16} className="text-green-400 shrink-0" />
               <span className="text-sm font-medium text-foreground">
-                {settings.caldav_calendar_name || 'Nicht ausgewaehlt'}
+                {settings.caldav_calendar_name || 'Nicht ausgewählt'}
               </span>
             </div>
 
@@ -485,7 +485,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               </div>
             ) : (
               <p className="text-xs text-muted-foreground">
-                Noch kein Sperrtermin-Kalender ausgewaehlt. Waehle einen iCloud-Kalender fuer
+                Noch kein Sperrtermin-Kalender ausgewählt. Wähle einen iCloud-Kalender für
                 Sperrtermine.
               </p>
             )}
@@ -560,7 +560,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                   ) : hasBlockerCalendar ? (
                     'Kalender wechseln'
                   ) : (
-                    'Kalender auswaehlen'
+                    'Kalender auswählen'
                   )}
                 </Button>
 
@@ -675,7 +675,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               </p>
             ) : (
               <p className="text-xs text-muted-foreground">
-                Alle Felder (URL, Benutzername, App-Passwort) muessen ausgefuellt sein.
+                Alle Felder (URL, Benutzername, App-Passwort) müssen ausgefüllt sein.
               </p>
             ))}
 
@@ -683,7 +683,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
           {calendars && calendars.length > 0 && (
             <div className="space-y-3 pt-2">
               <Label className="text-sm font-medium text-foreground">
-                Bandkalender auswaehlen ({calendars.length} gefunden)
+                Bandkalender auswählen ({calendars.length} gefunden)
               </Label>
               <div className="space-y-1.5">
                 {calendars.map((cal) => (
@@ -729,7 +729,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
           {calendars && calendars.length === 0 && (
             <p className="text-xs text-amber-400">
-              Keine Kalender mit Termin-Unterstuetzung gefunden. Bitte pruefen Sie die Zugangsdaten.
+              Keine Kalender mit Termin-Unterstützung gefunden. Bitte prüfen Sie die Zugangsdaten.
             </p>
           )}
         </div>
@@ -752,7 +752,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               id="disconnect-caldav-description"
               className="text-sm text-muted-foreground mt-2"
             >
-              Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden geloescht. Bereits
+              Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden gelöscht. Bereits
               weitergeleitete Termine bleiben erhalten. Beide Kalender (Bandkalender und
               Sperrtermin-Kalender) werden getrennt.
             </AlertDialog.Description>

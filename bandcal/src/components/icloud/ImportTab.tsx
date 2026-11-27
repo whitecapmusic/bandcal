@@ -51,7 +51,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
           }
           setChangeMap(cMap);
         } catch (err) {
-          showApiError(err, 'iCloud-Aenderungen konnten nicht geprueft werden');
+          showApiError(err, 'iCloud-Änderungen konnten nicht geprüft werden');
           setChangeMap(new Map());
         }
       } else {
@@ -227,7 +227,7 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
         {/* Floating batch action bar */}
         {selectedIds.size > 0 && (
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-3 px-4 py-2.5 rounded-lg border border-border bg-card shadow-lg z-10">
-            <span className="text-sm font-medium">{selectedIds.size} Termine ausgewaehlt</span>
+            <span className="text-sm font-medium">{selectedIds.size} Termine ausgewählt</span>
             <button
               type="button"
               onClick={handleForwardBatch}

@@ -224,7 +224,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       setPopupAnchor(null);
       await loadData();
     } catch (err) {
-      showApiError(err, 'Blocker konnte nicht geloescht werden');
+      showApiError(err, 'Blocker konnte nicht gelöscht werden');
     }
   }
 

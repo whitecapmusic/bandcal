@@ -114,7 +114,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
       .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
     await api
       .updateSetting('smtp_encryption', preset.encryption)
-      .catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
+      .catch((err) => showApiError(err, 'Verschlüsselung konnte nicht gespeichert werden'));
     refresh();
   }
 
@@ -125,7 +125,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     setSmtpPort(suggestedPort);
     await api
       .updateSetting('smtp_encryption', enc)
-      .catch((err) => showApiError(err, 'Verschluesselung konnte nicht gespeichert werden'));
+      .catch((err) => showApiError(err, 'Verschlüsselung konnte nicht gespeichert werden'));
     await api
       .updateSetting('smtp_port', suggestedPort)
       .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
@@ -214,8 +214,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             </span>
           </label>
           <p className="text-xs text-muted-foreground ml-7">
-            Beim Klick auf den Sync-Button werden automatisch E-Mail-Einladungen fuer neue und
-            geaenderte Termine versendet.
+            Beim Klick auf den Sync-Button werden automatisch E-Mail-Einladungen für neue und
+            geänderte Termine versendet.
           </p>
         </div>
       </section>

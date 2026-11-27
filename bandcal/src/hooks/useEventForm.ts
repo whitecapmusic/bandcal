@@ -510,8 +510,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       showApiError(
         err,
         hasBeenSent
-          ? 'Termin konnte nicht abgesagt und geloescht werden'
-          : 'Termin konnte nicht geloescht werden',
+          ? 'Termin konnte nicht abgesagt und gelöscht werden'
+          : 'Termin konnte nicht gelöscht werden',
       );
     } finally {
       deletingRef.current = false;

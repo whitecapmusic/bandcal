@@ -34,7 +34,7 @@ export function ErrorToast({ id, message, details }: ErrorToastProps) {
         <button
           type="button"
           onClick={() => toast.dismiss(id)}
-          aria-label="Fehler schliessen"
+          aria-label="Fehler schließen"
           className="shrink-0 text-red-400 hover:text-red-100 transition-colors"
         >
           <X className="size-4" />

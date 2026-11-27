@@ -210,7 +210,7 @@ export function BlockerDetailPopup({
                     type="button"
                     onClick={onClose}
                     className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-                    aria-label="Schliessen"
+                    aria-label="Schließen"
                   >
                     <X size={14} />
                   </button>
@@ -221,7 +221,7 @@ export function BlockerDetailPopup({
                   {dateRange}
                   {displayBlocker.all_day === 1 && (
                     <span className="ml-2 px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px]">
-                      ganztaegig
+                      ganztägig
                     </span>
                   )}
                 </div>
@@ -256,7 +256,7 @@ export function BlockerDetailPopup({
                     <span>
                       {displayBlocker.deletable === 1
                         ? 'Aus einem früheren Feed importiert — wird von keinem Sync mehr verwaltet, kann gelöscht werden'
-                        : 'Nur ueber Feed-Sync aktualisierbar'}
+                        : 'Nur über Feed-Sync aktualisierbar'}
                     </span>
                   </div>
                 )}

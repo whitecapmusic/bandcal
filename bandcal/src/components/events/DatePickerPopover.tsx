@@ -28,7 +28,7 @@ interface DatePickerPopoverProps {
 export function DatePickerPopover({
   value,
   onChange,
-  placeholder = 'Datum waehlen',
+  placeholder = 'Datum wählen',
   ariaLabel,
 }: DatePickerPopoverProps) {
   const [open, setOpen] = useState(false);
@@ -165,7 +165,7 @@ export function DatePickerPopover({
           {/* Day grid */}
           <div
             role="grid"
-            aria-label="Datum waehlen"
+            aria-label="Datum wählen"
             tabIndex={-1}
             onKeyDown={handleGridKeyDown}
             className="grid grid-cols-7 gap-y-0.5"

@@ -186,7 +186,7 @@ describe('CalDavSection', () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /Kalender auswaehlen/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Kalender auswählen/i }));
 
     expect(mockRevealPassword).not.toHaveBeenCalled();
     expect(

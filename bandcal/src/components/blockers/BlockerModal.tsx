@@ -174,7 +174,7 @@ export function BlockerModal(props: BlockerModalProps) {
                 type="button"
                 role="switch"
                 aria-checked={form.allDay}
-                aria-label="Ganztaegig"
+                aria-label="Ganztägig"
                 onClick={() => form.setAllDay(!form.allDay)}
                 className={cn(
                   'relative inline-flex h-5 w-9 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-1',

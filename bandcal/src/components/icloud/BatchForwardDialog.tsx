@@ -182,7 +182,7 @@ export function BatchForwardDialog({
           } catch (err) {
             // M-7: surface the concrete reason instead of a generic message.
             errors.push(
-              `Versand fuer "${ev.title}" fehlgeschlagen: ${typeof err === 'string' ? err : 'Fehler'}`,
+              `Versand für "${ev.title}" fehlgeschlagen: ${typeof err === 'string' ? err : 'Fehler'}`,
             );
           }
         }
@@ -303,7 +303,7 @@ export function BatchForwardDialog({
             {/* Status info (read-only) */}
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <span>
-                Status: <span className="font-medium text-foreground">Option</span> (fuer alle
+                Status: <span className="font-medium text-foreground">Option</span> (für alle
                 Termine)
               </span>
             </div>
