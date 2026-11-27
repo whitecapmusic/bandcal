@@ -3,6 +3,8 @@ import { Check, Eye, EyeOff, TriangleAlert } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { api, type SettingKey, type PasswordState } from '@/lib/api';
+import { useSettings } from '@/hooks/useSettings';
+import { settingsPatchFor } from '@/lib/settingsPatch';
 
 interface SettingsFieldProps {
   label: string;
@@ -47,6 +49,7 @@ export function SettingsField({
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSavedRef = useRef(value);
   const fieldRef = useRef<HTMLDivElement>(null);
+  const { applyLocalSettingsPatch } = useSettings();
 
   // Clean up pending "Gespeichert"-Indicator timer on unmount so the timer
   // does not fire setState after the component is gone.
@@ -85,6 +88,8 @@ export function SettingsField({
 
     try {
       await api.updateSetting(settingsKey, localValue);
+      // Globalen SettingsContext spiegeln (nur im Erfolgsfall), z. B. für den CancelDialog.
+      applyLocalSettingsPatch(settingsPatchFor(settingsKey, localValue));
       lastSavedRef.current = localValue;
       setSaved(true);
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
