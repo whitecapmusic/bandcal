@@ -377,7 +377,7 @@ export function CancelDialog({
 
           {mode === 'cancel' && canSendMail ? (
             // V1a/V1b: drei gestapelte Schaltflächen, die ungefährliche hat den Fokus.
-            <div className="mt-5 flex flex-col gap-2">
+            <div className="mt-6 flex flex-col gap-2">
               <AlertDialog.Action asChild>
                 <button
                   type="button"
@@ -419,7 +419,7 @@ export function CancelDialog({
             </div>
           ) : (
             // V2/V3 und „Nur Mail“: Reihe, Behalten/Aufschieben links, Hauptaktion rechts.
-            <div className="mt-5 flex justify-end gap-2">
+            <div className="mt-6 flex justify-end gap-2">
               <AlertDialog.Cancel asChild>
                 <button
                   type="button"

@@ -156,7 +156,7 @@ export const BlockerList = memo(
     const stackedDeleteOptions = isSeriesTarget && (showThisMemberOption || showAllMembersOption);
     const deleteOptionClass = cn(
       'px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors',
-      stackedDeleteOptions ? 'w-full' : 'font-medium',
+      stackedDeleteOptions && 'w-full',
     );
     const cancelButton = (
       <AlertDialog.Cancel asChild>
@@ -254,7 +254,7 @@ export const BlockerList = memo(
               <AlertDialog.Title className="text-base font-semibold mb-2">
                 Blocker löschen?
               </AlertDialog.Title>
-              <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
+              <AlertDialog.Description className="text-sm text-muted-foreground mb-6">
                 {deleteTarget?.recurrence_group_id
                   ? seriesScopeDescription(seriesScope)
                   : 'Der Blocker wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'}

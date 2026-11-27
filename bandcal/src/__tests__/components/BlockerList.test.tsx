@@ -282,5 +282,7 @@ describe('BlockerList — Serien-Lösch-Dialog (D-03/C2, Runde 4/5)', () => {
     for (const b of buttons) {
       expect(b.className).not.toContain('w-full');
     }
+    // UI-SPEC: Dialog-Buttons einheitlich 400, auch die einzelne Option
+    expect(buttons[1].className).not.toContain('font-medium');
   });
 });

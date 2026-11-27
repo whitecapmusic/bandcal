@@ -78,5 +78,7 @@ describe('BlockerDetailPopup — Serien-Lösch-Dialog (D-02)', () => {
     expect(buttons.map((b) => b.textContent)).toEqual(['Abbrechen', 'Nur diesen']);
     expect(buttons[0].parentElement!.className).toContain('justify-end');
     for (const b of buttons) expect(b.className).not.toContain('w-full');
+    // UI-SPEC: Dialog-Buttons einheitlich 400, auch die einzelne Option
+    expect(buttons[1].className).not.toContain('font-medium');
   });
 });

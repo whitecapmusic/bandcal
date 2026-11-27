@@ -146,7 +146,7 @@ export function BlockerDetailPopup({
   const stackedDeleteOptions = showThisMemberOption || showAllMembersOption;
   const deleteOptionClass = cn(
     'px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors',
-    stackedDeleteOptions ? 'w-full' : 'font-medium',
+    stackedDeleteOptions && 'w-full',
   );
   const cancelButton = (
     <AlertDialog.Cancel asChild>
@@ -296,7 +296,7 @@ export function BlockerDetailPopup({
             <AlertDialog.Title className="text-base font-semibold mb-2">
               Blocker löschen?
             </AlertDialog.Title>
-            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
+            <AlertDialog.Description className="text-sm text-muted-foreground mb-6">
               {seriesScopeDescription(seriesScope)}
             </AlertDialog.Description>
             <div
