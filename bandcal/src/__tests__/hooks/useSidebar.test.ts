@@ -4,6 +4,7 @@ import { useSidebar } from '@/hooks/useSidebar';
 
 const mockUpdateSetting = vi.fn();
 const mockShowApiError = vi.fn();
+const mockApplyLocalSettingsPatch = vi.fn();
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -24,7 +25,10 @@ vi.mock('@/lib/errors', () => ({
 // keeps the sync effect from re-running on every render.
 const stableSettings = { sidebar_collapsed: 0 };
 vi.mock('@/hooks/useSettings', () => ({
-  useSettings: () => ({ settings: stableSettings }),
+  useSettings: () => ({
+    settings: stableSettings,
+    applyLocalSettingsPatch: mockApplyLocalSettingsPatch,
+  }),
 }));
 
 describe('useSidebar (UI-03)', () => {
@@ -51,6 +55,26 @@ describe('useSidebar (UI-03)', () => {
     );
     // optimistic state stays (no rollback)
     expect(result.current.collapsed).toBe(true);
+    // G-05-2: ein fehlgeschlagener Save patcht den Context nicht
+    expect(mockApplyLocalSettingsPatch).not.toHaveBeenCalled();
+  });
+
+  it('patches the SettingsContext with sidebar_collapsed after a successful toggle', async () => {
+    mockUpdateSetting.mockResolvedValue(undefined);
+    const { result } = renderHook(() => useSidebar());
+
+    await act(async () => {
+      result.current.toggle();
+      await Promise.resolve();
+    });
+    expect(mockApplyLocalSettingsPatch).toHaveBeenLastCalledWith({ sidebar_collapsed: 1 });
+
+    await act(async () => {
+      result.current.toggle();
+      await Promise.resolve();
+    });
+    expect(mockApplyLocalSettingsPatch).toHaveBeenLastCalledWith({ sidebar_collapsed: 0 });
+    expect(mockShowApiError).not.toHaveBeenCalled();
   });
 
   it('two rapid failing toggles end in the last toggle state, one toast per failure', async () => {
