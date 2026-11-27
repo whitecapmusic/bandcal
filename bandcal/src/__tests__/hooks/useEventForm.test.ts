@@ -14,6 +14,8 @@ vi.mock('@/lib/errors', () => ({
 // updateEvent is ever reached.
 const mockGetEventMembers = vi.fn();
 const mockUpdateEvent = vi.fn();
+const mockCreateEvent = vi.fn();
+const mockForwardIcloudEvent = vi.fn();
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -23,6 +25,9 @@ vi.mock('@/lib/api', async (importOriginal) => {
       ...original.api,
       getEventMembers: (...args: unknown[]) => mockGetEventMembers(...args) as Promise<unknown>,
       updateEvent: (...args: unknown[]) => mockUpdateEvent(...args) as Promise<unknown>,
+      createEvent: (...args: unknown[]) => mockCreateEvent(...args) as Promise<unknown>,
+      forwardIcloudEvent: (...args: unknown[]) =>
+        mockForwardIcloudEvent(...args) as Promise<unknown>,
     },
   };
 });
@@ -44,6 +49,8 @@ describe('useEventForm', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockUpdateEvent.mockResolvedValue(undefined);
+    mockCreateEvent.mockResolvedValue(99);
+    mockForwardIcloudEvent.mockResolvedValue(undefined);
   });
 
   describe('create mode', () => {
@@ -320,6 +327,80 @@ describe('useEventForm', () => {
       expect(result.current.description).toBe('Support act');
       expect(result.current.startTime).toBe('20:00');
       expect(result.current.endTime).toBe('23:00');
+    });
+
+    // [D-13-Parität] Einzel-Forward akzeptiert Termine ohne Dauer (Backend
+    // validate_event_input: end >= start); abgelehnt wird nur end < start.
+    describe('Null-Dauer (D-13)', () => {
+      const zeroDuration = {
+        title: 'iCloud Gig',
+        startAt: '2026-04-10T20:00:00.000Z',
+        endAt: '2026-04-10T20:00:00.000Z',
+        location: 'Club XYZ',
+        description: 'Support act',
+        icloudEventId: 42,
+      };
+
+      it('forward with start == end saves and forwards the iCloud event', async () => {
+        const { result } = renderHook(() => useEventForm(makeParams({ prefill: zeroDuration })));
+        await waitFor(() => {
+          expect(result.current.title).toBe('iCloud Gig');
+        });
+        expect(result.current.startTime).toBe(result.current.endTime);
+        act(() => {
+          result.current.setEventType('Gig');
+        });
+
+        await act(async () => {
+          await result.current.handleSave();
+        });
+
+        expect(result.current.saveError).toBeNull();
+        expect(mockCreateEvent).toHaveBeenCalledTimes(1);
+        const [, startAt, endAt] = mockCreateEvent.mock.calls[0] as [string, string, string];
+        expect(endAt).toBe(startAt);
+        expect(mockForwardIcloudEvent).toHaveBeenCalledWith(42, 99);
+      });
+
+      it('forward with end before start is still rejected', async () => {
+        const { result } = renderHook(() => useEventForm(makeParams({ prefill: zeroDuration })));
+        await waitFor(() => {
+          expect(result.current.title).toBe('iCloud Gig');
+        });
+        act(() => {
+          result.current.setEventType('Gig');
+          result.current.setStartTime('21:00');
+          result.current.setEndTime('20:00');
+        });
+
+        await act(async () => {
+          await result.current.handleSave();
+        });
+
+        expect(result.current.saveError).toBe('Ende darf nicht vor dem Beginn liegen');
+        expect(mockCreateEvent).not.toHaveBeenCalled();
+        expect(mockForwardIcloudEvent).not.toHaveBeenCalled();
+      });
+
+      it('own event (no prefill) with start == end stays rejected', async () => {
+        const { result } = renderHook(() => useEventForm(makeParams()));
+        await waitFor(() => {
+          expect(result.current.eventType).toBe('Gig');
+        });
+        act(() => {
+          result.current.setTitle('Probe');
+          result.current.setAllDay(false);
+          result.current.setStartTime('20:00');
+          result.current.setEndTime('20:00');
+        });
+
+        await act(async () => {
+          await result.current.handleSave();
+        });
+
+        expect(result.current.saveError).toBe('Enddatum muss nach dem Startdatum liegen');
+        expect(mockCreateEvent).not.toHaveBeenCalled();
+      });
     });
   });
 

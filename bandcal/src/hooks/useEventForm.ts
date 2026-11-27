@@ -200,9 +200,17 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       if (allDay && endDate < startDate) {
         throw new Error('Enddatum muss nach dem Startdatum liegen');
       }
-      // Timed: block end at or before start (must be strictly after)
-      if (!allDay && endAt <= startAt) {
-        throw new Error('Enddatum muss nach dem Startdatum liegen');
+      if (!allDay) {
+        if (icloudEventId !== null) {
+          // [D-13] iCloud-Forward: Termine ohne Dauer sind erlaubt, abgelehnt wird nur
+          // end < start (Parität zu Batch-Forward und Backend validate_event_input).
+          if (endAt < startAt) {
+            throw new Error('Ende darf nicht vor dem Beginn liegen');
+          }
+        } else if (endAt <= startAt) {
+          // Eigener Termin: Ende muss strikt nach dem Beginn liegen
+          throw new Error('Enddatum muss nach dem Startdatum liegen');
+        }
       }
 
       if (isEdit && event) {
