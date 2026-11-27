@@ -1,4 +1,34 @@
-cd bandcal
+# --- Worktree-Bootstrap ------------------------------------------------------
+# Verlinkte Worktrees (GSD-Executor mit Worktree-Isolation) haben weder
+# node_modules noch dist, target oder die gitignorierte .cargo/config.toml.
+# Fehlt etwas, verweist der Hook auf den Hauptbaum: node_modules und dist als
+# Junction (Windows, ohne Adminrechte) bzw. Symlink, target per
+# CARGO_TARGET_DIR (kein Link, damit ein Worktree-Abbau ihn nie anfasst),
+# .cargo/config.toml als Kopie. Im Hauptbaum selbst greift nichts davon.
+# `git worktree remove` loescht bei einer Junction nur den Link, nicht das Ziel
+# (getestet 2026-11-27).
+WT_TOP=$(git rev-parse --show-toplevel)
+MAIN_TOP=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+if [ "$MAIN_TOP" != "$WT_TOP" ]; then
+  for d in bandcal/node_modules bandcal/dist; do
+    if [ ! -e "$WT_TOP/$d" ] && [ -d "$MAIN_TOP/$d" ]; then
+      if command -v cygpath >/dev/null 2>&1; then
+        MSYS_NO_PATHCONV=1 cmd /c mklink /J "$(cygpath -wa "$WT_TOP/$d")" "$(cygpath -wa "$MAIN_TOP/$d")" >/dev/null || exit 1
+      else
+        ln -s "$MAIN_TOP/$d" "$WT_TOP/$d" || exit 1
+      fi
+    fi
+  done
+  CARGO_CFG=bandcal/src-tauri/.cargo/config.toml
+  if [ ! -e "$WT_TOP/$CARGO_CFG" ] && [ -f "$MAIN_TOP/$CARGO_CFG" ]; then
+    mkdir -p "$(dirname "$WT_TOP/$CARGO_CFG")" && cp "$MAIN_TOP/$CARGO_CFG" "$WT_TOP/$CARGO_CFG" || exit 1
+  fi
+  if [ -z "$CARGO_TARGET_DIR" ] && [ -d "$MAIN_TOP/bandcal/src-tauri/target" ]; then
+    export CARGO_TARGET_DIR="$MAIN_TOP/bandcal/src-tauri/target"
+  fi
+fi
+
+cd "$WT_TOP/bandcal" || exit 1
 npx lint-staged
 
 # TypeScript type-check (all files, not just staged — type errors can cascade)

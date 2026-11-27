@@ -1,0 +1,3 @@
+# Gitignorierte Dateien, die Claude Code in jeden neuen Worktree kopiert.
+# Maschinenspezifische Linker-/SDK-Pfade; ohne sie scheitert cargo clippy im Pre-commit-Hook.
+bandcal/src-tauri/.cargo/config.toml
