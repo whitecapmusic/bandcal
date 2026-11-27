@@ -273,6 +273,10 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
               .join(' — '),
             duration: Infinity,
           });
+        } else {
+          // O-1/D-08: stiller Start -- den oben geoeffneten Lade-Toast schliessen,
+          // sonst bleibt der Spinner ohne Fehler-Toast stehen.
+          toast.dismiss('sync');
         }
         return; // D-12: kein persistLastSync
       }
