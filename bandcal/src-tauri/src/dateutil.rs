@@ -50,6 +50,15 @@ pub fn format_berlin_pseudo_utc(dt: chrono::DateTime<chrono_tz::Tz>) -> String {
     format!("{}.000Z", dt.format("%Y-%m-%dT%H:%M:%S"))
 }
 
+/// Berlin-kanonisches "jetzt" als Pseudo-UTC `YYYY-MM-DDTHH:MM:SS.000Z`.
+///
+/// Zum Vergleich gegen `end_at`/`start_at`-Spalten (gleiches Format, Berlin-
+/// Wandzeit). Die SQLite-Uhrzeitfunktion liefert dagegen UTC mit Leerzeichen
+/// statt 'T' und sortiert am selben Tag falsch ('T' > ' ').
+pub fn now_berlin_canonical() -> String {
+    format_berlin_pseudo_utc(chrono::Utc::now().with_timezone(&chrono_tz::Europe::Berlin))
+}
+
 /// Resolve a `TZID` + naive local datetime (as found in an ICS `DTSTART;TZID=...`
 /// value) to an equivalent `chrono_tz::Europe::Berlin` DateTime.
 ///

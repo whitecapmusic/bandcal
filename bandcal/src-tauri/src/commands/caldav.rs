@@ -2763,10 +2763,37 @@ pub(crate) const PUSH_BLOCKER_SELECT_SQL: &str =
      b.feed_uid, b.source, b.recurrence_group_id, b.created_at, m.name as member_name \
      FROM blockers b JOIN members m ON m.id = b.member_id \
      WHERE (b.source = 'manual' OR b.source = 'feed') \
-       AND b.end_at >= datetime('now') \
+       AND b.end_at >= ? \
        AND m.active = 1 \
        AND (b.feed_uid IS NULL OR (b.feed_uid NOT LIKE '%@bandcal.app' AND b.feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')))) \
        AND NOT EXISTS (SELECT 1 FROM blockers bc WHERE bc.source = 'caldav' AND bc.member_id = b.member_id AND bc.feed_uid = b.feed_uid)";
+
+/// Fuehrt `PUSH_BLOCKER_SELECT_SQL` aus -- die EINZIGE Ausfuehrungsstelle der
+/// Konstante. Der Blocker-Push ist reconciling (Orphan-Cleanup loescht per HTTP
+/// DELETE jedes Segment, das im SELECT fehlt): ein vergessener Bind (now = NULL)
+/// wuerde jede Zeile ausfiltern und ALLE Segmente in iCloud loeschen.
+///
+/// Berlin-kanonisches "jetzt" (IN-01), wie BLOCK-06. Bewusster Nebeneffekt:
+/// Blocker, die HEUTE schon geendet haben, fallen jetzt sofort aus dem SELECT
+/// und ihre Segmente verschwinden beim naechsten Push aus iCloud (statt erst
+/// nach dem Datumswechsel). Betrifft nur vergangene Zeit; Ganztags-Eintraege
+/// enden auf `T23:59:59.000Z` und bleiben den ganzen Tag drin.
+pub(crate) async fn fetch_push_blocker_rows(
+    db: &sqlx::SqlitePool,
+) -> Result<Vec<sqlx::sqlite::SqliteRow>> {
+    fetch_push_blocker_rows_at(db, &crate::dateutil::now_berlin_canonical()).await
+}
+
+/// Kern von [`fetch_push_blocker_rows`] mit injizierbarem "jetzt".
+pub(crate) async fn fetch_push_blocker_rows_at(
+    db: &sqlx::SqlitePool,
+    now_canonical: &str,
+) -> Result<Vec<sqlx::sqlite::SqliteRow>> {
+    Ok(sqlx::query(PUSH_BLOCKER_SELECT_SQL)
+        .bind(now_canonical)
+        .fetch_all(db)
+        .await?)
+}
 
 /// Push all blockers (manual + feed) as merged segments to the connected CalDAV calendar.
 /// Overlapping blockers are split into time segments with combined member initials.
@@ -2796,9 +2823,7 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
     // nicht neu berechnet wurde -- der Push ist also reconciling, nicht nur
     // additiv. Faellt ein Blocker aus diesem SELECT, verschwindet sein Segment
     // beim naechsten Lauf aus iCloud (Korrektur Phase 3, Runde 6).
-    let rows = sqlx::query(PUSH_BLOCKER_SELECT_SQL)
-        .fetch_all(&state.db)
-        .await?;
+    let rows = fetch_push_blocker_rows(&state.db).await?;
 
     log::info!(
         "Push Blocker-Segmente gestartet: {} Blocker geladen",
@@ -2923,7 +2948,7 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 const PUSH_EVENT_SELECT_SQL: &str =
     "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
      all_day, event_type, status, sequence, created_at, updated_at \
-     FROM events WHERE status != 'CANCELLED' AND end_at >= datetime('now') \
+     FROM events WHERE status != 'CANCELLED' AND end_at >= ? \
      AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)      AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards_detached)";
 
 /// Loads the events to push together with their participant names.
@@ -2933,7 +2958,18 @@ const PUSH_EVENT_SELECT_SQL: &str =
 /// list is part of the ICS and therefore of the CAL-04 content hash, so an unstable
 /// order would look like a change and cause a needless PUT.
 async fn load_events_for_push(db: &sqlx::SqlitePool) -> Result<Vec<(Event, Vec<String>)>> {
+    load_events_for_push_at(db, &crate::dateutil::now_berlin_canonical()).await
+}
+
+/// Kern von [`load_events_for_push`] mit injizierbarem "jetzt" (Berlin-
+/// kanonisches Pseudo-UTC, IN-01 -- die SQLite-Uhrzeit sortierte am selben Tag
+/// falsch gegen `end_at`).
+async fn load_events_for_push_at(
+    db: &sqlx::SqlitePool,
+    now_canonical: &str,
+) -> Result<Vec<(Event, Vec<String>)>> {
     let events = sqlx::query_as::<_, Event>(PUSH_EVENT_SELECT_SQL)
+        .bind(now_canonical)
         .fetch_all(db)
         .await?;
 
@@ -3255,7 +3291,7 @@ pub(crate) async fn push_blockers_to_caldav_inner(
     // nicht neu berechnet wurde -- der Push ist also reconciling, nicht nur
     // additiv. Faellt ein Blocker aus diesem SELECT, verschwindet sein Segment
     // beim naechsten Lauf aus iCloud (Korrektur Phase 3, Runde 6).
-    let rows = sqlx::query(PUSH_BLOCKER_SELECT_SQL).fetch_all(db).await?;
+    let rows = fetch_push_blocker_rows(db).await?;
 
     let current_base = if calendar_url.ends_with('/') {
         calendar_url.clone()
@@ -3809,9 +3845,9 @@ mod tests {
             .await
             .expect("push log seed");
 
-            // Basis-WHERE vergleicht b.end_at >= datetime('now'); datetime('now')
-            // liefert 'YYYY-MM-DD HH:MM:SS' (kein 'T'/'Z') -- ein ISO-Wert weit in
-            // der Zukunft vermeidet Flakiness am Tagesrand im Stringvergleich.
+            // Basis-WHERE vergleicht b.end_at >= ? (injiziertes Berlin-kanonisches
+            // "jetzt", IN-01); ein fester Zeitpunkt vor FAR_FUTURE_END macht den
+            // Test uhrunabhaengig.
             const FAR_FUTURE_END: &str = "2099-01-01T00:00:00.000Z";
 
             // (a) manuell, feed_uid NULL.
@@ -3886,8 +3922,7 @@ mod tests {
             .await
             .expect("row f feed twin");
 
-            let rows = sqlx::query(PUSH_BLOCKER_SELECT_SQL)
-                .fetch_all(&pool)
+            let rows = fetch_push_blocker_rows_at(&pool, "2026-11-27T12:00:00.000Z")
                 .await
                 .expect("push select");
 
@@ -7183,6 +7218,173 @@ mod tests {
             let events = load_events_for_push(&pool).await.unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].0.id, 10);
+        });
+    }
+
+    // ----- IN-01: Berlin-kanonisches "jetzt" im CalDAV-Push -----
+
+    async fn q1hw_seed_member(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO members (id, name, email, active) \
+              VALUES (1, 'M1', 'm1@test.local', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("member");
+    }
+
+    async fn q1hw_seed_blocker(pool: &sqlx::SqlitePool, id: i64, end_at: &str) {
+        q1hw_seed_member(pool).await;
+        sqlx::query(
+            "INSERT INTO blockers (id, member_id, source, title, start_at, end_at) \
+              VALUES (?, 1, 'manual', ?, '2020-01-01T00:00:00.000Z', ?)",
+        )
+        .bind(id)
+        .bind(format!("B{}", id))
+        .bind(end_at)
+        .execute(pool)
+        .await
+        .expect("blocker");
+    }
+
+    fn q1hw_blocker_ids(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<i64> {
+        rows.iter().map(|r| r.get::<i64, _>("id")).collect()
+    }
+
+    /// IN-01: injiziertes "jetzt" (2099): Ende == jetzt und danach zaehlt, Ende
+    /// davor nicht -- fuer den Event- UND den Blocker-Push-SELECT.
+    /// Rueckdrehung-fest: mit der SQLite-Uhrzeit (2026) waere auch 08:00 "Zukunft".
+    #[test]
+    fn q1hw_push_selects_injected_now_boundary() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let now = "2099-06-01T12:00:00.000Z";
+            let start = "2020-01-01T00:00:00.000Z";
+            insert_event(
+                &pool,
+                1,
+                "CONFIRMED",
+                "E1",
+                start,
+                "2099-06-01T12:00:00.000Z",
+                0,
+            )
+            .await;
+            insert_event(
+                &pool,
+                2,
+                "CONFIRMED",
+                "E2",
+                start,
+                "2099-06-01T13:00:00.000Z",
+                0,
+            )
+            .await;
+            insert_event(
+                &pool,
+                3,
+                "CONFIRMED",
+                "E3",
+                start,
+                "2099-06-01T08:00:00.000Z",
+                0,
+            )
+            .await;
+            q1hw_seed_blocker(&pool, 1, "2099-06-01T12:00:00.000Z").await;
+            q1hw_seed_blocker(&pool, 2, "2099-06-01T13:00:00.000Z").await;
+            q1hw_seed_blocker(&pool, 3, "2099-06-01T08:00:00.000Z").await;
+
+            let events = load_events_for_push_at(&pool, now).await.expect("events");
+            let event_ids: Vec<i64> = events.iter().map(|(e, _)| e.id).collect();
+            assert!(
+                event_ids.contains(&1),
+                "Event Ende == jetzt muss gepusht werden"
+            );
+            assert!(
+                event_ids.contains(&2),
+                "Event Ende nach jetzt muss gepusht werden"
+            );
+            assert!(
+                !event_ids.contains(&3),
+                "Event Ende vor jetzt darf nicht gepusht werden"
+            );
+
+            let rows = fetch_push_blocker_rows_at(&pool, now)
+                .await
+                .expect("blockers");
+            let ids = q1hw_blocker_ids(&rows);
+            assert!(
+                ids.contains(&1),
+                "Blocker Ende == jetzt muss enthalten sein"
+            );
+            assert!(
+                ids.contains(&2),
+                "Blocker Ende nach jetzt muss enthalten sein"
+            );
+            assert!(
+                !ids.contains(&3),
+                "Blocker Ende vor jetzt darf nicht enthalten sein"
+            );
+        });
+    }
+
+    /// IN-01: ueber die Wrapper (echte Uhr) faellt ein heute schon beendeter
+    /// Eintrag raus, einer der in einer Minute endet und ein Ganztags-Eintrag
+    /// von heute (Ende 23:59:59) bleiben. Das alte SQL (`datetime('now')`)
+    /// behielt den beendeten, weil 'T' nach dem Leerzeichen sortiert. Blinder
+    /// Fleck: in der ersten Minute nach Mitternacht (Berlin) faellt `jetzt - 1
+    /// min` auf den Vortag; der Test bleibt gueltig, trennt dann aber nicht mehr
+    /// "gleicher Tag" vom Vortag. Der Wrapper-Blocker-Teil ist zugleich der
+    /// T-q1hw-01-Test: ein vergessener Bind (now = NULL) lieferte 0 Zeilen.
+    #[test]
+    fn q1hw_push_selects_same_day_past_excluded() {
+        use chrono::Duration;
+        block_on(async {
+            let pool = setup_pool().await;
+            let berlin_now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Berlin);
+            let ended =
+                crate::dateutil::format_berlin_pseudo_utc(berlin_now - Duration::minutes(1));
+            let ends_soon =
+                crate::dateutil::format_berlin_pseudo_utc(berlin_now + Duration::minutes(1));
+            let all_day_today = format!("{}T23:59:59.000Z", berlin_now.format("%Y-%m-%d"));
+            let start = "2020-01-01T00:00:00.000Z";
+
+            insert_event(&pool, 1, "CONFIRMED", "E1", start, &ended, 0).await;
+            insert_event(&pool, 2, "CONFIRMED", "E2", start, &ends_soon, 0).await;
+            insert_event(&pool, 3, "CONFIRMED", "E3", start, &all_day_today, 0).await;
+            q1hw_seed_blocker(&pool, 1, &ended).await;
+            q1hw_seed_blocker(&pool, 2, &ends_soon).await;
+            q1hw_seed_blocker(&pool, 3, &all_day_today).await;
+
+            let events = load_events_for_push(&pool).await.expect("events");
+            let event_ids: Vec<i64> = events.iter().map(|(e, _)| e.id).collect();
+            assert!(
+                !event_ids.contains(&1),
+                "vor 1 Minute beendetes Event darf nicht gepusht werden"
+            );
+            assert!(
+                event_ids.contains(&2),
+                "Event das in 1 Minute endet muss gepusht werden"
+            );
+            assert!(
+                event_ids.contains(&3),
+                "Ganztags-Event von heute muss gepusht werden"
+            );
+
+            let rows = fetch_push_blocker_rows(&pool).await.expect("blockers");
+            let ids = q1hw_blocker_ids(&rows);
+            assert!(
+                !ids.contains(&1),
+                "vor 1 Minute beendeter Blocker darf nicht enthalten sein"
+            );
+            assert!(
+                ids.contains(&2),
+                "Blocker der in 1 Minute endet muss enthalten sein"
+            );
+            assert!(
+                ids.contains(&3),
+                "Ganztags-Blocker von heute muss enthalten sein"
+            );
         });
     }
 }

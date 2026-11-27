@@ -1532,9 +1532,7 @@ pub(crate) async fn list_blockers_inner(
     // in derselben Zeitzone (Berlin-Wandzeit) vorliegen -- SQLites Uhrzeit-
     // Funktion liefert UTC mit Leerzeichen statt 'T' und sortiert dadurch am
     // selben Tag falsch ('T' > ' ').
-    let now_canonical = crate::dateutil::format_berlin_pseudo_utc(
-        chrono::Utc::now().with_timezone(&chrono_tz::Europe::Berlin),
-    );
+    let now_canonical = crate::dateutil::now_berlin_canonical();
     list_blockers_inner_at(pool, member_id, include_past, &now_canonical).await
 }
 

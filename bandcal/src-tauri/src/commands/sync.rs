@@ -502,34 +502,12 @@ pub(crate) async fn full_sync_inner(
         return Ok(result);
     }
 
-    let type_placeholders: String = enabled_types
-        .iter()
-        .map(|_| "?")
-        .collect::<Vec<_>>()
-        .join(",");
-
-    // Find NEW events: enabled type, assigned members, NOT CANCELLED, no
-    // successful REQUEST send yet.
-    let new_events_sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-         INNER JOIN event_members em ON em.event_id = e.id \
-         WHERE LOWER(e.event_type) IN ({}) \
-         AND e.status != 'CANCELLED' \
-         AND e.end_at >= datetime('now') \
-         AND NOT EXISTS ( \
-           SELECT 1 FROM event_send_log esl \
-           WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-         )",
-        type_placeholders
-    );
-    let mut new_query = sqlx::query_scalar::<_, i64>(&new_events_sql);
-    for t in &enabled_types {
-        new_query = new_query.bind(t.as_str());
-    }
+    // Die drei Erkennungs-Queries stehen als modulweite Funktionen (testbar,
+    // IN-01); die Fehler-Labels bleiben hier.
     // H-3/B6: ein DB-Fehler hier darf nicht still als "keine neuen Events"
     // gelesen werden (der User saehe "0 Mails", obwohl Einladungen faellig
     // waren) -- in sync_errors surfacen (M11-Muster) statt zu verschlucken.
-    let new_event_ids: Vec<i64> = match new_query.fetch_all(db).await {
+    let new_event_ids: Vec<i64> = match select_new_mail_event_ids(db, &enabled_types).await {
         Ok(ids) => ids,
         Err(e) => {
             log::warn!("full_sync: Abfrage neuer Events fehlgeschlagen: {}", e);
@@ -540,29 +518,8 @@ pub(crate) async fn full_sync_inner(
         }
     };
 
-    // Find UPDATED events: enabled type, assigned members, NOT CANCELLED,
-    // sequence > max sequence_sent.
-    let updated_events_sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-         INNER JOIN event_members em ON em.event_id = e.id \
-         WHERE LOWER(e.event_type) IN ({}) \
-         AND e.status != 'CANCELLED' \
-         AND e.end_at >= datetime('now') \
-         AND EXISTS ( \
-           SELECT 1 FROM event_send_log esl \
-           WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-         ) \
-         AND e.sequence > ( \
-           SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
-           WHERE esl2.event_id = e.id AND esl2.method = 'REQUEST' AND esl2.status = 'sent' \
-         )",
-        type_placeholders
-    );
-    let mut upd_query = sqlx::query_scalar::<_, i64>(&updated_events_sql);
-    for t in &enabled_types {
-        upd_query = upd_query.bind(t.as_str());
-    }
-    let updated_event_ids: Vec<i64> = match upd_query.fetch_all(db).await {
+    let updated_event_ids: Vec<i64> = match select_updated_mail_event_ids(db, &enabled_types).await
+    {
         Ok(ids) => ids,
         Err(e) => {
             log::warn!(
@@ -576,38 +533,19 @@ pub(crate) async fn full_sync_inner(
         }
     };
 
-    // Find CANCELLED events that still owe a CANCEL mail.
-    let cancelled_events_sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-         INNER JOIN event_members em ON em.event_id = e.id \
-         WHERE LOWER(e.event_type) IN ({}) \
-         AND e.status = 'CANCELLED' \
-         AND EXISTS ( \
-           SELECT 1 FROM event_send_log esl \
-           WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-         ) \
-         AND e.sequence > ( \
-           SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
-           WHERE esl2.event_id = e.id AND esl2.method = 'CANCEL' AND esl2.status = 'sent' \
-         )",
-        type_placeholders
-    );
-    let mut cancel_query = sqlx::query_scalar::<_, i64>(&cancelled_events_sql);
-    for t in &enabled_types {
-        cancel_query = cancel_query.bind(t.as_str());
-    }
     // H-3: ein DB-Fehler hier wuerde faellige CANCEL-Mails still unterdruecken
     // -- der sicherheitskritischste der drei Erkennungs-Pfade.
-    let cancelled_event_ids: Vec<i64> = match cancel_query.fetch_all(db).await {
-        Ok(ids) => ids,
-        Err(e) => {
-            log::warn!("full_sync: Abfrage abgesagter Events fehlgeschlagen: {}", e);
-            result
-                .sync_errors
-                .push(format!("E-Mail-Erkennung (abgesagte Events): {}", e));
-            Vec::new()
-        }
-    };
+    let cancelled_event_ids: Vec<i64> =
+        match select_cancelled_mail_event_ids(db, &enabled_types).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                log::warn!("full_sync: Abfrage abgesagter Events fehlgeschlagen: {}", e);
+                result
+                    .sync_errors
+                    .push(format!("E-Mail-Erkennung (abgesagte Events): {}", e));
+                Vec::new()
+            }
+        };
 
     log::info!(
         "full_sync: {} neue, {} aktualisierte, {} abgesagte Events fuer E-Mail-Versand",
@@ -771,6 +709,118 @@ pub(crate) async fn full_sync_inner(
     result.cancelled = false;
     result.success = compute_success(&result);
     Ok(result)
+}
+
+/// Platzhalter-Liste `?,?,...` fuer `IN (...)` ueber die aktivierten Event-Typen.
+fn type_placeholders(enabled_types: &[String]) -> String {
+    enabled_types
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// NEUE Events: aktivierter Typ, zugeordnete Mitglieder, NICHT CANCELLED, noch
+/// kein erfolgreicher REQUEST-Versand. Berlin-kanonisches "jetzt" (IN-01): die
+/// SQLite-Uhrzeitfunktion lieferte UTC mit Leerzeichen und sortierte am selben
+/// Tag falsch gegen `end_at`.
+pub(crate) async fn select_new_mail_event_ids(
+    db: &sqlx::SqlitePool,
+    enabled_types: &[String],
+) -> sqlx::Result<Vec<i64>> {
+    select_new_mail_event_ids_at(db, enabled_types, &crate::dateutil::now_berlin_canonical()).await
+}
+
+/// Kern von [`select_new_mail_event_ids`] mit injizierbarem "jetzt".
+/// Bind-Reihenfolge: erst alle Typ-Platzhalter (stehen vorne im SQL), dann now.
+pub(crate) async fn select_new_mail_event_ids_at(
+    db: &sqlx::SqlitePool,
+    enabled_types: &[String],
+    now_canonical: &str,
+) -> sqlx::Result<Vec<i64>> {
+    let sql = format!(
+        "SELECT DISTINCT e.id FROM events e \
+          INNER JOIN event_members em ON em.event_id = e.id \
+          WHERE LOWER(e.event_type) IN ({}) \
+          AND e.status != 'CANCELLED' \
+          AND e.end_at >= ? \
+          AND NOT EXISTS ( \
+            SELECT 1 FROM event_send_log esl \
+            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+          )",
+        type_placeholders(enabled_types)
+    );
+    let mut q = sqlx::query_scalar::<_, i64>(&sql);
+    for t in enabled_types {
+        q = q.bind(t.as_str());
+    }
+    q.bind(now_canonical).fetch_all(db).await
+}
+
+/// AKTUALISIERTE Events: aktivierter Typ, zugeordnete Mitglieder, NICHT
+/// CANCELLED, sequence > max sequence_sent. Berlin-kanonisches "jetzt".
+pub(crate) async fn select_updated_mail_event_ids(
+    db: &sqlx::SqlitePool,
+    enabled_types: &[String],
+) -> sqlx::Result<Vec<i64>> {
+    select_updated_mail_event_ids_at(db, enabled_types, &crate::dateutil::now_berlin_canonical())
+        .await
+}
+
+/// Kern von [`select_updated_mail_event_ids`] mit injizierbarem "jetzt".
+pub(crate) async fn select_updated_mail_event_ids_at(
+    db: &sqlx::SqlitePool,
+    enabled_types: &[String],
+    now_canonical: &str,
+) -> sqlx::Result<Vec<i64>> {
+    let sql = format!(
+        "SELECT DISTINCT e.id FROM events e \
+          INNER JOIN event_members em ON em.event_id = e.id \
+          WHERE LOWER(e.event_type) IN ({}) \
+          AND e.status != 'CANCELLED' \
+          AND e.end_at >= ? \
+          AND EXISTS ( \
+            SELECT 1 FROM event_send_log esl \
+            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+          ) \
+          AND e.sequence > ( \
+            SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
+            WHERE esl2.event_id = e.id AND esl2.method = 'REQUEST' AND esl2.status = 'sent' \
+          )",
+        type_placeholders(enabled_types)
+    );
+    let mut q = sqlx::query_scalar::<_, i64>(&sql);
+    for t in enabled_types {
+        q = q.bind(t.as_str());
+    }
+    q.bind(now_canonical).fetch_all(db).await
+}
+
+/// CANCELLED Events, die noch eine CANCEL-Mail schulden. Kein now-Vergleich.
+pub(crate) async fn select_cancelled_mail_event_ids(
+    db: &sqlx::SqlitePool,
+    enabled_types: &[String],
+) -> sqlx::Result<Vec<i64>> {
+    let sql = format!(
+        "SELECT DISTINCT e.id FROM events e \
+          INNER JOIN event_members em ON em.event_id = e.id \
+          WHERE LOWER(e.event_type) IN ({}) \
+          AND e.status = 'CANCELLED' \
+          AND EXISTS ( \
+            SELECT 1 FROM event_send_log esl \
+            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+          ) \
+          AND e.sequence > ( \
+            SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
+            WHERE esl2.event_id = e.id AND esl2.method = 'CANCEL' AND esl2.status = 'sent' \
+          )",
+        type_placeholders(enabled_types)
+    );
+    let mut q = sqlx::query_scalar::<_, i64>(&sql);
+    for t in enabled_types {
+        q = q.bind(t.as_str());
+    }
+    q.fetch_all(db).await
 }
 
 #[cfg(test)]
@@ -1194,6 +1244,139 @@ mod tests {
                 !get_caldav_repush_pending_inner(&pool).await.unwrap(),
                 "fehlende Zeile -> false"
             );
+        });
+    }
+
+    // ----- IN-01: Berlin-kanonisches "jetzt" in der Mail-Erkennung -----
+
+    /// Seedet Mitglied 1 plus ein Gig-Event mit Ende `end_at`, dem Mitglied
+    /// zugeordnet. `sent_request`: ein gesendeter REQUEST bei sequence 0 und
+    /// event.sequence 1 (-> "aktualisiert"); sonst kein Log (-> "neu").
+    async fn q1hw_seed_mail_event(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        end_at: &str,
+        sent_request: bool,
+    ) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO members (id, name, email, active) \
+              VALUES (1, 'M1', 'm1@test.local', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("member");
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
+              VALUES (?, ?, 'E', '2020-01-01T00:00:00.000Z', ?, 'Gig', 'CONFIRMED', ?)",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .bind(end_at)
+        .bind(if sent_request { 1_i64 } else { 0_i64 })
+        .execute(pool)
+        .await
+        .expect("event");
+        sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, 1)")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("event_member");
+        if sent_request {
+            sqlx::query(
+                "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status) \
+                  VALUES (?, 1, 0, 'REQUEST', 'sent')",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("send log");
+        }
+    }
+
+    fn q1hw_gig_types() -> Vec<String> {
+        vec!["gig".to_string()]
+    }
+
+    /// IN-01: mit injiziertem "jetzt" (2099) zaehlt Ende == jetzt und Ende
+    /// danach, Ende davor nicht -- fuer "neu" UND "aktualisiert". Rueckdrehung-
+    /// fest: mit der SQLite-Uhrzeit (2026) waere auch das 08:00-Event "Zukunft".
+    #[test]
+    fn q1hw_mail_detection_injected_now_boundary() {
+        block_on(async {
+            let now = "2099-06-01T12:00:00.000Z";
+            for updated in [false, true] {
+                let pool = setup_pool().await;
+                q1hw_seed_mail_event(&pool, 1, "2099-06-01T12:00:00.000Z", updated).await;
+                q1hw_seed_mail_event(&pool, 2, "2099-06-01T13:00:00.000Z", updated).await;
+                q1hw_seed_mail_event(&pool, 3, "2099-06-01T08:00:00.000Z", updated).await;
+
+                let ids = if updated {
+                    select_updated_mail_event_ids_at(&pool, &q1hw_gig_types(), now).await
+                } else {
+                    select_new_mail_event_ids_at(&pool, &q1hw_gig_types(), now).await
+                }
+                .expect("select");
+                let label = if updated { "aktualisiert" } else { "neu" };
+                assert!(
+                    ids.contains(&1),
+                    "Ende == jetzt muss gewaehlt sein ({label})"
+                );
+                assert!(
+                    ids.contains(&2),
+                    "Ende nach jetzt muss gewaehlt sein ({label})"
+                );
+                assert!(
+                    !ids.contains(&3),
+                    "Ende vor jetzt darf nicht gewaehlt sein ({label})"
+                );
+            }
+        });
+    }
+
+    /// IN-01: ueber die Wrapper (echte Uhr) wird ein heute schon beendetes Event
+    /// nicht gewaehlt, eines das in einer Minute endet und ein Ganztags-Event
+    /// von heute (Ende 23:59:59) schon. Das alte SQL (`datetime('now')`) listete
+    /// das beendete, weil 'T' nach dem Leerzeichen sortiert. Blinder Fleck: in
+    /// der ersten Minute nach Mitternacht (Berlin) faellt `jetzt - 1 min` auf den
+    /// Vortag; der Test bleibt gueltig, trennt dann aber nicht mehr "gleicher
+    /// Tag" vom Vortag.
+    #[test]
+    fn q1hw_mail_detection_same_day_past_event_skipped() {
+        use chrono::Duration;
+        block_on(async {
+            let berlin_now = chrono::Utc::now().with_timezone(&chrono_tz::Europe::Berlin);
+            let ended =
+                crate::dateutil::format_berlin_pseudo_utc(berlin_now - Duration::minutes(1));
+            let ends_soon =
+                crate::dateutil::format_berlin_pseudo_utc(berlin_now + Duration::minutes(1));
+            let all_day_today = format!("{}T23:59:59.000Z", berlin_now.format("%Y-%m-%d"));
+
+            for updated in [false, true] {
+                let pool = setup_pool().await;
+                q1hw_seed_mail_event(&pool, 1, &ended, updated).await;
+                q1hw_seed_mail_event(&pool, 2, &ends_soon, updated).await;
+                q1hw_seed_mail_event(&pool, 3, &all_day_today, updated).await;
+
+                let ids = if updated {
+                    select_updated_mail_event_ids(&pool, &q1hw_gig_types()).await
+                } else {
+                    select_new_mail_event_ids(&pool, &q1hw_gig_types()).await
+                }
+                .expect("select");
+                let label = if updated { "aktualisiert" } else { "neu" };
+                assert!(
+                    !ids.contains(&1),
+                    "vor 1 Minute beendet darf nicht gewaehlt sein ({label})"
+                );
+                assert!(
+                    ids.contains(&2),
+                    "endet in 1 Minute muss gewaehlt sein ({label})"
+                );
+                assert!(
+                    ids.contains(&3),
+                    "Ganztags-Event von heute muss gewaehlt sein ({label})"
+                );
+            }
         });
     }
 }
