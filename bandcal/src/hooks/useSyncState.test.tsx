@@ -7,7 +7,7 @@ import {
   collectFullSyncWarnings,
   formatFullSyncPartialSummary,
 } from '@/hooks/useSyncState';
-import type { FullSyncResult } from '@/lib/api';
+import type { FullSyncResult, SyncResult } from '@/lib/api';
 
 // Wave-0-Gap (02-03-PLAN.md Task 2): kein `.tsx`-Hook-Test mit Provider-Wrapper
 // existiert bisher in diesem Repo. Muster fuer API-Mocking uebernommen aus
@@ -39,6 +39,7 @@ const {
       warning: vi.fn(),
       error: vi.fn(),
       info: vi.fn(),
+      dismiss: vi.fn(),
     },
     // 02-04/Task 1: Handler-Capture-Mock statt eines statischen Stubs -- erlaubt
     // den drei SYNC-06/08-Tests, den registrierten Event-Handler direkt aufzurufen
@@ -128,6 +129,28 @@ async function renderSyncState() {
   return utils;
 }
 
+/** O-1: Endzustand des sonner-Toasts mit id 'sync'. sonner ersetzt bei gleicher
+ *  id, dismiss('sync') entfernt ihn -- die zuletzt ausgefuehrte Aktion ist also
+ *  der Endzustand. 'loading' als letzte Aktion entspricht einem stehenden
+ *  Spinner. */
+function lastSyncToastAction(): string | undefined {
+  const actions: { name: string; order: number }[] = [];
+  for (const name of ['loading', 'success', 'warning', 'error', 'info'] as const) {
+    const fn = mockToast[name];
+    fn.mock.calls.forEach((call, i) => {
+      const opts = call[1] as { id?: string } | undefined;
+      if (opts?.id === 'sync') actions.push({ name, order: fn.mock.invocationCallOrder[i] });
+    });
+  }
+  mockToast.dismiss.mock.calls.forEach((call, i) => {
+    if (call[0] === 'sync') {
+      actions.push({ name: 'dismiss', order: mockToast.dismiss.mock.invocationCallOrder[i] });
+    }
+  });
+  actions.sort((a, b) => a.order - b.order);
+  return actions[actions.length - 1]?.name;
+}
+
 describe('useSyncState (full_sync)', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -137,6 +160,7 @@ describe('useSyncState (full_sync)', () => {
     mockToast.warning.mockReset();
     mockToast.error.mockReset();
     mockToast.info.mockReset();
+    mockToast.dismiss.mockReset();
     mockListen.mockReset();
     listenHandlers.clear();
     listenUnlistens.clear();
@@ -212,12 +236,34 @@ describe('useSyncState (full_sync)', () => {
       }),
     );
 
+    mockToast.dismiss.mockClear();
+
     await act(async () => {
       await result.current.triggerFullSync(false);
     });
 
     expect(localStorage.getItem(LS_KEY)).toBeNull();
     expect(mockToast.error).toHaveBeenCalled();
+    expect(lastSyncToastAction()).toBe('error');
+    expect(mockToast.dismiss).not.toHaveBeenCalledWith('sync');
+  });
+
+  it('Test 4b (O-1/D-08): stiller Auto-Start mit fatalError schliesst den Lade-Toast ohne Fehler-Toast', async () => {
+    mockFullSync.mockResolvedValueOnce(
+      makeFullSyncResult({
+        success: false,
+        cancelled: false,
+        fatalError: 'iCloud-Import fehlgeschlagen: Zeitüberschreitung',
+      }),
+    );
+
+    await renderSyncState();
+
+    // Vorbedingung: der stille Lauf hat den Lade-Toast tatsaechlich geoeffnet.
+    expect(mockToast.loading).toHaveBeenCalledWith(expect.any(String), { id: 'sync' });
+    expect(lastSyncToastAction()).toBe('dismiss');
+    expect(mockToast.error).not.toHaveBeenCalled();
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
   });
 
   it('Test 5 (D-08/B3): caldavSyncError wird aus icloudErrors abgeleitet und bei Erfolg wieder geleert', async () => {
@@ -743,5 +789,154 @@ describe('useSyncState -- Einmal-Hinweis "hash-migration" (D-06, UI-SPEC S5)', (
     expect(mockMemberSync).toHaveBeenCalledTimes(1);
     expect(mockRepush).not.toHaveBeenCalled();
     expect(hashMigrationCalls()).toHaveLength(0);
+  });
+});
+
+describe('useSyncState -- kein stehender Lade-Toast (O-1, Endpfad-Matrix)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    mockFullSync.mockReset();
+    mockToast.loading.mockReset();
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    mockToast.error.mockReset();
+    mockToast.info.mockReset();
+    mockToast.dismiss.mockReset();
+    mockListen.mockReset();
+    listenHandlers.clear();
+    listenUnlistens.clear();
+    setDefaultListenImpl();
+    mockFullSync.mockResolvedValue(makeFullSyncResult());
+    mockRepush.mockReset();
+    mockRepush.mockResolvedValue(false);
+    mockMemberSync.mockReset();
+  });
+
+  /** Mount-Lauf nicht mitzaehlen: alle Toast-Mocks leeren. */
+  function clearToastMocks() {
+    mockToast.loading.mockClear();
+    mockToast.success.mockClear();
+    mockToast.warning.mockClear();
+    mockToast.error.mockClear();
+    mockToast.info.mockClear();
+    mockToast.dismiss.mockClear();
+  }
+
+  const manualCases: [string, Partial<FullSyncResult> | 'reject', string][] = [
+    ['cancelled', { cancelled: true, success: false }, 'info'],
+    ['fatalError (non-silent)', { fatalError: 'iCloud nicht erreichbar', success: false }, 'error'],
+    ['!success (emailErrors)', { success: false, emailErrors: ['SMTP down'] }, 'warning'],
+    ['success ohne Warnungen', {}, 'success'],
+    ['success mit feedWarnings', { feedWarnings: ['RRULE uebersprungen'] }, 'warning'],
+    ['rejected invoke (String-Fehler)', 'reject', 'error'],
+  ];
+
+  it.each(manualCases)(
+    'triggerFullSync(false) -- %s: kein stehender Lade-Toast',
+    async (_label, outcome, expected) => {
+      const { result } = await renderSyncState();
+      clearToastMocks();
+      if (outcome === 'reject') {
+        mockFullSync.mockRejectedValueOnce('Es läuft bereits ein Sync');
+      } else {
+        mockFullSync.mockResolvedValueOnce(makeFullSyncResult(outcome));
+      }
+
+      await act(async () => {
+        await result.current.triggerFullSync(false);
+      });
+
+      expect(mockToast.loading).toHaveBeenCalledWith(expect.any(String), { id: 'sync' });
+      expect(lastSyncToastAction()).toBe(expected);
+    },
+  );
+
+  const silentCases: [string, Partial<FullSyncResult>, string][] = [
+    ['cancelled', { cancelled: true, success: false }, 'info'],
+    ['!success', { success: false, emailErrors: ['SMTP down'] }, 'warning'],
+    ['success', {}, 'success'],
+  ];
+
+  it.each(silentCases)(
+    'stiller Mount-Lauf -- %s: kein stehender Lade-Toast',
+    async (_label, outcome, expected) => {
+      mockFullSync.mockResolvedValueOnce(makeFullSyncResult(outcome));
+
+      await renderSyncState();
+
+      expect(mockToast.loading).toHaveBeenCalledWith(expect.any(String), { id: 'sync' });
+      expect(lastSyncToastAction()).toBe(expected);
+    },
+  );
+
+  const memberCases: [string, SyncResult | 'reject', string][] = [
+    [
+      'failed nicht leer',
+      {
+        succeeded: 0,
+        failed: [{ memberName: 'Anna', error: 'HTTP 500' }],
+        skippedNoFeed: 0,
+        feedWarnings: [],
+      },
+      'error',
+    ],
+    [
+      'feedWarnings nicht leer',
+      { succeeded: 1, failed: [], skippedNoFeed: 0, feedWarnings: ['365-Cap erreicht'] },
+      'warning',
+    ],
+    [
+      'sauberes Ergebnis',
+      { succeeded: 1, failed: [], skippedNoFeed: 0, feedWarnings: [] },
+      'success',
+    ],
+    ['rejected invoke', 'reject', 'error'],
+  ];
+
+  it.each(memberCases)(
+    'triggerMemberSync -- %s: kein stehender Lade-Toast',
+    async (_label, outcome, expected) => {
+      const { result } = await renderSyncState();
+      clearToastMocks();
+      if (outcome === 'reject') {
+        mockMemberSync.mockRejectedValueOnce('Feed nicht erreichbar');
+      } else {
+        mockMemberSync.mockResolvedValueOnce(outcome);
+      }
+
+      await act(async () => {
+        await result.current.triggerMemberSync(1);
+      });
+
+      expect(mockToast.loading).toHaveBeenCalledWith(expect.any(String), { id: 'sync' });
+      expect(lastSyncToastAction()).toBe(expected);
+    },
+  );
+
+  it('verspaetete full_sync_progress-/sync_progress-Events nach stillem fatalError-Lauf oeffnen keinen neuen Lade-Toast', async () => {
+    mockFullSync.mockResolvedValueOnce(
+      makeFullSyncResult({
+        success: false,
+        fatalError: 'iCloud-Import fehlgeschlagen: Zeitüberschreitung',
+      }),
+    );
+    await renderSyncState();
+    expect(lastSyncToastAction()).toBe('dismiss');
+
+    const fullHandler = listenHandlers.get('full_sync_progress');
+    const memberHandler = listenHandlers.get('sync_progress');
+    expect(fullHandler).toBeDefined();
+    expect(memberHandler).toBeDefined();
+    const loadingBefore = mockToast.loading.mock.calls.length;
+
+    act(() => {
+      fullHandler?.({
+        payload: { phase: 'feeds', label: 'Feeds werden synchronisiert…', done: 1, total: 2 },
+      });
+      memberHandler?.({ payload: { done: 1, total: 2, memberName: 'Anna' } });
+    });
+
+    expect(mockToast.loading.mock.calls.length).toBe(loadingBefore);
+    expect(lastSyncToastAction()).toBe('dismiss');
   });
 });
