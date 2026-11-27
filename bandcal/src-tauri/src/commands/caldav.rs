@@ -4553,41 +4553,32 @@ mod tests {
     fn caldav_disconnect_stores_plain_empty_password() {
         block_on(async {
             let pool = setup_pool().await;
+            // caldav_connected = 1 mit seeden: Default ist 0, ein Assert auf 0
+            // nach dem Disconnect waere sonst tautologisch (Q1).
             sqlx::query(
-                "UPDATE settings SET caldav_password = 'enc:v1:c29tZS1jaXBoZXJ0ZXh0' WHERE id = 1",
+                "UPDATE settings SET caldav_password = 'enc:v1:c29tZS1jaXBoZXJ0ZXh0', caldav_connected = 1 WHERE id = 1",
             )
             .execute(&pool)
             .await
             .expect("seed encrypted password");
 
-            sqlx::query(
-                "UPDATE settings SET \
-                 caldav_url = 'https://caldav.icloud.com', \
-                 caldav_username = '', \
-                 caldav_password = '', \
-                 caldav_calendar_path = '', \
-                 caldav_calendar_name = '', \
-                 caldav_blocker_calendar_path = '', \
-                 caldav_blocker_calendar_name = '', \
-                 caldav_server_url = '', \
-                 caldav_principal_path = '', \
-                 caldav_last_test_at = NULL, \
-                 caldav_last_test_ok = 0, \
-                 caldav_connected = 0 \
-                 WHERE id = 1",
-            )
-            .execute(&pool)
-            .await
-            .expect("disconnect reset");
+            // Produktionspfad statt nachgebautem UPDATE (Q1).
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
 
-            let row = sqlx::query("SELECT caldav_password FROM settings WHERE id = 1")
-                .fetch_one(&pool)
-                .await
-                .expect("read");
+            let row =
+                sqlx::query("SELECT caldav_password, caldav_connected FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read");
             let raw: String = row.get("caldav_password");
             assert_eq!(
                 raw, "",
                 "Disconnect muss caldav_password auf reinen Leerstring setzen (D-11a)"
+            );
+            let connected: i64 = row.get("caldav_connected");
+            assert_eq!(
+                connected, 0,
+                "Disconnect muss caldav_connected auf 0 setzen"
             );
         });
     }
@@ -5965,6 +5956,10 @@ mod tests {
         ctag: Option<String>,
         propfind_status: u16,
         report_body: String,
+        /// Status fuer DELETE-Requests. Default 405 (= heutiges Verhalten ueber den
+        /// `_`-Arm, Bestandstests unberuehrt); 204/404 zaehlt `caldav_delete` als
+        /// Erfolg, alles andere als gescheiterte Remote-Loeschung.
+        delete_status: u16,
     }
 
     /// Minimaler HTTP/1.1-Server (nur std, keine neue Abhaengigkeit): PROPFIND ->
@@ -5987,6 +5982,7 @@ mod tests {
                 ctag: None,
                 propfind_status: 207,
                 report_body: Self::report(&[]),
+                delete_status: 405,
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let (req2, state2, stop2) = (requests.clone(), state.clone(), stop.clone());
@@ -6051,6 +6047,7 @@ mod tests {
                                 }
                                 "PROPFIND" => (st.propfind_status, "boom".to_string()),
                                 "REPORT" => (207u16, st.report_body.clone()),
+                                "DELETE" => (st.delete_status, String::new()),
                                 _ => (405u16, String::new()),
                             }
                         };
@@ -6099,6 +6096,10 @@ mod tests {
 
         fn set_propfind_status(&self, status: u16) {
             self.state.lock().unwrap().propfind_status = status;
+        }
+
+        fn set_delete_status(&self, status: u16) {
+            self.state.lock().unwrap().delete_status = status;
         }
 
         fn set_report(&self, entries: &[(&str, &str)]) {
@@ -7385,6 +7386,150 @@ mod tests {
                 ids.contains(&3),
                 "Ganztags-Blocker von heute muss enthalten sein"
             );
+        });
+    }
+
+    // ----- Q1 Punkt 5: CTag wird bei unvollstaendigem Lauf nie gespeichert -----
+
+    /// Ein Lauf des Zombie-Forward-Szenarios: BandCal-Event 1 ist aus der iCloud-
+    /// Quelle `src-x` weitergeleitet und hat einen Mirror (push_log + UID im
+    /// REPORT). Der REPORT enthaelt den Mirror und eine fremde UID, aber NICHT
+    /// `src-x` -> Zombie-Kandidat; die Remote-Loeschung des Mirrors haengt allein
+    /// an `delete_status`. Liefert (errors, sync_warning, gespeicherter CTag,
+    /// Status von Event 1, Anzahl push_log-Zeilen, Anzahl DELETE-Requests).
+    ///
+    /// Der href ist bewusst RELATIV: `resolve_url` lehnt absolute `http://`-Hrefs
+    /// ab (HTTPS-only, H02) -- mit einem absoluten Fake-URL-href lief die
+    /// Kaskade, ohne je einen DELETE zu senden (Test waere vakuum). Die
+    /// DELETE-Anzahl wird deshalb mitgeprueft.
+    async fn q1hw_cascade_run(
+        delete_status: u16,
+    ) -> (
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        usize,
+    ) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+        let s = chrono::Utc::now() + chrono::Duration::days(30);
+        let start = format_utc_canonical(s);
+        let end = format_utc_canonical(s + chrono::Duration::hours(2));
+        insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+        insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+        fake.set_ctag(Some("c1"));
+        fake.set_delete_status(delete_status);
+        fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+
+        let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+        let ctag = load_ctag(&pool, CtagKind::Events)
+            .await
+            .unwrap()
+            .map(|c| c.ctag);
+        let delete_count = fake
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "DELETE")
+            .count();
+        (
+            resp.errors,
+            resp.sync_warning,
+            ctag,
+            event_status(&pool, 1).await,
+            event_push_log_rows(&pool).await,
+            delete_count,
+        )
+    }
+
+    /// Q1: scheitert die Remote-Loeschung des Mirrors im Zombie-Kaskadenpfad
+    /// (`cascade_incomplete`), meldet der Lauf weder `errors` noch `sync_warning`,
+    /// darf aber den CTag NICHT speichern -- sonst wuerde der Kurzschluss den
+    /// Retry fuer den Rest des UTC-Tages verhindern. Positivkontrolle: identisches
+    /// Setup, nur DELETE -> 204, dann wird der CTag gespeichert. Das Event ist in
+    /// beiden Laeufen CANCELLED (Kaskade lief wirklich); die push_log-Zeile bleibt
+    /// bei 405 erhalten und ist bei 204 weg.
+    #[test]
+    fn q1hw_cascade_incomplete_never_stores_ctag() {
+        block_on(async {
+            let (errors, warning, ctag, status, push_rows, deletes) = q1hw_cascade_run(405).await;
+            assert_eq!(
+                deletes, 1,
+                "Remote-DELETE muss tatsaechlich versucht worden sein"
+            );
+            assert!(errors.is_empty(), "weicher Kaskadenfehler: {errors:?}");
+            assert!(warning.is_none(), "kein sync_warning erwartet: {warning:?}");
+            assert_eq!(status, "CANCELLED", "Kaskade muss gelaufen sein");
+            assert_eq!(push_rows, 1, "push_log bleibt bei gescheitertem DELETE");
+            assert_eq!(
+                ctag, None,
+                "cascade_incomplete: CTag darf nicht gespeichert werden"
+            );
+
+            let (errors, warning, ctag, status, push_rows, deletes) = q1hw_cascade_run(204).await;
+            assert_eq!(
+                deletes, 1,
+                "Remote-DELETE muss tatsaechlich versucht worden sein"
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(warning.is_none(), "{warning:?}");
+            assert_eq!(status, "CANCELLED");
+            assert_eq!(push_rows, 0, "push_log nach erfolgreichem DELETE weg");
+            assert_eq!(
+                ctag.as_deref(),
+                Some("c1"),
+                "Positivkontrolle: CTag gespeichert"
+            );
+        });
+    }
+
+    /// Ein Blocker-Pull mit nicht-leerem REPORT (Mitglied "Max Muster" -> Kuerzel
+    /// MM). Liefert (cancelled, synced, gespeicherter CTag).
+    async fn q1hw_blocker_pull_run(cancelled: bool) -> (bool, usize, Option<String>) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        sqlx::query(
+            "INSERT INTO members (id, name, email, active) VALUES (1, 'Max Muster', 'max@example.com', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        fake.set_ctag(Some("b1"));
+        fake.set_report(&[("blk-1", "MM")]);
+        let cancel = Arc::new(AtomicBool::new(cancelled));
+
+        let resp = sync_caldav_blockers_inner(&pool, &cancel)
+            .await
+            .expect("blocker pull");
+        let ctag = load_ctag(&pool, CtagKind::Blockers)
+            .await
+            .unwrap()
+            .map(|c| c.ctag);
+        (resp.cancelled, resp.synced, ctag)
+    }
+
+    /// Q1: ein per Cancel abgebrochener Blocker-Pull (nicht-leerer REPORT, Abbruch
+    /// am Kopf des Event-Loops) speichert den CTag nicht; ohne Abbruch wird er
+    /// gespeichert. Der Unterschied der beiden Laeufe ist nur das Cancel-Flag.
+    #[test]
+    fn q1hw_cancelled_blocker_pull_never_stores_ctag() {
+        block_on(async {
+            let (cancelled, synced, ctag) = q1hw_blocker_pull_run(true).await;
+            assert!(cancelled, "Lauf muss als abgebrochen gemeldet werden");
+            assert_eq!(synced, 0, "Abbruch vor dem ersten Upsert");
+            assert_eq!(ctag, None, "abgebrochener Pull darf keinen CTag speichern");
+
+            let (cancelled, synced, ctag) = q1hw_blocker_pull_run(false).await;
+            assert!(!cancelled);
+            assert_eq!(synced, 1, "Positivkontrolle: Blocker importiert");
+            let ctag = ctag.expect("Positivkontrolle: CTag gespeichert");
+            assert!(ctag.starts_with("b1|"), "{ctag}");
         });
     }
 }
