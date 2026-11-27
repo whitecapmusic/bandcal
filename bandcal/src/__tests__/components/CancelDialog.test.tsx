@@ -129,6 +129,40 @@ describe('CancelDialog 0/0 result (UI-SPEC S4)', () => {
     expect(onCancelled).toHaveBeenCalledTimes(1);
   });
 
+  // [IN-01] Im Modus mailOnly war der Termin schon abgesagt: der 0/0-Toast darf
+  // nie „Termin abgesagt.“ behaupten, und „alle haben sie erhalten“ nur bei skipped > 0.
+  it('mailOnly 0/0 with skipped > 0 -> "bereits erhalten", never "Termin abgesagt."', async () => {
+    const { onCancelled } = renderDialog({ event: { ...EVENT, status: 'CANCELLED' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Absage senden' }));
+    await waitFor(() => expect(mockSendEventCancel).toHaveBeenCalled());
+    await finishCancel({ succeeded: 0, failed: 0, skipped: 2, errors: [] });
+    expect(toast.info).toHaveBeenCalledTimes(1);
+    expect(toast.info).toHaveBeenCalledWith(
+      'Alle eingeladenen Mitglieder haben die Absage bereits erhalten.',
+      { duration: 4000 },
+    );
+    expect(toast.info).not.toHaveBeenCalledWith(
+      expect.stringContaining('Termin abgesagt'),
+      expect.anything(),
+    );
+    expect(onCancelled).toHaveBeenCalledTimes(1);
+  });
+
+  it('mailOnly 0/0 with skipped 0 -> "keine Absage-E-Mail nötig", no claim that someone already got it', async () => {
+    renderDialog({ event: { ...EVENT, status: 'CANCELLED' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Absage senden' }));
+    await waitFor(() => expect(mockSendEventCancel).toHaveBeenCalled());
+    await finishCancel({ succeeded: 0, failed: 0, skipped: 0, errors: [] });
+    expect(toast.info).toHaveBeenCalledTimes(1);
+    expect(toast.info).toHaveBeenCalledWith('Es war keine Absage-E-Mail nötig.', {
+      duration: 4000,
+    });
+    expect(toast.info).not.toHaveBeenCalledWith(
+      expect.stringContaining('bereits erhalten'),
+      expect.anything(),
+    );
+  });
+
   it('succeeded > 0 keeps the counter toast', async () => {
     await renderAndStartCancel();
     await finishCancel({ succeeded: 2, failed: 0, skipped: 0, errors: [] });
@@ -266,6 +300,21 @@ describe('CancelDialog variants (EVT-06)', () => {
     expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
     expect(btn('Absagen, E-Mail jetzt nicht')).toBeInTheDocument();
     expectNeutral();
+  });
+
+  // [T-05-33] Bei unbekannten Einstellungen ist offen, ob SMTP eingerichtet ist:
+  // der Dialog darf den Versand nicht als „sofort“ zusagen.
+  it.each([
+    ['VU (members [1])', [1]],
+    ['V1b (members [])', []],
+  ])('settings unknown, %s -> no "sofort" promise, conditional wording instead', (_n, members) => {
+    renderDialog({ settings: null, eventMemberIds: members });
+    const describedBy = screen.getByRole('alertdialog').getAttribute('aria-describedby');
+    const description = document.getElementById(describedBy!);
+    expect(description).not.toHaveTextContent(/sofort/);
+    expect(description).toHaveTextContent(/sofern der E-Mail-Versand eingerichtet ist/);
+    expect(btn('Absagen und E-Mail senden')).toBeInTheDocument();
+    if (members.length === 0) expect(screen.getByText(NO_SYNC_TEXT)).toBeInTheDocument();
   });
 
   // [WR-02] Unbekannt (undefined) ist nicht „leer“ ([]): Bei unbekannten Mitgliedern

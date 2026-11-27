@@ -201,10 +201,23 @@ export function CancelDialog({
 
     try {
       const result = await api.sendEventCancel(event.id, cancelReason.trim() || undefined);
-      const { succeeded, failed, errors } = result;
+      const { succeeded, failed, skipped, errors } = result;
       const total = succeeded + failed;
 
-      if (total === 0) {
+      if (total === 0 && mode === 'mailOnly') {
+        // [IN-01] Im Modus mailOnly war der Termin schon abgesagt: kein „Termin abgesagt.“.
+        // skipped > 0 = Empfänger haben die Absage bei der aktuellen Sequenz schon
+        // (mail.rs MAIL-06); bei skipped 0 hat niemand eine erhalten, der Satz wäre falsch.
+        if (skipped > 0) {
+          setLiveStatus('Absage-E-Mail: Alle eingeladenen Mitglieder haben sie bereits erhalten');
+          toast.info('Alle eingeladenen Mitglieder haben die Absage bereits erhalten.', {
+            duration: 4000,
+          });
+        } else {
+          setLiveStatus('Absage-E-Mail: Keine Absage-E-Mail nötig');
+          toast.info('Es war keine Absage-E-Mail nötig.', { duration: 4000 });
+        }
+      } else if (total === 0) {
         // [MAIL-06 / UI-SPEC S4] weder keine Empfänger noch „alle bereits informiert“ als 0/0 melden.
         setLiveStatus('Absage abgeschlossen: Keine Absage-E-Mail nötig');
         toast.info('Termin abgesagt. Es war keine Absage-E-Mail nötig.', { duration: 4000 });
@@ -268,7 +281,7 @@ export function CancelDialog({
   const progressPercent =
     progress && progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 
-  const infoParagraphs = infoParagraphsFor(mode, variant);
+  const infoParagraphs = infoParagraphsFor(mode, variant, settings !== null);
 
   return (
     <AlertDialog.Root
@@ -446,7 +459,11 @@ const NEUTRAL_MAIL_ONLY =
   '„Jetzt nicht“ verschickt keine Absage-E-Mail. Ob BandCal sie später beim Sync nachholt, lässt sich gerade nicht feststellen. Über „Absage senden“ am Termin lässt sie sich bei Bedarf verschicken.';
 
 /** Absätze der Info-Box je Modus und Variante (UI-SPEC S4, wörtlich). */
-function infoParagraphsFor(mode: 'cancel' | 'mailOnly', variant: CancelVariant): string[] {
+function infoParagraphsFor(
+  mode: 'cancel' | 'mailOnly',
+  variant: CancelVariant,
+  settingsKnown: boolean,
+): string[] {
   if (mode === 'mailOnly') {
     if (variant === 'VU') return [NEUTRAL_MAIL_ONLY];
     return variant === 'V1a'
@@ -457,8 +474,11 @@ function infoParagraphsFor(mode: 'cancel' | 'mailOnly', variant: CancelVariant):
           '„Jetzt nicht“ lässt die Absage-E-Mail ausstehend. Beim Sync wird sie nicht verschickt, sie lässt sich nur über „Absage senden“ am Termin nachholen.',
         ];
   }
-  const sendNow =
-    '„Absagen und E-Mail senden“ verschickt die Absage sofort an alle Mitglieder, die für diesen Termin eine Einladung erhalten haben.';
+  // [T-05-33] Nie mehr versprechen als der Code tut: Bei unbekannten Einstellungen ist
+  // offen, ob der E-Mail-Versand eingerichtet ist, also kein „sofort“.
+  const sendNow = settingsKnown
+    ? '„Absagen und E-Mail senden“ verschickt die Absage sofort an alle Mitglieder, die für diesen Termin eine Einladung erhalten haben.'
+    : '„Absagen und E-Mail senden“ verschickt die Absage an alle Mitglieder, die für diesen Termin eine Einladung erhalten haben, sofern der E-Mail-Versand eingerichtet ist.';
   switch (variant) {
     case 'V1a':
       return [
