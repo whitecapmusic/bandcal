@@ -3,7 +3,8 @@
 //! Uses `quick_xml::Reader` event-based parsing (not serde) for robustness
 //! with CalDAV's multiple XML namespaces (DAV:, caldav:, calendarserver:, apple:).
 
-use quick_xml::events::Event;
+use quick_xml::escape::resolve_predefined_entity;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::Reader;
 
 use super::types::CalendarInfo;
@@ -87,29 +88,39 @@ pub fn parse_principal(xml: &str) -> Result<String, String> {
     let mut reader = Reader::from_str(xml);
     let mut in_principal = false;
     let mut in_href = false;
+    let mut href_buf = String::new();
     let mut result: Option<String> = None;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(Event::Start(e)) => {
                 let local = local_name(&e);
                 if local == "current-user-principal" {
                     in_principal = true;
                 } else if local == "href" && in_principal {
                     in_href = true;
+                    href_buf.clear();
                 }
             }
-            Ok(Event::Text(e)) if in_href => {
-                if let Ok(text) = e.unescape() {
-                    result = Some(text.to_string());
+            Ok(Event::Empty(e)) => {
+                if local_name(&e) == "current-user-principal" {
+                    in_principal = true;
                 }
-                in_href = false;
             }
+            // quick-xml >= 0.38 delivers entity references (`&amp;`, `&#13;`)
+            // as separate `GeneralRef` events between `Text` events, so the
+            // href text has to be accumulated until the closing tag.
+            Ok(Event::Text(e)) if in_href => href_buf.push_str(&e.into_inner()),
+            Ok(Event::GeneralRef(r)) if in_href => push_ref(&mut href_buf, &r),
+            Ok(Event::CData(e)) if in_href => href_buf.push_str(&e.into_inner()),
             Ok(Event::End(e)) => {
                 let local = local_name_end(&e);
                 if local == "current-user-principal" {
                     in_principal = false;
                 } else if local == "href" {
+                    if in_href && !href_buf.is_empty() {
+                        result = Some(std::mem::take(&mut href_buf));
+                    }
                     in_href = false;
                 }
             }
@@ -131,29 +142,37 @@ pub fn parse_calendar_home(xml: &str) -> Result<String, String> {
     let mut reader = Reader::from_str(xml);
     let mut in_home_set = false;
     let mut in_href = false;
+    let mut href_buf = String::new();
     let mut result: Option<String> = None;
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+            Ok(Event::Start(e)) => {
                 let local = local_name(&e);
                 if local == "calendar-home-set" {
                     in_home_set = true;
                 } else if local == "href" && in_home_set {
                     in_href = true;
+                    href_buf.clear();
                 }
             }
-            Ok(Event::Text(e)) if in_href => {
-                if let Ok(text) = e.unescape() {
-                    result = Some(text.to_string());
+            Ok(Event::Empty(e)) => {
+                if local_name(&e) == "calendar-home-set" {
+                    in_home_set = true;
                 }
-                in_href = false;
             }
+            // See parse_principal: entity references arrive as GeneralRef events.
+            Ok(Event::Text(e)) if in_href => href_buf.push_str(&e.into_inner()),
+            Ok(Event::GeneralRef(r)) if in_href => push_ref(&mut href_buf, &r),
+            Ok(Event::CData(e)) if in_href => href_buf.push_str(&e.into_inner()),
             Ok(Event::End(e)) => {
                 let local = local_name_end(&e);
                 if local == "calendar-home-set" {
                     in_home_set = false;
                 } else if local == "href" {
+                    if in_href && !href_buf.is_empty() {
+                        result = Some(std::mem::take(&mut href_buf));
+                    }
                     in_href = false;
                 }
             }
@@ -185,12 +204,15 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
     let mut ctag: Option<String> = None;
     let mut is_calendar = false;
     let mut current_tag = String::new();
+    // Text of the current element, assembled from Text + GeneralRef events.
+    let mut text_buf = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 let local = local_name(&e);
                 current_tag = local.clone();
+                text_buf.clear();
                 if local == "response" {
                     in_response = true;
                     current_href.clear();
@@ -214,15 +236,18 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
                 // <comp name="VEVENT"/> inside <supported-calendar-component-set>
                 if local == "comp" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"name" && attr.value.as_ref() == b"VEVENT" {
+                        if attr.key.as_ref() == "name" && attr.value.as_ref() == "VEVENT" {
                             supports_vevent = true;
                         }
                     }
                 }
             }
-            Ok(Event::Text(e)) if in_response => {
-                if let Ok(text) = e.unescape() {
-                    let text = text.trim().to_string();
+            Ok(Event::Text(e)) if in_response => text_buf.push_str(&e.into_inner()),
+            Ok(Event::GeneralRef(r)) if in_response => push_ref(&mut text_buf, &r),
+            Ok(Event::CData(e)) if in_response => text_buf.push_str(&e.into_inner()),
+            Ok(Event::End(e)) => {
+                if in_response {
+                    let text = text_buf.trim().to_string();
                     match current_tag.as_str() {
                         "href" => current_href = text,
                         "displayname" => current_name = text,
@@ -231,8 +256,7 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
                         _ => {}
                     }
                 }
-            }
-            Ok(Event::End(e)) => {
+                text_buf.clear();
                 current_tag.clear();
                 let local = local_name_end(&e);
                 if local == "response" && in_response {
@@ -290,22 +314,23 @@ pub fn parse_ctag(xml: &str) -> Option<String> {
                 }
                 current_tag = local;
             }
-            Ok(Event::Text(e)) if in_propstat => {
-                if let Ok(text) = e.unescape() {
-                    match current_tag.as_str() {
-                        "getctag" => propstat_ctag.push_str(&text),
-                        "status" => propstat_status.push_str(text.trim()),
-                        _ => {}
-                    }
-                }
-            }
+            Ok(Event::Text(e)) if in_propstat => match current_tag.as_str() {
+                "getctag" => propstat_ctag.push_str(&e.into_inner()),
+                "status" => propstat_status.push_str(&e.into_inner()),
+                _ => {}
+            },
+            Ok(Event::GeneralRef(r)) if in_propstat => match current_tag.as_str() {
+                "getctag" => push_ref(&mut propstat_ctag, &r),
+                "status" => push_ref(&mut propstat_status, &r),
+                _ => {}
+            },
             Ok(Event::End(e)) => {
                 current_tag.clear();
                 if local_name_end(&e) == "propstat" && in_propstat {
                     in_propstat = false;
                     // "HTTP/1.1 200 OK": the status code is the second token.
                     // A missing status is tolerated, a non-2xx one is not.
-                    let status_ok = propstat_status.is_empty()
+                    let status_ok = propstat_status.trim().is_empty()
                         || propstat_status
                             .split_whitespace()
                             .nth(1)
@@ -374,23 +399,33 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                     _ => {}
                 }
             }
+            // Entity references (`&amp;`, `&lt;`, `&#13;`) arrive as separate
+            // `GeneralRef` events since quick-xml 0.38. Every value is therefore
+            // accumulated raw across Text/GeneralRef/CData events and trimmed only
+            // when it is committed (per-piece trimming would eat the spaces around
+            // an entity, e.g. "A &amp; B").
             Ok(Event::Text(e)) if in_response => {
-                if let Ok(text) = e.unescape() {
-                    let text_str = text.to_string();
-                    match current_tag.as_str() {
-                        "href" => current_href.push_str(text_str.trim()),
-                        "getetag" if in_propstat => propstat_etag.push_str(text_str.trim()),
-                        "calendar-data" if in_propstat => propstat_data.push_str(&text_str),
-                        "status" if in_propstat => propstat_status.push_str(text_str.trim()),
-                        _ => {}
-                    }
+                let text = e.into_inner();
+                match current_tag.as_str() {
+                    "href" => current_href.push_str(&text),
+                    "getetag" if in_propstat => propstat_etag.push_str(&text),
+                    "calendar-data" if in_propstat => propstat_data.push_str(&text),
+                    "status" if in_propstat => propstat_status.push_str(&text),
+                    _ => {}
                 }
             }
+            Ok(Event::GeneralRef(r)) if in_response => match current_tag.as_str() {
+                "href" => push_ref(&mut current_href, &r),
+                "getetag" if in_propstat => push_ref(&mut propstat_etag, &r),
+                "calendar-data" if in_propstat => push_ref(&mut propstat_data, &r),
+                "status" if in_propstat => push_ref(&mut propstat_status, &r),
+                _ => {}
+            },
             Ok(Event::CData(e)) if in_response => {
-                let text = String::from_utf8_lossy(e.into_inner().as_ref()).to_string();
+                let text = e.into_inner();
                 match current_tag.as_str() {
-                    "href" => current_href.push_str(text.trim()),
-                    "getetag" if in_propstat => propstat_etag.push_str(text.trim()),
+                    "href" => current_href.push_str(&text),
+                    "getetag" if in_propstat => propstat_etag.push_str(&text),
                     "calendar-data" if in_propstat => propstat_data.push_str(&text),
                     _ => {}
                 }
@@ -403,14 +438,16 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                         // Commit prop values only from a successful propstat. An
                         // empty status is treated as OK to stay robust against
                         // servers that omit it (standard responses always set it).
-                        let ok = propstat_status.is_empty() || propstat_status.contains("200");
+                        let status = propstat_status.trim();
+                        let ok = status.is_empty() || status.contains("200");
                         if ok {
-                            current_etag.push_str(&propstat_etag);
+                            current_etag.push_str(propstat_etag.trim());
                             current_data.push_str(&propstat_data);
                         }
                         in_propstat = false;
                     }
                     "response" if in_response => {
+                        current_href = current_href.trim().to_string();
                         log::debug!(
                             "CalDAV XML Response: href={}, etag_len={}, data_len={}",
                             current_href,
@@ -452,12 +489,47 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
 
 /// Extract the local name from a start/empty element, stripping any namespace prefix.
 fn local_name<'a>(e: &'a quick_xml::events::BytesStart<'a>) -> String {
-    String::from_utf8_lossy(e.local_name().as_ref()).to_string()
+    e.local_name().as_ref().to_string()
 }
 
 /// Extract the local name from an end element, stripping any namespace prefix.
 fn local_name_end<'a>(e: &'a quick_xml::events::BytesEnd<'a>) -> String {
-    String::from_utf8_lossy(e.local_name().as_ref()).to_string()
+    e.local_name().as_ref().to_string()
+}
+
+/// Append the replacement text of an entity reference (`Event::GeneralRef`) to `buf`.
+///
+/// quick-xml >= 0.38 no longer resolves entities inside `Event::Text`; they come
+/// as their own events (`&amp;` -> `GeneralRef("amp")`, `&#13;` -> `GeneralRef("#13")`).
+/// Callers must feed every `GeneralRef` through here, otherwise entities vanish
+/// silently from hrefs, display names and calendar-data.
+///
+/// Handles the five predefined XML entities and numeric (decimal/hex) character
+/// references. Anything else (unknown named entity, invalid char ref) is kept as
+/// its literal `&name;` text and logged, instead of being dropped without trace.
+fn push_ref(buf: &mut String, r: &BytesRef<'_>) {
+    match r.resolve_char_ref() {
+        Ok(Some(c)) => buf.push(c),
+        Ok(None) => match resolve_predefined_entity(r) {
+            Some(replacement) => buf.push_str(replacement),
+            None => {
+                log::warn!("CalDAV XML: unbekannte Entity-Referenz &{};", &**r);
+                buf.push('&');
+                buf.push_str(r);
+                buf.push(';');
+            }
+        },
+        Err(err) => {
+            log::warn!(
+                "CalDAV XML: ungueltige Zeichenreferenz &{}; ({})",
+                &**r,
+                err
+            );
+            buf.push('&');
+            buf.push_str(r);
+            buf.push(';');
+        }
+    }
 }
 
 #[cfg(test)]
@@ -614,5 +686,87 @@ END:VCALENDAR</c:calendar-data>
 
         assert_eq!(parse_ctag(""), None);
         assert_eq!(parse_ctag("<d:multistatus><d:response></d:nope>"), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Entity handling (quick-xml >= 0.38: entities arrive as `Event::GeneralRef`)
+    // -----------------------------------------------------------------------
+
+    /// Named (`&amp;`, `&lt;`) and numeric (`&#233;`, `&#xE9;`) references in a
+    /// calendar displayname and href must come out decoded, spaces intact.
+    #[test]
+    fn entity_refs_in_calendar_list_are_decoded() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+<d:response>
+  <d:href>/cal/a&amp;b/</d:href>
+  <d:propstat><d:prop>
+    <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
+    <d:displayname>Rock &amp; Roll &lt;Live&gt; Caf&#233; &#xE9;</d:displayname>
+  </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+</d:response>
+</d:multistatus>"#;
+        let cals = parse_calendar_list(xml);
+        assert_eq!(cals.len(), 1);
+        assert_eq!(cals[0].href, "/cal/a&b/");
+        assert_eq!(cals[0].display_name, "Rock & Roll <Live> Caf\u{e9} \u{e9}");
+    }
+
+    #[test]
+    fn entity_refs_in_principal_and_home_href_are_decoded() {
+        let principal = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop>
+<d:current-user-principal><d:href>/12345/principal/?a=1&amp;b=2&#38;c=3</d:href></d:current-user-principal>
+</d:prop></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(
+            parse_principal(principal).unwrap(),
+            "/12345/principal/?a=1&b=2&c=3"
+        );
+
+        let home = r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:propstat><d:prop>
+<c:calendar-home-set><d:href>https://p34-caldav.icloud.com/1/calendars/x&amp;y/</d:href></c:calendar-home-set>
+</d:prop></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(
+            parse_calendar_home(home).unwrap(),
+            "https://p34-caldav.icloud.com/1/calendars/x&y/"
+        );
+    }
+
+    /// Real iCloud REPORT bodies escape `<`, `&` and CR (`&#13;`) inside
+    /// calendar-data. Without GeneralRef handling the text would lose them.
+    #[test]
+    fn entity_refs_in_report_calendar_data_href_and_etag_are_decoded() {
+        let xml = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\n\
+<d:response>\n\
+<d:href>/cal/a&amp;b.ics</d:href>\n\
+<d:propstat><d:prop>\n\
+<d:getetag>&quot;etag &amp; 1&quot;</d:getetag>\n\
+<c:calendar-data>BEGIN:VEVENT&#13;\nSUMMARY:Fish &amp; Chips &lt;3&#13;\nDESCRIPTION:caf&#xE9; &#233;&#13;\nEND:VEVENT</c:calendar-data>\n\
+</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>\n\
+</d:response></d:multistatus>";
+        let events = parse_calendar_events(xml).unwrap();
+        assert_eq!(events.len(), 1);
+        let (href, etag, data) = &events[0];
+        assert_eq!(href, "/cal/a&b.ics");
+        assert_eq!(etag, "\"etag & 1\"");
+        assert_eq!(
+            data,
+            "BEGIN:VEVENT\r\nSUMMARY:Fish & Chips <3\r\nDESCRIPTION:caf\u{e9} \u{e9}\r\nEND:VEVENT"
+        );
+    }
+
+    #[test]
+    fn entity_refs_in_ctag_are_decoded() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+<d:response><d:propstat><d:prop><cs:getctag>FT=a&amp;b@S=&#52;2</cs:getctag></d:prop>
+<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(parse_ctag(xml).as_deref(), Some("FT=a&b@S=42"));
+    }
+
+    /// Unknown named entities are kept literally (not silently dropped).
+    #[test]
+    fn unknown_entity_ref_is_kept_literally() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+<d:response><d:propstat><d:prop><cs:getctag>a&nbsp;b</cs:getctag></d:prop>
+<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(parse_ctag(xml).as_deref(), Some("a&nbsp;b"));
     }
 }
