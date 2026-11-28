@@ -13,6 +13,27 @@ Windows application with a German-language UI.
 >
 > Built installers are published on the [Releases](https://github.com/whitecapmusic/bandcal/releases) page.
 
+<p align="center">
+  <a href="https://www.whitecapmusic.de/bandcal">
+    <img src="docs/media/bandcal-teaser.gif" alt="BandCal teaser animation" width="720">
+  </a>
+  <br>
+  <sub>Teaser from <a href="https://www.whitecapmusic.de/bandcal">whitecapmusic.de/bandcal</a> ·
+  <a href="docs/media/bandcal-teaser.mp4">full-quality MP4</a></sub>
+</p>
+
+## Screenshots
+
+All screenshots use made-up demo data.
+
+| Dashboard | Events |
+|-----------|--------|
+| ![Dashboard](docs/media/screen-dashboard.png) | ![Events list](docs/media/screen-events.png) |
+| **Calendar with conflict markers** | **Availability matrix** |
+| ![Calendar](docs/media/screen-calendar.png) | ![Blocker matrix](docs/media/screen-blockers.png) |
+| **Members** | |
+| ![Members](docs/media/screen-members.png) | |
+
 ## Features
 
 - **Events** — create and manage gigs, rehearsals, and other dates with a status
