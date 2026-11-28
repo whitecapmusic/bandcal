@@ -541,10 +541,14 @@ pub(crate) async fn update_setting_inner(
                     e
                 ))
             })?;
-            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
-                .bind(&ciphertext)
-                .execute(db)
-                .await?;
+            // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE settings SET {} = ? WHERE id = 1",
+                key
+            )))
+            .bind(&ciphertext)
+            .execute(db)
+            .await?;
         }
         // Validated text fields — checked before persisting
         "theme" => {
@@ -628,10 +632,14 @@ pub(crate) async fn update_setting_inner(
         | "caldav_server_url"
         | "caldav_principal_path"
         | "enabled_event_types" => {
-            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
-                .bind(&value)
-                .execute(db)
-                .await?;
+            // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE settings SET {} = ? WHERE id = 1",
+                key
+            )))
+            .bind(&value)
+            .execute(db)
+            .await?;
         }
 
         // Integer fields — parse and validate before storing
@@ -686,10 +694,14 @@ pub(crate) async fn update_setting_inner(
         "smtp_last_test_at" | "caldav_last_test_at" => {
             // Value is an ISO 8601 datetime string or empty string (to clear)
             let stored_value: Option<&str> = if value.is_empty() { None } else { Some(&value) };
-            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
-                .bind(stored_value)
-                .execute(db)
-                .await?;
+            // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE settings SET {} = ? WHERE id = 1",
+                key
+            )))
+            .bind(stored_value)
+            .execute(db)
+            .await?;
         }
 
         "caldav_last_test_ok" | "caldav_connected" | "auto_send_mail_on_sync" => {
@@ -699,10 +711,14 @@ pub(crate) async fn update_setting_inner(
             if val != 0 && val != 1 {
                 return Err(AppError::Other(format!("{} must be 0 or 1", key)));
             }
-            sqlx::query(&format!("UPDATE settings SET {} = ? WHERE id = 1", key))
-                .bind(val)
-                .execute(db)
-                .await?;
+            // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE settings SET {} = ? WHERE id = 1",
+                key
+            )))
+            .bind(val)
+            .execute(db)
+            .await?;
         }
 
         unknown => {

@@ -469,7 +469,8 @@ pub async fn get_event_members_batch(
         "SELECT event_id, member_id FROM event_members WHERE event_id IN ({})",
         placeholders
     );
-    let mut q = sqlx::query_as::<_, (i64, i64)>(&sql);
+    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern; alle IDs werden gebunden.
+    let mut q = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql));
     for id in &event_ids {
         q = q.bind(id);
     }
@@ -1214,7 +1215,7 @@ mod tests {
                 "SELECT event_id, member_id FROM event_members WHERE event_id IN ({})",
                 placeholders
             );
-            let mut q = sqlx::query_as::<_, (i64, i64)>(&sql);
+            let mut q = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql));
             for id in &event_ids {
                 q = q.bind(id);
             }
@@ -1256,7 +1257,7 @@ mod tests {
                 "SELECT event_id, member_id FROM event_members WHERE event_id IN ({})",
                 placeholders
             );
-            let mut q = sqlx::query_as::<_, (i64, i64)>(&sql);
+            let mut q = sqlx::query_as::<_, (i64, i64)>(sqlx::AssertSqlSafe(sql));
             for id in &event_ids {
                 q = q.bind(id);
             }

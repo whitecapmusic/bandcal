@@ -399,7 +399,7 @@ mod tests {
         (1, 10, 20)
     }
 
-    async fn count(pool: &sqlx::SqlitePool, sql: &str) -> i64 {
+    async fn count(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
         sqlx::query_scalar::<_, i64>(sql)
             .fetch_one(pool)
             .await

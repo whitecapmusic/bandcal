@@ -355,7 +355,11 @@ pub(crate) async fn load_ctag(db: &sqlx::SqlitePool, kind: CtagKind) -> Result<O
     let sql = format!(
         "SELECT {c_ctag} AS ctag, {c_cal} AS calendar, {c_day} AS day          FROM caldav_sync_state WHERE id = 1"
     );
-    let Some(row) = sqlx::query(&sql).fetch_optional(db).await? else {
+    // AssertSqlSafe: Spaltennamen kommen nur aus CtagKind::columns() (statische Literale); Werte werden gebunden.
+    let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_optional(db)
+        .await?
+    else {
         return Ok(None);
     };
     let ctag: Option<String> = row.get("ctag");
@@ -382,7 +386,8 @@ pub(crate) async fn store_ctag(
     let (c_ctag, c_cal, c_day) = kind.columns();
     let sql =
         format!("UPDATE caldav_sync_state SET {c_ctag} = ?, {c_cal} = ?, {c_day} = ? WHERE id = 1");
-    sqlx::query(&sql)
+    // AssertSqlSafe: Spaltennamen kommen nur aus CtagKind::columns() (statische Literale); Werte werden gebunden.
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(ctag)
         .bind(calendar)
         .bind(day)
@@ -398,7 +403,8 @@ pub(crate) async fn clear_ctag(db: &sqlx::SqlitePool, kind: CtagKind) -> Result<
     let sql = format!(
         "UPDATE caldav_sync_state SET {c_ctag} = NULL, {c_cal} = NULL, {c_day} = NULL WHERE id = 1"
     );
-    sqlx::query(&sql).execute(db).await?;
+    // AssertSqlSafe: Spaltennamen kommen nur aus CtagKind::columns() (statische Literale); Werte werden gebunden.
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(db).await?;
     Ok(())
 }
 
@@ -2983,7 +2989,8 @@ async fn load_events_for_push_at(
              WHERE em.event_id IN ({}) ORDER BY em.event_id, m.name",
             placeholders
         );
-        let mut q = sqlx::query(&sql);
+        // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern; alle IDs werden gebunden.
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
         for id in &event_ids {
             q = q.bind(id);
         }
@@ -6518,10 +6525,13 @@ mod tests {
     }
 
     async fn count_table(pool: &sqlx::SqlitePool, table: &str) -> i64 {
-        sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", table))
-            .fetch_one(pool)
-            .await
-            .expect("count")
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {}",
+            table
+        )))
+        .fetch_one(pool)
+        .await
+        .expect("count")
     }
 
     #[test]

@@ -935,7 +935,8 @@ pub(crate) async fn get_send_statuses_batch_inner(
         placeholders = placeholders,
     );
 
-    let mut q = sqlx::query(&sql_recipients);
+    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID); alle IDs werden gebunden.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql_recipients));
     // Bind event_ids twice (subquery + outer WHERE)
     for &id in &event_ids {
         q = q.bind(id);
@@ -1008,7 +1009,8 @@ pub(crate) async fn get_send_statuses_batch_inner(
         placeholders = placeholders,
     );
 
-    let mut q2 = sqlx::query(&sql_pending);
+    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID); alle IDs werden gebunden.
+    let mut q2 = sqlx::query(sqlx::AssertSqlSafe(sql_pending));
     for &id in &event_ids {
         q2 = q2.bind(id);
     }
@@ -1027,7 +1029,8 @@ pub(crate) async fn get_send_statuses_batch_inner(
         "SELECT DISTINCT event_id FROM event_send_log          WHERE event_id IN ({placeholders}) AND method = 'REQUEST' AND status = 'sent'",
         placeholders = placeholders,
     );
-    let mut q3 = sqlx::query_scalar::<_, i64>(&sql_sent_request);
+    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID); alle IDs werden gebunden.
+    let mut q3 = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql_sent_request));
     for &id in &event_ids {
         q3 = q3.bind(id);
     }

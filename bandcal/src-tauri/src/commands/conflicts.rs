@@ -100,7 +100,8 @@ pub(crate) async fn check_conflicts_inner(
         placeholders
     );
 
-    let mut q = sqlx::query(&query_str);
+    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern; alle IDs werden gebunden.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query_str));
     for id in &member_ids {
         q = q.bind(*id);
     }
@@ -202,7 +203,8 @@ pub(crate) async fn get_conflicts_for_events_inner(
         placeholders
     );
 
-    let mut q = sqlx::query(&query_str);
+    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern; alle IDs werden gebunden.
+    let mut q = sqlx::query(sqlx::AssertSqlSafe(query_str));
     for id in &event_ids {
         q = q.bind(*id);
     }

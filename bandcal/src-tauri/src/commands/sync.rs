@@ -750,7 +750,8 @@ pub(crate) async fn select_new_mail_event_ids_at(
           )",
         type_placeholders(enabled_types)
     );
-    let mut q = sqlx::query_scalar::<_, i64>(&sql);
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
     }
@@ -789,7 +790,8 @@ pub(crate) async fn select_updated_mail_event_ids_at(
           )",
         type_placeholders(enabled_types)
     );
-    let mut q = sqlx::query_scalar::<_, i64>(&sql);
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
     }
@@ -816,7 +818,8 @@ pub(crate) async fn select_cancelled_mail_event_ids(
           )",
         type_placeholders(enabled_types)
     );
-    let mut q = sqlx::query_scalar::<_, i64>(&sql);
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
     }

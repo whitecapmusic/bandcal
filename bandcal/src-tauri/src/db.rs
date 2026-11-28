@@ -240,9 +240,12 @@ pub(crate) async fn encrypt_plaintext_credentials(db: &SqlitePool) -> Result<boo
     // `secure_delete` zurueck auf den vorherigen Wert -- die Verbindung geht
     // in den Pool zurueck und soll sich danach nicht anders verhalten.
     if let Some(prev) = prev_secure_delete {
-        if let Err(e) = sqlx::query(&format!("PRAGMA secure_delete = {}", prev))
-            .execute(&mut *conn)
-            .await
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA secure_delete = {}",
+            prev
+        )))
+        .execute(&mut *conn)
+        .await
         {
             log::warn!(
                 "Zugangsdaten-Sweep: secure_delete nicht zurueckgesetzt: {}",
