@@ -583,6 +583,15 @@ fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
     })
 }
 
+/// D-07: Nutzer-Warnung fuer eine uebersprungene Serie (UI-SPEC-Text, echte
+/// Umlaute, Gedankenstrich U+2013, kein Schlusspunkt). Wird bei jedem Sync
+/// erneut gezeigt; Plan 06-05 (D-08) nutzt denselben Text wieder.
+fn skip_warning_unsupported(summary: &str) -> String {
+    format!(
+        "Serie '{summary}' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten"
+    )
+}
+
 /// ICS-Parsing -> UID-Gruppierung (Pattern 3) -> RRULE/RDATE-Expansion
 /// (FEED-02) -> Override-Merge (D-05) -> `FeedOccurrence`-Mapping. Netzwerk-
 /// und DB-frei (Testnaht, 03-05-PLAN.md Task 2e) -- der HTTP-Fetch bleibt
@@ -763,10 +772,7 @@ fn map_calendar_to_feed(
                         uid,
                         e
                     );
-                    warnings.push(format!(
-                        "Serie '{}' uebersprungen: Wiederholungsregel nicht unterstuetzt",
-                        summary
-                    ));
+                    warnings.push(skip_warning_unsupported(&summary));
                     // D-05: die UID steht weiter im Feed -- ihre bereits
                     // importierten Blocker duerfen nicht frei werden.
                     protected_uids.insert(uid.clone());
