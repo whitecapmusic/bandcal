@@ -6111,6 +6111,203 @@ SUMMARY:Urlaub"],
         assert_eq!(occ.end_at, "2027-01-19T23:59:59.000Z");
     }
 
+    /// Wochenserie, ganztaegig Fr-So (3 Tage): die Instanz 08.-10.01.2027 beginnt
+    /// vor dem Fensterbeginn (10.01.), endet aber danach -> enthalten; die
+    /// Instanz 01.-03.01. endet davor -> nicht enthalten.
+    #[test]
+    fn long_event_overlaps_window_series_instance() {
+        let mapped = map_in(
+            &["UID:wk
+DTSTART;VALUE=DATE:20261225
+DTEND;VALUE=DATE:20261228
+RRULE:FREQ=WEEKLY;COUNT=8
+SUMMARY:Wochenende"],
+            "all",
+            window_jan_2027(),
+        );
+        let straddling = mapped
+            .occurrences
+            .iter()
+            .find(|o| o.start_at == "2027-01-08T00:00:00.000Z")
+            .unwrap_or_else(|| panic!("Instanz 08.01. fehlt: {:?}", brief(&mapped.occurrences)));
+        assert_eq!(straddling.end_at, "2027-01-10T23:59:59.000Z");
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-01T00:00:00.000Z"),
+            "Instanz 01.-03.01. endet vor dem Fenster: {:?}",
+            brief(&mapped.occurrences)
+        );
+        assert!(
+            mapped
+                .occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-15T00:00:00.000Z"),
+            "Instanzen im Fenster bleiben"
+        );
+    }
+
+    /// RDATE-only-Master (ohne RRULE): Wert 08.01.2027, Spanne 3 Tage -> enthalten.
+    #[test]
+    fn long_event_overlaps_window_rdate_instance() {
+        let mapped = map_in(
+            &["UID:rd
+DTSTART;VALUE=DATE:20261215
+DTEND;VALUE=DATE:20261218
+RDATE;VALUE=DATE:20270108
+SUMMARY:Rdate"],
+            "all",
+            window_jan_2027(),
+        );
+        assert_eq!(
+            mapped.occurrences.len(),
+            1,
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+        assert_eq!(mapped.occurrences[0].start_at, "2027-01-08T00:00:00.000Z");
+        assert_eq!(mapped.occurrences[0].end_at, "2027-01-10T23:59:59.000Z");
+    }
+
+    /// Timed-Wochenserie 01.01.2027 .. (6 Termine) mit Override fuer den 15.01.
+    const WEEKLY_TIMED: &str = "UID:ser
+DTSTART;TZID=Europe/Berlin:20270101T100000
+DTEND;TZID=Europe/Berlin:20270101T110000
+RRULE:FREQ=WEEKLY;COUNT=6
+SUMMARY:Probe";
+
+    /// Override des 15.01.-Termins, komplett vor das Fenster verschoben: es gibt
+    /// weder eine Dezember-Okkurrenz noch (der Wasserfall!) die Original-Instanz
+    /// vom 15.01. Der Filter muss NACH `merge_overrides` laufen.
+    #[test]
+    fn long_event_overlaps_window_override_moved_out() {
+        let mapped = map_in(
+            &[
+                WEEKLY_TIMED,
+                "UID:ser
+RECURRENCE-ID;TZID=Europe/Berlin:20270115T100000
+DTSTART;TZID=Europe/Berlin:20261220T100000
+DTEND;TZID=Europe/Berlin:20261221T100000
+SUMMARY:Probe verschoben",
+            ],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.start_at.starts_with("2026-12")),
+            "verschobener Override liegt vor dem Fenster: {occs:?}"
+        );
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.feed_uid.starts_with("ser#2027-01-15")),
+            "die ersetzte Original-Instanz darf nicht wiederkehren: {occs:?}"
+        );
+        assert_eq!(
+            mapped.occurrences.len(),
+            3,
+            "22.01., 29.01., 05.02.: {occs:?}"
+        );
+    }
+
+    /// Override, der den Fensterbeginn ueberspannt (05.01. .. 12.01.) -> behalten,
+    /// unter dem Schluessel der ersetzten Instanz (15.01.).
+    #[test]
+    fn long_event_overlaps_window_override_spanning_cutoff() {
+        let mapped = map_in(
+            &[
+                WEEKLY_TIMED,
+                "UID:ser
+RECURRENCE-ID;TZID=Europe/Berlin:20270115T100000
+DTSTART;TZID=Europe/Berlin:20270105T100000
+DTEND;TZID=Europe/Berlin:20270112T100000
+SUMMARY:Probe lang",
+            ],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        let kept = mapped
+            .occurrences
+            .iter()
+            .find(|o| o.feed_uid.starts_with("ser#2027-01-15"))
+            .unwrap_or_else(|| panic!("Override fehlt: {occs:?}"));
+        assert_eq!(kept.start_at, "2027-01-05T10:00:00.000Z");
+        assert_eq!(kept.end_at, "2027-01-12T10:00:00.000Z");
+        assert_eq!(
+            mapped.occurrences.len(),
+            4,
+            "Override + 22.01., 29.01., 05.02.: {occs:?}"
+        );
+    }
+
+    /// Override-only-Gruppen (Master fehlt im Feed): vor dem Fenster beendet ->
+    /// verworfen, den Fensterbeginn ueberspannend -> behalten.
+    #[test]
+    fn long_event_overlaps_window_masterless_override() {
+        let mapped = map_in(
+            &[
+                "UID:m1
+RECURRENCE-ID;TZID=Europe/Berlin:20261220T100000
+DTSTART;TZID=Europe/Berlin:20261220T100000
+DTEND;TZID=Europe/Berlin:20261221T100000
+SUMMARY:Alt",
+                "UID:m2
+RECURRENCE-ID;TZID=Europe/Berlin:20270105T100000
+DTSTART;TZID=Europe/Berlin:20270105T100000
+DTEND;TZID=Europe/Berlin:20270112T100000
+SUMMARY:Lang",
+            ],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        assert_eq!(mapped.occurrences.len(), 1, "{occs:?}");
+        assert!(
+            mapped.occurrences[0].feed_uid.starts_with("m2#"),
+            "{occs:?}"
+        );
+        assert_eq!(mapped.occurrences[0].end_at, "2027-01-12T10:00:00.000Z");
+    }
+
+    /// Jahres-Cap + Lookback: DTEND im Jahr 9999 wird durch die Serien-Pruefung
+    /// (Schicht a) zur 1-h-Fallback-Spanne; der Lookback nutzt diese Spanne und
+    /// zieht keine Tausende Vorfenster-Instanzen. Nur der 01.01.2028 liegt im
+    /// Fenster (der 01.01.2027 endet vor dem Fensterbeginn).
+    #[test]
+    fn long_event_overlaps_window_year_cap_series() {
+        let mapped = map_in(
+            &["UID:yc
+DTSTART:20000101T100000Z
+DTEND:99991231T100000Z
+RRULE:FREQ=YEARLY
+SUMMARY:Absurd"],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        assert_eq!(mapped.occurrences.len(), 1, "{occs:?}");
+        let occ = &mapped.occurrences[0];
+        assert!(occ.start_at.starts_with("2028-01-01T"), "{occs:?}");
+        assert!(!occ.end_at.starts_with('+'), "{occs:?}");
+        let start = chrono::NaiveDateTime::parse_from_str(&occ.start_at, "%Y-%m-%dT%H:%M:%S%.3fZ")
+            .expect("start");
+        let end = chrono::NaiveDateTime::parse_from_str(&occ.end_at, "%Y-%m-%dT%H:%M:%S%.3fZ")
+            .expect("end");
+        assert_eq!(end - start, chrono::TimeDelta::hours(1), "{occs:?}");
+        let ws = chrono::NaiveDate::from_ymd_opt(2027, 1, 10)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        assert!(end > ws, "jedes Ende liegt nach dem Fensterbeginn");
+    }
+
     /// T-06-08: UIDs sind Angreifer-Daten. `%`/`_` in einer geschuetzten UID
     /// duerfen keine Nachbar-UID stempeln (kein LIKE-Wildcard).
     #[test]
