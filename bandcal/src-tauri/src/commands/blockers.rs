@@ -5919,6 +5919,194 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
         });
     }
 
+    // -----------------------------------------------------------------------
+    // AVL-04 / D-14: ein Termin, der vor dem Fensterbeginn startet, aber danach
+    // endet, ist ein Blocker (Ueberlappung statt Start-Cutoff).
+    // -----------------------------------------------------------------------
+
+    /// Fenster 2027-01-10 .. 2028-01-10 (Berlin).
+    fn window_jan_2027() -> (
+        chrono::DateTime<chrono_tz::Tz>,
+        chrono::DateTime<chrono_tz::Tz>,
+    ) {
+        window_from(2027, 1, 10)
+    }
+
+    /// Fenster `y-m-d 00:00` .. ein Jahr spaeter (Berlin).
+    fn window_from(
+        y: i32,
+        m: u32,
+        d: u32,
+    ) -> (
+        chrono::DateTime<chrono_tz::Tz>,
+        chrono::DateTime<chrono_tz::Tz>,
+    ) {
+        use chrono::TimeZone;
+        let start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(y, m, d, 0, 0, 0)
+            .unwrap();
+        let end = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(y + 1, m, d, 0, 0, 0)
+            .unwrap();
+        (start, end)
+    }
+
+    /// Kurzform fuer Assert-Meldungen (`FeedOccurrence` ist nicht `Debug`).
+    fn brief(occs: &[FeedOccurrence]) -> Vec<(String, String, String)> {
+        occs.iter()
+            .map(|o| (o.feed_uid.clone(), o.start_at.clone(), o.end_at.clone()))
+            .collect()
+    }
+
+    /// Mapping mit frei waehlbarem Fenster und Filter.
+    fn map_in(
+        events: &[&str],
+        filter_mode: &str,
+        window: (
+            chrono::DateTime<chrono_tz::Tz>,
+            chrono::DateTime<chrono_tz::Tz>,
+        ),
+    ) -> MappedFeed {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        map_calendar_to_feed(&calendar, "Testmitglied", filter_mode, window.0, window.1)
+    }
+
+    /// Mapping -> bewachter Persist mit frei waehlbarem Fenster.
+    async fn map_and_persist_in(
+        pool: &sqlx::SqlitePool,
+        events: &[&str],
+        generation: &str,
+        window: (
+            chrono::DateTime<chrono_tz::Tz>,
+            chrono::DateTime<chrono_tz::Tz>,
+        ),
+    ) -> MappedFeed {
+        let mapped = map_in(events, "all", window);
+        persist_feed_occurrences_guarded(
+            pool,
+            1,
+            10,
+            &mapped.occurrences,
+            generation,
+            &PersistGuards {
+                protected_uids: &mapped.protected_uids,
+                skip_generation_delete: mapped.feed_budget_hit,
+            },
+        )
+        .await
+        .expect("guarded persist");
+        mapped
+    }
+
+    /// 21-taegige Tour, beginnt 9 Tage vor dem Fenster (Fenster ab 10.01.2027).
+    const TOUR_TIMED: &str = "UID:tour
+DTSTART;TZID=Europe/Berlin:20270101T100000
+DTEND;TZID=Europe/Berlin:20270122T180000
+SUMMARY:Tour";
+
+    /// AVL-04 / D-14: Start vor dem Fenster, Ende danach -> ein Blocker.
+    #[test]
+    fn long_event_overlaps_window_single() {
+        let mapped = map_in(&[TOUR_TIMED], "all", window_jan_2027());
+        assert_eq!(
+            mapped.occurrences.len(),
+            1,
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+        let occ = &mapped.occurrences[0];
+        assert_eq!(occ.feed_uid, "tour");
+        assert_eq!(occ.start_at, "2027-01-01T10:00:00.000Z");
+        assert_eq!(occ.end_at, "2027-01-22T18:00:00.000Z");
+    }
+
+    /// Erfolgskriterium 2: die Tour liegt im Feed, beginnt vor dem Fenster und
+    /// wird vom Generation-Delete des naechsten Syncs NICHT geloescht. Zweiter
+    /// Sync mit spaeterem Fenster (Start 19 Tage hinter dem Fensterbeginn).
+    #[test]
+    fn long_event_overlaps_window_persist_survives() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let first =
+                map_and_persist_in(&pool, &[TOUR_TIMED, SINGLE_E], "gen-1", window_jan_2027())
+                    .await;
+            assert_eq!(
+                first.occurrences.len(),
+                2,
+                "{:?}",
+                brief(&first.occurrences)
+            );
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "tour"), 1, "{uids:?}");
+
+            let second = map_and_persist_in(
+                &pool,
+                &[TOUR_TIMED, SINGLE_E],
+                "gen-2",
+                window_from(2027, 1, 20),
+            )
+            .await;
+            assert_eq!(
+                second.occurrences.len(),
+                2,
+                "{:?}",
+                brief(&second.occurrences)
+            );
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "tour"), 1, "{uids:?}");
+            let seen: String = sqlx::query_scalar(
+                "SELECT last_seen_sync FROM blockers WHERE feed_id = 10 AND feed_uid = 'tour'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("tour row");
+            assert_eq!(seen, "gen-2", "per Upsert auf die neue Generation gehoben");
+        });
+    }
+
+    /// Ende vor dem Fensterbeginn -> weiterhin verworfen.
+    #[test]
+    fn long_event_overlaps_window_ended_before_dropped() {
+        let mapped = map_in(
+            &["UID:old
+DTSTART;TZID=Europe/Berlin:20270101T100000
+DTEND;TZID=Europe/Berlin:20270105T100000
+SUMMARY:Alt"],
+            "all",
+            window_jan_2027(),
+        );
+        assert!(
+            mapped.occurrences.is_empty(),
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+    }
+
+    /// Ganztaegiger Urlaub 30.12.2026 .. 19.01.2027 (DTEND exklusiv).
+    #[test]
+    fn long_event_overlaps_window_allday_vacation() {
+        let mapped = map_in(
+            &["UID:vac
+DTSTART;VALUE=DATE:20261230
+DTEND;VALUE=DATE:20270120
+SUMMARY:Urlaub"],
+            "all",
+            window_jan_2027(),
+        );
+        assert_eq!(
+            mapped.occurrences.len(),
+            1,
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+        let occ = &mapped.occurrences[0];
+        assert!(occ.all_day);
+        assert_eq!(occ.start_at, "2026-12-30T00:00:00.000Z");
+        assert_eq!(occ.end_at, "2027-01-19T23:59:59.000Z");
+    }
+
     /// T-06-08: UIDs sind Angreifer-Daten. `%`/`_` in einer geschuetzten UID
     /// duerfen keine Nachbar-UID stempeln (kein LIKE-Wildcard).
     #[test]
