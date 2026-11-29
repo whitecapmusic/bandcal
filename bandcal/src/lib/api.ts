@@ -105,6 +105,12 @@ export interface MemberFeed {
   event_count: number | null;
   last_error: string | null;
   filter_mode: 'all_day' | 'all';
+  /**
+   * AVL-08: Anzahl noch wirksamer Sperrtermine, die beim letzten Sync eines
+   * roh leeren Feeds stehen blieben. NULL = kein Hinweis; vom Backend gesetzt,
+   * vom naechsten nicht-leeren Sync zurueckgesetzt (Tauri liefert snake_case).
+   */
+  empty_kept_blockers: number | null;
 }
 
 export interface Blocker {

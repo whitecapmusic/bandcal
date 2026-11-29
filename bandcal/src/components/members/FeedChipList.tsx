@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Plus, X, Loader2, CheckCircle, AlertCircle, RefreshCw } from 'lucide-react';
+import { Plus, X, Loader2, CheckCircle, AlertCircle, RefreshCw, TriangleAlert } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { formatDistanceToNow } from 'date-fns';
 import { de } from 'date-fns/locale';
@@ -9,6 +9,7 @@ import { parseLocalISO } from '@/lib/dates';
 import { useSyncState } from '@/hooks/useSyncState';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   Select,
   SelectContent,
@@ -264,6 +265,38 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
                   </Select>
                 </div>
               </div>
+
+              {/* AVL-08 / UI-SPEC S1: persistenter Hinweis, wenn der Feed zuletzt leer war und
+                  Sperrtermine stehen blieben. Nur Text + Icon (nie Fuellung/Pill), kein Button (D-13). */}
+              {feed.enabled === 1 &&
+                feed.empty_kept_blockers != null &&
+                feed.empty_kept_blockers > 0 && (
+                  <TooltipProvider>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <div
+                          // Tooltip-Trigger muss per Tastatur erreichbar sein (UI-SPEC S1, D-12)
+                          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+                          tabIndex={0}
+                          className="flex items-start gap-1 pl-1 text-xs text-amber-700 dark:text-amber-300 cursor-help"
+                        >
+                          <span className="flex h-4 shrink-0 items-center">
+                            <TriangleAlert size={12} aria-hidden="true" />
+                          </span>
+                          {feed.empty_kept_blockers === 1
+                            ? 'Feed lieferte zuletzt keine Termine – 1 älterer Sperrtermin bleibt vorerst bestehen.'
+                            : `Feed lieferte zuletzt keine Termine – ${feed.empty_kept_blockers} ältere Sperrtermine bleiben vorerst bestehen.`}
+                        </div>
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-xs">
+                        Die älteren Sperrtermine bleiben erhalten, weil ein leerer Feed auch ein
+                        Fehler des Kalenderanbieters sein kann. Sobald der Feed wieder Termine
+                        liefert, verschwindet dieser Hinweis von selbst. Um die alten Sperrtermine
+                        jetzt zu entfernen: Feed entfernen und neu hinzufügen.
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                )}
             </div>
           ))}
         </div>
