@@ -1194,6 +1194,11 @@ fn map_calendar_to_feed_budgeted(
 
         let mut override_repaired: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
+        // Eigenes all_day je Override (DTSTART als DATE oder DATE-TIME): die Zeiten
+        // des Overrides sind aus DIESER Eigenschaft berechnet, nicht aus der des
+        // Masters (wie im masterlosen Standalone-Pfad).
+        let mut override_all_day: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         let override_occurrences: Vec<crate::recurrence::Occurrence> = group
             .overrides
             .iter()
@@ -1210,8 +1215,9 @@ fn map_calendar_to_feed_budgeted(
                 }
                 built
             })
-            .map(|(occ, _own_all_day, repaired)| {
+            .map(|(occ, own_all_day, repaired)| {
                 override_repaired.insert(occ.key.clone(), repaired);
+                override_all_day.insert(occ.key.clone(), own_all_day);
                 occ
             })
             .collect();
@@ -1237,10 +1243,14 @@ fn map_calendar_to_feed_budgeted(
                 .get(&occ.key)
                 .copied()
                 .unwrap_or_else(|| capped_keys.contains(&occ.key));
+            // Dasselbe gilt fuer all_day: ein Override traegt sein eigenes Flag
+            // (bestimmt auch den all_day-Filter und die 24-h-Regel in
+            // `push_occurrence`), nur Master-Instanzen erben das der Serie.
+            let occ_all_day = override_all_day.get(&occ.key).copied().unwrap_or(all_day);
             if push_occurrence(
                 &mut occurrences,
                 filter_mode,
-                occurrence_from_series(occ, all_day),
+                occurrence_from_series(occ, occ_all_day),
             ) {
                 emitted_any = true;
                 occurrence_repairs += usize::from(repaired_here);
