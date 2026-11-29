@@ -33,6 +33,13 @@ use crate::dateutil::{format_berlin_pseudo_utc, resolve_tzid_in_source_zone};
 /// der Crate (ohne Cap-Parameter) darf hier NIE verwendet werden (T-03-13).
 const INSTANCE_CAP: u16 = 367;
 
+/// D-10 (SEC-03): Obergrenze fuer die Anzahl der Werte je RDATE-/EXDATE-
+/// Property einer Serie (ueber alle Property-Zeilen). Echte Feeds fuehren
+/// Dutzende bis wenige Hundert Ausnahmen; ein 25-MB-Feed koennte dagegen
+/// Millionen Werte tragen und Parser, Sortierung und Mengenoperationen
+/// belasten. Darueber wird die Serie uebersprungen (UID geschuetzt).
+pub(crate) const MAX_RDATE_EXDATE_VALUES: usize = 10_000;
+
 /// Kanonische Abbildung eines ICS-DateTime-Werts (DTSTART/DTEND/RECURRENCE-ID/
 /// EXDATE/RDATE) auf die gemeinsame TZID-Aufloesung aus `dateutil`
 /// (CAL-07-Lock: "DIESELBE Funktion", keine zweite TZID-Implementierung).
@@ -292,7 +299,15 @@ pub(crate) fn expand_rdate_only(
     all.extend_from_slice(rdates);
     all.sort();
     all.dedup();
-    all.retain(|d| !exdates.contains(d));
+    // D-10: O(n) statt O(n·m) -- Instant-Gleichheit wie `DateTime ==`
+    // (gleicher Zeitpunkt, unabhaengig von der Zone), als Menge der Sekunden-
+    // und Nanosekundenanteile. Eine reine Sekunden-Menge wuerde Sub-Sekunden-
+    // Werte vermischen, die ICS nicht kennt; beides zusammen ist exakt.
+    let excluded: std::collections::HashSet<(i64, u32)> = exdates
+        .iter()
+        .map(|d| (d.timestamp(), d.timestamp_subsec_nanos()))
+        .collect();
+    all.retain(|d| !excluded.contains(&(d.timestamp(), d.timestamp_subsec_nanos())));
     all.retain(|d| *d >= window_start && *d <= window_end);
 
     let limited = all.len() > usize::from(INSTANCE_CAP);
@@ -311,26 +326,41 @@ pub(crate) fn expand_rdate_only(
 /// einen leeren `Vec`, wenn die Property fehlt (EXDATE/RDATE sind optional,
 /// KEIN Fehlerfall) -- panicfrei bei unparsebaren Einzelwerten (die werden
 /// uebersprungen, nicht die ganze Property verworfen).
-pub(crate) fn extract_multi_datetimes(
+///
+/// D-10 (SEC-03): liefert `None`, sobald mehr als `max_values` nicht-leere
+/// Rohwerte (ueber alle Property-Zeilen) gesehen wurden -- das Parsen bricht
+/// dann sofort ab. Der Aufrufer ueberspringt die Serie und schuetzt ihre UID.
+pub(crate) fn extract_multi_datetimes_capped(
     event: &icalendar::Event,
     key: &str,
     default_tzid: Option<&str>,
     master_is_all_day: bool,
-) -> Vec<DateTime<ChronoTz>> {
+    max_values: usize,
+) -> Option<Vec<DateTime<ChronoTz>>> {
     use chrono::{NaiveTime, TimeZone};
     use icalendar::Component;
 
     let Some(properties) = event.multi_properties().get(key) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
 
     let mut out = Vec::new();
+    let mut seen_values: usize = 0;
     for prop in properties {
         let own_tzid = prop.params().get("TZID").map(icalendar::Parameter::value);
         for raw in prop.value().split(',') {
             let raw = raw.trim();
             if raw.is_empty() {
                 continue;
+            }
+            seen_values += 1;
+            if seen_values > max_values {
+                log::warn!(
+                    "{} mit mehr als {} Werten -- Serie uebersprungen",
+                    key,
+                    max_values
+                );
+                return None;
             }
             let cal_dt = if let Some(naive_str) = raw.strip_suffix('Z') {
                 match chrono::NaiveDateTime::parse_from_str(naive_str, "%Y%m%dT%H%M%S") {
@@ -414,7 +444,21 @@ pub(crate) fn extract_multi_datetimes(
             out.push(cal_dt_to_berlin(&cal_dt));
         }
     }
-    out
+    Some(out)
+}
+
+/// Unbegrenzte Variante von [`extract_multi_datetimes_capped`] fuer die
+/// Recurrence-Tests; der Produktivpfad (`blockers.rs`) nutzt immer die
+/// begrenzte Variante.
+#[cfg(test)]
+pub(crate) fn extract_multi_datetimes(
+    event: &icalendar::Event,
+    key: &str,
+    default_tzid: Option<&str>,
+    master_is_all_day: bool,
+) -> Vec<DateTime<ChronoTz>> {
+    extract_multi_datetimes_capped(event, key, default_tzid, master_is_all_day, usize::MAX)
+        .unwrap_or_default()
 }
 
 /// Okkurrenz-Schluessel (D-05): `<UID>#<RECURRENCE-DATE>`, wobei
@@ -542,10 +586,21 @@ pub(crate) fn merge_overrides(
     mut master_occurrences: Vec<Occurrence>,
     overrides: Vec<Occurrence>,
 ) -> Vec<Occurrence> {
+    // D-10: O(n) statt O(n·m) -- Schluessel -> Index der Master-Liste einmal
+    // aufbauen. Bei doppelten Master-Schluesseln gewinnt wie zuvor (`find`) der
+    // ERSTE; Override-Schluessel, die schon als Standalone angehaengt wurden,
+    // werden nicht erneut zugeordnet (alter Pfad fand sie ebenfalls, deshalb
+    // wandern auch angehaengte Schluessel in die Map).
+    let mut index_by_key: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(master_occurrences.len());
+    for (i, occ) in master_occurrences.iter().enumerate() {
+        index_by_key.entry(occ.key.clone()).or_insert(i);
+    }
     for over in overrides {
-        if let Some(existing) = master_occurrences.iter_mut().find(|o| o.key == over.key) {
-            *existing = over;
+        if let Some(&i) = index_by_key.get(&over.key) {
+            master_occurrences[i] = over;
         } else {
+            index_by_key.insert(over.key.clone(), master_occurrences.len());
             master_occurrences.push(over);
         }
     }

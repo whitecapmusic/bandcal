@@ -626,6 +626,8 @@ pub(crate) struct MappingBudget {
     /// D-10: Obergrenze aller Okkurrenzen eines Feeds (Einzeltermine, Serien-
     /// Instanzen und Overrides zusammen).
     pub(crate) max_feed_occurrences: usize,
+    /// D-10: Obergrenze der RDATE-/EXDATE-Werte je Property und Serie.
+    pub(crate) max_rdate_exdate_values: usize,
 }
 
 /// D-10: Frist fuer das Mapping EINES Feeds. Die Serienfrist (2 s) bremst nur
@@ -646,6 +648,7 @@ impl MappingBudget {
             series_time: crate::recurrence::SERIES_TIME_BUDGET,
             feed_time: FEED_TIME_BUDGET,
             max_feed_occurrences: MAX_FEED_OCCURRENCES,
+            max_rdate_exdate_values: crate::recurrence::MAX_RDATE_EXDATE_VALUES,
         }
     }
 }
@@ -893,10 +896,33 @@ fn map_calendar_to_feed_budgeted(
         };
         let summary = resolve_title(master, member_name);
 
-        let exdates =
-            crate::recurrence::extract_multi_datetimes(master, "EXDATE", default_tzid, all_day);
-        let rdates =
-            crate::recurrence::extract_multi_datetimes(master, "RDATE", default_tzid, all_day);
+        // D-10: mehr als `max_rdate_exdate_values` Werte je Property -> Serie
+        // uebersprungen (Budget-Warnung), UID geschuetzt (D-05).
+        let (Some(exdates), Some(rdates)) = (
+            crate::recurrence::extract_multi_datetimes_capped(
+                master,
+                "EXDATE",
+                default_tzid,
+                all_day,
+                budget.max_rdate_exdate_values,
+            ),
+            crate::recurrence::extract_multi_datetimes_capped(
+                master,
+                "RDATE",
+                default_tzid,
+                all_day,
+                budget.max_rdate_exdate_values,
+            ),
+        ) else {
+            log::warn!(
+                "Feed-Serie '{}' (UID {}) uebersprungen: zu viele RDATE/EXDATE-Werte",
+                summary,
+                uid
+            );
+            warnings.push(skip_warning_budget(&summary));
+            protected_uids.insert(uid.clone());
+            continue;
+        };
 
         let (dates, outcome) = if has_rrule {
             let rrule_value = master
@@ -933,7 +959,8 @@ fn map_calendar_to_feed_budgeted(
                 }
             }
         } else {
-            // RDATE-only-Serien sind endlich und unberuehrt vom Budget (Plan 06-06).
+            // RDATE-only-Serien sind endlich; ihre Werteanzahl ist oben durch
+            // `max_rdate_exdate_values` begrenzt (D-10), die Filterung linear.
             let (dates, limited) = crate::recurrence::expand_rdate_only(
                 dtstart_berlin,
                 &rdates,
