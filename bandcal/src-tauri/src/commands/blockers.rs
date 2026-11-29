@@ -6478,4 +6478,78 @@ SUMMARY:Alt"])
             );
         });
     }
+
+    // -----------------------------------------------------------------------
+    // 06-06 (D-10, Task 2): RDATE/EXDATE-Wertelimit.
+    // -----------------------------------------------------------------------
+
+    /// RDATE-only-Master (UID `R`) mit `n` stuendlichen UTC-RDATEs ab 05.01.2027.
+    fn rdate_series(n: usize) -> String {
+        let base = chrono::NaiveDate::from_ymd_opt(2027, 1, 5)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        let values: Vec<String> = (0..n)
+            .map(|i| {
+                (base + chrono::TimeDelta::hours(i as i64))
+                    .format("%Y%m%dT%H%M%SZ")
+                    .to_string()
+            })
+            .collect();
+        format!(
+            "UID:R\nDTSTART:20270104T100000Z\nRDATE:{}\nSUMMARY:Rdate-Serie",
+            values.join(",")
+        )
+    }
+
+    /// Mehr als 10_000 RDATE-Werte -> Serie uebersprungen (Budget-Text), UID
+    /// geschuetzt, vorhandene Zeilen bleiben ueber den Persist erhalten.
+    #[test]
+    fn rdate_exdate_value_limit_skips_series() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            // Generation 1: kleine RDATE-Serie (DTSTART + 3 RDATEs = 4 Zeilen).
+            map_and_persist(&pool, &[&rdate_series(3), SINGLE_E], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "R#"), 4, "{uids:?}");
+
+            // Generation 2: dieselbe UID mit 10_001 Werten.
+            let second = map_and_persist(&pool, &[&rdate_series(10_001), SINGLE_E], "gen-2").await;
+            assert!(
+                !second
+                    .occurrences
+                    .iter()
+                    .any(|o| o.feed_uid.starts_with("R#")),
+                "uebergrosse RDATE-Liste darf keine Termine liefern"
+            );
+            assert!(
+                second.warnings.iter().any(|w| w
+                    == "Serie 'Rdate-Serie' übersprungen: Berechnungslimit überschritten \u{2013} vorhandene Sperrtermine bleiben erhalten"),
+                "{:?}",
+                second.warnings
+            );
+            assert_eq!(second.protected_uids, vec!["R".to_string()]);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(
+                uids_starting_with(&uids, "R#"),
+                4,
+                "die Zeilen der uebersprungenen Serie bleiben: {uids:?}"
+            );
+            assert!(uids.iter().any(|u| u == "E"), "{uids:?}");
+
+            // Gegenprobe: genau 10_000 Werte sind erlaubt (-> Serie wird expandiert,
+            // auf 367 Termine begrenzt).
+            let at_limit =
+                map_events_budgeted(&[&rdate_series(10_000)], &MappingBudget::production());
+            assert!(
+                at_limit
+                    .occurrences
+                    .iter()
+                    .any(|o| o.feed_uid.starts_with("R#")),
+                "10_000 Werte liegen noch im Limit"
+            );
+        });
+    }
 }

@@ -975,6 +975,65 @@ END:VCALENDAR\r\n";
         }
     }
 
+    /// D-10: 9_000 RDATEs, jeder zweite per EXDATE gestrichen -> uebrig bleiben
+    /// exakt DTSTART und die ungeraden RDATEs (bis zum Instanz-Cap).
+    #[test]
+    fn rdate_exdate_large_sets_correct() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 4, 0, 0, 0)
+            .unwrap();
+        let at = |i: i64| dtstart + chrono::TimeDelta::hours(i);
+        let rdates: Vec<DateTime<ChronoTz>> = (1..=9_000).map(at).collect();
+        let exdates: Vec<DateTime<ChronoTz>> = (1..=9_000).filter(|i| i % 2 == 0).map(at).collect();
+        let (window_start, window_end) = wide_window();
+
+        let (dates, limited) =
+            expand_rdate_only(dtstart, &rdates, &exdates, window_start, window_end);
+
+        assert!(limited, "mehr als INSTANCE_CAP Treffer -> begrenzt");
+        assert_eq!(dates.len(), usize::from(INSTANCE_CAP));
+        let mut expected = vec![dtstart];
+        expected.extend((0..).map(|k| at(2 * k + 1)).take(dates.len() - 1));
+        assert_eq!(dates, expected, "nur DTSTART und die ungeraden RDATEs");
+    }
+
+    /// D-10: 300 Overrides auf einer Tagesserie ersetzen jeweils ihre
+    /// Master-Instanz an gleicher Position; nicht zuordenbare werden in
+    /// Eingabereihenfolge angehaengt.
+    #[test]
+    fn rdate_exdate_override_merge_by_key() {
+        let base = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 4, 18, 0, 0)
+            .unwrap();
+        let occ = |key: String, title: &str, day: i64| Occurrence {
+            key,
+            title: title.to_string(),
+            start: base + chrono::TimeDelta::days(day),
+            end: base + chrono::TimeDelta::days(day) + chrono::TimeDelta::hours(1),
+        };
+        let masters: Vec<Occurrence> = (0..300)
+            .map(|i| occ(format!("u#{i}"), "Master", i))
+            .collect();
+        let mut overrides: Vec<Occurrence> = (0..300)
+            .rev()
+            .map(|i| occ(format!("u#{i}"), "Override", i + 1000))
+            .collect();
+        overrides.extend((0..5).map(|i| occ(format!("u#x{i}"), "Standalone", 2000 + i)));
+
+        let merged = merge_overrides(masters, overrides);
+
+        assert_eq!(merged.len(), 305);
+        for (i, o) in merged.iter().take(300).enumerate() {
+            assert_eq!(o.key, format!("u#{i}"), "Position bleibt erhalten");
+            assert_eq!(o.title, "Override");
+            assert_eq!(o.start, base + chrono::TimeDelta::days(i as i64 + 1000));
+        }
+        for (i, o) in merged.iter().skip(300).enumerate() {
+            assert_eq!(o.key, format!("u#x{i}"));
+            assert_eq!(o.title, "Standalone");
+        }
+    }
+
     #[test]
     fn invalid_rrule_skips_with_warning() {
         let dtstart = chrono_tz::Europe::Berlin
