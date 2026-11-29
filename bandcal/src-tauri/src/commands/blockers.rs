@@ -229,6 +229,13 @@ fn to_berlin_datetime(dpt: icalendar::DatePerhapsTime) -> chrono::DateTime<chron
 /// Ausnahme D-02: ganztaegig DTEND == DTSTART ist ein gueltiger Eintages-Blocker
 /// (still, nicht gezaehlt). Fehlt DTEND UND DURATION, greift derselbe Fallback
 /// ohne `repaired` (kein Fehler, nur fehlende Angabe).
+///
+/// AVL-07: eine ganztaegige DURATION wird in KALENDERTAGEN gezaehlt
+/// (`ceil(Sekunden / 86400)`, mind. 1): Ende = Datum von DTSTART + (Tage - 1)
+/// um 23:59:59 Berliner Wanduhr. Eine feste Stundenaddition (24 h) wuerde an
+/// DST-Tagen (23 bzw. 25 h) in den Folgetag laufen; `caldav/push.rs` addiert
+/// auf den DATE-Teil von `end_at` genau EINEN Tag (exklusives DTEND) und
+/// erzeugte dann einen 2-Tages-Blocker. Timed bleibt exakte Dauer (RFC 5545 §3.3.6).
 fn compute_end_berlin(
     event: &icalendar::Event,
     dtstart_berlin: chrono::DateTime<chrono_tz::Tz>,
@@ -268,10 +275,28 @@ fn compute_end_berlin(
     } else if let Some(raw) = event.property_value("DURATION") {
         // FEED-06: DTSTART+DURATION VOR dem 1h/23:59-Fallback.
         // SEC-04 / D-03: unlesbar, <= 0 oder Ueberlauf -> Fallback, gezaehlt.
-        match crate::dateutil::parse_ics_duration(raw)
-            .filter(|dur| *dur > chrono::TimeDelta::zero())
-            .and_then(|dur| dtstart_berlin.checked_add_signed(dur))
-        {
+        // AVL-07: ganztaegig zaehlt DURATION in Kalendertagen, nicht in Stunden.
+        let usable =
+            crate::dateutil::parse_ics_duration(raw).filter(|dur| *dur > chrono::TimeDelta::zero());
+        let end = match usable {
+            Some(dur) if all_day => {
+                let days = dur.num_seconds().unsigned_abs().div_ceil(86_400).max(1);
+                dtstart_berlin
+                    .date_naive()
+                    .checked_add_days(chrono::Days::new(days - 1))
+                    .map(|date| {
+                        let naive = date
+                            .and_hms_opt(23, 59, 59)
+                            .unwrap_or_else(|| date.and_time(chrono::NaiveTime::MIN));
+                        crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(
+                            naive,
+                        ))
+                    })
+            }
+            Some(dur) => dtstart_berlin.checked_add_signed(dur),
+            None => None,
+        };
+        match end {
             Some(end) => end,
             None => return fallback(true),
         }
