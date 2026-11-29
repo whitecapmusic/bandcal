@@ -469,8 +469,10 @@ fn resolve_title(event: &icalendar::Event, member_name: &str) -> String {
 
 /// Einzeltermin-Pfad (KEIN RRULE/RDATE, Pitfall 3: KEIN '#'-Suffix -- der
 /// Unique-Key aller Bestands-Einzeltermine bleibt die rohe UID). `cutoff` ist
-/// die untere Fenstergrenze (−7 Tage, D-02) -- Events davor werden
-/// uebersprungen.
+/// die untere Fenstergrenze (−7 Tage, D-02). AVL-04/D-14: Ueberlappung statt
+/// Start-Cutoff -- ein Termin zaehlt, wenn sein ENDE nach `cutoff` liegt, auch
+/// wenn er davor begann (z. B. eine mehrwoechige Tour); eine Hoechstdauer gibt
+/// es nicht. Termine, die am oder vor `cutoff` enden, werden uebersprungen.
 fn build_single_occurrence(
     event: &icalendar::Event,
     member_name: &str,
@@ -481,9 +483,6 @@ fn build_single_occurrence(
     let all_day = matches!(dtstart_dpt, icalendar::DatePerhapsTime::Date(_));
     let dtstart_berlin = to_berlin_datetime(dtstart_dpt);
 
-    if dtstart_berlin < cutoff {
-        return None;
-    }
     // Einzeltermine haben keine obere Fenstergrenze: ein Start am/nach
     // 9999-12-31T23:59:59 deckt keinen speicherbaren Zeitraum ab.
     if start_beyond_max(dtstart_berlin) {
@@ -495,6 +494,11 @@ fn build_single_occurrence(
     }
 
     let ComputedEnd { end, repaired } = compute_end_berlin(event, dtstart_berlin, all_day);
+    // D-14: Ueberlappungsregel auf dem (jahr-geprueften) Ende. `repaired` wird
+    // nur fuer tatsaechlich aufgenommene Okkurrenzen gemeldet (06-01).
+    if end <= cutoff {
+        return None;
+    }
     let end_berlin = wallclock_ordered_end(dtstart_berlin, end);
     let title = resolve_title(event, member_name);
 
@@ -545,16 +549,33 @@ fn build_override_occurrence(
 /// Reiht eine fertige Okkurrenz ein, sofern der Feed-`filter_mode` sie nicht
 /// ausschliesst (`"all_day"` filtert Zeit-Termine heraus). Liefert `true`, wenn
 /// die Okkurrenz tatsaechlich aufgenommen wurde (Basis der D-04-Zaehlung).
+///
+/// D-15: Zeit-Termine von mindestens 24 h Dauer (Tour, mehrtaegige Reise)
+/// passen den `all_day`-Filter. Dauer = Differenz der kanonischen Strings
+/// (Berliner Wanduhr); eine DST-Nacht kann sie um 1 h verschieben. Nicht
+/// lesbare Zeitstempel behalten das bisherige Verhalten (gefiltert).
 fn push_occurrence(
     occurrences: &mut Vec<FeedOccurrence>,
     filter_mode: &str,
     occ: FeedOccurrence,
 ) -> bool {
-    if filter_mode == "all_day" && !occ.all_day {
+    if filter_mode == "all_day" && !occ.all_day && !lasts_at_least_24h(&occ) {
         return false;
     }
     occurrences.push(occ);
     true
+}
+
+/// D-15: `end_at - start_at >= 24 h` auf den kanonischen Strings.
+fn lasts_at_least_24h(occ: &FeedOccurrence) -> bool {
+    const FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
+    match (
+        chrono::NaiveDateTime::parse_from_str(&occ.start_at, FORMAT),
+        chrono::NaiveDateTime::parse_from_str(&occ.end_at, FORMAT),
+    ) {
+        (Ok(start), Ok(end)) => end - start >= chrono::TimeDelta::hours(24),
+        _ => false,
+    }
 }
 
 fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> FeedOccurrence {
@@ -823,6 +844,12 @@ fn map_calendar_to_feed_budgeted(
                 if let Some((occ, own_all_day, repaired)) =
                     build_override_occurrence(uid, over, member_name)
                 {
+                    // AVL-04/D-14: dieselbe Ueberlappungsregel wie im Serienpfad;
+                    // ein vor dem Fenster beendeter Override wird bewusst NICHT
+                    // geschuetzt (wie vergangene Einzeltermine, D-17).
+                    if occ.end <= window_start {
+                        continue;
+                    }
                     let pushed = push_occurrence(
                         &mut occurrences,
                         filter_mode,
@@ -859,7 +886,7 @@ fn map_calendar_to_feed_budgeted(
                 }
             } else if master.get_start().is_none() {
                 // D-17: NUR fehlendes DTSTART ist ein Schutzfall. `None` aus
-                // build_single_occurrence heisst sonst vor dem Cutoff oder
+                // build_single_occurrence heisst sonst vollstaendig vor dem Cutoff (Ende davor) oder
                 // jenseits Jahr 9999 -- diese bewusst NICHT schuetzen, sonst
                 // blieben vergangene Blocker ewig stehen.
                 log::warn!("Feed-Termin {} ohne DTSTART -- UID geschuetzt", uid);
@@ -921,6 +948,24 @@ fn map_calendar_to_feed_budgeted(
         } else {
             crate::recurrence::SeriesSpan::Exact(master_end_berlin - dtstart_berlin)
         };
+        // AVL-04/D-14: Instanzen, die VOR `window_start` beginnen und danach
+        // enden, zaehlen. Der Scan beginnt deshalb um die Serienspanne frueher
+        // (ganztaegig +1 Tag Reserve gegen 23/25-h-DST-Tage und eine
+        // `window_start` spaet am Tag). Ueberlauf -> kein Lookback (Pitfall 9).
+        // Trade-off: Vorfenster-Instanzen zaehlen gegen INSTANCE_CAP und das
+        // Iterationsbudget; das kann eine Serie nur frueher begrenzen bzw.
+        // blockieren lassen -- die sichere Richtung. Die Spanne stammt aus dem
+        // jahr-geprueften Master-Ende (Schicht a), ein absurdes DTEND ist hier
+        // schon die Fallback-Spanne.
+        let lookback = match span {
+            crate::recurrence::SeriesSpan::Exact(d) => d,
+            crate::recurrence::SeriesSpan::AllDayDays(n) => {
+                chrono::Duration::days(i64::from(n) + 1)
+            }
+        };
+        let scan_start = window_start
+            .checked_sub_signed(lookback)
+            .unwrap_or(window_start);
         let summary = resolve_title(master, member_name);
 
         // D-10: mehr als `max_rdate_exdate_values` Werte je Property -> Serie
@@ -968,12 +1013,7 @@ fn map_calendar_to_feed_budgeted(
                         deadline: (std::time::Instant::now() + budget.series_time)
                             .min(feed_deadline),
                     };
-                    crate::recurrence::expand_budgeted(
-                        set,
-                        window_start,
-                        window_end,
-                        &series_budget,
-                    )
+                    crate::recurrence::expand_budgeted(set, scan_start, window_end, &series_budget)
                 }
                 Err(e) => {
                     log::warn!(
@@ -1000,7 +1040,7 @@ fn map_calendar_to_feed_budgeted(
                 dtstart_berlin,
                 &rdates,
                 &exdates,
-                window_start,
+                scan_start,
                 window_end,
             );
             let outcome = if limited {
@@ -1057,7 +1097,11 @@ fn map_calendar_to_feed_budgeted(
         }
 
         // Schicht (b): jede Instanz einzeln gegen Jahr 9999 kappen.
-        let mut instance_caps: usize = 0;
+        // D-04/AVL-04: gekappte Instanzen und reparierte Overrides werden ueber
+        // ihren Schluessel gemerkt und erst NACH dem Ueberlappungsfilter fuer die
+        // tatsaechlich aufgenommenen Okkurrenzen gezaehlt (Vorfenster-Instanzen
+        // des Lookbacks fallen sonst aus dem Fenster und wuerden mitzaehlen).
+        let mut capped_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let master_occurrences: Vec<crate::recurrence::Occurrence> = dates
             .into_iter()
             .map(|start| {
@@ -1065,13 +1109,14 @@ fn map_calendar_to_feed_budgeted(
                     crate::recurrence::master_occurrence_span(uid, start, span, summary.clone());
                 let (occ, capped) = cap_instance_end(occ, all_day);
                 if capped {
-                    instance_caps += 1;
+                    capped_keys.insert(occ.key.clone());
                 }
                 occ
             })
             .collect();
 
-        let mut override_repairs: usize = 0;
+        let mut override_repaired: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         let override_occurrences: Vec<crate::recurrence::Occurrence> = group
             .overrides
             .iter()
@@ -1089,29 +1134,44 @@ fn map_calendar_to_feed_budgeted(
                 built
             })
             .map(|(occ, _own_all_day, repaired)| {
-                if repaired {
-                    override_repairs += 1;
-                }
+                override_repaired.insert(occ.key.clone(), repaired);
                 occ
             })
             .collect();
 
-        let merged = crate::recurrence::merge_overrides(master_occurrences, override_occurrences);
+        // AVL-04/D-14: Ueberlappungsregel NACH dem Merge. Wuerde sie vorher auf
+        // die Overrides wirken, bliebe die ersetzte Original-Instanz eines aus
+        // dem Fenster verschobenen Overrides stehen und kaeme zurueck.
+        let merged: Vec<crate::recurrence::Occurrence> =
+            crate::recurrence::merge_overrides(master_occurrences, override_occurrences)
+                .into_iter()
+                .filter(|occ| occ.end > window_start)
+                .collect();
         let mut emitted_any = false;
+        let mut occurrence_repairs: usize = 0;
         for occ in merged {
             if occurrences.len() >= feed_cap {
                 feed_budget_hit = true;
                 break;
             }
-            emitted_any |= push_occurrence(
+            // Ein Override ersetzt die Instanz gleichen Schluessels; in `merged`
+            // steht nur eines von beiden, also entscheidet der Override.
+            let repaired_here = override_repaired
+                .get(&occ.key)
+                .copied()
+                .unwrap_or_else(|| capped_keys.contains(&occ.key));
+            if push_occurrence(
                 &mut occurrences,
                 filter_mode,
                 occurrence_from_series(occ, all_day),
-            );
+            ) {
+                emitted_any = true;
+                occurrence_repairs += usize::from(repaired_here);
+            }
         }
         // Serien-Reparatur zaehlt einmal pro Serie, nur wenn die Serie etwas liefert.
         if emitted_any {
-            repaired_ends += usize::from(series_repaired) + instance_caps + override_repairs;
+            repaired_ends += usize::from(series_repaired) + occurrence_repairs;
         }
     }
 
@@ -5917,6 +5977,451 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
             assert_eq!(feed_uids_of_feed_10(&pool).await, uids_gen1);
             assert_eq!(rows_with_generation(&pool, "gen-3").await, 62);
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // AVL-04 / D-14: ein Termin, der vor dem Fensterbeginn startet, aber danach
+    // endet, ist ein Blocker (Ueberlappung statt Start-Cutoff).
+    // -----------------------------------------------------------------------
+
+    /// Fenster 2027-01-10 .. 2028-01-10 (Berlin).
+    fn window_jan_2027() -> (
+        chrono::DateTime<chrono_tz::Tz>,
+        chrono::DateTime<chrono_tz::Tz>,
+    ) {
+        window_from(2027, 1, 10)
+    }
+
+    /// Fenster `y-m-d 00:00` .. ein Jahr spaeter (Berlin).
+    fn window_from(
+        y: i32,
+        m: u32,
+        d: u32,
+    ) -> (
+        chrono::DateTime<chrono_tz::Tz>,
+        chrono::DateTime<chrono_tz::Tz>,
+    ) {
+        use chrono::TimeZone;
+        let start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(y, m, d, 0, 0, 0)
+            .unwrap();
+        let end = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(y + 1, m, d, 0, 0, 0)
+            .unwrap();
+        (start, end)
+    }
+
+    /// Kurzform fuer Assert-Meldungen (`FeedOccurrence` ist nicht `Debug`).
+    fn brief(occs: &[FeedOccurrence]) -> Vec<(String, String, String)> {
+        occs.iter()
+            .map(|o| (o.feed_uid.clone(), o.start_at.clone(), o.end_at.clone()))
+            .collect()
+    }
+
+    /// Mapping mit frei waehlbarem Fenster und Filter.
+    fn map_in(
+        events: &[&str],
+        filter_mode: &str,
+        window: (
+            chrono::DateTime<chrono_tz::Tz>,
+            chrono::DateTime<chrono_tz::Tz>,
+        ),
+    ) -> MappedFeed {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        map_calendar_to_feed(&calendar, "Testmitglied", filter_mode, window.0, window.1)
+    }
+
+    /// Mapping -> bewachter Persist mit frei waehlbarem Fenster.
+    async fn map_and_persist_in(
+        pool: &sqlx::SqlitePool,
+        events: &[&str],
+        generation: &str,
+        window: (
+            chrono::DateTime<chrono_tz::Tz>,
+            chrono::DateTime<chrono_tz::Tz>,
+        ),
+    ) -> MappedFeed {
+        let mapped = map_in(events, "all", window);
+        persist_feed_occurrences_guarded(
+            pool,
+            1,
+            10,
+            &mapped.occurrences,
+            generation,
+            &PersistGuards {
+                protected_uids: &mapped.protected_uids,
+                skip_generation_delete: mapped.feed_budget_hit,
+            },
+        )
+        .await
+        .expect("guarded persist");
+        mapped
+    }
+
+    /// 21-taegige Tour, beginnt 9 Tage vor dem Fenster (Fenster ab 10.01.2027).
+    const TOUR_TIMED: &str = "UID:tour
+DTSTART;TZID=Europe/Berlin:20270101T100000
+DTEND;TZID=Europe/Berlin:20270122T180000
+SUMMARY:Tour";
+
+    /// AVL-04 / D-14: Start vor dem Fenster, Ende danach -> ein Blocker.
+    #[test]
+    fn long_event_overlaps_window_single() {
+        let mapped = map_in(&[TOUR_TIMED], "all", window_jan_2027());
+        assert_eq!(
+            mapped.occurrences.len(),
+            1,
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+        let occ = &mapped.occurrences[0];
+        assert_eq!(occ.feed_uid, "tour");
+        assert_eq!(occ.start_at, "2027-01-01T10:00:00.000Z");
+        assert_eq!(occ.end_at, "2027-01-22T18:00:00.000Z");
+    }
+
+    /// Erfolgskriterium 2: die Tour liegt im Feed, beginnt vor dem Fenster und
+    /// wird vom Generation-Delete des naechsten Syncs NICHT geloescht. Zweiter
+    /// Sync mit spaeterem Fenster (Start 19 Tage hinter dem Fensterbeginn).
+    #[test]
+    fn long_event_overlaps_window_persist_survives() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let first =
+                map_and_persist_in(&pool, &[TOUR_TIMED, SINGLE_E], "gen-1", window_jan_2027())
+                    .await;
+            assert_eq!(
+                first.occurrences.len(),
+                2,
+                "{:?}",
+                brief(&first.occurrences)
+            );
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "tour"), 1, "{uids:?}");
+
+            let second = map_and_persist_in(
+                &pool,
+                &[TOUR_TIMED, SINGLE_E],
+                "gen-2",
+                window_from(2027, 1, 20),
+            )
+            .await;
+            assert_eq!(
+                second.occurrences.len(),
+                2,
+                "{:?}",
+                brief(&second.occurrences)
+            );
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "tour"), 1, "{uids:?}");
+            let seen: String = sqlx::query_scalar(
+                "SELECT last_seen_sync FROM blockers WHERE feed_id = 10 AND feed_uid = 'tour'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("tour row");
+            assert_eq!(seen, "gen-2", "per Upsert auf die neue Generation gehoben");
+        });
+    }
+
+    /// Ende vor dem Fensterbeginn -> weiterhin verworfen.
+    #[test]
+    fn long_event_overlaps_window_ended_before_dropped() {
+        let mapped = map_in(
+            &["UID:old
+DTSTART;TZID=Europe/Berlin:20270101T100000
+DTEND;TZID=Europe/Berlin:20270105T100000
+SUMMARY:Alt"],
+            "all",
+            window_jan_2027(),
+        );
+        assert!(
+            mapped.occurrences.is_empty(),
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+    }
+
+    /// Ganztaegiger Urlaub 30.12.2026 .. 19.01.2027 (DTEND exklusiv).
+    #[test]
+    fn long_event_overlaps_window_allday_vacation() {
+        let mapped = map_in(
+            &["UID:vac
+DTSTART;VALUE=DATE:20261230
+DTEND;VALUE=DATE:20270120
+SUMMARY:Urlaub"],
+            "all",
+            window_jan_2027(),
+        );
+        assert_eq!(
+            mapped.occurrences.len(),
+            1,
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+        let occ = &mapped.occurrences[0];
+        assert!(occ.all_day);
+        assert_eq!(occ.start_at, "2026-12-30T00:00:00.000Z");
+        assert_eq!(occ.end_at, "2027-01-19T23:59:59.000Z");
+    }
+
+    /// Wochenserie, ganztaegig Fr-So (3 Tage): die Instanz 08.-10.01.2027 beginnt
+    /// vor dem Fensterbeginn (10.01.), endet aber danach -> enthalten; die
+    /// Instanz 01.-03.01. endet davor -> nicht enthalten.
+    #[test]
+    fn long_event_overlaps_window_series_instance() {
+        let mapped = map_in(
+            &["UID:wk
+DTSTART;VALUE=DATE:20261225
+DTEND;VALUE=DATE:20261228
+RRULE:FREQ=WEEKLY;COUNT=8
+SUMMARY:Wochenende"],
+            "all",
+            window_jan_2027(),
+        );
+        let straddling = mapped
+            .occurrences
+            .iter()
+            .find(|o| o.start_at == "2027-01-08T00:00:00.000Z")
+            .unwrap_or_else(|| panic!("Instanz 08.01. fehlt: {:?}", brief(&mapped.occurrences)));
+        assert_eq!(straddling.end_at, "2027-01-10T23:59:59.000Z");
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-01T00:00:00.000Z"),
+            "Instanz 01.-03.01. endet vor dem Fenster: {:?}",
+            brief(&mapped.occurrences)
+        );
+        assert!(
+            mapped
+                .occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-15T00:00:00.000Z"),
+            "Instanzen im Fenster bleiben"
+        );
+    }
+
+    /// RDATE-only-Master (ohne RRULE): Wert 08.01.2027, Spanne 3 Tage -> enthalten.
+    #[test]
+    fn long_event_overlaps_window_rdate_instance() {
+        let mapped = map_in(
+            &["UID:rd
+DTSTART;VALUE=DATE:20261215
+DTEND;VALUE=DATE:20261218
+RDATE;VALUE=DATE:20270108
+SUMMARY:Rdate"],
+            "all",
+            window_jan_2027(),
+        );
+        assert_eq!(
+            mapped.occurrences.len(),
+            1,
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+        assert_eq!(mapped.occurrences[0].start_at, "2027-01-08T00:00:00.000Z");
+        assert_eq!(mapped.occurrences[0].end_at, "2027-01-10T23:59:59.000Z");
+    }
+
+    /// Timed-Wochenserie 01.01.2027 .. (6 Termine) mit Override fuer den 15.01.
+    const WEEKLY_TIMED: &str = "UID:ser
+DTSTART;TZID=Europe/Berlin:20270101T100000
+DTEND;TZID=Europe/Berlin:20270101T110000
+RRULE:FREQ=WEEKLY;COUNT=6
+SUMMARY:Probe";
+
+    /// Override des 15.01.-Termins, komplett vor das Fenster verschoben: es gibt
+    /// weder eine Dezember-Okkurrenz noch (der Wasserfall!) die Original-Instanz
+    /// vom 15.01. Der Filter muss NACH `merge_overrides` laufen.
+    #[test]
+    fn long_event_overlaps_window_override_moved_out() {
+        let mapped = map_in(
+            &[
+                WEEKLY_TIMED,
+                "UID:ser
+RECURRENCE-ID;TZID=Europe/Berlin:20270115T100000
+DTSTART;TZID=Europe/Berlin:20261220T100000
+DTEND;TZID=Europe/Berlin:20261221T100000
+SUMMARY:Probe verschoben",
+            ],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.start_at.starts_with("2026-12")),
+            "verschobener Override liegt vor dem Fenster: {occs:?}"
+        );
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.feed_uid.starts_with("ser#2027-01-15")),
+            "die ersetzte Original-Instanz darf nicht wiederkehren: {occs:?}"
+        );
+        assert_eq!(
+            mapped.occurrences.len(),
+            3,
+            "22.01., 29.01., 05.02.: {occs:?}"
+        );
+    }
+
+    /// Override, der den Fensterbeginn ueberspannt (05.01. .. 12.01.) -> behalten,
+    /// unter dem Schluessel der ersetzten Instanz (15.01.).
+    #[test]
+    fn long_event_overlaps_window_override_spanning_cutoff() {
+        let mapped = map_in(
+            &[
+                WEEKLY_TIMED,
+                "UID:ser
+RECURRENCE-ID;TZID=Europe/Berlin:20270115T100000
+DTSTART;TZID=Europe/Berlin:20270105T100000
+DTEND;TZID=Europe/Berlin:20270112T100000
+SUMMARY:Probe lang",
+            ],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        let kept = mapped
+            .occurrences
+            .iter()
+            .find(|o| o.feed_uid.starts_with("ser#2027-01-15"))
+            .unwrap_or_else(|| panic!("Override fehlt: {occs:?}"));
+        assert_eq!(kept.start_at, "2027-01-05T10:00:00.000Z");
+        assert_eq!(kept.end_at, "2027-01-12T10:00:00.000Z");
+        assert_eq!(
+            mapped.occurrences.len(),
+            4,
+            "Override + 22.01., 29.01., 05.02.: {occs:?}"
+        );
+    }
+
+    /// Override-only-Gruppen (Master fehlt im Feed): vor dem Fenster beendet ->
+    /// verworfen, den Fensterbeginn ueberspannend -> behalten.
+    #[test]
+    fn long_event_overlaps_window_masterless_override() {
+        let mapped = map_in(
+            &[
+                "UID:m1
+RECURRENCE-ID;TZID=Europe/Berlin:20261220T100000
+DTSTART;TZID=Europe/Berlin:20261220T100000
+DTEND;TZID=Europe/Berlin:20261221T100000
+SUMMARY:Alt",
+                "UID:m2
+RECURRENCE-ID;TZID=Europe/Berlin:20270105T100000
+DTSTART;TZID=Europe/Berlin:20270105T100000
+DTEND;TZID=Europe/Berlin:20270112T100000
+SUMMARY:Lang",
+            ],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        assert_eq!(mapped.occurrences.len(), 1, "{occs:?}");
+        assert!(
+            mapped.occurrences[0].feed_uid.starts_with("m2#"),
+            "{occs:?}"
+        );
+        assert_eq!(mapped.occurrences[0].end_at, "2027-01-12T10:00:00.000Z");
+    }
+
+    /// Jahres-Cap + Lookback: DTEND im Jahr 9999 wird durch die Serien-Pruefung
+    /// (Schicht a) zur 1-h-Fallback-Spanne; der Lookback nutzt diese Spanne und
+    /// zieht keine Tausende Vorfenster-Instanzen. Nur der 01.01.2028 liegt im
+    /// Fenster (der 01.01.2027 endet vor dem Fensterbeginn).
+    #[test]
+    fn long_event_overlaps_window_year_cap_series() {
+        let mapped = map_in(
+            &["UID:yc
+DTSTART:20000101T100000Z
+DTEND:99991231T100000Z
+RRULE:FREQ=YEARLY
+SUMMARY:Absurd"],
+            "all",
+            window_jan_2027(),
+        );
+        let occs = brief(&mapped.occurrences);
+        assert_eq!(mapped.occurrences.len(), 1, "{occs:?}");
+        let occ = &mapped.occurrences[0];
+        assert!(occ.start_at.starts_with("2028-01-01T"), "{occs:?}");
+        assert!(!occ.end_at.starts_with('+'), "{occs:?}");
+        let start = chrono::NaiveDateTime::parse_from_str(&occ.start_at, "%Y-%m-%dT%H:%M:%S%.3fZ")
+            .expect("start");
+        let end = chrono::NaiveDateTime::parse_from_str(&occ.end_at, "%Y-%m-%dT%H:%M:%S%.3fZ")
+            .expect("end");
+        assert_eq!(end - start, chrono::TimeDelta::hours(1), "{occs:?}");
+        let ws = chrono::NaiveDate::from_ymd_opt(2027, 1, 10)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        assert!(end > ws, "jedes Ende liegt nach dem Fensterbeginn");
+    }
+
+    /// D-15: `filter_mode = "all_day"` laesst Zeit-Termine ab 24 h durch (eine
+    /// Tour von Mo bis Fr ist kein Probentermin); kuerzere bleiben gefiltert.
+    #[test]
+    fn filter_all_day_long_timed() {
+        let mapped = map_in(
+            &[
+                "UID:tour
+DTSTART;TZID=Europe/Berlin:20270201T100000
+DTEND;TZID=Europe/Berlin:20270205T180000
+SUMMARY:Tour",
+                "UID:probe
+DTSTART;TZID=Europe/Berlin:20270202T190000
+DTEND;TZID=Europe/Berlin:20270202T220000
+SUMMARY:Probe",
+                "UID:frei
+DTSTART;VALUE=DATE:20270210
+DTEND;VALUE=DATE:20270211
+SUMMARY:Frei",
+            ],
+            "all_day",
+            wide_window(),
+        );
+        let uids: Vec<&str> = mapped
+            .occurrences
+            .iter()
+            .map(|o| o.feed_uid.as_str())
+            .collect();
+        assert!(uids.contains(&"tour"), "Tour ab 24 h bleibt: {uids:?}");
+        assert!(uids.contains(&"frei"), "Ganztaegig bleibt: {uids:?}");
+        assert!(
+            !uids.contains(&"probe"),
+            "3-h-Probe wird gefiltert: {uids:?}"
+        );
+    }
+
+    /// D-15 Grenze: genau 24 h passen, 23:59 h nicht.
+    #[test]
+    fn filter_all_day_exactly_24h() {
+        let mapped = map_in(
+            &[
+                "UID:t24
+DTSTART;TZID=Europe/Berlin:20270201T100000
+DTEND;TZID=Europe/Berlin:20270202T100000
+SUMMARY:24 h",
+                "UID:t23
+DTSTART;TZID=Europe/Berlin:20270203T100000
+DTEND;TZID=Europe/Berlin:20270204T095900
+SUMMARY:23:59 h",
+            ],
+            "all_day",
+            wide_window(),
+        );
+        let uids: Vec<&str> = mapped
+            .occurrences
+            .iter()
+            .map(|o| o.feed_uid.as_str())
+            .collect();
+        assert_eq!(uids, vec!["t24"], "{uids:?}");
     }
 
     /// T-06-08: UIDs sind Angreifer-Daten. `%`/`_` in einer geschuetzten UID
