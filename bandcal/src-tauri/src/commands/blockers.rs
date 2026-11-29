@@ -1499,7 +1499,8 @@ pub(crate) async fn sync_member_feed_inner(
 }
 
 /// FEED-11/D-04: 304-Handling-Pfad, extrahiert als eigener Helper fuer
-/// Testbarkeit ohne HTTP-Mock. Ruehrt AUSSCHLIESSLICH `last_synced_at` an --
+/// Testbarkeit ohne HTTP-Mock. Ruehrt AUSSCHLIESSLICH `last_synced_at` und
+/// `last_error` (wird geleert) an --
 /// keine Blocker-Zeile, kein Generation-Delete, kein etag/last_modified
 /// (die gespeicherten Werte bleiben gueltig, der Server hat sie ja bestaetigt).
 ///
@@ -1512,11 +1513,16 @@ async fn handle_not_modified(
     pool: &sqlx::SqlitePool,
     feed_id: i64,
 ) -> std::result::Result<(), String> {
-    sqlx::query("UPDATE member_feeds SET last_synced_at = datetime('now') WHERE id = ?")
-        .bind(feed_id)
-        .execute(pool)
-        .await
-        .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds (304): {}", e))?;
+    // `last_error = NULL`: ein 304 beweist, dass der Server den Feed wieder
+    // ausliefert -- ein frueherer Fehler (Timeout, 5xx) darf nicht neben dem
+    // frischen `last_synced_at` stehen bleiben. `last_full_fetch_at` bleibt tabu.
+    sqlx::query(
+        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_error = NULL WHERE id = ?",
+    )
+    .bind(feed_id)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds (304): {}", e))?;
     Ok(())
 }
 
