@@ -6198,4 +6198,45 @@ SUMMARY:Alt"])
         );
         assert_eq!(mapped.protected_uids, vec!["sec".to_string()]);
     }
+
+    // -----------------------------------------------------------------------
+    // 06-06 (D-10): Feed-weites Budget -- Gesamtzahl der Okkurrenzen und eine
+    // gemeinsame Feed-Frist. Kleine Werte werden ueber `MappingBudget`
+    // injiziert; kein Test vergleicht eine gemessene Dauer.
+    // -----------------------------------------------------------------------
+
+    const FEED_LIMIT_TEXT: &str = "Feed-Limit erreicht: weitere Serien übersprungen \u{2013} vorhandene Sperrtermine bleiben erhalten";
+
+    /// `n` verschiedene Tagesserien mit je COUNT=`count` (UID `s0`, `s1`, ...).
+    fn many_daily_series(n: usize, count: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                format!(
+                    "UID:s{i}\nDTSTART:20270104T100000Z\nRRULE:FREQ=DAILY;COUNT={count}\nSUMMARY:Serie {i}"
+                )
+            })
+            .collect()
+    }
+
+    /// Ohne Feed-Cap lieferten 70 x 300 = 21_000 Okkurrenzen (keine Serie erreicht
+    /// den 367er-Cap, also auch keine Cap-Warnung).
+    #[test]
+    fn feed_budget_aggregate_cap() {
+        let events = many_daily_series(70, 300);
+        let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+        let calendar: icalendar::Calendar = ics_with(&refs).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(
+            occurrences.len() <= 20_000,
+            "Feed-Cap verletzt: {} Okkurrenzen",
+            occurrences.len()
+        );
+        assert_eq!(
+            warnings.iter().filter(|w| *w == FEED_LIMIT_TEXT).count(),
+            1,
+            "{warnings:?}"
+        );
+    }
 }
