@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Search, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, type Member, type MemberFeed } from '@/lib/api';
@@ -7,6 +7,7 @@ import { MemberModal } from '@/components/members/MemberModal';
 import { MemberDetailPanel } from '@/components/members/MemberDetailPanel';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
+import { useSyncState } from '@/hooks/useSyncState';
 
 type RoleFilter = 'Alle' | 'Manager' | 'Musiker' | 'Crew';
 type SortCol = 'name' | 'role' | 'instrument' | 'email';
@@ -61,6 +62,19 @@ export default function Members() {
   useEffect(() => {
     void loadMembers();
   }, [loadMembers]);
+
+  // C-WR-01: ein Sync (Header, Auto-Sync beim Start, Einzel-Sync) schreibt
+  // last_error / empty_kept_blockers in member_feeds. Beim Übergang
+  // isSyncing true -> false die Liste samt Feeds neu laden; der Mount-Effekt
+  // oben deckt den ersten Aufruf ab.
+  const { isSyncing } = useSyncState();
+  const wasSyncingRef = useRef(false);
+  useEffect(() => {
+    if (wasSyncingRef.current && !isSyncing) {
+      void loadMembers();
+    }
+    wasSyncingRef.current = isSyncing;
+  }, [isSyncing, loadMembers]);
 
   // Client-side filter + sort
   const filtered = useMemo(() => {
