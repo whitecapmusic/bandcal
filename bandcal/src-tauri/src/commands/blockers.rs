@@ -206,6 +206,10 @@ pub(crate) struct MappedFeed {
     pub(crate) occurrences: Vec<FeedOccurrence>,
     pub(crate) warnings: Vec<String>,
     pub(crate) protected_uids: Vec<String>,
+    /// D-10: das Feed-Budget (Gesamtzahl der Okkurrenzen oder gemeinsame Frist)
+    /// war erschoepft, das Mapping hat weitere Gruppen ausgelassen. Der Persist
+    /// darf dann nichts loeschen -- die ausgelassenen UIDs stehen noch im Feed.
+    pub(crate) feed_budget_hit: bool,
 }
 
 /// Schutz-Eingaben fuer den Persist (D-05/D-06). `Default` = keine Schutz-UIDs
@@ -213,6 +217,9 @@ pub(crate) struct MappedFeed {
 #[derive(Default)]
 pub(crate) struct PersistGuards<'a> {
     pub(crate) protected_uids: &'a [String],
+    /// D-10: nur upserten -- kein Schutz-UPDATE, kein Generation-Delete, kein
+    /// Legacy-Cleanup (Feed-Budget erschoepft, siehe `MappedFeed::feed_budget_hit`).
+    pub(crate) skip_generation_delete: bool,
 }
 
 /// Ergebnis des Persists; spaetere Plaene ergaenzen Felder.
@@ -614,15 +621,41 @@ fn partial_warning_budget(summary: &str) -> String {
 pub(crate) struct MappingBudget {
     pub(crate) max_series_iterations: u32,
     pub(crate) series_time: std::time::Duration,
+    /// D-10: gemeinsame Frist fuer das gesamte Mapping eines Feeds.
+    pub(crate) feed_time: std::time::Duration,
+    /// D-10: Obergrenze aller Okkurrenzen eines Feeds (Einzeltermine, Serien-
+    /// Instanzen und Overrides zusammen).
+    pub(crate) max_feed_occurrences: usize,
 }
+
+/// D-10: Frist fuer das Mapping EINES Feeds. Die Serienfrist (2 s) bremst nur
+/// einzelne Serien; Serien ohne Treffer im Fenster und Feeds mit vielen kleinen
+/// Gruppen blieben sonst unbegrenzt (Annahme, nicht gegen ein Korpus echter
+/// Feeds validiert: 10 s = 5 volle Serienfristen).
+pub(crate) const FEED_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// D-10: Obergrenze aller Okkurrenzen eines Feeds. Der Persist schreibt alles in
+/// EINER Transaktion (SQLite-Schreibsperre) und der Vektor waechst mit; 20_000
+/// Zeilen decken auch grosse Vereinskalender ab (Fenster ~1 Jahr).
+pub(crate) const MAX_FEED_OCCURRENCES: usize = 20_000;
 
 impl MappingBudget {
     pub(crate) fn production() -> Self {
         Self {
             max_series_iterations: crate::recurrence::MAX_SERIES_ITERATIONS,
             series_time: crate::recurrence::SERIES_TIME_BUDGET,
+            feed_time: FEED_TIME_BUDGET,
+            max_feed_occurrences: MAX_FEED_OCCURRENCES,
         }
     }
+}
+
+/// D-10: Nutzer-Warnung, wenn das Feed-Budget erschoepft war (UI-SPEC-Text,
+/// echte Umlaute, U+2013, kein Schlusspunkt). Feed-weite Zeile, zaehlt nie
+/// gegen die Warnungsobergrenze.
+fn feed_limit_warning() -> String {
+    "Feed-Limit erreicht: weitere Serien übersprungen \u{2013} vorhandene Sperrtermine bleiben erhalten"
+        .to_string()
 }
 
 /// Test-Huelle um [`map_calendar_to_feed_budgeted`] mit dem Produktionsbudget.
@@ -730,9 +763,21 @@ fn map_calendar_to_feed_budgeted(
     let mut warnings: Vec<String> = Vec::new();
     // D-04: Anzahl reparierter Enden, nur fuer tatsaechlich aufgenommene Okkurrenzen.
     let mut repaired_ends: usize = 0;
+    // D-10: gemeinsame Frist und Obergrenze fuer das gesamte Feed-Mapping. Die
+    // Frist erreicht die Serienschleife nur ueber `min(Serienfrist, Feedfrist)`
+    // im ExpansionBudget (dort nach jedem Treffer geprueft); zwischen den
+    // Gruppen prueft die Schleife selbst. Ueberhang: ein Iteratorschritt oder
+    // eine Nicht-Serien-Gruppe, unabhaengig von der Trefferdichte.
+    let feed_deadline = std::time::Instant::now() + budget.feed_time;
+    let feed_cap = budget.max_feed_occurrences;
+    let mut feed_budget_hit = false;
 
     // Pass 2: pro UID-Gruppe verarbeiten.
     for uid in &group_order {
+        if occurrences.len() >= feed_cap || std::time::Instant::now() >= feed_deadline {
+            feed_budget_hit = true;
+            break;
+        }
         let group = groups
             .get(uid)
             .expect("Gruppe existiert fuer jede UID aus group_order");
@@ -741,6 +786,10 @@ fn map_calendar_to_feed_budgeted(
             // Override(s) ohne zugehoerigen Master -- je Standalone-Eintrag
             // (D-05-Leitmotiv: Belegt-Zeiten muessen exakt stimmen).
             for &over in &group.overrides {
+                if occurrences.len() >= feed_cap {
+                    feed_budget_hit = true;
+                    break;
+                }
                 if let Some((occ, own_all_day, repaired)) =
                     build_override_occurrence(uid, over, member_name)
                 {
@@ -856,10 +905,11 @@ fn map_calendar_to_feed_budgeted(
             match crate::recurrence::build_rruleset(dtstart_anchor, rrule_value, &exdates, &rdates)
             {
                 Ok(set) => {
-                    // D-08: eigene Frist pro Serie, nicht pro Feed.
+                    // D-08: eigene Frist pro Serie; D-10: nie hinter der Feed-Frist.
                     let series_budget = crate::recurrence::ExpansionBudget {
                         max_iterations: budget.max_series_iterations,
-                        deadline: std::time::Instant::now() + budget.series_time,
+                        deadline: (std::time::Instant::now() + budget.series_time)
+                            .min(feed_deadline),
                     };
                     crate::recurrence::expand_budgeted(
                         set,
@@ -909,6 +959,11 @@ fn map_calendar_to_feed_budgeted(
                 // der Serie importiert wird, die alten Blocker duerfen nicht frei
                 // werden.
                 protected_uids.insert(uid.clone());
+                // D-10: war es die Feed-Frist (nicht die Serienfrist), gilt das
+                // Feed-Budget als erschoepft -- der Persist loescht dann nichts.
+                if std::time::Instant::now() >= feed_deadline {
+                    feed_budget_hit = true;
+                }
                 if dates.is_empty() {
                     log::warn!(
                         "Feed-Serie '{}' (UID {}) uebersprungen: Berechnungsbudget erschoepft",
@@ -970,6 +1025,10 @@ fn map_calendar_to_feed_budgeted(
         let merged = crate::recurrence::merge_overrides(master_occurrences, override_occurrences);
         let mut emitted_any = false;
         for occ in merged {
+            if occurrences.len() >= feed_cap {
+                feed_budget_hit = true;
+                break;
+            }
             emitted_any |= push_occurrence(
                 &mut occurrences,
                 filter_mode,
@@ -990,10 +1049,20 @@ fn map_calendar_to_feed_budgeted(
         ));
     }
 
+    // D-10: feed-weite Zeile, einmal, nach allen Serien-Warnungen.
+    if feed_budget_hit {
+        log::warn!(
+            "Feed-Budget erschoepft ({} Okkurrenzen) -- weitere Gruppen uebersprungen",
+            occurrences.len()
+        );
+        warnings.push(feed_limit_warning());
+    }
+
     MappedFeed {
         occurrences,
         warnings,
         protected_uids: protected_uids.into_iter().collect(),
+        feed_budget_hit,
     }
 }
 
@@ -1061,6 +1130,7 @@ pub(crate) async fn ingest_feed_body(
     // Feld ist hier ein Compile-Fehler, bis es verdrahtet ist.
     let guards = PersistGuards {
         protected_uids: &mapped.protected_uids,
+        skip_generation_delete: mapped.feed_budget_hit,
     };
     let outcome = persist_feed_occurrences_guarded(
         db,
@@ -1320,6 +1390,21 @@ pub(crate) async fn persist_feed_occurrences_guarded(
         })?;
 
         upsert_count += 1;
+    }
+
+    // D-10: Feed-Budget erschoepft -- das Mapping hat Gruppen ausgelassen, deren
+    // UIDs noch im Feed stehen. Nur upserten; kein Schutz-UPDATE, kein
+    // Generation-Delete, kein Legacy-Cleanup, damit kein vorhandener Blocker
+    // verloren geht.
+    if guards.skip_generation_delete {
+        log::warn!(
+            "Feed {}: Feed-Budget erschoepft -- Upsert ohne Loeschung (vorhandene Blocker bleiben)",
+            feed_id
+        );
+        tx.commit()
+            .await
+            .map_err(|e| format!("DB-Fehler beim Transaktions-Commit: {}", e))?;
+        return Ok(PersistOutcome { upsert_count });
     }
 
     // D-05/D-06: Schutz-UIDs mit der aktuellen Generation stempeln, bevor der
@@ -5488,6 +5573,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
             generation,
             &PersistGuards {
                 protected_uids: &mapped.protected_uids,
+                skip_generation_delete: mapped.feed_budget_hit,
             },
         )
         .await
@@ -5616,6 +5702,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 "gen-2",
                 &PersistGuards {
                     protected_uids: &protected,
+                    ..Default::default()
                 },
             )
             .await
@@ -5659,6 +5746,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 "gen-2",
                 &PersistGuards {
                     protected_uids: &protected,
+                    ..Default::default()
                 },
             )
             .await
@@ -6155,6 +6243,7 @@ SUMMARY:Alt"])
         MappingBudget {
             max_series_iterations,
             series_time: std::time::Duration::from_secs(3600),
+            ..MappingBudget::production()
         }
     }
 
@@ -6238,5 +6327,155 @@ SUMMARY:Alt"])
             1,
             "{warnings:?}"
         );
+    }
+
+    /// Zwei Wochenserien (je 5 Termine), Cap 5 -> genau die erste Serie, Flag
+    /// gesetzt; Cap 3 -> die erste Serie wird mitten drin abgeschnitten.
+    #[test]
+    fn feed_budget_small_cap_sets_flag() {
+        let a = "UID:wa\nDTSTART;VALUE=DATE:20270104\nRRULE:FREQ=WEEKLY;COUNT=5\nSUMMARY:Serie A";
+        let b = "UID:wb\nDTSTART;VALUE=DATE:20270105\nRRULE:FREQ=WEEKLY;COUNT=5\nSUMMARY:Serie B";
+        let cap5 = MappingBudget {
+            max_feed_occurrences: 5,
+            ..MappingBudget::production()
+        };
+        let mapped = map_events_budgeted(&[a, b], &cap5);
+        assert_eq!(mapped.occurrences.len(), 5);
+        assert!(mapped.feed_budget_hit);
+        assert!(mapped.warnings.iter().any(|w| w == FEED_LIMIT_TEXT));
+
+        let cap3 = MappingBudget {
+            max_feed_occurrences: 3,
+            ..MappingBudget::production()
+        };
+        let mapped = map_events_budgeted(&[a, b], &cap3);
+        assert_eq!(mapped.occurrences.len(), 3);
+        assert!(mapped.feed_budget_hit);
+
+        // Gegenprobe: passt alles unter den Cap, bleibt das Flag aus.
+        let mapped = map_events_budgeted(&[a, b], &MappingBudget::production());
+        assert_eq!(mapped.occurrences.len(), 10);
+        assert!(!mapped.feed_budget_hit);
+        assert!(!mapped.warnings.iter().any(|w| w == FEED_LIMIT_TEXT));
+    }
+
+    /// Abgelaufene Feed-Frist (injiziert als `Duration::ZERO`, keine Zeitmessung):
+    /// keine Serien-Instanz, Flag und Warnung gesetzt.
+    #[test]
+    fn feed_budget_expired_deadline() {
+        let series = sec_series("20270104T100000Z", "FREQ=DAILY;COUNT=5");
+        let expired = MappingBudget {
+            feed_time: std::time::Duration::ZERO,
+            ..MappingBudget::production()
+        };
+        let mapped = map_events_budgeted(&[&series, SINGLE_E], &expired);
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.feed_uid.starts_with("sec#")),
+            "bei abgelaufener Feed-Frist darf keine Serien-Instanz entstehen"
+        );
+        assert!(mapped.feed_budget_hit);
+        assert!(
+            mapped.warnings.iter().any(|w| w == FEED_LIMIT_TEXT),
+            "{:?}",
+            mapped.warnings
+        );
+    }
+
+    /// Persist-Seite: mit `skip_generation_delete` bleibt die aus dem Mapping
+    /// ausgelassene UID Z stehen, die neuen Okkurrenzen werden trotzdem upserted.
+    #[test]
+    fn feed_budget_hit_skips_generation_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            persist_feed_occurrences(&pool, 1, 10, &[occ_for("E"), occ_for("Z")], "gen-1")
+                .await
+                .expect("gen 1");
+
+            let outcome = persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &[occ_for("E"), occ_for("N")],
+                "gen-2",
+                &PersistGuards {
+                    skip_generation_delete: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("gen 2");
+            assert_eq!(outcome.upsert_count, 2);
+
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids, vec!["E", "N", "Z"], "Z darf nicht geloescht werden");
+        });
+    }
+
+    /// Naht durch die Produktions-Uebergabe: `ingest_feed_body` muss
+    /// `MappedFeed.feed_budget_hit` als `skip_generation_delete` weiterreichen.
+    /// Mit `false` dort laeuft der Generation-Delete (E stempelt die Generation)
+    /// und Z verschwindet.
+    #[test]
+    fn feed_budget_ingest_seam_hit_keeps_vanished_blockers() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let feed = feed_row_with(None, None);
+            let (window_start, window_end) = wide_window();
+            let single_z =
+                "UID:Z\nDTSTART:20270302T100000Z\nDTEND:20270302T110000Z\nSUMMARY:Einzel Z";
+
+            ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ics_with(&[SINGLE_E, single_z]),
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &MappingBudget::production(),
+            )
+            .await
+            .expect("ingest 1");
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert!(uids.iter().any(|u| u == "Z"), "{uids:?}");
+
+            // Generation 2: E, dann eine Serie; Z fehlt im Feed. Cap 1 -> die Serie
+            // wird ausgelassen, das Budget gilt als erschoepft.
+            let tiny = MappingBudget {
+                max_feed_occurrences: 1,
+                ..MappingBudget::production()
+            };
+            let (_, warnings) = ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ics_with(&[SINGLE_E, &series_s("FREQ=WEEKLY;COUNT=5")]),
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &tiny,
+            )
+            .await
+            .expect("ingest 2");
+            assert!(
+                warnings.iter().any(|w| w == FEED_LIMIT_TEXT),
+                "{warnings:?}"
+            );
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert!(uids.iter().any(|u| u == "E"), "{uids:?}");
+            assert!(
+                uids.iter().any(|u| u == "Z"),
+                "Z darf bei erschoepftem Feed-Budget nicht geloescht werden: {uids:?}"
+            );
+        });
     }
 }
