@@ -7893,4 +7893,300 @@ END:VCALENDAR
             assert!(!line.contains("token"), "{line}");
         }
     }
+
+    // -----------------------------------------------------------------------
+    // 06-Review: A-WR-01 (abgesagter Override), A-WR-02 (all_day des Overrides),
+    // B-WR-01 (kein Conditional-GET-Zustand nach Wallclock-Abbruch), B-WR-02
+    // (304 leert last_error).
+    // -----------------------------------------------------------------------
+
+    fn map_events_mode(events: &[&str], filter_mode: &str) -> MappedFeed {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        map_calendar_to_feed(
+            &calendar,
+            "Testmitglied",
+            filter_mode,
+            window_start,
+            window_end,
+        )
+    }
+
+    /// Woechentliche Berliner Serie `M` (11./18./25.01. und 01.02.2027, 10 Uhr).
+    const WEEKLY_M: &str = "UID:M\nDTSTART;TZID=Europe/Berlin:20270111T100000\nDTEND;TZID=Europe/Berlin:20270111T110000\nRRULE:FREQ=WEEKLY;COUNT=4\nSUMMARY:Probe";
+    /// Abgesagte Einzelinstanz der Serie `M` vom 18.01.2027 (STATUS:CANCELLED +
+    /// RECURRENCE-ID, wie Exchange/Outlook sie ohne EXDATE senden).
+    const CANCELLED_OVERRIDE_M: &str = "UID:M\nRECURRENCE-ID;TZID=Europe/Berlin:20270118T100000\nSTATUS:CANCELLED\nDTSTART;TZID=Europe/Berlin:20270118T100000\nDTEND;TZID=Europe/Berlin:20270118T110000\nSUMMARY:Probe abgesagt";
+
+    fn series_starts(mapped: &MappedFeed, prefix: &str) -> Vec<String> {
+        let mut starts: Vec<String> = mapped
+            .occurrences
+            .iter()
+            .filter(|o| o.feed_uid.starts_with(prefix))
+            .map(|o| o.start_at.clone())
+            .collect();
+        starts.sort();
+        starts
+    }
+
+    /// A-WR-01: ein Override mit STATUS:CANCELLED entfernt genau seine Instanz
+    /// aus der RRULE-Expansion des Masters (sonst Geister-Blocker).
+    #[test]
+    fn review_a_wr01_cancelled_override_removes_rrule_instance() {
+        let mapped = map_events(&[WEEKLY_M, CANCELLED_OVERRIDE_M]);
+        let starts = series_starts(&mapped, "M#");
+        assert_eq!(
+            starts,
+            vec![
+                "2027-01-11T10:00:00.000Z".to_string(),
+                "2027-01-25T10:00:00.000Z".to_string(),
+                "2027-02-01T10:00:00.000Z".to_string(),
+            ],
+            "abgesagte Instanz vom 18.01. darf nicht erscheinen"
+        );
+        assert!(mapped.protected_uids.is_empty());
+    }
+
+    /// A-WR-01, RDATE-only-Pfad: dieselbe Absage greift auch ohne RRULE.
+    #[test]
+    fn review_a_wr01_cancelled_override_removes_rdate_instance() {
+        let master = "UID:M\nDTSTART;TZID=Europe/Berlin:20270111T100000\nDTEND;TZID=Europe/Berlin:20270111T110000\nRDATE;TZID=Europe/Berlin:20270118T100000,20270125T100000\nSUMMARY:Probe";
+        let mapped = map_events(&[master, CANCELLED_OVERRIDE_M]);
+        let starts = series_starts(&mapped, "M#");
+        assert!(
+            !starts.iter().any(|s| s.starts_with("2027-01-18")),
+            "abgesagte RDATE-Instanz darf nicht erscheinen: {starts:?}"
+        );
+        assert_eq!(starts.len(), 2, "{starts:?}");
+    }
+
+    /// A-WR-01: abgesagter Master (ohne RECURRENCE-ID) bleibt unveraendert
+    /// verworfen -- nichts wird importiert.
+    #[test]
+    fn review_a_wr01_cancelled_master_stays_dropped() {
+        let cancelled_master = "UID:M\nSTATUS:CANCELLED\nDTSTART;TZID=Europe/Berlin:20270111T100000\nDTEND;TZID=Europe/Berlin:20270111T110000\nRRULE:FREQ=WEEKLY;COUNT=4\nSUMMARY:Probe";
+        let mapped = map_events(&[cancelled_master, SINGLE_E]);
+        assert!(series_starts(&mapped, "M").is_empty());
+        assert!(mapped.occurrences.iter().any(|o| o.feed_uid == "E"));
+    }
+
+    /// A-WR-01, sichere Richtung: ist die RECURRENCE-ID des abgesagten Overrides
+    /// nicht lesbar, bleibt die Serie unveraendert (belegt statt frei).
+    #[test]
+    fn review_a_wr01_cancelled_override_with_garbage_rid_leaves_series() {
+        let garbage = "UID:M\nRECURRENCE-ID:garbage\nSTATUS:CANCELLED\nDTSTART;TZID=Europe/Berlin:20270118T100000\nDTEND;TZID=Europe/Berlin:20270118T110000\nSUMMARY:kaputt";
+        let mapped = map_events(&[WEEKLY_M, garbage]);
+        assert_eq!(series_starts(&mapped, "M#").len(), 4);
+    }
+
+    /// A-WR-01 ueber die Produktions-Naht: der vorher importierte `M#...`-Satz
+    /// des 18.01. wird im zweiten Sync (Absage) durch das Generation-Delete
+    /// entfernt.
+    #[test]
+    fn review_a_wr01_ingest_seam_deletes_cancelled_instance_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let feed = feed_row_with(None, None);
+            let (window_start, window_end) = wide_window();
+            for (events, expected) in [
+                (vec![WEEKLY_M, SINGLE_E], 4usize),
+                (vec![WEEKLY_M, CANCELLED_OVERRIDE_M, SINGLE_E], 3usize),
+            ] {
+                ingest_feed_body(
+                    &pool,
+                    &feed,
+                    FetchedFeed {
+                        body: ics_with(&events),
+                        etag: None,
+                        last_modified: None,
+                    },
+                    window_start,
+                    window_end,
+                    &MappingBudget::production(),
+                )
+                .await
+                .expect("ingest");
+                let uids = feed_uids_of_feed_10(&pool).await;
+                assert_eq!(uids_starting_with(&uids, "M#"), expected, "{uids:?}");
+            }
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert!(
+                !uids.iter().any(|u| u.contains("2027-01-18")),
+                "Zeile der abgesagten Instanz muss geloescht sein: {uids:?}"
+            );
+        });
+    }
+
+    /// A-WR-02 (a): ganztaegiger Override in einer Zeit-Serie behaelt sein
+    /// eigenes all_day und passiert deshalb den all_day-Feed-Filter.
+    #[test]
+    fn review_a_wr02_all_day_override_in_timed_series_survives_all_day_filter() {
+        let over = "UID:M\nRECURRENCE-ID;TZID=Europe/Berlin:20270118T100000\nDTSTART;VALUE=DATE:20270118\nSUMMARY:Ganztag";
+        let mapped = map_events_mode(&[WEEKLY_M, over], "all_day");
+        let kept: Vec<&FeedOccurrence> = mapped
+            .occurrences
+            .iter()
+            .filter(|o| o.feed_uid.starts_with("M#"))
+            .collect();
+        assert_eq!(kept.len(), 1, "nur der Ganztags-Override erwartet");
+        assert!(
+            kept[0].all_day,
+            "all_day des Overrides: {}",
+            kept[0].start_at
+        );
+        assert!(
+            kept[0].start_at.starts_with("2027-01-18"),
+            "{}",
+            kept[0].start_at
+        );
+    }
+
+    /// A-WR-02 (b): Zeit-Override (14-15 Uhr) in einer ganztaegigen Serie wird
+    /// mit all_day=false und seinen eigenen Zeiten gespeichert.
+    #[test]
+    fn review_a_wr02_timed_override_in_all_day_series_is_not_all_day() {
+        let master =
+            "UID:M\nDTSTART;VALUE=DATE:20270111\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Ganztags-Serie";
+        let over = "UID:M\nRECURRENCE-ID;VALUE=DATE:20270118\nDTSTART;TZID=Europe/Berlin:20270118T140000\nDTEND;TZID=Europe/Berlin:20270118T150000\nSUMMARY:Zeit-Termin";
+        let mapped = map_events_mode(&[master, over], "all");
+        let moved: Vec<&FeedOccurrence> = mapped
+            .occurrences
+            .iter()
+            .filter(|o| o.start_at.starts_with("2027-01-18"))
+            .collect();
+        assert_eq!(moved.len(), 1, "genau eine Instanz am 18.01.");
+        assert!(
+            !moved[0].all_day,
+            "all_day des Zeit-Overrides: {}",
+            moved[0].start_at
+        );
+        assert_eq!(moved[0].start_at, "2027-01-18T14:00:00.000Z");
+        assert_eq!(moved[0].end_at, "2027-01-18T15:00:00.000Z");
+        // Die uebrigen Instanzen bleiben ganztaegig.
+        let others = mapped
+            .occurrences
+            .iter()
+            .filter(|o| o.feed_uid.starts_with("M#") && !o.start_at.starts_with("2027-01-18"));
+        assert_eq!(others.clone().count(), 2);
+        assert!(others.into_iter().all(|o| o.all_day));
+    }
+
+    async fn feed_10_conditional_state(
+        pool: &sqlx::SqlitePool,
+    ) -> (Option<String>, Option<String>) {
+        sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "SELECT etag, last_modified FROM member_feeds WHERE id = 10",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("etag/last_modified")
+    }
+
+    async fn ingest_with_validators(
+        pool: &sqlx::SqlitePool,
+        events: &[&str],
+        budget: &MappingBudget,
+    ) {
+        let feed = feed_row_with(None, None);
+        let (window_start, window_end) = wide_window();
+        ingest_feed_body(
+            pool,
+            &feed,
+            FetchedFeed {
+                body: ics_with(events),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: Some("Mon, 01 Jan 2027 00:00:00 GMT".to_string()),
+            },
+            window_start,
+            window_end,
+            budget,
+        )
+        .await
+        .expect("ingest");
+    }
+
+    /// B-WR-01: nach einem Wallclock-Abbruch (Feed-Frist) duerfen ETag und
+    /// Last-Modified NICHT gespeichert werden, sonst friert ein 304 den
+    /// Teilimport ein.
+    #[test]
+    fn review_b_wr01_expired_feed_budget_stores_no_validators() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let expired = MappingBudget {
+                feed_time: std::time::Duration::ZERO,
+                ..MappingBudget::production()
+            };
+            ingest_with_validators(&pool, &[SINGLE_E], &expired).await;
+            assert_eq!(feed_10_conditional_state(&pool).await, (None, None));
+        });
+    }
+
+    /// B-WR-01: dasselbe, wenn nur eine einzelne Serie ihr Budget ueberschreitet.
+    #[test]
+    fn review_b_wr01_series_budget_exceeded_stores_no_validators() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let series = sec_series("20260101T000000Z", "FREQ=DAILY");
+            ingest_with_validators(&pool, &[&series, SINGLE_E], &small_budget(10)).await;
+            assert_eq!(feed_10_conditional_state(&pool).await, (None, None));
+        });
+    }
+
+    /// B-WR-01, Gegenprobe: ein normaler Ingest -- auch mit deterministisch
+    /// uebersprungener Serie (unsupported RRULE) -- speichert die Validatoren.
+    #[test]
+    fn review_b_wr01_normal_and_deterministic_skip_store_validators() {
+        block_on(async {
+            let expected = (
+                Some("\"v1\"".to_string()),
+                Some("Mon, 01 Jan 2027 00:00:00 GMT".to_string()),
+            );
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            ingest_with_validators(&pool, &[SINGLE_E], &MappingBudget::production()).await;
+            assert_eq!(feed_10_conditional_state(&pool).await, expected);
+
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let unsupported = series_s("FREQ=FOO");
+            ingest_with_validators(
+                &pool,
+                &[&unsupported, SINGLE_E],
+                &MappingBudget::production(),
+            )
+            .await;
+            assert_eq!(feed_10_conditional_state(&pool).await, expected);
+        });
+    }
+
+    /// B-WR-02: ein 304 raeumt `last_error` ab, ruehrt `last_full_fetch_at`
+    /// aber nicht an (HI-02-A-Invariante).
+    #[test]
+    fn review_b_wr02_not_modified_clears_last_error_keeps_full_fetch_clock() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            sqlx::query(
+                "UPDATE member_feeds SET last_error = 'Timeout', etag = '\"abc\"', \
+                 last_full_fetch_at = '2026-01-01 00:00:00' WHERE id = 10",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed error");
+
+            handle_not_modified(&pool, 10).await.expect("304-Pfad");
+
+            let (last_error, full_fetch): (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT last_error, last_full_fetch_at FROM member_feeds WHERE id = 10",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("zeile");
+            assert_eq!(last_error, None, "304 muss last_error leeren");
+            assert_eq!(full_fetch.as_deref(), Some("2026-01-01 00:00:00"));
+        });
+    }
 }
