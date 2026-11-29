@@ -592,6 +592,61 @@ fn skip_warning_unsupported(summary: &str) -> String {
     )
 }
 
+/// D-09: Nutzer-Warnung, wenn das Berechnungsbudget einer Serie erschoepft war,
+/// bevor ein Termin im Fenster lag (UI-SPEC S2: echte Umlaute, U+2013, kein
+/// Schlusspunkt).
+fn skip_warning_budget(summary: &str) -> String {
+    format!(
+        "Serie '{summary}' übersprungen: Berechnungslimit überschritten \u{2013} vorhandene Sperrtermine bleiben erhalten"
+    )
+}
+
+/// D-09: Nutzer-Warnung, wenn das Budget nach einigen Terminen im Fenster
+/// erschoepft war; diese Termine werden importiert.
+fn partial_warning_budget(summary: &str) -> String {
+    format!(
+        "Serie '{summary}' nur teilweise importiert: Berechnungslimit erreicht \u{2013} vorhandene Sperrtermine bleiben erhalten"
+    )
+}
+
+/// Berechnungsbudget pro RRULE-Serie (D-08/D-10). Die Produktion nutzt
+/// [`MappingBudget::production`]; Naht-Tests injizieren kleine Werte.
+pub(crate) struct MappingBudget {
+    pub(crate) max_series_iterations: u32,
+    pub(crate) series_time: std::time::Duration,
+}
+
+impl MappingBudget {
+    pub(crate) fn production() -> Self {
+        Self {
+            max_series_iterations: crate::recurrence::MAX_SERIES_ITERATIONS,
+            series_time: crate::recurrence::SERIES_TIME_BUDGET,
+        }
+    }
+}
+
+/// Test-Huelle um [`map_calendar_to_feed_budgeted`] mit dem Produktionsbudget.
+/// Die Produktion ruft `map_calendar_to_feed_budgeted` ueber `ingest_feed_body`;
+/// als Nicht-Test-Code waere diese Funktion tot und `cargo clippy -D warnings`
+/// brach den Commit.
+#[cfg(test)]
+fn map_calendar_to_feed(
+    calendar: &icalendar::Calendar,
+    member_name: &str,
+    filter_mode: &str,
+    window_start: chrono::DateTime<chrono_tz::Tz>,
+    window_end: chrono::DateTime<chrono_tz::Tz>,
+) -> MappedFeed {
+    map_calendar_to_feed_budgeted(
+        calendar,
+        member_name,
+        filter_mode,
+        window_start,
+        window_end,
+        &MappingBudget::production(),
+    )
+}
+
 /// ICS-Parsing -> UID-Gruppierung (Pattern 3) -> RRULE/RDATE-Expansion
 /// (FEED-02) -> Override-Merge (D-05) -> `FeedOccurrence`-Mapping. Netzwerk-
 /// und DB-frei (Testnaht, 03-05-PLAN.md Task 2e) -- der HTTP-Fetch bleibt
@@ -606,12 +661,17 @@ fn skip_warning_unsupported(summary: &str) -> String {
 /// D-05/D-17: `MappedFeed::protected_uids` nennt die UIDs, die das Mapping
 /// ueberspringen musste, obwohl sie im Feed stehen -- ihre bereits importierten
 /// Blocker bleiben im Persist erhalten.
-fn map_calendar_to_feed(
+///
+/// D-08/D-09: jede RRULE-Serie laeuft unter `budget` (Iterationszaehler + Frist).
+/// Erschoepftes Budget ohne Treffer ueberspringt die Serie, mit Treffern
+/// importiert es diese teilweise; beides schuetzt die UID.
+fn map_calendar_to_feed_budgeted(
     calendar: &icalendar::Calendar,
     member_name: &str,
     filter_mode: &str,
     window_start: chrono::DateTime<chrono_tz::Tz>,
     window_end: chrono::DateTime<chrono_tz::Tz>,
+    budget: &MappingBudget,
 ) -> MappedFeed {
     use icalendar::CalendarComponent;
 
@@ -789,13 +849,25 @@ fn map_calendar_to_feed(
         let rdates =
             crate::recurrence::extract_multi_datetimes(master, "RDATE", default_tzid, all_day);
 
-        let (dates, limited) = if has_rrule {
+        let (dates, outcome) = if has_rrule {
             let rrule_value = master
                 .property_value("RRULE")
                 .expect("has_rrule wurde soeben geprueft");
             match crate::recurrence::build_rruleset(dtstart_anchor, rrule_value, &exdates, &rdates)
             {
-                Ok(set) => crate::recurrence::expand(set, window_start, window_end),
+                Ok(set) => {
+                    // D-08: eigene Frist pro Serie, nicht pro Feed.
+                    let series_budget = crate::recurrence::ExpansionBudget {
+                        max_iterations: budget.max_series_iterations,
+                        deadline: std::time::Instant::now() + budget.series_time,
+                    };
+                    crate::recurrence::expand_budgeted(
+                        set,
+                        window_start,
+                        window_end,
+                        &series_budget,
+                    )
+                }
                 Err(e) => {
                     log::warn!(
                         "Feed-Serie '{}' (UID {}) uebersprungen: {}",
@@ -811,17 +883,48 @@ fn map_calendar_to_feed(
                 }
             }
         } else {
-            crate::recurrence::expand_rdate_only(
+            // RDATE-only-Serien sind endlich und unberuehrt vom Budget (Plan 06-06).
+            let (dates, limited) = crate::recurrence::expand_rdate_only(
                 dtstart_berlin,
                 &rdates,
                 &exdates,
                 window_start,
                 window_end,
-            )
+            );
+            let outcome = if limited {
+                crate::recurrence::Expansion::CapReached
+            } else {
+                crate::recurrence::Expansion::Complete
+            };
+            (dates, outcome)
         };
 
-        if limited {
-            warnings.push(format!("Serie '{}' auf 365 Termine begrenzt", summary));
+        match outcome {
+            crate::recurrence::Expansion::Complete => {}
+            crate::recurrence::Expansion::CapReached => {
+                warnings.push(format!("Serie '{}' auf 365 Termine begrenzt", summary));
+            }
+            crate::recurrence::Expansion::BudgetExceeded => {
+                // D-09: in jedem Fall UID schuetzen -- ob nichts oder nur ein Teil
+                // der Serie importiert wird, die alten Blocker duerfen nicht frei
+                // werden.
+                protected_uids.insert(uid.clone());
+                if dates.is_empty() {
+                    log::warn!(
+                        "Feed-Serie '{}' (UID {}) uebersprungen: Berechnungsbudget erschoepft",
+                        summary,
+                        uid
+                    );
+                    warnings.push(skip_warning_budget(&summary));
+                    continue;
+                }
+                log::warn!(
+                    "Feed-Serie '{}' (UID {}) nur teilweise importiert: Berechnungsbudget erschoepft",
+                    summary,
+                    uid
+                );
+                warnings.push(partial_warning_budget(&summary));
+            }
         }
 
         // Schicht (b): jede Instanz einzeln gegen Jahr 9999 kappen.
@@ -928,6 +1031,7 @@ pub(crate) async fn ingest_feed_body(
     fetched: FetchedFeed,
     window_start: chrono::DateTime<chrono_tz::Tz>,
     window_end: chrono::DateTime<chrono_tz::Tz>,
+    budget: &MappingBudget,
 ) -> std::result::Result<(usize, Vec<String>), String> {
     use icalendar::Calendar;
 
@@ -939,12 +1043,13 @@ pub(crate) async fn ingest_feed_body(
 
     // D-18: ein Panic im Mapping bricht nur DIESEN Feed ab (Err), nicht den Sync-Lauf.
     let mapped = guard_mapping(|| {
-        map_calendar_to_feed(
+        map_calendar_to_feed_budgeted(
             &calendar,
             &feed.member_name,
             &feed.filter_mode,
             window_start,
             window_end,
+            budget,
         )
     })?;
 
@@ -1074,7 +1179,15 @@ pub(crate) async fn sync_member_feed_inner(
         etag: new_etag,
         last_modified: new_last_modified,
     };
-    ingest_feed_body(db, feed, fetched, window_start, window_end).await
+    ingest_feed_body(
+        db,
+        feed,
+        fetched,
+        window_start,
+        window_end,
+        &MappingBudget::production(),
+    )
+    .await
 }
 
 /// FEED-11/D-04: 304-Handling-Pfad, extrahiert als eigener Helper fuer
@@ -5581,6 +5694,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 },
                 window_start,
                 window_end,
+                &MappingBudget::production(),
             )
             .await
             .expect("ingest 1");
@@ -5599,6 +5713,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 },
                 window_start,
                 window_end,
+                &MappingBudget::production(),
             )
             .await
             .expect("ingest 2");
@@ -5791,6 +5906,7 @@ SUMMARY:Alt"])
             },
             window_start,
             window_end,
+            &MappingBudget::production(),
         )
         .await
         .expect("ingest");
@@ -5917,5 +6033,169 @@ SUMMARY:Alt"])
             !starts.contains(&"2027-01-18T10:00:00.000Z"),
             "Original-Instanz muss verdraengt sein: {starts:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-05 (SEC-03, D-08): FREQ=SECONDLY/MINUTELY wird vor jeder Expansion
+    // abgelehnt. Startwerte bewusst nahe am Testfenster (2020-01-01), damit
+    // auch ein roter Lauf (alte Expansion) nie haengt.
+    // -----------------------------------------------------------------------
+
+    /// Serie `sec` mit der gegebenen Frequenz plus ein normaler Einzeltermin E.
+    fn sec_series(dtstart: &str, rrule: &str) -> String {
+        format!("UID:sec\nDTSTART:{dtstart}\nRRULE:{rrule}\nSUMMARY:Takt-Serie")
+    }
+
+    /// D-07-Text exakt (echte Umlaute, U+2013, kein Schlusspunkt) -- bewusst als
+    /// Literal und nicht ueber `skip_warning_unsupported`, sonst waere der
+    /// Vergleich tautologisch.
+    const SKIP_TEXT_TAKT: &str = "Serie 'Takt-Serie' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten";
+
+    fn assert_freq_rejected_via_mapping(dtstart: &str, rrule: &str) {
+        let series = sec_series(dtstart, rrule);
+        let calendar: icalendar::Calendar = ics_with(&[&series, SINGLE_E]).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(
+            !occurrences.iter().any(|o| o.feed_uid.starts_with("sec#")),
+            "{rrule}: die Serie darf nicht expandiert werden: {} Treffer",
+            occurrences
+                .iter()
+                .filter(|o| o.feed_uid.starts_with("sec#"))
+                .count()
+        );
+        assert!(
+            occurrences.iter().any(|o| o.feed_uid == "E"),
+            "der Einzeltermin im selben Feed muss weiter importiert werden"
+        );
+        assert!(
+            warnings.iter().any(|w| w == SKIP_TEXT_TAKT),
+            "D-07-Text fehlt: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn rrule_budget_secondly_rejected_via_mapping() {
+        // 2 Tage vor dem Fenster: ein roter Lauf braucht ~173k Iterationen (~0.6 s debug).
+        assert_freq_rejected_via_mapping("20191230T000000Z", "FREQ=SECONDLY");
+    }
+
+    #[test]
+    fn rrule_budget_minutely_rejected_via_mapping() {
+        // 31 Tage vor dem Fenster: ~45k Iterationen.
+        assert_freq_rejected_via_mapping("20191201T000000Z", "FREQ=MINUTELY");
+    }
+
+    #[test]
+    fn rrule_budget_minutely_rejected_build() {
+        use chrono::TimeZone;
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2026, 6, 2, 18, 0, 0)
+            .unwrap();
+        for rule in [
+            "FREQ=MINUTELY",
+            "FREQ=SECONDLY;COUNT=5",
+            "FREQ=MINUTELY;COUNT=3",
+        ] {
+            assert!(
+                crate::recurrence::build_rruleset(dtstart, rule, &[], &[]).is_err(),
+                "{rule} muss schon beim Bauen des Sets abgelehnt werden"
+            );
+        }
+        // Gegenprobe: HOURLY bleibt erlaubt.
+        assert!(crate::recurrence::build_rruleset(dtstart, "FREQ=HOURLY", &[], &[]).is_ok());
+    }
+
+    /// D-05 ueber die D-08-Ablehnung: eine zuvor importierte Serie `sec` bleibt
+    /// stehen, wenn der Feed sie jetzt als SECONDLY liefert (E loest den
+    /// Generation-Delete aus).
+    #[test]
+    fn rrule_budget_secondly_protects_existing_blockers() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let good = sec_series("20270104T100000Z", "FREQ=DAILY;COUNT=5");
+            map_and_persist(&pool, &[&good, SINGLE_E], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "sec#"), 5, "{uids:?}");
+
+            let bad = sec_series("20191230T000000Z", "FREQ=SECONDLY");
+            let second = map_and_persist(&pool, &[&bad, SINGLE_E], "gen-2").await;
+            assert_eq!(second.protected_uids, vec!["sec".to_string()]);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(
+                uids_starting_with(&uids, "sec#"),
+                5,
+                "abgelehnte Serie darf ihre Blocker nicht verlieren: {uids:?}"
+            );
+            assert!(uids.iter().any(|u| u == "E"), "{uids:?}");
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-05 (D-09/D-10): Budget pro Serie, injizierbar ueber `MappingBudget`.
+    // -----------------------------------------------------------------------
+
+    fn map_events_budgeted(events: &[&str], budget: &MappingBudget) -> MappedFeed {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        map_calendar_to_feed_budgeted(
+            &calendar,
+            "Testmitglied",
+            "all",
+            window_start,
+            window_end,
+            budget,
+        )
+    }
+
+    fn small_budget(max_series_iterations: u32) -> MappingBudget {
+        MappingBudget {
+            max_series_iterations,
+            series_time: std::time::Duration::from_secs(3600),
+        }
+    }
+
+    const SKIP_TEXT_BUDGET: &str = "Serie 'Takt-Serie' übersprungen: Berechnungslimit überschritten \u{2013} vorhandene Sperrtermine bleiben erhalten";
+    const PARTIAL_TEXT_BUDGET: &str = "Serie 'Takt-Serie' nur teilweise importiert: Berechnungslimit erreicht \u{2013} vorhandene Sperrtermine bleiben erhalten";
+
+    #[test]
+    fn rrule_budget_mapping_skips_over_budget_series() {
+        let series = sec_series("19700101T000000Z", "FREQ=HOURLY;BYMINUTE=0");
+        let mapped = map_events_budgeted(&[&series, SINGLE_E], &small_budget(1000));
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.feed_uid.starts_with("sec#")),
+            "uebersprungene Serie darf keine Termine liefern"
+        );
+        assert!(mapped.occurrences.iter().any(|o| o.feed_uid == "E"));
+        assert!(
+            mapped.warnings.iter().any(|w| w == SKIP_TEXT_BUDGET),
+            "{:?}",
+            mapped.warnings
+        );
+        assert_eq!(mapped.protected_uids, vec!["sec".to_string()]);
+    }
+
+    #[test]
+    fn rrule_budget_mapping_partial_import() {
+        let series = sec_series("20260101T000000Z", "FREQ=DAILY");
+        let mapped = map_events_budgeted(&[&series], &small_budget(10));
+        let n = mapped
+            .occurrences
+            .iter()
+            .filter(|o| o.feed_uid.starts_with("sec#"))
+            .count();
+        assert!((1..=10).contains(&n), "{n} Termine");
+        assert!(
+            mapped.warnings.iter().any(|w| w == PARTIAL_TEXT_BUDGET),
+            "{:?}",
+            mapped.warnings
+        );
+        assert_eq!(mapped.protected_uids, vec!["sec".to_string()]);
     }
 }

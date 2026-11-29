@@ -22,15 +22,15 @@
 
 use chrono::DateTime;
 use chrono_tz::Tz as ChronoTz;
-use rrule::{RRule, RRuleSet, Tz as RRuleTz, Unvalidated};
+use rrule::{Frequency, RRule, RRuleSet, Tz as RRuleTz, Unvalidated};
 use std::str::FromStr;
 
 use crate::dateutil::{format_berlin_pseudo_utc, resolve_tzid_in_source_zone};
 
-/// D-02: Instanz-Sicherung knapp ueber 366 -- `.all(367)` liefert `limited`,
-/// sobald das Cap greift (BLOCK-08-Meldelogik, dieselbe wie der manuelle
-/// Serien-Pfad in `create_blocker`). Die unbegrenzte Schwester-Methode der
-/// Crate (ohne Cap-Parameter) darf hier NIE verwendet werden (T-03-13).
+/// D-02: Instanz-Sicherung knapp ueber 366 -- `expand_budgeted` meldet
+/// `CapReached`, sobald das Cap greift (BLOCK-08-Meldelogik, dieselbe wie der
+/// manuelle Serien-Pfad in `create_blocker`). Die unbegrenzte Schwester-Methode
+/// der Crate (ohne Cap-Parameter) darf hier NIE verwendet werden (T-03-13).
 const INSTANCE_CAP: u16 = 367;
 
 /// Kanonische Abbildung eines ICS-DateTime-Werts (DTSTART/DTEND/RECURRENCE-ID/
@@ -68,6 +68,34 @@ pub(crate) fn cal_dt_in_source_zone(cal_dt: &icalendar::CalendarDateTime) -> Dat
     }
 }
 
+/// Grund, warum eine Serie nicht expandiert wird (D-06/D-08). Beide Varianten
+/// behandelt der Aufrufer gleich: Serie ueberspringen, Warnung zeigen, UID
+/// schuetzen. `Display` ist deutsch und fuer Log-Zeilen gedacht.
+#[derive(Debug)]
+pub(crate) enum SeriesError {
+    /// RRULE unparsebar oder von der Crate abgelehnt.
+    Rrule(rrule::RRuleError),
+    /// Frequenz, die wir aus Aufwandsgruenden nie expandieren (SECONDLY/MINUTELY).
+    UnsupportedFrequency(Frequency),
+}
+
+impl std::fmt::Display for SeriesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SeriesError::Rrule(e) => write!(f, "Wiederholungsregel ungültig: {e}"),
+            SeriesError::UnsupportedFrequency(freq) => {
+                write!(f, "Wiederholungsfrequenz {freq} wird nicht unterstützt")
+            }
+        }
+    }
+}
+
+impl From<rrule::RRuleError> for SeriesError {
+    fn from(e: rrule::RRuleError) -> Self {
+        SeriesError::Rrule(e)
+    }
+}
+
 /// Baut ein `RRuleSet` aus den rohen ICS-Werten eines Master-VEVENTs.
 ///
 /// `dtstart` MUSS in der QUELLZONE kommen ([`cal_dt_in_source_zone`], HI-01) --
@@ -84,12 +112,19 @@ pub(crate) fn build_rruleset(
     rrule_value: &str,
     exdates: &[DateTime<ChronoTz>],
     rdates: &[DateTime<ChronoTz>],
-) -> Result<RRuleSet, rrule::RRuleError> {
+) -> Result<RRuleSet, SeriesError> {
     // Hinein: impl From<chrono_tz::Tz> for rrule::Tz (core/timezone_impl.rs).
     let rr_tz: RRuleTz = dtstart.timezone().into();
     let dtstart_rr: DateTime<RRuleTz> = dtstart.with_timezone(&rr_tz);
 
     let rrule: RRule<Unvalidated> = RRule::from_str(rrule_value)?;
+    // D-08 (SEC-03): Sekunden-/Minutentakt ab altem DTSTART ist der klassische
+    // Expansions-Bomber (172.800 Schritte pro Tag Abstand zum Fenster). Die
+    // Frequenz wird vor `validate` und vor jedem Set-Bau abgelehnt; der Aufrufer
+    // behandelt das wie eine nicht unterstuetzte Regel (Skip + UID-Schutz).
+    if matches!(rrule.get_freq(), Frequency::Secondly | Frequency::Minutely) {
+        return Err(SeriesError::UnsupportedFrequency(rrule.get_freq()));
+    }
     let validated = rrule.validate(dtstart_rr)?;
 
     let mut set = RRuleSet::new(dtstart_rr).rrule(validated);
@@ -112,23 +147,132 @@ pub(crate) fn build_rruleset(
 /// `Europe::Berlin` zurueckkonvertiert (B4) -- die anschliessende
 /// Pseudo-UTC-Formatierung ist Sache des Aufrufers (`format_berlin_pseudo_utc`
 /// -- NIE der UTC-Formatter aus `dateutil.rs`, siehe Plan-Kopf-FALLE B1).
+///
+/// Nur noch Test-Huelle um [`expand_budgeted`] mit dem Produktionsbudget
+/// (`limited` = Ergebnis ist nicht `Complete`); die Produktion ruft
+/// `expand_budgeted` direkt.
+#[cfg(test)]
 pub(crate) fn expand(
     set: RRuleSet,
     window_start: DateTime<ChronoTz>,
     window_end: DateTime<ChronoTz>,
 ) -> (Vec<DateTime<ChronoTz>>, bool) {
-    let start_tz: RRuleTz = window_start.timezone().into();
-    let start_rr = window_start.with_timezone(&start_tz);
+    let budget = ExpansionBudget {
+        max_iterations: MAX_SERIES_ITERATIONS,
+        deadline: std::time::Instant::now() + SERIES_TIME_BUDGET,
+    };
+    let (dates, outcome) = expand_budgeted(set, window_start, window_end, &budget);
+    (dates, outcome != Expansion::Complete)
+}
+
+/// Budget einer einzelnen Serien-Expansion (D-08, zweite Schicht nach dem
+/// Frequenz-Gate). Wird pro Serie neu gebildet (`deadline` = jetzt + Zeitbudget).
+pub(crate) struct ExpansionBudget {
+    /// Obergrenze fuer die von der Crate gelieferten Treffer (auch die vor dem
+    /// Fenster, die nur uebersprungen werden).
+    pub(crate) max_iterations: u32,
+    /// Absolute Frist; abgelaufen heisst `now() >= deadline`.
+    pub(crate) deadline: std::time::Instant,
+}
+
+/// Ausgang einer budgetierten Expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expansion {
+    /// Die Serie wurde bis zum Fensterende (oder ihrem natuerlichen Ende) gelesen.
+    Complete,
+    /// Der 367er-Instanz-Cap ([`INSTANCE_CAP`]) hat gegriffen.
+    CapReached,
+    /// Iterations- oder Zeitbudget erschoepft; das Ergebnis ist unvollstaendig.
+    BudgetExceeded,
+}
+
+/// D-10: Obergrenze fuer die gelieferten Treffer einer Serie. Gemessener Bedarf
+/// einer legitimen Stundenserie seit 2010-01-01 bis zum 367er-Cap: ~148k
+/// Iterationen (Fenster ab Planungsstand 2026-11-22); der Bedarf waechst um rund
+/// 8,8k pro Jahr, 250k reichen damit bis etwa 2037. Kosten gemessen:
+/// ~271-586 ns/Iteration (release), ~3,4 µs (debug) -> ~70 ms bzw. ~0,8 s.
+/// `rrule_budget_legit_hourly_since_2010_completes` bricht, wenn der Wert unter
+/// den realen Bedarf faellt.
+pub(crate) const MAX_SERIES_ITERATIONS: u32 = 250_000;
+
+/// D-10: Zeitbudget pro Serie. Die Frist wird vor dem ersten und nach JEDEM
+/// gelieferten Treffer geprueft (`Instant::now()` kostet einige 10 ns, gegen
+/// einen Crate-Schritt vernachlaessigbar). Eine feste Pruefzahl waere zu grob:
+/// die Crate faehrt pro `next()` bis zu 100k nicht mitgezaehlte Leerschritte
+/// (`rrule_iter.rs`) und akzeptiert DTSTART bis Jahr -10000, eine seltene Regel
+/// (stuendlich, nur 29. Februar, ab Jahr 1) braucht Millionen Schritte pro
+/// Treffer. Der verbleibende Ueberhang ist damit genau ein `next()`-Aufruf.
+pub(crate) const SERIES_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// D-08/D-09: ersetzt den unbegrenzten `.all(367)`-Aufruf durch eine eigene
+/// Iterator-Schleife mit Iterationszaehler und Frist. `scan_start` ist die
+/// untere Grenze der BEHALTENEN Instanzen (Plan 06-08 uebergibt dort das
+/// Fensterende abzueglich der Serienspanne, D-14); Treffer davor zaehlen gegen
+/// das Budget, werden aber verworfen. Behalten wird wie bisher inklusiv
+/// `scan_start <= Treffer <= window_end`; der erste Treffer hinter `window_end`
+/// beendet die Schleife (`Complete`). Die Treffer sind nach Berlin gedreht.
+///
+/// Restrisiko (RESEARCH Pitfall 6): `WasLimited` ist crate-privat, ein `None`
+/// der Crate (eigene Leerlauf-Grenze) ist von "erschoepft" nicht unterscheidbar
+/// und gilt als `Complete`. Nach dem D-08-Gate betrifft das nur noch Regeln mit
+/// BY-Filtern; eine Heuristik wuerde legitime Serien ohne Treffer faelschlich
+/// ueberspringen.
+pub(crate) fn expand_budgeted(
+    set: RRuleSet,
+    scan_start: DateTime<ChronoTz>,
+    window_end: DateTime<ChronoTz>,
+    budget: &ExpansionBudget,
+) -> (Vec<DateTime<ChronoTz>>, Expansion) {
+    expand_budgeted_with_clock(
+        set,
+        scan_start,
+        window_end,
+        budget,
+        &mut std::time::Instant::now,
+    )
+}
+
+/// Schleife von [`expand_budgeted`] mit injizierbarer Uhr (Tests treiben die Zeit
+/// deterministisch, ohne zu schlafen oder zu messen).
+pub(crate) fn expand_budgeted_with_clock(
+    set: RRuleSet,
+    scan_start: DateTime<ChronoTz>,
+    window_end: DateTime<ChronoTz>,
+    budget: &ExpansionBudget,
+    now: &mut dyn FnMut() -> std::time::Instant,
+) -> (Vec<DateTime<ChronoTz>>, Expansion) {
+    let start_tz: RRuleTz = scan_start.timezone().into();
+    let start_rr = scan_start.with_timezone(&start_tz);
     let end_tz: RRuleTz = window_end.timezone().into();
     let end_rr = window_end.with_timezone(&end_tz);
 
-    let result = set.after(start_rr).before(end_rr).all(INSTANCE_CAP);
-    let dates = result
-        .dates
-        .into_iter()
-        .map(|d| d.with_timezone(&chrono_tz::Europe::Berlin))
-        .collect();
-    (dates, result.limited)
+    let mut kept: Vec<DateTime<ChronoTz>> = Vec::new();
+    if now() >= budget.deadline {
+        return (kept, Expansion::BudgetExceeded);
+    }
+
+    // Die Crate-eigenen Validierungsgrenzen bleiben an (wie bei `all`).
+    let set = set.limit();
+    let mut iterations: u32 = 0;
+    for value in &set {
+        if value > end_rr {
+            return (kept, Expansion::Complete);
+        }
+        iterations = iterations.saturating_add(1);
+        if iterations > budget.max_iterations {
+            return (kept, Expansion::BudgetExceeded);
+        }
+        if value >= start_rr {
+            kept.push(value.with_timezone(&chrono_tz::Europe::Berlin));
+            if kept.len() >= usize::from(INSTANCE_CAP) {
+                return (kept, Expansion::CapReached);
+            }
+        }
+        if now() >= budget.deadline {
+            return (kept, Expansion::BudgetExceeded);
+        }
+    }
+    (kept, Expansion::Complete)
 }
 
 /// B13: Master OHNE RRULE aber MIT RDATE (gueltig per RFC 5545, real in
@@ -858,6 +1002,152 @@ END:VCALENDAR\r\n";
             limited,
             "D-02: das Cap-Signal muss aus RRuleResult durchgereicht werden"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-05 (SEC-03, D-08/D-09/D-10): Expansion unter Iterations- und
+    // Zeitbudget. Die Tests pruefen Iterationszahlen und Ergebnisse, nie eine
+    // gemessene Dauer; die Zeit kommt ueber eine Uhr-Closure.
+    // -----------------------------------------------------------------------
+
+    fn far_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3600)
+    }
+
+    /// Uhr, die fuer die ersten `fresh_calls` Aufrufe `t0` liefert und danach
+    /// `t0 + 1 h` (Frist `t0 + 1 s` ist dann abgelaufen).
+    fn scripted_clock(
+        t0: std::time::Instant,
+        fresh_calls: usize,
+    ) -> impl FnMut() -> std::time::Instant {
+        let mut calls = 0usize;
+        move || {
+            calls += 1;
+            if calls <= fresh_calls {
+                t0
+            } else {
+                t0 + std::time::Duration::from_secs(3600)
+            }
+        }
+    }
+
+    #[test]
+    fn rrule_budget_expand_hourly_from_1970_exceeds() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(1970, 1, 1, 0, 0, 0)
+            .unwrap();
+        let set = build_rruleset(dtstart, "FREQ=HOURLY;BYMINUTE=0", &[], &[]).unwrap();
+        let (window_start, window_end) = wide_window();
+        let budget = ExpansionBudget {
+            max_iterations: 1000,
+            deadline: far_deadline(),
+        };
+        let (dates, outcome) = expand_budgeted(set, window_start, window_end, &budget);
+        assert!(dates.is_empty(), "{} Treffer", dates.len());
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+    }
+
+    #[test]
+    fn rrule_budget_expand_expired_deadline() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 1, 10, 0, 0)
+            .unwrap();
+        let set = build_rruleset(dtstart, "FREQ=DAILY;COUNT=5", &[], &[]).unwrap();
+        let (window_start, window_end) = wide_window();
+        let budget = ExpansionBudget {
+            max_iterations: 1_000_000,
+            deadline: std::time::Instant::now(),
+        };
+        let (dates, outcome) = expand_budgeted(set, window_start, window_end, &budget);
+        assert!(dates.is_empty(), "{} Treffer", dates.len());
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+    }
+
+    /// Fester Planungsstand-Fixture: Fenster 2026-11-22 .. 2027-11-29 (Literale,
+    /// nie `Utc::now()`), Serie stuendlich seit 2010-01-01 (~148k Iterationen bis
+    /// zum 367er-Cap). Schlaegt der erste Assert fehl, liegt `MAX_SERIES_ITERATIONS`
+    /// unter dem realen Bedarf; der zweite beweist, dass die Fixture wirklich
+    /// mehr als 140k Iterationen braucht.
+    #[test]
+    fn rrule_budget_legit_hourly_since_2010_completes() {
+        let dtstart = chrono_tz::UTC
+            .with_ymd_and_hms(2010, 1, 1, 0, 0, 0)
+            .unwrap();
+        let window_start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2026, 11, 22, 0, 0, 0)
+            .unwrap();
+        let window_end = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 11, 29, 0, 0, 0)
+            .unwrap();
+
+        let set = build_rruleset(dtstart, "FREQ=HOURLY", &[], &[]).unwrap();
+        let budget = ExpansionBudget {
+            max_iterations: MAX_SERIES_ITERATIONS,
+            deadline: far_deadline(),
+        };
+        let (dates, outcome) = expand_budgeted(set, window_start, window_end, &budget);
+        assert_ne!(
+            outcome,
+            Expansion::BudgetExceeded,
+            "MAX_SERIES_ITERATIONS liegt unter dem Bedarf einer legitimen Stundenserie seit 2010"
+        );
+        assert_eq!(dates.len(), usize::from(INSTANCE_CAP));
+
+        let set = build_rruleset(dtstart, "FREQ=HOURLY", &[], &[]).unwrap();
+        let tight = ExpansionBudget {
+            max_iterations: 140_000,
+            deadline: far_deadline(),
+        };
+        let (_, outcome) = expand_budgeted(set, window_start, window_end, &tight);
+        assert_eq!(
+            outcome,
+            Expansion::BudgetExceeded,
+            "die Fixture muss mehr als 140_000 Iterationen brauchen, sonst misst der Test nichts"
+        );
+    }
+
+    /// Die Frist wird nach JEDEM gelieferten Treffer geprueft, nicht nur in
+    /// Intervallen: eine Uhr, die ab dem 4. Aufruf abgelaufen ist, stoppt eine
+    /// 40-Treffer-Serie nach hoechstens 3 behaltenen Terminen.
+    #[test]
+    fn rrule_budget_deadline_checked_every_hit() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 1, 10, 0, 0)
+            .unwrap();
+        let set = build_rruleset(dtstart, "FREQ=DAILY;COUNT=40", &[], &[]).unwrap();
+        let (window_start, window_end) = wide_window();
+        let t0 = std::time::Instant::now();
+        let budget = ExpansionBudget {
+            max_iterations: 1_000_000,
+            deadline: t0 + std::time::Duration::from_secs(1),
+        };
+        let mut clock = scripted_clock(t0, 3);
+        let (dates, outcome) =
+            expand_budgeted_with_clock(set, window_start, window_end, &budget, &mut clock);
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+        assert!(dates.len() <= 3, "{} behaltene Termine", dates.len());
+    }
+
+    /// Checker-Szenario: dichte Schritte, seltene Treffer (29. Februar stuendlich
+    /// ab Jahr 1). Die Uhr ist ab dem zweiten Aufruf abgelaufen; es darf hoechstens
+    /// ein `next()` laufen. Kein Zeitvergleich -- der Test endet schnell, weil die
+    /// Schleife nach dem ersten Treffer stoppt.
+    #[test]
+    fn rrule_budget_sparse_rule_bounded() {
+        let dtstart = chrono_tz::UTC.with_ymd_and_hms(1, 1, 1, 0, 0, 0).unwrap();
+        let set = build_rruleset(dtstart, "FREQ=HOURLY;BYMONTH=2;BYMONTHDAY=29", &[], &[])
+            .expect("Jahr 1 muss der Validator akzeptieren");
+        let (window_start, window_end) = wide_window();
+        let t0 = std::time::Instant::now();
+        let budget = ExpansionBudget {
+            max_iterations: 1_000_000,
+            deadline: t0 + std::time::Duration::from_secs(1),
+        };
+        let mut clock = scripted_clock(t0, 1);
+        let (dates, outcome) =
+            expand_budgeted_with_clock(set, window_start, window_end, &budget, &mut clock);
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+        assert!(dates.len() <= 1, "{} behaltene Termine", dates.len());
     }
 
     #[test]
