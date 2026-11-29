@@ -6579,4 +6579,102 @@ SUMMARY:Alt"])
             );
         });
     }
+
+    // -----------------------------------------------------------------------
+    // 06-06 (D-10, Task 3): Schutz-UIDs und Warnungen sind begrenzt.
+    // -----------------------------------------------------------------------
+
+    /// Mehr als 1_000 Schutz-UIDs -> der Persist verhaelt sich wie bei erschoepftem
+    /// Feed-Budget: nur upserten, kein Generation-Delete (V bleibt).
+    #[test]
+    fn protected_uids_over_limit_skips_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            persist_feed_occurrences(&pool, 1, 10, &[occ_for("E"), occ_for("V")], "gen-1")
+                .await
+                .expect("gen 1");
+
+            let protected: Vec<String> = (0..1_001).map(|i| format!("p{i}")).collect();
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &[occ_for("E"), occ_for("N")],
+                "gen-2",
+                &PersistGuards {
+                    protected_uids: &protected,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("gen 2");
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids, vec!["E", "N", "V"], "V darf nicht geloescht werden");
+
+            // Gegenprobe: genau 1_000 Schutz-UIDs loesen den normalen Delete aus.
+            let at_limit: Vec<String> = (0..1_000).map(|i| format!("p{i}")).collect();
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &[occ_for("E")],
+                "gen-3",
+                &PersistGuards {
+                    protected_uids: &at_limit,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("gen 3");
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids, vec!["E"], "bis 1_000 UIDs laeuft der Delete normal");
+        });
+    }
+
+    /// 60 Serien mit unbekannter Frequenz -> 50 Einzelwarnungen plus eine
+    /// Sammelzeile; feed-weite Zeilen (D-04) bleiben ungekuerzt.
+    #[test]
+    fn warnings_capped_per_feed() {
+        let mut events: Vec<String> = (0..60)
+            .map(|i| {
+                format!("UID:bad{i}\nDTSTART:20270104T100000Z\nRRULE:FREQ=FOO\nSUMMARY:Serie {i}")
+            })
+            .collect();
+        // D-04: Einzeltermin mit Ende vor dem Start -> "1 Termin ... korrigiert".
+        events.push(
+            "UID:fix\nDTSTART:20270301T100000Z\nDTEND:20270301T090000Z\nSUMMARY:Kaputt".to_string(),
+        );
+        let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+
+        let mapped = map_events_budgeted(&refs, &MappingBudget::production());
+
+        let per_series = mapped
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("Serie '"))
+            .count();
+        assert_eq!(per_series, 50, "{:?}", mapped.warnings);
+        let summary_lines: Vec<&String> = mapped
+            .warnings
+            .iter()
+            .filter(|w| w.contains("weitere Hinweise"))
+            .collect();
+        assert_eq!(
+            summary_lines,
+            vec!["\u{2026} und 10 weitere Hinweise zu diesem Feed (Details im Protokoll)"],
+            "{:?}",
+            mapped.warnings
+        );
+        assert!(
+            mapped
+                .warnings
+                .iter()
+                .any(|w| w == "1 Termin mit ungültiger Endzeit korrigiert"),
+            "D-04-Zeile darf nie gekuerzt werden: {:?}",
+            mapped.warnings
+        );
+        assert_eq!(mapped.warnings.len(), 52, "{:?}", mapped.warnings);
+        assert_eq!(mapped.protected_uids.len(), 60);
+    }
 }
