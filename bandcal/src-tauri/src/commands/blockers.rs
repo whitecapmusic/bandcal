@@ -129,6 +129,22 @@ pub(crate) struct FeedRow {
     /// erste Fassung dieses Fixes hatte exakt diesen Fehler und feuerte im
     /// Normalbetrieb nie (400 Tage taeglicher Sync = 0 Vollabrufe).
     pub(crate) last_full_fetch_at: Option<String>,
+    /// Vom Nutzer vergebene Feed-Bezeichnung (kann leer sein). Dient nur dazu,
+    /// Warnungen einem Feed zuzuordnen (siehe [`feed_warning_prefix`]).
+    pub(crate) label: String,
+}
+
+/// Praefix einer Feed-Warnung im Toast: `Max ('Google privat')`, bei leerem
+/// oder nur aus Leerraum bestehendem Label `Max`. Nimmt bewusst nur Namen und
+/// Label entgegen -- die Feed-URL kann Zugriffstoken tragen und darf nie in
+/// einer Warnung auftauchen (T-06-21).
+fn feed_warning_prefix(member_name: &str, label: &str) -> String {
+    let label = label.trim();
+    if label.is_empty() {
+        member_name.to_string()
+    } else {
+        format!("{member_name} ('{label}')")
+    }
 }
 
 /// HI-02 A: Nach wie vielen Tagen ohne VOLLABRUF der gespeicherte
@@ -1788,7 +1804,7 @@ pub(crate) async fn sync_all_feeds_inner(
     // Per D-15 already-imported feed blockers stay in the DB (no active cleanup).
     let rows = sqlx::query(
         "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_full_fetch_at, \
-         m.name as member_name \
+         mf.label, m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
          WHERE mf.enabled = 1 AND m.active = 1",
@@ -1807,6 +1823,7 @@ pub(crate) async fn sync_all_feeds_inner(
             etag: r.get("etag"),
             last_modified: r.get("last_modified"),
             last_full_fetch_at: r.get("last_full_fetch_at"),
+            label: r.get("label"),
         })
         .collect();
 
@@ -1846,7 +1863,11 @@ pub(crate) async fn sync_all_feeds_inner(
                 // Feed-/RRULE-Warnungen mit Mitgliedsname praefigieren (Toast-
                 // Zeile in Plan 03-07).
                 for w in warnings {
-                    feed_warnings.push(format!("{}: {}", feed.member_name, w));
+                    feed_warnings.push(format!(
+                        "{}: {}",
+                        feed_warning_prefix(&feed.member_name, &feed.label),
+                        w
+                    ));
                 }
                 (true, None)
             }
@@ -2002,7 +2023,7 @@ pub async fn sync_single_member_feed(
     // `AND m.active = 1` here too — the change is trivial.
     let rows = sqlx::query(
         "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, mf.last_full_fetch_at, \
-         m.name as member_name \
+         mf.label, m.name as member_name \
          FROM member_feeds mf \
          JOIN members m ON m.id = mf.member_id \
          WHERE mf.enabled = 1 AND mf.member_id = ?",
@@ -2022,6 +2043,7 @@ pub async fn sync_single_member_feed(
             etag: r.get("etag"),
             last_modified: r.get("last_modified"),
             last_full_fetch_at: r.get("last_full_fetch_at"),
+            label: r.get("label"),
         })
         .collect();
 
@@ -2038,7 +2060,11 @@ pub async fn sync_single_member_feed(
                 // Gegencheck B7: der Einzel-Member-Sync-Pfad befuellt
                 // feed_warnings identisch zum Bulk-Pfad (sync_all_feeds_inner).
                 for w in warnings {
-                    feed_warnings.push(format!("{}: {}", feed.member_name, w));
+                    feed_warnings.push(format!(
+                        "{}: {}",
+                        feed_warning_prefix(&feed.member_name, &feed.label),
+                        w
+                    ));
                 }
                 (true, None)
             }
@@ -5647,6 +5673,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
             etag: etag.map(str::to_string),
             last_modified: None,
             last_full_fetch_at: last_full_fetch_at.map(str::to_string),
+            label: String::new(),
         }
     }
 
@@ -5777,6 +5804,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                     etag: r.get("etag"),
                     last_modified: r.get("last_modified"),
                     last_full_fetch_at: r.get("last_full_fetch_at"),
+                    label: String::new(),
                 }
             }
 
@@ -7828,5 +7856,41 @@ END:VCALENDAR
                 "{warnings:?}"
             );
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-09 Task 3: Feed-Label im Warnungs-Praefix.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn feed_warning_prefix_with_label() {
+        assert_eq!(
+            feed_warning_prefix("Max", "Google privat"),
+            "Max ('Google privat')"
+        );
+    }
+
+    #[test]
+    fn feed_warning_prefix_without_label() {
+        assert_eq!(feed_warning_prefix("Max", ""), "Max");
+        assert_eq!(feed_warning_prefix("Max", "   "), "Max");
+    }
+
+    /// T-06-21: die Feed-URL (kann Zugriffstoken tragen) darf nie in eine
+    /// Warnzeile gelangen -- weder mit noch ohne Label.
+    #[test]
+    fn feed_warning_prefix_never_contains_url() {
+        let mut feed = feed_row_with(None, None);
+        feed.url = "https://x.example/feed.ics?token=abc".to_string();
+        for label in ["", "Google privat"] {
+            feed.label = label.to_string();
+            let line = format!(
+                "{}: {}",
+                feed_warning_prefix(feed.member_name.as_str(), feed.label.as_str()),
+                empty_feed_warning(2)
+            );
+            assert!(!line.contains("https://"), "{line}");
+            assert!(!line.contains("token"), "{line}");
+        }
     }
 }
