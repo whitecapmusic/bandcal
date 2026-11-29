@@ -703,7 +703,16 @@ fn map_calendar_to_occurrences(
             master_end_berlin = fallback_end(dtstart_berlin, all_day).0;
             series_repaired = true;
         }
-        let duration = master_end_berlin - dtstart_berlin;
+        // AVL-07: Spanne einmal pro Serie aus dem jahr-geprueften Master-Ende
+        // (Schicht a), nie aus dem rohen ComputedEnd. Ganztaegig in Kalendertagen
+        // (DST-Tage haben 23/25 h), timed als exakte Dauer.
+        let span = if all_day {
+            let days =
+                (master_end_berlin.date_naive() - dtstart_berlin.date_naive()).num_days() + 1;
+            crate::recurrence::SeriesSpan::AllDayDays(u32::try_from(days.max(1)).unwrap_or(1))
+        } else {
+            crate::recurrence::SeriesSpan::Exact(master_end_berlin - dtstart_berlin)
+        };
         let summary = resolve_title(master, member_name);
 
         let exdates =
@@ -752,7 +761,7 @@ fn map_calendar_to_occurrences(
             .into_iter()
             .map(|start| {
                 let occ =
-                    crate::recurrence::master_occurrence(uid, start, duration, summary.clone());
+                    crate::recurrence::master_occurrence_span(uid, start, span, summary.clone());
                 let (occ, capped) = cap_instance_end(occ, all_day);
                 if capped {
                     instance_caps += 1;
