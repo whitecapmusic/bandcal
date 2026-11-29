@@ -19,10 +19,11 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
+const mockTriggerMemberSync = vi.fn();
 vi.mock('@/hooks/useSyncState', () => ({
   useSyncState: () => ({
     isSyncing: false,
-    triggerMemberSync: vi.fn(),
+    triggerMemberSync: (...args: unknown[]) => mockTriggerMemberSync(...args) as Promise<void>,
   }),
 }));
 
@@ -143,5 +144,35 @@ describe('FeedChipList — Leer-Feed-Hinweis (Phase 6 S1)', () => {
     const svg = row?.querySelector('svg');
     expect(svg).not.toBeNull();
     expect(svg).toHaveAttribute('aria-hidden', 'true');
+  });
+});
+
+// C-WR-01: Der Sync-Button schreibt last_error / empty_kept_blockers in die DB;
+// ohne onFeedsChanged bleiben Amber-Hinweis und Fehlerzeile im offenen Modal
+// veraltet. Geprüft wird die Naht Button -> Hook -> Callback, nicht nur die Seiten.
+describe('FeedChipList — Sync-Button aktualisiert die Feed-Daten (C-WR-01)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('ruft onFeedsChanged erst NACH dem aufgelösten triggerMemberSync genau einmal auf', async () => {
+    let resolveSync!: () => void;
+    mockTriggerMemberSync.mockReturnValue(
+      new Promise<void>((resolve) => {
+        resolveSync = resolve;
+      }),
+    );
+    const onFeedsChanged = vi.fn();
+    render(<FeedChipList memberId={7} feeds={[testFeed]} onFeedsChanged={onFeedsChanged} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Sync$/ }));
+
+    expect(mockTriggerMemberSync).toHaveBeenCalledWith(7);
+    expect(onFeedsChanged).not.toHaveBeenCalled();
+
+    resolveSync();
+    await waitFor(() => {
+      expect(onFeedsChanged).toHaveBeenCalledTimes(1);
+    });
   });
 });
