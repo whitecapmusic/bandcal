@@ -232,6 +232,14 @@ pub(crate) struct MappedFeed {
     /// dessen Termine alle herausgefiltert wurden (> 0, kein Hinweis). Aus
     /// `occurrences.is_empty()` laesst sich das NICHT ableiten.
     pub(crate) raw_event_count: usize,
+    /// B-WR-01: das Mapping wurde durch ein BERECHNUNGSBUDGET abgebrochen oder
+    /// gekuerzt (Feed-Budget oder eine Serie mit `Expansion::BudgetExceeded`).
+    /// Dann speichert `ingest_feed_body` weder ETag noch Last-Modified: ein
+    /// spaeterer 304 wuerde den Teilimport samt seiner Warnung einfrieren. NICHT
+    /// gesetzt bei rein inhaltlich bedingten Auslassungen (nicht unterstuetzte
+    /// RRULE, SECONDLY/MINUTELY, RDATE-Limit, Schutz-UID-Limit) -- die ergaeben
+    /// bei jedem Vollabruf dasselbe.
+    pub(crate) incomplete_budget: bool,
 }
 
 /// Schutz-Eingaben fuer den Persist (D-05/D-06). `Default` = keine Schutz-UIDs
@@ -641,8 +649,11 @@ fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
 }
 
 /// D-07: Nutzer-Warnung fuer eine uebersprungene Serie (UI-SPEC-Text, echte
-/// Umlaute, Gedankenstrich U+2013, kein Schlusspunkt). Wird bei jedem Sync
-/// erneut gezeigt; Plan 06-05 (D-08) nutzt denselben Text wieder.
+/// Umlaute, Gedankenstrich U+2013, kein Schlusspunkt). Wird bei jedem VOLLEN
+/// Sync-Lauf erneut gezeigt; antwortet der Server auf den Conditional GET mit
+/// 304 (unveraenderter Feed), findet kein Mapping statt und die Warnung
+/// entfaellt, bis der Conditional-GET-Zustand altert (`CONDITIONAL_GET_MAX_AGE_DAYS`)
+/// oder sich der Feed aendert. Plan 06-05 (D-08) nutzt denselben Text wieder.
 fn skip_warning_unsupported(summary: &str) -> String {
     format!(
         "Serie '{summary}' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten"
@@ -892,6 +903,8 @@ fn map_calendar_to_feed_budgeted(
     let feed_deadline = std::time::Instant::now() + budget.feed_time;
     let feed_cap = budget.max_feed_occurrences;
     let mut feed_budget_hit = false;
+    // B-WR-01: mindestens eine Serie endete mit `Expansion::BudgetExceeded`.
+    let mut series_budget_exceeded = false;
 
     // Pass 2: pro UID-Gruppe verarbeiten.
     for uid in &group_order {
@@ -1135,6 +1148,7 @@ fn map_calendar_to_feed_budgeted(
                 // der Serie importiert wird, die alten Blocker duerfen nicht frei
                 // werden.
                 protected_uids.insert(uid.clone());
+                series_budget_exceeded = true;
                 // D-10: war es die Feed-Frist (nicht die Serienfrist), gilt das
                 // Feed-Budget als erschoepft -- der Persist loescht dann nichts.
                 if std::time::Instant::now() >= feed_deadline {
@@ -1293,6 +1307,7 @@ fn map_calendar_to_feed_budgeted(
         protected_uids: protected_uids.into_iter().collect(),
         feed_budget_hit,
         raw_event_count,
+        incomplete_budget: feed_budget_hit || series_budget_exceeded,
     }
 }
 
@@ -1379,13 +1394,25 @@ pub(crate) async fn ingest_feed_body(
     // etag/last_modified (FEED-11/D-04). WHERE id = ? statt des fruegeren
     // fragilen URL-Matches (member_id, url) -- die id ist jetzt ueberall ueber
     // FeedRow.id verfuegbar.
+    //
+    // B-WR-01: nach einem durch das Berechnungsbudget (Wallclock) gekuerzten
+    // Mapping KEINE Validatoren speichern -- sonst beantwortet der Server den
+    // naechsten Sync mit 304, der Teilimport samt Warnung bliebe bis zu
+    // CONDITIONAL_GET_MAX_AGE_DAYS eingefroren. Ohne etag/last_modified geht der
+    // naechste Sync ohne Conditional-GET-Header raus und expandiert neu.
+    // `last_full_fetch_at` bleibt wie bisher.
+    let (etag, last_modified) = if mapped.incomplete_budget {
+        (None, None)
+    } else {
+        (fetched.etag.clone(), fetched.last_modified.clone())
+    };
     sqlx::query(
         "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?, last_error = NULL, \
          etag = ?, last_modified = ? WHERE id = ?"
     )
     .bind(upsert_count as i64)
-    .bind(&fetched.etag)
-    .bind(&fetched.last_modified)
+    .bind(&etag)
+    .bind(&last_modified)
     .bind(feed.id)
     .execute(db)
     .await
