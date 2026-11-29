@@ -5826,6 +5826,99 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
         });
     }
 
+    /// Ganztaegige Tagesserie 01.12.2026 .. UNTIL (62 Tage bis 31.01.2027).
+    fn until_series(until: &str) -> String {
+        format!(
+            "UID:G\nDTSTART;VALUE=DATE:20261201\nRRULE:FREQ=DAILY;UNTIL={until}\nSUMMARY:Urlaub"
+        )
+    }
+
+    /// Anzahl Zeilen von Feed 10 mit exakt dieser `last_seen_sync`-Generation.
+    async fn rows_with_generation(pool: &sqlx::SqlitePool, generation: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blockers WHERE feed_id = 10 AND source = 'feed' \
+             AND last_seen_sync = ?",
+        )
+        .bind(generation)
+        .fetch_one(pool)
+        .await
+        .expect("generation count")
+    }
+
+    /// AVL-01 (Schluesselstabilitaet): dieselbe Serie mit `UNTIL=...Z` und mit
+    /// schwebendem `UNTIL=20270131` liefert dieselben 62 `feed_uid`s -- die
+    /// bereits importierten Instanzen werden an Ort und Stelle aktualisiert,
+    /// keine wird geloescht. Die 62 im zweiten Mapping werden ausdruecklich
+    /// geprueft: die Zeilenzahl allein bliebe durch den 06-04-Schutz auch ohne
+    /// Fix gruen.
+    #[test]
+    fn until_key_stability_across_z_forms() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let first = map_and_persist(&pool, &[&until_series("20270131T225959Z")], "gen-1").await;
+            assert_eq!(first.occurrences.len(), 62);
+            let uids_gen1 = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_gen1.len(), 62, "{uids_gen1:?}");
+
+            let second = map_and_persist(&pool, &[&until_series("20270131")], "gen-2").await;
+            assert_eq!(
+                second.occurrences.len(),
+                62,
+                "die Serie muss expandiert werden, nicht nur geschuetzt sein"
+            );
+            assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+            assert!(second.protected_uids.is_empty(), "nicht uebersprungen");
+
+            let uids_gen2 = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_gen2, uids_gen1, "identische feed_uid-Menge");
+            assert_eq!(
+                rows_with_generation(&pool, "gen-1").await,
+                0,
+                "alle Zeilen wurden per Upsert auf gen-2 gehoben"
+            );
+            assert_eq!(rows_with_generation(&pool, "gen-2").await, 62);
+        });
+    }
+
+    /// AVL-01: Zeilen aus gen-1 bleiben erhalten, wenn die Serie in gen-2 wegen
+    /// eines unlesbaren UNTIL uebersprungen wird (geschuetzt, D-07-Warnung);
+    /// ist der UNTIL in gen-3 schwebend/lesbar, expandiert sie wieder mit
+    /// denselben Schluesseln.
+    #[test]
+    fn until_skipped_then_fixed_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let first = map_and_persist(&pool, &[&until_series("20270131T225959Z")], "gen-1").await;
+            assert_eq!(first.occurrences.len(), 62);
+            let uids_gen1 = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_gen1.len(), 62);
+
+            // gen-2: UNTIL unlesbar -> Serie uebersprungen, UID geschuetzt.
+            let second = map_and_persist(&pool, &[&until_series("2027-01-31")], "gen-2").await;
+            assert!(second.occurrences.is_empty());
+            assert_eq!(second.protected_uids, vec!["G".to_string()]);
+            assert_eq!(
+                second.warnings,
+                vec![
+                    "Serie 'Urlaub' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten"
+                        .to_string()
+                ]
+            );
+            assert_eq!(feed_uids_of_feed_10(&pool).await, uids_gen1);
+
+            // gen-3: schwebender UNTIL -> wieder 62 Instanzen, gleiche Schluessel.
+            let third = map_and_persist(&pool, &[&until_series("20270131")], "gen-3").await;
+            assert_eq!(third.occurrences.len(), 62);
+            assert!(third.warnings.is_empty(), "{:?}", third.warnings);
+            assert_eq!(feed_uids_of_feed_10(&pool).await, uids_gen1);
+            assert_eq!(rows_with_generation(&pool, "gen-3").await, 62);
+        });
+    }
+
     /// T-06-08: UIDs sind Angreifer-Daten. `%`/`_` in einer geschuetzten UID
     /// duerfen keine Nachbar-UID stempeln (kein LIKE-Wildcard).
     #[test]
