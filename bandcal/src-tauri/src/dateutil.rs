@@ -521,6 +521,32 @@ mod tests {
         assert_eq!(parse_ics_duration("garbage"), None);
     }
 
+    /// SEC-04: ein feindlicher DURATION-Wert darf NIE paniken (Overflow in einer
+    /// Komponente oder in der Summe liefert `None`).
+    #[test]
+    fn duration_overflow_parse_no_panic() {
+        for input in [
+            "P99999999999999D",
+            "PT99999999999999H",
+            "PT99999999999999999M",
+            // Jede Komponente passt fuer sich in chronos Bereich, die Summe nicht.
+            "P100000000000DT2000000000000H",
+        ] {
+            let result = std::panic::catch_unwind(|| parse_ics_duration(input));
+            assert!(result.is_ok(), "parse_ics_duration paniked fuer {input}");
+            assert_eq!(result.unwrap(), None, "Overflow muss None liefern: {input}");
+        }
+    }
+
+    /// RFC 5545 `dur-week`: P1W = 7 Tage. Die Wochenform ist exklusiv.
+    #[test]
+    fn duration_week_form_parses() {
+        assert_eq!(parse_ics_duration("P1W"), Some(chrono::Duration::days(7)));
+        assert_eq!(parse_ics_duration("P2W"), Some(chrono::Duration::days(14)));
+        assert_eq!(parse_ics_duration("P1W2D"), None);
+        assert_eq!(parse_ics_duration("P1WT2H"), None);
+    }
+
     /// BE-ERR-04 / D-13 (Phase 15): A Berlin-wallclock-as-UTC ".000Z" string
     /// stored in the DB MUST be byte-identical to format_utc_canonical of the
     /// same chrono::DateTime<Utc>, otherwise lexicographic comparison breaks.

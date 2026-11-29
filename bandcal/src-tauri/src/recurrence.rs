@@ -359,6 +359,17 @@ mod tests {
     use chrono::TimeZone;
     use icalendar::{Calendar, CalendarComponent, Component};
 
+    /// SEC-04: `master_occurrence` darf bei einer Dauer, die `start + duration`
+    /// ueberlaufen laesst, nicht paniken (Ende bleibt > Start).
+    #[test]
+    fn duration_overflow_master_occurrence_no_panic() {
+        let start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 1, 10, 0, 0)
+            .unwrap();
+        let occ = master_occurrence("x@test", start, chrono::TimeDelta::MAX, "T".to_string());
+        assert!(occ.end > occ.start);
+    }
+
     // -----------------------------------------------------------------------
     // ICS-Fixtures (Wave 0, RESEARCH.md § "Konkrete DST-Testfixture-Werte" --
     // woertlich uebernommen, plus RDATE-only/EXDATE-Varianten fuer B13).

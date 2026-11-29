@@ -2237,6 +2237,45 @@ END:VCALENDAR\r\n";
         );
     }
 
+    /// SEC-04: ein VEVENT mit uebergrosser DURATION darf nicht paniken, sondern
+    /// bekommt das D-03-Fallback-Ende (Start + 1 h); das Nachbar-VEVENT bleibt
+    /// unberuehrt. Ruft `map_calendar_to_occurrences` bewusst DIREKT (nicht ueber
+    /// `guard_mapping`), sonst bliebe ein Revert hinter `catch_unwind` gruen.
+    #[test]
+    fn duration_overflow_map_calendar_repairs_end() {
+        let ics = "\
+BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+BEGIN:VEVENT\r\n\
+UID:overflow@test\r\n\
+DTSTART:20270101T100000Z\r\n\
+DURATION:P100000000D\r\n\
+SUMMARY:Overflow\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:normal@test\r\n\
+DTSTART:20270102T100000Z\r\n\
+DTEND:20270102T120000Z\r\n\
+SUMMARY:Normal\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let calendar: icalendar::Calendar = ics.parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, _warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+
+        assert_eq!(occurrences.len(), 2);
+        let overflow = occurrences
+            .iter()
+            .find(|o| o.feed_uid == "overflow@test")
+            .expect("Overflow-Termin muss gemappt werden");
+        assert_eq!(overflow.start_at, "2027-01-01T11:00:00.000Z");
+        assert_eq!(
+            overflow.end_at, "2027-01-01T12:00:00.000Z",
+            "uebergrosse DURATION -> Start + 1 h (D-03)"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // FEED-10 (Task 3, AUD-062): Skip-Zaehler zaehlt nur aktive Mitglieder.
     // -----------------------------------------------------------------------
