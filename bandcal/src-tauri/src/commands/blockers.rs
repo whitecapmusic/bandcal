@@ -5580,4 +5580,138 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
             assert_eq!(event_count, count_2 as i64);
         });
     }
+
+    // -----------------------------------------------------------------------
+    // 06-04 (D-17): Events ohne UID/DTSTART werden nur geloggt; die (Master-)UID
+    // wird geschuetzt, damit ein defekter Eintrag das Mitglied nicht frei macht.
+    // -----------------------------------------------------------------------
+
+    /// D-17: Serien-Master mit RRULE, aber ohne DTSTART -> UID geschuetzt, keine
+    /// Nutzer-Warnung, importierte Zeilen bleiben (das normale Event E loest den
+    /// Generation-Delete aus).
+    #[test]
+    fn d17_master_without_dtstart_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let good =
+                "UID:M\nDTSTART;VALUE=DATE:20270111\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M";
+            let broken = "UID:M\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M";
+
+            map_and_persist(&pool, &[good, SINGLE_E], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "M#"), 3, "{uids:?}");
+
+            let second = map_and_persist(&pool, &[broken, SINGLE_E], "gen-2").await;
+            assert!(second.protected_uids.contains(&"M".to_string()));
+            assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "M#"), 3, "{uids:?}");
+        });
+    }
+
+    /// D-17: Einzeltermin ohne DTSTART -> UID geschuetzt, Zeile bleibt.
+    #[test]
+    fn d17_single_without_dtstart_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let good = "UID:M\nDTSTART:20270310T100000Z\nDTEND:20270310T110000Z\nSUMMARY:Einzel M";
+            let broken = "UID:M\nSUMMARY:Einzel M";
+
+            map_and_persist(&pool, &[good, SINGLE_E], "gen-1").await;
+            let second = map_and_persist(&pool, &[broken, SINGLE_E], "gen-2").await;
+            assert!(second.protected_uids.contains(&"M".to_string()));
+            assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert!(uids.iter().any(|u| u == "M"), "M bleibt: {uids:?}");
+        });
+    }
+
+    /// D-17 (Gegenprobe): ein Einzeltermin VOR dem Fenster-Cutoff ist KEIN
+    /// Schutzfall -- sonst blieben vergangene Blocker ewig stehen.
+    #[test]
+    fn d17_past_single_is_not_protected() {
+        let calendar: icalendar::Calendar = ics_with(&["UID:old@test
+DTSTART:20190101T100000Z
+DTEND:20190101T110000Z
+SUMMARY:Alt"])
+        .parse()
+        .unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(mapped.occurrences.is_empty());
+        assert!(
+            mapped.protected_uids.is_empty(),
+            "{:?}",
+            mapped.protected_uids
+        );
+    }
+
+    /// D-17: Override ohne DTSTART -> Master-UID geschuetzt, die uebrigen
+    /// Serien-Instanzen werden weiter ausgegeben.
+    #[test]
+    fn d17_override_without_dtstart_protects_master() {
+        let calendar: icalendar::Calendar = ics_with(&[
+            "UID:M\nDTSTART;VALUE=DATE:20270111\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M",
+            "UID:M\nRECURRENCE-ID;VALUE=DATE:20270118\nSUMMARY:Override ohne Start",
+        ])
+        .parse()
+        .unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(
+            mapped.protected_uids.contains(&"M".to_string()),
+            "{:?}",
+            mapped.protected_uids
+        );
+        assert_eq!(
+            mapped
+                .occurrences
+                .iter()
+                .filter(|o| o.feed_uid.starts_with("M#"))
+                .count(),
+            3,
+            "die restlichen Instanzen bleiben erhalten"
+        );
+    }
+
+    /// D-17: VEVENT ohne UID -> nichts zu schuetzen, nur Log; kein Panic, keine
+    /// Okkurrenz, keine Warnung.
+    #[test]
+    fn d17_event_without_uid_is_ignored() {
+        let calendar: icalendar::Calendar =
+            ics_with(&["DTSTART:20270301T100000Z\nDTEND:20270301T110000Z\nSUMMARY:Ohne UID"])
+                .parse()
+                .unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(mapped.occurrences.is_empty());
+        assert!(mapped.warnings.is_empty());
+        assert!(mapped.protected_uids.is_empty());
+    }
+
+    /// D-17: masterloser Override (nur RECURRENCE-ID-Events im Feed) ohne
+    /// DTSTART -> UID geschuetzt, importierte Zeile bleibt.
+    #[test]
+    fn d17_masterless_override_without_dtstart_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let good = "UID:O\nRECURRENCE-ID:20270118T100000Z\nDTSTART:20270119T100000Z\nDTEND:20270119T110000Z\nSUMMARY:Override O";
+            let broken = "UID:O\nRECURRENCE-ID:20270118T100000Z\nSUMMARY:Override O";
+
+            map_and_persist(&pool, &[good, SINGLE_E], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "O#"), 1, "{uids:?}");
+
+            let second = map_and_persist(&pool, &[broken, SINGLE_E], "gen-2").await;
+            assert!(second.protected_uids.contains(&"O".to_string()));
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "O#"), 1, "{uids:?}");
+        });
+    }
 }
