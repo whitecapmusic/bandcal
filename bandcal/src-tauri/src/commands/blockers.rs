@@ -625,6 +625,9 @@ fn map_calendar_to_feed(
     let mut groups: std::collections::HashMap<String, EventGroup<'_>> =
         std::collections::HashMap::new();
     let mut group_order: Vec<String> = Vec::new();
+    // D-05/D-17: UIDs, die im Feed stehen, aber uebersprungen werden. Ein Set
+    // (sortiert), damit der Persist je UID genau ein UPDATE ausfuehrt (T-06-10).
+    let mut protected_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for component in &calendar.components {
         let CalendarComponent::Event(event) = component else {
@@ -642,22 +645,29 @@ fn map_calendar_to_feed(
         if !groups.contains_key(&uid) {
             group_order.push(uid.clone());
         }
-        let group = groups.entry(uid).or_insert_with(|| EventGroup {
+        let group = groups.entry(uid.clone()).or_insert_with(|| EventGroup {
             master: None,
             overrides: Vec::new(),
         });
-        if event.get_recurrence_id().is_some() {
+        // D-17: Override ist, wer die RECURRENCE-ID-PROPERTY traegt -- nicht, wessen
+        // Wert sich parsen laesst. `get_recurrence_id()` liefert bei einem
+        // unparsebaren Wert None; dann wuerde das VEVENT als Master gelten und den
+        // echten Master ueberschreiben. So erreichen defekte Overrides die
+        // None-Zweige weiter unten, die die UID schuetzen.
+        if event.properties().get("RECURRENCE-ID").is_some() {
             group.overrides.push(event);
-        } else {
+        } else if group.master.is_none() {
             group.master = Some(event);
+        } else {
+            // Zweites VEVENT mit gleicher UID und ohne RECURRENCE-ID: der erste
+            // Master bleibt, die UID gilt im Zweifel als belegt.
+            log::warn!("Feed enthaelt mehrere Master-VEVENTs fuer UID {uid} -- UID geschuetzt");
+            protected_uids.insert(uid);
         }
     }
 
     let mut occurrences: Vec<FeedOccurrence> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    // D-05/D-17: UIDs, die im Feed stehen, aber uebersprungen werden. Ein Set
-    // (sortiert), damit der Persist je UID genau ein UPDATE ausfuehrt (T-06-10).
-    let mut protected_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // D-04: Anzahl reparierter Enden, nur fuer tatsaechlich aufgenommene Okkurrenzen.
     let mut repaired_ends: usize = 0;
 
@@ -5746,5 +5756,166 @@ SUMMARY:Alt"])
             let uids = feed_uids_of_feed_10(&pool).await;
             assert_eq!(uids_starting_with(&uids, "O#"), 1, "{uids:?}");
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-04 Gap (D-17): Gruppierung nach PRAESENZ der RECURRENCE-ID-Property.
+    // `get_recurrence_id()` liefert bei unparsebarem Wert None -- ein solches
+    // VEVENT darf weder den Master ueberschreiben noch stillschweigend
+    // verschwinden, sondern muss als (defekter) Override die UID schuetzen.
+    // -----------------------------------------------------------------------
+
+    const SERIES_M: &str =
+        "UID:M\nDTSTART;VALUE=DATE:20270111\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M";
+    /// Defekter Override: RECURRENCE-ID-Wert nicht parsebar, aber eigene
+    /// DTSTART/DTEND vorhanden (so wuerde er als Einzeltermin `M` gemappt).
+    const BROKEN_OVERRIDE_M: &str = "UID:M\nRECURRENCE-ID:garbage\nDTSTART:20270119T100000Z\nDTEND:20270119T110000Z\nSUMMARY:Override kaputt";
+
+    fn map_events(events: &[&str]) -> MappedFeed {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end)
+    }
+
+    /// Produktionsnaht `ingest_feed_body` fuer einen Feed-Body aus VEVENT-Bodies.
+    async fn ingest_events(pool: &sqlx::SqlitePool, events: &[&str]) {
+        let feed = feed_row_with(None, None);
+        let (window_start, window_end) = wide_window();
+        ingest_feed_body(
+            pool,
+            &feed,
+            FetchedFeed {
+                body: ics_with(events),
+                etag: None,
+                last_modified: None,
+            },
+            window_start,
+            window_end,
+        )
+        .await
+        .expect("ingest");
+    }
+
+    /// Defekter Override NACH dem Master (Produktionsnaht). Ohne Fix ueberschreibt
+    /// er den Master (`group.master = Some(event)`): `M` wird Einzeltermin, der
+    /// Generation-Delete entfernt alle `M#...`-Zeilen -> der erste
+    /// `uids_starting_with(.., "M#") == 3`-Assert bricht, ebenso
+    /// `protected_uids.contains("M")`.
+    #[test]
+    fn d17_gap_broken_override_after_master_keeps_series_via_seam() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            ingest_events(&pool, &[SERIES_M, SINGLE_E]).await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "M#"), 3, "{uids:?}");
+
+            ingest_events(&pool, &[SERIES_M, BROKEN_OVERRIDE_M, SINGLE_E]).await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(
+                uids_starting_with(&uids, "M#"),
+                3,
+                "Serien-Zeilen muessen trotz defektem Override ueberleben: {uids:?}"
+            );
+            assert!(
+                !uids.iter().any(|u| u == "M"),
+                "defekter Override darf nicht als Einzeltermin M gemappt werden: {uids:?}"
+            );
+
+            let mapped = map_events(&[SERIES_M, BROKEN_OVERRIDE_M, SINGLE_E]);
+            assert!(
+                mapped.protected_uids.contains(&"M".to_string()),
+                "{:?}",
+                mapped.protected_uids
+            );
+        });
+    }
+
+    /// Defekter Override VOR dem Master. Ohne Fix ueberschreibt der Master den
+    /// Override (er landet nie in `group.overrides`) -> `protected_uids` bleibt
+    /// leer und der `contains("M")`-Assert bricht.
+    #[test]
+    fn d17_gap_broken_override_before_master_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            map_and_persist(&pool, &[SERIES_M, SINGLE_E], "gen-1").await;
+            let second =
+                map_and_persist(&pool, &[BROKEN_OVERRIDE_M, SERIES_M, SINGLE_E], "gen-2").await;
+            assert!(
+                second.protected_uids.contains(&"M".to_string()),
+                "{:?}",
+                second.protected_uids
+            );
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "M#"), 3, "{uids:?}");
+            assert!(!uids.iter().any(|u| u == "M"), "{uids:?}");
+        });
+    }
+
+    /// Zweites VEVENT mit gleicher UID und OHNE RECURRENCE-ID nach dem echten
+    /// Master. Ohne Fix gewinnt das letzte (`group.master` ueberschrieben): M wird
+    /// Einzeltermin, die `M#...`-Zeilen verschwinden -> `M#`-Zaehl-Assert bricht.
+    /// Mit Fix gewinnt der erste Master, die UID ist geschuetzt.
+    #[test]
+    fn d17_gap_duplicate_master_keeps_first_and_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let duplicate =
+                "UID:M\nDTSTART:20270301T100000Z\nDTEND:20270301T110000Z\nSUMMARY:Doppelt M";
+
+            ingest_events(&pool, &[SERIES_M, SINGLE_E]).await;
+            ingest_events(&pool, &[SERIES_M, duplicate, SINGLE_E]).await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(
+                uids_starting_with(&uids, "M#"),
+                3,
+                "erster Master gewinnt, Serie bleibt: {uids:?}"
+            );
+            assert!(
+                !uids.iter().any(|u| u == "M"),
+                "Duplikat darf nicht als Einzeltermin gemappt werden: {uids:?}"
+            );
+
+            let mapped = map_events(&[SERIES_M, duplicate, SINGLE_E]);
+            assert!(
+                mapped.protected_uids.contains(&"M".to_string()),
+                "{:?}",
+                mapped.protected_uids
+            );
+        });
+    }
+
+    /// Regression-Guard: ein gueltiger Override (RECURRENCE-ID mit TZID) ersetzt
+    /// weiterhin genau seine Instanz und schuetzt nichts. Bricht, falls die
+    /// Praesenz-Gruppierung gueltige Overrides faelschlich aussortiert.
+    #[test]
+    fn d17_gap_valid_tzid_override_still_replaces_instance() {
+        let series = "UID:M\nDTSTART;TZID=Europe/Berlin:20270111T100000\nDTEND;TZID=Europe/Berlin:20270111T110000\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M";
+        let over = "UID:M\nRECURRENCE-ID;TZID=Europe/Berlin:20270118T100000\nDTSTART;TZID=Europe/Berlin:20270119T100000\nDTEND;TZID=Europe/Berlin:20270119T110000\nSUMMARY:Override M";
+        let mapped = map_events(&[series, over]);
+        assert!(
+            mapped.protected_uids.is_empty(),
+            "{:?}",
+            mapped.protected_uids
+        );
+        let starts: Vec<&str> = mapped
+            .occurrences
+            .iter()
+            .filter(|o| o.feed_uid.starts_with("M#"))
+            .map(|o| o.start_at.as_str())
+            .collect();
+        assert_eq!(starts.len(), 3, "{starts:?}");
+        assert!(
+            starts.contains(&"2027-01-19T10:00:00.000Z"),
+            "verschobene Instanz fehlt: {starts:?}"
+        );
+        assert!(
+            !starts.contains(&"2027-01-18T10:00:00.000Z"),
+            "Original-Instanz muss verdraengt sein: {starts:?}"
+        );
     }
 }
