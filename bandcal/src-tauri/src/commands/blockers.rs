@@ -237,8 +237,6 @@ pub(crate) struct PersistOutcome {
     pub(crate) upsert_count: usize,
     /// AVL-08/D-11: `Some(n)`, wenn der Feed roh leer war und n >= 1 noch
     /// wirksame Feed-Blocker (end_at >= jetzt) bestehen blieben. Sonst `None`.
-    // Uebergang: erst Task 2 (D-11-Toast-Zeile in `ingest_feed_body`) liest das Feld.
-    #[allow(dead_code)]
     pub(crate) kept_empty: Option<i64>,
 }
 
@@ -719,6 +717,20 @@ fn push_series_warning(warnings: &mut Vec<String>, dropped: &mut usize, message:
 fn feed_limit_warning() -> String {
     "Feed-Limit erreicht: weitere Serien übersprungen \u{2013} vorhandene Sperrtermine bleiben erhalten"
         .to_string()
+}
+
+/// D-11: Toast-Zeile, wenn ein Feed ohne jeden Termin geliefert wurde und `n`
+/// noch wirksame Sperrtermine stehen blieben (UI-SPEC "New and changed warning
+/// texts", echte Umlaute, U+2013, kein Schlusspunkt, Singular/Plural).
+fn empty_feed_warning(n: i64) -> String {
+    if n == 1 {
+        "Feed lieferte keine Termine \u{2013} 1 älterer Sperrtermin bleibt vorerst bestehen"
+            .to_string()
+    } else {
+        format!(
+            "Feed lieferte keine Termine \u{2013} {n} ältere Sperrtermine bleiben vorerst bestehen"
+        )
+    }
 }
 
 /// Test-Huelle um [`map_calendar_to_feed_budgeted`] mit dem Produktionsbudget.
@@ -1324,7 +1336,13 @@ pub(crate) async fn ingest_feed_body(
     .await
     .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds: {}", e))?;
 
-    Ok((upsert_count, mapped.warnings))
+    // D-11: feed-weite Zeile NACH den Serien-Warnungen (wie die Feed-Limit-Zeile).
+    let mut warnings = mapped.warnings;
+    if let Some(n) = outcome.kept_empty {
+        warnings.push(empty_feed_warning(n));
+    }
+
+    Ok((upsert_count, warnings))
 }
 
 pub(crate) async fn sync_member_feed_inner(
@@ -7549,6 +7567,266 @@ END:VCALENDAR
                 .expect("list");
             let feed = feeds.iter().find(|f| f.id == 10).expect("feed 10");
             assert_eq!(feed.empty_kept_blockers, Some(3));
+        });
+    }
+
+    async fn empty_kept_of_feed_10(pool: &sqlx::SqlitePool) -> Option<i64> {
+        sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT empty_kept_blockers FROM member_feeds WHERE id = 10",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("empty_kept_blockers")
+    }
+
+    async fn preset_empty_kept(pool: &sqlx::SqlitePool, n: i64) {
+        sqlx::query("UPDATE member_feeds SET empty_kept_blockers = ? WHERE id = 10")
+            .bind(n)
+            .execute(pool)
+            .await
+            .expect("preset");
+    }
+
+    /// Festes Zukunftsfenster 2098-01-01 .. 2099-01-01 (Berlin), Literale, damit
+    /// `end_at >= jetzt` fuer Jahrzehnte wahr bleibt.
+    fn far_future_window() -> (
+        chrono::DateTime<chrono_tz::Tz>,
+        chrono::DateTime<chrono_tz::Tz>,
+    ) {
+        use chrono::TimeZone;
+        (
+            chrono_tz::Europe::Berlin
+                .with_ymd_and_hms(2098, 1, 1, 0, 0, 0)
+                .unwrap(),
+            chrono_tz::Europe::Berlin
+                .with_ymd_and_hms(2099, 1, 1, 0, 0, 0)
+                .unwrap(),
+        )
+    }
+
+    /// Zeittermin 2098-06-01 19:00-21:00 Berlin (kuerzer als 24 h, damit der
+    /// all_day-Filter ihn ausschliesst, siehe D-15).
+    const FUTURE_EVENING: &str = "UID:F\nDTSTART;TZID=Europe/Berlin:20980601T190000\nDTEND;TZID=Europe/Berlin:20980601T210000\nSUMMARY:Zukunft";
+
+    /// D-16: der naechste Sync, der etwas abbildet, setzt den Hinweis zurueck.
+    #[test]
+    fn empty_kept_blockers_reset_by_non_empty_sync() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            persist_feed_occurrences(
+                &pool,
+                1,
+                10,
+                &[occ_ending("a", "2099-01-01T10:00:00.000Z")],
+                "gen-1",
+            )
+            .await
+            .expect("seed");
+            persist_raw_empty(&pool, "gen-2").await;
+            assert_eq!(empty_kept_of_feed_10(&pool).await, Some(1));
+
+            map_and_persist(&pool, &[SINGLE_E], "gen-3").await;
+            assert_eq!(empty_kept_of_feed_10(&pool).await, None);
+        });
+    }
+
+    /// D-16: nur vergangene Blocker -> NULL (nicht 0), Blocker bleiben.
+    #[test]
+    fn empty_kept_blockers_null_when_only_past_blockers() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            persist_feed_occurrences(
+                &pool,
+                1,
+                10,
+                &[
+                    occ_ending("p1", "2000-01-01T10:00:00.000Z"),
+                    occ_ending("p2", "2000-02-01T10:00:00.000Z"),
+                ],
+                "gen-1",
+            )
+            .await
+            .expect("seed");
+            preset_empty_kept(&pool, 7).await;
+
+            let outcome = persist_raw_empty(&pool, "gen-2").await;
+            assert_eq!(outcome.kept_empty, None);
+            assert_eq!(empty_kept_of_feed_10(&pool).await, None);
+            assert_eq!(feed_uids_of_feed_10(&pool).await.len(), 2);
+        });
+    }
+
+    /// D-16: VEVENTs vorhanden, aber alle vor dem Fenster -> kein Hinweis,
+    /// nichts geloescht (Zero-Events-Guard unveraendert).
+    #[test]
+    fn empty_kept_blockers_null_when_filtered_empty() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            persist_feed_occurrences(
+                &pool,
+                1,
+                10,
+                &[occ_ending("a", "2099-01-01T10:00:00.000Z")],
+                "gen-1",
+            )
+            .await
+            .expect("seed");
+            preset_empty_kept(&pool, 7).await;
+
+            let mapped = map_in(&[SINGLE_E], "all", far_future_window());
+            assert_eq!(mapped.raw_event_count, 1);
+            assert!(mapped.occurrences.is_empty());
+            let outcome = persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &mapped.occurrences,
+                "gen-2",
+                &PersistGuards {
+                    protected_uids: &mapped.protected_uids,
+                    skip_generation_delete: mapped.feed_budget_hit,
+                    raw_empty: mapped.raw_event_count == 0,
+                },
+            )
+            .await
+            .expect("persist");
+            assert_eq!(outcome.kept_empty, None);
+            assert_eq!(empty_kept_of_feed_10(&pool).await, None);
+            assert_eq!(feed_uids_of_feed_10(&pool).await, vec!["a"]);
+        });
+    }
+
+    /// Der 304-Pfad fasst die Spalte nie an.
+    #[test]
+    fn empty_kept_blockers_untouched_by_304() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            preset_empty_kept(&pool, 5).await;
+
+            handle_not_modified(&pool, 10).await.expect("304");
+            assert_eq!(empty_kept_of_feed_10(&pool).await, Some(5));
+        });
+    }
+
+    #[test]
+    fn empty_kept_blockers_warning_text() {
+        assert_eq!(
+            empty_feed_warning(12),
+            "Feed lieferte keine Termine – 12 ältere Sperrtermine bleiben vorerst bestehen"
+        );
+        assert_eq!(
+            empty_feed_warning(1),
+            "Feed lieferte keine Termine – 1 älterer Sperrtermin bleibt vorerst bestehen"
+        );
+    }
+
+    /// Naht durch die Produktions-Uebergabe: `ingest_feed_body` muss
+    /// `raw_event_count == 0` als `raw_empty` weiterreichen und die D-11-Zeile
+    /// pushen.
+    #[test]
+    fn empty_kept_blockers_ingest_seam_raw_empty() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let feed = feed_row_with(None, None);
+            let (window_start, window_end) = far_future_window();
+
+            ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ics_with(&[FUTURE_EVENING]),
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &MappingBudget::production(),
+            )
+            .await
+            .expect("ingest 1");
+            assert_eq!(feed_uids_of_feed_10(&pool).await.len(), 1);
+            assert_eq!(empty_kept_of_feed_10(&pool).await, None);
+
+            let (_, warnings) = ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: EMPTY_ICS.to_string(),
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &MappingBudget::production(),
+            )
+            .await
+            .expect("ingest 2");
+
+            assert_eq!(feed_uids_of_feed_10(&pool).await.len(), 1, "Blocker bleibt");
+            let feeds = crate::commands::feeds::list_member_feeds_inner(&pool, 1)
+                .await
+                .expect("list");
+            let listed = feeds.iter().find(|f| f.id == 10).expect("feed 10");
+            assert_eq!(listed.empty_kept_blockers, Some(1));
+            assert_eq!(warnings, vec![empty_feed_warning(1)]);
+        });
+    }
+
+    /// Naht D-16 (roh vs. gefiltert): ein Feed, dessen einziger Termin vom
+    /// all_day-Filter entfernt wird, hat `raw_event_count` 1 -> kein Hinweis.
+    #[test]
+    fn empty_kept_blockers_ingest_seam_filtered_no_hint() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let mut feed = feed_row_with(None, None);
+            let (window_start, window_end) = far_future_window();
+
+            ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ics_with(&[FUTURE_EVENING]),
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &MappingBudget::production(),
+            )
+            .await
+            .expect("ingest 1");
+            assert_eq!(feed_uids_of_feed_10(&pool).await.len(), 1);
+
+            feed.filter_mode = "all_day".to_string();
+            let (_, warnings) = ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ics_with(&[FUTURE_EVENING]),
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &MappingBudget::production(),
+            )
+            .await
+            .expect("ingest 2");
+
+            assert_eq!(feed_uids_of_feed_10(&pool).await.len(), 1, "Blocker bleibt");
+            assert_eq!(empty_kept_of_feed_10(&pool).await, None);
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|w| w.starts_with("Feed lieferte keine Termine")),
+                "{warnings:?}"
+            );
         });
     }
 }
