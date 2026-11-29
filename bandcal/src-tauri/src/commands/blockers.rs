@@ -241,18 +241,22 @@ fn compute_end_berlin(
     }
 
     // FEED-06: DTSTART+DURATION VOR dem bisherigen 1h/23:59-Fallback.
-    if let Some(dur) = event
+    // SEC-04: `checked_add_signed` -- ein Ueberlauf faellt auf den Fallback durch.
+    if let Some(end) = event
         .property_value("DURATION")
         .and_then(crate::dateutil::parse_ics_duration)
+        .and_then(|dur| dtstart_berlin.checked_add_signed(dur))
     {
-        return dtstart_berlin + dur;
+        return end;
     }
 
     if all_day {
         let naive = dtstart_berlin.date_naive().and_hms_opt(23, 59, 59).unwrap();
         crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(naive))
     } else {
-        dtstart_berlin + chrono::Duration::hours(1)
+        dtstart_berlin
+            .checked_add_signed(chrono::Duration::hours(1))
+            .unwrap_or(dtstart_berlin)
     }
 }
 
