@@ -625,6 +625,9 @@ fn map_calendar_to_feed(
     let mut groups: std::collections::HashMap<String, EventGroup<'_>> =
         std::collections::HashMap::new();
     let mut group_order: Vec<String> = Vec::new();
+    // D-05/D-17: UIDs, die im Feed stehen, aber uebersprungen werden. Ein Set
+    // (sortiert), damit der Persist je UID genau ein UPDATE ausfuehrt (T-06-10).
+    let mut protected_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for component in &calendar.components {
         let CalendarComponent::Event(event) = component else {
@@ -642,22 +645,29 @@ fn map_calendar_to_feed(
         if !groups.contains_key(&uid) {
             group_order.push(uid.clone());
         }
-        let group = groups.entry(uid).or_insert_with(|| EventGroup {
+        let group = groups.entry(uid.clone()).or_insert_with(|| EventGroup {
             master: None,
             overrides: Vec::new(),
         });
-        if event.get_recurrence_id().is_some() {
+        // D-17: Override ist, wer die RECURRENCE-ID-PROPERTY traegt -- nicht, wessen
+        // Wert sich parsen laesst. `get_recurrence_id()` liefert bei einem
+        // unparsebaren Wert None; dann wuerde das VEVENT als Master gelten und den
+        // echten Master ueberschreiben. So erreichen defekte Overrides die
+        // None-Zweige weiter unten, die die UID schuetzen.
+        if event.properties().get("RECURRENCE-ID").is_some() {
             group.overrides.push(event);
-        } else {
+        } else if group.master.is_none() {
             group.master = Some(event);
+        } else {
+            // Zweites VEVENT mit gleicher UID und ohne RECURRENCE-ID: der erste
+            // Master bleibt, die UID gilt im Zweifel als belegt.
+            log::warn!("Feed enthaelt mehrere Master-VEVENTs fuer UID {uid} -- UID geschuetzt");
+            protected_uids.insert(uid);
         }
     }
 
     let mut occurrences: Vec<FeedOccurrence> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    // D-05/D-17: UIDs, die im Feed stehen, aber uebersprungen werden. Ein Set
-    // (sortiert), damit der Persist je UID genau ein UPDATE ausfuehrt (T-06-10).
-    let mut protected_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // D-04: Anzahl reparierter Enden, nur fuer tatsaechlich aufgenommene Okkurrenzen.
     let mut repaired_ends: usize = 0;
 
