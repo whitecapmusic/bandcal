@@ -303,13 +303,52 @@ pub(crate) struct Occurrence {
 /// auf Serienebene (`blockers.rs`) begrenzt und Instanzstarts liegen nie ueber
 /// `window_end`, `start + Spanne` bleibt also weit unter chronos Limit. Die
 /// Pruefung ist rein defensiv.
+///
+/// Nur noch Test-Huelle um [`master_occurrence_span`] mit [`SeriesSpan::Exact`];
+/// der Produktivpfad (`blockers.rs`) ruft `master_occurrence_span` direkt.
+#[cfg(test)]
 pub(crate) fn master_occurrence(
     uid: &str,
     start: DateTime<ChronoTz>,
     duration: chrono::Duration,
     title: String,
 ) -> Occurrence {
-    let end = start.checked_add_signed(duration).unwrap_or_else(|| {
+    master_occurrence_span(uid, start, SeriesSpan::Exact(duration), title)
+}
+
+/// Spanne einer Serien-Okkurrenz (AVL-07). Timed Serien behalten die exakte
+/// Dauer (RFC 5545 §3.3.6, RESEARCH A1). Ganztaegige Serien zaehlen
+/// KALENDERTAGE: Eine feste Stundenspanne liefe an DST-Tagen (23/25 h) in den
+/// Folgetag bzw. endete eine Stunde zu frueh -- das Ende wird je Instanz als
+/// Datum (Start + n - 1 Tage) um 23:59:59 Berliner Wanduhr berechnet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum SeriesSpan {
+    Exact(chrono::Duration),
+    AllDayDays(u32),
+}
+
+/// Wie `master_occurrence`, aber mit [`SeriesSpan`]: `Exact` addiert die Dauer
+/// (`checked_add_signed`), `AllDayDays(n)` endet am Datum von `start` + (n - 1)
+/// Tage um 23:59:59 (Berliner Wanduhr). Ueberlauf -> Fallback `Exact(1 h)`
+/// (D-03, rein defensiv: der Feed-Pfad begrenzt die Spanne vorher).
+pub(crate) fn master_occurrence_span(
+    uid: &str,
+    start: DateTime<ChronoTz>,
+    span: SeriesSpan,
+    title: String,
+) -> Occurrence {
+    let computed = match span {
+        SeriesSpan::Exact(duration) => start.checked_add_signed(duration),
+        SeriesSpan::AllDayDays(days) => {
+            let extra = u64::from(days.max(1) - 1);
+            start
+                .date_naive()
+                .checked_add_days(chrono::Days::new(extra))
+                .and_then(|date| date.and_hms_opt(23, 59, 59))
+                .map(|naive| cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(naive)))
+        }
+    };
+    let end = computed.unwrap_or_else(|| {
         log::warn!(
             "Dauer der Serie {} laeuft ueber -- Fallback auf Start + 1 h",
             uid

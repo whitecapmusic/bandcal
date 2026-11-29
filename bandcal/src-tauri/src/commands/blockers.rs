@@ -229,6 +229,13 @@ fn to_berlin_datetime(dpt: icalendar::DatePerhapsTime) -> chrono::DateTime<chron
 /// Ausnahme D-02: ganztaegig DTEND == DTSTART ist ein gueltiger Eintages-Blocker
 /// (still, nicht gezaehlt). Fehlt DTEND UND DURATION, greift derselbe Fallback
 /// ohne `repaired` (kein Fehler, nur fehlende Angabe).
+///
+/// AVL-07: eine ganztaegige DURATION wird in KALENDERTAGEN gezaehlt
+/// (`ceil(Sekunden / 86400)`, mind. 1): Ende = Datum von DTSTART + (Tage - 1)
+/// um 23:59:59 Berliner Wanduhr. Eine feste Stundenaddition (24 h) wuerde an
+/// DST-Tagen (23 bzw. 25 h) in den Folgetag laufen; `caldav/push.rs` addiert
+/// auf den DATE-Teil von `end_at` genau EINEN Tag (exklusives DTEND) und
+/// erzeugte dann einen 2-Tages-Blocker. Timed bleibt exakte Dauer (RFC 5545 §3.3.6).
 fn compute_end_berlin(
     event: &icalendar::Event,
     dtstart_berlin: chrono::DateTime<chrono_tz::Tz>,
@@ -268,10 +275,28 @@ fn compute_end_berlin(
     } else if let Some(raw) = event.property_value("DURATION") {
         // FEED-06: DTSTART+DURATION VOR dem 1h/23:59-Fallback.
         // SEC-04 / D-03: unlesbar, <= 0 oder Ueberlauf -> Fallback, gezaehlt.
-        match crate::dateutil::parse_ics_duration(raw)
-            .filter(|dur| *dur > chrono::TimeDelta::zero())
-            .and_then(|dur| dtstart_berlin.checked_add_signed(dur))
-        {
+        // AVL-07: ganztaegig zaehlt DURATION in Kalendertagen, nicht in Stunden.
+        let usable =
+            crate::dateutil::parse_ics_duration(raw).filter(|dur| *dur > chrono::TimeDelta::zero());
+        let end = match usable {
+            Some(dur) if all_day => {
+                let days = dur.num_seconds().unsigned_abs().div_ceil(86_400).max(1);
+                dtstart_berlin
+                    .date_naive()
+                    .checked_add_days(chrono::Days::new(days - 1))
+                    .map(|date| {
+                        let naive = date
+                            .and_hms_opt(23, 59, 59)
+                            .unwrap_or_else(|| date.and_time(chrono::NaiveTime::MIN));
+                        crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(
+                            naive,
+                        ))
+                    })
+            }
+            Some(dur) => dtstart_berlin.checked_add_signed(dur),
+            None => None,
+        };
+        match end {
             Some(end) => end,
             None => return fallback(true),
         }
@@ -678,7 +703,16 @@ fn map_calendar_to_occurrences(
             master_end_berlin = fallback_end(dtstart_berlin, all_day).0;
             series_repaired = true;
         }
-        let duration = master_end_berlin - dtstart_berlin;
+        // AVL-07: Spanne einmal pro Serie aus dem jahr-geprueften Master-Ende
+        // (Schicht a), nie aus dem rohen ComputedEnd. Ganztaegig in Kalendertagen
+        // (DST-Tage haben 23/25 h), timed als exakte Dauer.
+        let span = if all_day {
+            let days =
+                (master_end_berlin.date_naive() - dtstart_berlin.date_naive()).num_days() + 1;
+            crate::recurrence::SeriesSpan::AllDayDays(u32::try_from(days.max(1)).unwrap_or(1))
+        } else {
+            crate::recurrence::SeriesSpan::Exact(master_end_berlin - dtstart_berlin)
+        };
         let summary = resolve_title(master, member_name);
 
         let exdates =
@@ -727,7 +761,7 @@ fn map_calendar_to_occurrences(
             .into_iter()
             .map(|start| {
                 let occ =
-                    crate::recurrence::master_occurrence(uid, start, duration, summary.clone());
+                    crate::recurrence::master_occurrence_span(uid, start, span, summary.clone());
                 let (occ, capped) = cap_instance_end(occ, all_day);
                 if capped {
                     instance_caps += 1;
@@ -2795,6 +2829,189 @@ RRULE:FREQ=YEARLY"]);
         let (unchanged, repaired) = cap_instance_end(make(normal_end), false);
         assert!(!repaired);
         assert_eq!(unchanged.end, normal_end);
+    }
+
+    // -----------------------------------------------------------------------
+    // AVL-07: ganztaegige Enden in Kalendertagen (DST-Tage haben 23/25 Stunden)
+    // -----------------------------------------------------------------------
+
+    /// Schickt ein gemapptes Feed-Ereignis durch den iCloud-Push-Pfad
+    /// (`compute_segments` -> `build_segment_ics`) und liefert den ICS-Text.
+    /// Die Strings stammen aus dem Mapping, nie handgeschrieben (Naht-Test).
+    fn push_ics_for(occ: &FeedOccurrence) -> String {
+        let segments = crate::caldav::push::compute_segments(&[(
+            occ.start_at.clone(),
+            occ.end_at.clone(),
+            "MM".to_string(),
+            occ.all_day,
+        )]);
+        assert_eq!(segments.len(), 1, "genau ein Segment erwartet");
+        let seg = &segments[0];
+        crate::caldav::push::build_segment_ics("seg@test", "MM", &seg.start, &seg.end, seg.all_day)
+            .expect("ICS muss gebaut werden")
+    }
+
+    /// AVL-07: DURATION:P1D am Tag vor der Sommerzeit endet am selben Kalendertag
+    /// 23:59:59 (vorher: Folgetag 00:00:00 -> 2-Tages-Blocker im iCloud-Push).
+    #[test]
+    fn allday_duration_p1d_before_spring_dst() {
+        let (occ, warnings) = map_ics(&["UID:d1@test
+DTSTART;VALUE=DATE:20270327
+DURATION:P1D"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ.len(), 1);
+        assert_eq!(occ[0].start_at, "2027-03-27T00:00:00.000Z");
+        assert_eq!(occ[0].end_at, "2027-03-27T23:59:59.000Z");
+    }
+
+    /// AVL-07: P3D zaehlt Kalendertage (nicht 72 h): dritter Tag 23:59:59.
+    #[test]
+    fn allday_duration_p3d() {
+        let (occ, warnings) = map_ics(&["UID:d3@test
+DTSTART;VALUE=DATE:20270115
+DURATION:P3D"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ[0].end_at, "2027-01-17T23:59:59.000Z");
+    }
+
+    /// AVL-07: PT36H wird auf ganze Kalendertage aufgerundet (ceil) -> 2 Tage.
+    #[test]
+    fn allday_duration_pt36h_rounds_up() {
+        let (occ, warnings) = map_ics(&["UID:d36@test
+DTSTART;VALUE=DATE:20270115
+DURATION:PT36H"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ[0].end_at, "2027-01-16T23:59:59.000Z");
+    }
+
+    /// AVL-07 Naht: das gemappte P1D-Ende ergibt im iCloud-Push DTEND = Start + 1 Tag.
+    #[test]
+    fn allday_duration_push_seam_single_day() {
+        let (occ, _w) = map_ics(&["UID:d1s@test
+DTSTART;VALUE=DATE:20270327
+DURATION:P1D"]);
+        assert_eq!(occ.len(), 1);
+        assert!(occ[0].all_day);
+        let ics = push_ics_for(&occ[0]);
+        assert!(ics.contains("DTSTART;VALUE=DATE:20270327"), "{ics}");
+        assert!(ics.contains("DTEND;VALUE=DATE:20270328"), "{ics}");
+        assert!(!ics.contains("20270329"), "{ics}");
+    }
+
+    /// Findet die Instanz einer Serie anhand ihres gemappten Starts.
+    fn instance_at<'a>(occ: &'a [FeedOccurrence], start_at: &str) -> &'a FeedOccurrence {
+        occ.iter()
+            .find(|o| o.start_at == start_at)
+            .unwrap_or_else(|| panic!("Instanz {start_at} fehlt"))
+    }
+
+    /// AVL-07: ganztaegige Serie ueber den Sommerzeit-Wechsel (23-h-Tag): jede
+    /// Instanz endet an IHREM Kalendertag um 23:59:59 (vorher 29.03. 00:59:59).
+    #[test]
+    fn dst_allday_series_spring() {
+        let (occ, warnings) = map_ics(&["UID:dstspring@test
+DTSTART;VALUE=DATE:20270326
+DTEND;VALUE=DATE:20270327
+RRULE:FREQ=DAILY;COUNT=4"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ.len(), 4);
+        assert_eq!(
+            instance_at(&occ, "2027-03-28T00:00:00.000Z").end_at,
+            "2027-03-28T23:59:59.000Z"
+        );
+        assert_eq!(
+            instance_at(&occ, "2027-03-26T00:00:00.000Z").end_at,
+            "2027-03-26T23:59:59.000Z"
+        );
+    }
+
+    /// AVL-07: Herbst-Wechsel (25-h-Tag): Instanz vom 31.10. endet 31.10. 23:59:59
+    /// (vorher 22:59:59).
+    #[test]
+    fn dst_allday_series_autumn() {
+        let (occ, warnings) = map_ics(&["UID:dstautumn@test
+DTSTART;VALUE=DATE:20271030
+DTEND;VALUE=DATE:20271031
+RRULE:FREQ=DAILY;COUNT=4"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            instance_at(&occ, "2027-10-31T00:00:00.000Z").end_at,
+            "2027-10-31T23:59:59.000Z"
+        );
+    }
+
+    /// AVL-07: mehrtaegige ganztaegige Serie (2 Tage): Instanz ab 27.03. endet am
+    /// zweiten Tag (28.03.) 23:59:59, nicht erst am 29.03. um 00:59:59.
+    #[test]
+    fn dst_allday_multiday_series() {
+        let (occ, warnings) = map_ics(&["UID:dstmulti@test
+DTSTART;VALUE=DATE:20270320
+DTEND;VALUE=DATE:20270322
+RRULE:FREQ=WEEKLY;COUNT=3"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            instance_at(&occ, "2027-03-20T00:00:00.000Z").end_at,
+            "2027-03-21T23:59:59.000Z"
+        );
+        assert_eq!(
+            instance_at(&occ, "2027-03-27T00:00:00.000Z").end_at,
+            "2027-03-28T23:59:59.000Z"
+        );
+    }
+
+    /// AVL-07 Naht: die Instanz vom 28.03. ergibt im iCloud-Push DTEND 29.03.
+    /// (nicht 30.03. -> kein 2-Tages-Blocker).
+    #[test]
+    fn dst_allday_series_push_seam() {
+        let (occ, _w) = map_ics(&["UID:dstseam@test
+DTSTART;VALUE=DATE:20270326
+DTEND;VALUE=DATE:20270327
+RRULE:FREQ=DAILY;COUNT=4"]);
+        let ics = push_ics_for(instance_at(&occ, "2027-03-28T00:00:00.000Z"));
+        assert!(ics.contains("DTSTART;VALUE=DATE:20270328"), "{ics}");
+        assert!(ics.contains("DTEND;VALUE=DATE:20270329"), "{ics}");
+        assert!(!ics.contains("20270330"), "{ics}");
+    }
+
+    /// RESEARCH A1: timed Serien behalten die exakte Dauer (Start + 2 h), auch
+    /// ueber den Sommerzeit-Wechsel.
+    #[test]
+    fn dst_timed_series_keeps_exact_duration() {
+        let (occ, warnings) = map_ics(&["UID:dsttimed@test
+DTSTART;TZID=Europe/Berlin:20270326T190000
+DTEND;TZID=Europe/Berlin:20270326T210000
+RRULE:FREQ=DAILY;COUNT=4"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ.len(), 4);
+        for (day, end_day) in [("26", "26"), ("27", "27"), ("28", "28"), ("29", "29")] {
+            let inst = instance_at(&occ, &format!("2027-03-{day}T19:00:00.000Z"));
+            assert_eq!(inst.end_at, format!("2027-03-{end_day}T21:00:00.000Z"));
+        }
+    }
+
+    /// AVL-07 + Schicht (a): eine ganztaegige Serie mit Spanne bis Jahr 9999 bekommt
+    /// die Eintages-Fallback-Spanne aus dem jahr-geprueften Master-Ende: jede Instanz
+    /// endet an ihrem eigenen Tag, kein '+'-Praefix, Jahr <= 9999. Die Warnung zaehlt
+    /// EINMAL (Serien-Ebene); wuerde die Spanne aus dem rohen Ende gebaut, zaehlte
+    /// nur `cap_instance_end` -- pro Instanz.
+    #[test]
+    fn dst_allday_series_year_cap() {
+        let (occ, warnings) = map_ics(&["UID:adcap@test
+DTSTART;VALUE=DATE:20000101
+DTEND;VALUE=DATE:99991231
+RRULE:FREQ=YEARLY"]);
+        assert!(occ.len() >= 5, "mehrere Instanzen im Fenster erwartet");
+        for o in &occ {
+            assert_eq!(o.end_at.len(), 24, "{}", o.end_at);
+            assert!(!o.end_at.starts_with('+'), "{}", o.end_at);
+            assert_eq!(
+                o.end_at,
+                format!("{}T23:59:59.000Z", &o.start_at[..10]),
+                "Instanz {} muss an ihrem eigenen Tag enden",
+                o.start_at
+            );
+        }
+        assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
     }
 
     /// D-04: drei reparierte Termine + ein D-02-Termin (nicht gezaehlt) -> genau
