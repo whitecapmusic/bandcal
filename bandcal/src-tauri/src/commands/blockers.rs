@@ -515,6 +515,27 @@ fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> 
     }
 }
 
+/// D-18: fuehrt das synchrone Mapping eines Feeds aus und macht einen Panic zu
+/// einem Feed-Fehler (`Err`, beginnt mit "Interner Fehler"). Der Fehler laeuft
+/// durch den bestehenden `Err`-Zweig von `sync_all_feeds_inner` /
+/// `sync_single_member_feed` (`last_error` gesetzt, folgende Feeds laufen weiter).
+///
+/// Nur zweite Verteidigungslinie: die checked-Arithmetik (SEC-04, AVL-05) bleibt
+/// Pflicht, und die Regressionstests rufen `map_calendar_to_occurrences`
+/// absichtlich OHNE diesen Guard, damit ein Revert nicht hinter `catch_unwind`
+/// gruen bleibt. Nur fuer synchronen Code -- niemals um `.await` wickeln.
+fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+        let detail = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unbekannte Ursache".to_string());
+        log::error!("Panic beim Verarbeiten eines Feeds: {}", detail);
+        "Interner Fehler beim Verarbeiten des Feeds – Feed wurde übersprungen".to_string()
+    })
+}
+
 /// ICS-Parsing -> UID-Gruppierung (Pattern 3) -> RRULE/RDATE-Expansion
 /// (FEED-02) -> Override-Merge (D-05) -> `FeedOccurrence`-Mapping. Netzwerk-
 /// und DB-frei (Testnaht, 03-05-PLAN.md Task 2e) -- der HTTP-Fetch bleibt
@@ -840,13 +861,16 @@ pub(crate) async fn sync_member_feed_inner(
         .checked_add_months(chrono::Months::new(12))
         .unwrap_or_else(|| now_berlin + chrono::Duration::days(366));
 
-    let (occurrences, warnings) = map_calendar_to_occurrences(
-        &calendar,
-        &feed.member_name,
-        &feed.filter_mode,
-        window_start,
-        window_end,
-    );
+    // D-18: ein Panic im Mapping bricht nur DIESEN Feed ab (Err), nicht den Sync-Lauf.
+    let (occurrences, warnings) = guard_mapping(|| {
+        map_calendar_to_occurrences(
+            &calendar,
+            &feed.member_name,
+            &feed.filter_mode,
+            window_start,
+            window_end,
+        )
+    })?;
 
     // Generation-Token fuer diesen Sync-Lauf -- traegt jede upserted Zeile
     // (last_seen_sync) und ist die Grundlage sowohl fuer das Generation-Delete
@@ -2539,6 +2563,19 @@ END:VCALENDAR\r\n";
         let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
         let (window_start, window_end) = wide_window();
         map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end)
+    }
+
+    /// D-18: ein Panic im Mapping wird zum Feed-Fehler "Interner Fehler ...".
+    #[test]
+    fn mapping_panic_guard_turns_panic_into_feed_error() {
+        let result = guard_mapping(|| -> usize { panic!("boom") });
+        let err = result.expect_err("Panic muss zu Err werden");
+        assert!(err.starts_with("Interner Fehler"), "{err}");
+    }
+
+    #[test]
+    fn mapping_panic_guard_passes_value_through() {
+        assert_eq!(guard_mapping(|| 7usize), Ok(7));
     }
 
     const ONE_REPAIRED: &str = "1 Termin mit ungültiger Endzeit korrigiert";
