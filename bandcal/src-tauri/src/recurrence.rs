@@ -296,17 +296,33 @@ pub(crate) struct Occurrence {
 /// Ende = Start + `duration` (Master-Dauer aus DTEND−DTSTART bzw.
 /// FEED-06-DURATION, vom Aufrufer einmal pro Serie berechnet und auf JEDE
 /// Okkurrenz angewendet).
+///
+/// SEC-04: die Addition ist `checked_add_signed`. Laeuft `start + duration`
+/// ueber, wird auf `start + 1 h` zurueckgefallen (D-03). Der Feed-Pfad erreicht
+/// diesen Zweig nicht -- die Serienspanne ist dort durch die Jahr-9999-Pruefung
+/// auf Serienebene (`blockers.rs`) begrenzt und Instanzstarts liegen nie ueber
+/// `window_end`, `start + Spanne` bleibt also weit unter chronos Limit. Die
+/// Pruefung ist rein defensiv.
 pub(crate) fn master_occurrence(
     uid: &str,
     start: DateTime<ChronoTz>,
     duration: chrono::Duration,
     title: String,
 ) -> Occurrence {
+    let end = start.checked_add_signed(duration).unwrap_or_else(|| {
+        log::warn!(
+            "Dauer der Serie {} laeuft ueber -- Fallback auf Start + 1 h",
+            uid
+        );
+        start
+            .checked_add_signed(chrono::TimeDelta::hours(1))
+            .unwrap_or(start)
+    });
     Occurrence {
         key: occurrence_key(uid, &format_berlin_pseudo_utc(start)),
         title,
         start,
-        end: start + duration,
+        end,
     }
 }
 
@@ -358,6 +374,17 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use icalendar::{Calendar, CalendarComponent, Component};
+
+    /// SEC-04: `master_occurrence` darf bei einer Dauer, die `start + duration`
+    /// ueberlaufen laesst, nicht paniken (Ende bleibt > Start).
+    #[test]
+    fn duration_overflow_master_occurrence_no_panic() {
+        let start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 1, 10, 0, 0)
+            .unwrap();
+        let occ = master_occurrence("x@test", start, chrono::TimeDelta::MAX, "T".to_string());
+        assert!(occ.end > occ.start);
+    }
 
     // -----------------------------------------------------------------------
     // ICS-Fixtures (Wave 0, RESEARCH.md § "Konkrete DST-Testfixture-Werte" --

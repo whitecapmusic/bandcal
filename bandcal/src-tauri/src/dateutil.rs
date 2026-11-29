@@ -169,16 +169,28 @@ pub fn resolve_tzid_in_source_zone(
 }
 
 /// Parse an RFC 5545 §3.3.6 ISO-8601 `DURATION` value string (e.g. `PT1H30M`,
-/// `P1D`, `-PT15M`) into a `chrono::Duration`.
+/// `P1D`, `P2W`, `-PT15M`) into a `chrono::Duration`.
 ///
 /// FEED-06-Helper: liefert `None` bei jeder Abweichung von der Grammatik
-/// (fail-closed) — insbesondere die `W`-Wochenform wird bewusst NICHT
-/// unterstuetzt. Panic-frei: nur `Option`-Rueckgabe, kein `unwrap()`/`expect()`
-/// auf Eingabedaten.
+/// (fail-closed). Die Wochenform (`P1W`, RFC 5545 `dur-week`) ist exklusiv und
+/// darf weder mit `D` noch mit einem Zeitteil gemischt werden.
+///
+/// SEC-04: der Wert stammt aus einem fremden Feed und ist angreiferkontrolliert.
+/// Jede Komponente wird ueber `TimeDelta::try_*` gebaut und die Summe per
+/// `checked_add` gebildet -- ein Ueberlauf (in einer Komponente oder in der
+/// Summe) liefert `None` statt zu paniken.
 pub fn parse_ics_duration(s: &str) -> Option<chrono::Duration> {
-    let (sign, rest) = match s.strip_prefix('-') {
-        Some(r) => (-1i64, r),
-        None => (1i64, s.strip_prefix('+').unwrap_or(s)),
+    use chrono::TimeDelta;
+
+    // Komponenten sind reine Ziffernfolgen (RFC 5545 `dur-*`); `u64` -> `i64`
+    // per `try_from`, damit auch ein zu grosser Wert zu `None` fuehrt.
+    fn component(raw: &str) -> Option<i64> {
+        i64::try_from(raw.parse::<u64>().ok()?).ok()
+    }
+
+    let (negative, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
     let rest = rest.strip_prefix('P')?;
     let (date_part, time_part) = match rest.split_once('T') {
@@ -186,27 +198,41 @@ pub fn parse_ics_duration(s: &str) -> Option<chrono::Duration> {
         None => (rest, None),
     };
 
-    let mut total = chrono::Duration::zero();
-    if let Some(days_str) = date_part.strip_suffix('D') {
-        total += chrono::Duration::days(days_str.parse().ok()?);
-    } else if !date_part.is_empty() {
-        return None; // unbekanntes Datumsformat (z.B. "W"-Wochenform, hier nicht unterstuetzt)
+    let mut total = TimeDelta::zero();
+    if let Some(weeks_str) = date_part.strip_suffix('W') {
+        if time_part.is_some() {
+            return None; // Wochenform ist exklusiv
+        }
+        total = TimeDelta::try_weeks(component(weeks_str)?)?;
+    } else {
+        if let Some(days_str) = date_part.strip_suffix('D') {
+            total = TimeDelta::try_days(component(days_str)?)?;
+        } else if !date_part.is_empty() {
+            return None; // unbekanntes Datumsformat
+        }
+        if let Some(t) = time_part {
+            let mut remaining = t;
+            if let Some(idx) = remaining.find('H') {
+                let part = TimeDelta::try_hours(component(&remaining[..idx])?)?;
+                total = total.checked_add(&part)?;
+                remaining = &remaining[idx + 1..];
+            }
+            if let Some(idx) = remaining.find('M') {
+                let part = TimeDelta::try_minutes(component(&remaining[..idx])?)?;
+                total = total.checked_add(&part)?;
+                remaining = &remaining[idx + 1..];
+            }
+            if let Some(idx) = remaining.find('S') {
+                let part = TimeDelta::try_seconds(component(&remaining[..idx])?)?;
+                total = total.checked_add(&part)?;
+            }
+        }
     }
-    if let Some(t) = time_part {
-        let mut remaining = t;
-        if let Some(idx) = remaining.find('H') {
-            total += chrono::Duration::hours(remaining[..idx].parse().ok()?);
-            remaining = &remaining[idx + 1..];
-        }
-        if let Some(idx) = remaining.find('M') {
-            total += chrono::Duration::minutes(remaining[..idx].parse().ok()?);
-            remaining = &remaining[idx + 1..];
-        }
-        if let Some(idx) = remaining.find('S') {
-            total += chrono::Duration::seconds(remaining[..idx].parse().ok()?);
-        }
+    if negative {
+        TimeDelta::zero().checked_sub(&total)
+    } else {
+        Some(total)
     }
-    Some(total * sign as i32)
 }
 
 /// Convert an icalendar `DatePerhapsTime` to a UTC ISO 8601 / RFC 3339 string.
@@ -515,10 +541,39 @@ mod tests {
             parse_ics_duration("PT45S"),
             Some(chrono::Duration::seconds(45))
         );
-        assert_eq!(parse_ics_duration("P2W"), None); // Wochenform unsupported
+        assert_eq!(
+            parse_ics_duration("P2W"),
+            Some(chrono::Duration::days(14)) // RFC 5545 dur-week
+        );
         assert_eq!(parse_ics_duration("1H"), None); // fehlendes P-Praefix
         assert_eq!(parse_ics_duration("P"), Some(chrono::Duration::zero())); // leere Dauer -> 0
         assert_eq!(parse_ics_duration("garbage"), None);
+    }
+
+    /// SEC-04: ein feindlicher DURATION-Wert darf NIE paniken (Overflow in einer
+    /// Komponente oder in der Summe liefert `None`).
+    #[test]
+    fn duration_overflow_parse_no_panic() {
+        for input in [
+            "P99999999999999D",
+            "PT99999999999999H",
+            "PT99999999999999999M",
+            // Jede Komponente passt fuer sich in chronos Bereich, die Summe nicht.
+            "P100000000000DT2000000000000H",
+        ] {
+            let result = std::panic::catch_unwind(|| parse_ics_duration(input));
+            assert!(result.is_ok(), "parse_ics_duration paniked fuer {input}");
+            assert_eq!(result.unwrap(), None, "Overflow muss None liefern: {input}");
+        }
+    }
+
+    /// RFC 5545 `dur-week`: P1W = 7 Tage. Die Wochenform ist exklusiv.
+    #[test]
+    fn duration_week_form_parses() {
+        assert_eq!(parse_ics_duration("P1W"), Some(chrono::Duration::days(7)));
+        assert_eq!(parse_ics_duration("P2W"), Some(chrono::Duration::days(14)));
+        assert_eq!(parse_ics_duration("P1W2D"), None);
+        assert_eq!(parse_ics_duration("P1WT2H"), None);
     }
 
     /// BE-ERR-04 / D-13 (Phase 15): A Berlin-wallclock-as-UTC ".000Z" string
