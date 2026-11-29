@@ -2797,6 +2797,73 @@ RRULE:FREQ=YEARLY"]);
         assert_eq!(unchanged.end, normal_end);
     }
 
+    // -----------------------------------------------------------------------
+    // AVL-07: ganztaegige Enden in Kalendertagen (DST-Tage haben 23/25 Stunden)
+    // -----------------------------------------------------------------------
+
+    /// Schickt ein gemapptes Feed-Ereignis durch den iCloud-Push-Pfad
+    /// (`compute_segments` -> `build_segment_ics`) und liefert den ICS-Text.
+    /// Die Strings stammen aus dem Mapping, nie handgeschrieben (Naht-Test).
+    fn push_ics_for(occ: &FeedOccurrence) -> String {
+        let segments = crate::caldav::push::compute_segments(&[(
+            occ.start_at.clone(),
+            occ.end_at.clone(),
+            "MM".to_string(),
+            occ.all_day,
+        )]);
+        assert_eq!(segments.len(), 1, "genau ein Segment erwartet");
+        let seg = &segments[0];
+        crate::caldav::push::build_segment_ics("seg@test", "MM", &seg.start, &seg.end, seg.all_day)
+            .expect("ICS muss gebaut werden")
+    }
+
+    /// AVL-07: DURATION:P1D am Tag vor der Sommerzeit endet am selben Kalendertag
+    /// 23:59:59 (vorher: Folgetag 00:00:00 -> 2-Tages-Blocker im iCloud-Push).
+    #[test]
+    fn allday_duration_p1d_before_spring_dst() {
+        let (occ, warnings) = map_ics(&["UID:d1@test
+DTSTART;VALUE=DATE:20270327
+DURATION:P1D"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ.len(), 1);
+        assert_eq!(occ[0].start_at, "2027-03-27T00:00:00.000Z");
+        assert_eq!(occ[0].end_at, "2027-03-27T23:59:59.000Z");
+    }
+
+    /// AVL-07: P3D zaehlt Kalendertage (nicht 72 h): dritter Tag 23:59:59.
+    #[test]
+    fn allday_duration_p3d() {
+        let (occ, warnings) = map_ics(&["UID:d3@test
+DTSTART;VALUE=DATE:20270115
+DURATION:P3D"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ[0].end_at, "2027-01-17T23:59:59.000Z");
+    }
+
+    /// AVL-07: PT36H wird auf ganze Kalendertage aufgerundet (ceil) -> 2 Tage.
+    #[test]
+    fn allday_duration_pt36h_rounds_up() {
+        let (occ, warnings) = map_ics(&["UID:d36@test
+DTSTART;VALUE=DATE:20270115
+DURATION:PT36H"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(occ[0].end_at, "2027-01-16T23:59:59.000Z");
+    }
+
+    /// AVL-07 Naht: das gemappte P1D-Ende ergibt im iCloud-Push DTEND = Start + 1 Tag.
+    #[test]
+    fn allday_duration_push_seam_single_day() {
+        let (occ, _w) = map_ics(&["UID:d1s@test
+DTSTART;VALUE=DATE:20270327
+DURATION:P1D"]);
+        assert_eq!(occ.len(), 1);
+        assert!(occ[0].all_day);
+        let ics = push_ics_for(&occ[0]);
+        assert!(ics.contains("DTSTART;VALUE=DATE:20270327"), "{ics}");
+        assert!(ics.contains("DTEND;VALUE=DATE:20270328"), "{ics}");
+        assert!(!ics.contains("20270329"), "{ics}");
+    }
+
     /// D-04: drei reparierte Termine + ein D-02-Termin (nicht gezaehlt) -> genau
     /// EINE Warnung mit Plural.
     #[test]
