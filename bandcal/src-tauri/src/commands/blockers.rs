@@ -7425,6 +7425,174 @@ SUMMARY:Alt"])
     }
 
     // -----------------------------------------------------------------------
+    // Nyquist-Luecken (Phase 6): Verdrahtung/Randfaelle, die bisher ungeprueft
+    // waren. Jeder Test ist per Mutation auf der Produktion nachgewiesen.
+    // -----------------------------------------------------------------------
+
+    /// SEC-04/D-18 (Naht): ein Panic im Mapping MUSS in `ingest_feed_body` zum
+    /// Feed-Fehler werden. Panic-Ausloeser ohne Produktionsaenderung: eine
+    /// `feed_time`, die `Instant::now() + feed_time` ueberlaufen laesst. Bricht
+    /// der Guard weg, propagiert das Panic und der Test schlaegt fehl.
+    #[test]
+    fn nyquist_sec04_ingest_feed_body_turns_mapping_panic_into_feed_error() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            persist_feed_occurrences(&pool, 1, 10, &[occ_for("E"), occ_for("Z")], "gen-1")
+                .await
+                .expect("seed");
+            preset_empty_kept(&pool, 7).await;
+            let (window_start, window_end) = wide_window();
+            let poison = MappingBudget {
+                feed_time: std::time::Duration::MAX,
+                ..MappingBudget::production()
+            };
+
+            let result = ingest_feed_body(
+                &pool,
+                &feed_row_with(None, None),
+                FetchedFeed {
+                    body: ics_with(&[SINGLE_E]),
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &poison,
+            )
+            .await;
+
+            let err = result.expect_err("Mapping-Panic muss zu Err werden");
+            assert!(err.starts_with("Interner Fehler"), "{err}");
+            // Keine Zeile angefasst: Z bleibt, E nicht ersetzt, Hinweis unveraendert.
+            assert_eq!(feed_uids_of_feed_10(&pool).await, vec!["E", "Z"]);
+            let seen: Vec<String> =
+                sqlx::query_scalar("SELECT last_seen_sync FROM blockers WHERE feed_id = 10")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("last_seen_sync");
+            assert!(seen.iter().all(|s| s == "gen-1"), "{seen:?}");
+            assert_eq!(empty_kept_of_feed_10(&pool).await, Some(7));
+        });
+    }
+
+    /// AVL-04: Lookback einer TIMED-Serie (`SeriesSpan::Exact`). Woechentliche
+    /// 3-Tage-Instanzen ab 01.01.2027 10:00; Fenster ab 10.01.2027: die Instanz
+    /// vom 08.01. laeuft noch (Ende 11.01.) und zaehlt, die vom 01.01. nicht.
+    fn nyquist_timed_series() -> &'static str {
+        "UID:lb\nDTSTART;TZID=Europe/Berlin:20270101T100000\nDTEND;TZID=Europe/Berlin:20270104T100000\nRRULE:FREQ=WEEKLY;COUNT=4\nSUMMARY:Mehrtaegig"
+    }
+
+    #[test]
+    fn nyquist_avl04_timed_series_lookback_includes_running_instance() {
+        for mode in ["all", "all_day"] {
+            let mapped = map_in(&[nyquist_timed_series()], mode, window_jan_2027());
+            let starts: Vec<&str> = mapped
+                .occurrences
+                .iter()
+                .map(|o| o.start_at.as_str())
+                .collect();
+            assert!(
+                starts.contains(&"2027-01-08T10:00:00.000Z"),
+                "{mode}: laufende Instanz fehlt: {:?}",
+                brief(&mapped.occurrences)
+            );
+            assert!(
+                !starts.contains(&"2027-01-01T10:00:00.000Z"),
+                "{mode}: beendete Instanz darf nicht zaehlen: {starts:?}"
+            );
+            assert!(
+                starts.contains(&"2027-01-15T10:00:00.000Z"),
+                "{mode}: {starts:?}"
+            );
+        }
+    }
+
+    /// AVL-08: Upsert-only-Lauf (Feed-Budget) setzt `empty_kept_blockers` zurueck.
+    #[test]
+    fn nyquist_avl08_budget_early_return_resets_empty_kept_blockers() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            preset_empty_kept(&pool, 4).await;
+            assert_eq!(empty_kept_of_feed_10(&pool).await, Some(4));
+
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &[occ_for("E")],
+                "gen-1",
+                &PersistGuards {
+                    skip_generation_delete: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("persist");
+            assert_eq!(empty_kept_of_feed_10(&pool).await, None);
+        });
+    }
+
+    /// AVL-08: mehr als MAX_PROTECTED_UIDS Schutz-UIDs -> gleicher Early-Return,
+    /// Hinweis wird zurueckgesetzt.
+    #[test]
+    fn nyquist_avl08_over_limit_protected_uids_reset_empty_kept_blockers() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            preset_empty_kept(&pool, 4).await;
+            let many: Vec<String> = (0..=MAX_PROTECTED_UIDS).map(|i| format!("p{i}")).collect();
+
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &[occ_for("E")],
+                "gen-1",
+                &PersistGuards {
+                    protected_uids: &many,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("persist");
+            assert_eq!(empty_kept_of_feed_10(&pool).await, None);
+        });
+    }
+
+    /// SEC-03: Feed-Cap in der Schleife ueber masterlose Overrides. Eine UID mit
+    /// 4 Overrides ohne Master und Cap 2 -> 2 Okkurrenzen, Flag gesetzt.
+    #[test]
+    fn nyquist_sec03_masterless_overrides_respect_feed_cap() {
+        let events: Vec<String> = (1..=4)
+            .map(|d| {
+                format!(
+                    "UID:orph\nRECURRENCE-ID;TZID=Europe/Berlin:2027010{d}T100000\nDTSTART;TZID=Europe/Berlin:2027010{d}T100000\nDTEND;TZID=Europe/Berlin:2027010{d}T110000\nSUMMARY:Orphan {d}"
+                )
+            })
+            .collect();
+        let refs: Vec<&str> = events.iter().map(String::as_str).collect();
+        let cap2 = MappingBudget {
+            max_feed_occurrences: 2,
+            ..MappingBudget::production()
+        };
+        let mapped = map_events_budgeted(&refs, &cap2);
+        assert_eq!(
+            mapped.occurrences.len(),
+            2,
+            "{:?}",
+            brief(&mapped.occurrences)
+        );
+        assert!(mapped.feed_budget_hit);
+
+        // Gegenprobe: ohne kleinen Cap kommen alle 4 und das Flag bleibt aus.
+        let all = map_events_budgeted(&refs, &MappingBudget::production());
+        assert_eq!(all.occurrences.len(), 4);
+        assert!(!all.feed_budget_hit);
+    }
+
+    // -----------------------------------------------------------------------
     // 06-06 (D-10, Task 2): RDATE/EXDATE-Wertelimit.
     // -----------------------------------------------------------------------
 
