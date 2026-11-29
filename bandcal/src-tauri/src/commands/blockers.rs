@@ -549,16 +549,33 @@ fn build_override_occurrence(
 /// Reiht eine fertige Okkurrenz ein, sofern der Feed-`filter_mode` sie nicht
 /// ausschliesst (`"all_day"` filtert Zeit-Termine heraus). Liefert `true`, wenn
 /// die Okkurrenz tatsaechlich aufgenommen wurde (Basis der D-04-Zaehlung).
+///
+/// D-15: Zeit-Termine von mindestens 24 h Dauer (Tour, mehrtaegige Reise)
+/// passen den `all_day`-Filter. Dauer = Differenz der kanonischen Strings
+/// (Berliner Wanduhr); eine DST-Nacht kann sie um 1 h verschieben. Nicht
+/// lesbare Zeitstempel behalten das bisherige Verhalten (gefiltert).
 fn push_occurrence(
     occurrences: &mut Vec<FeedOccurrence>,
     filter_mode: &str,
     occ: FeedOccurrence,
 ) -> bool {
-    if filter_mode == "all_day" && !occ.all_day {
+    if filter_mode == "all_day" && !occ.all_day && !lasts_at_least_24h(&occ) {
         return false;
     }
     occurrences.push(occ);
     true
+}
+
+/// D-15: `end_at - start_at >= 24 h` auf den kanonischen Strings.
+fn lasts_at_least_24h(occ: &FeedOccurrence) -> bool {
+    const FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.3fZ";
+    match (
+        chrono::NaiveDateTime::parse_from_str(&occ.start_at, FORMAT),
+        chrono::NaiveDateTime::parse_from_str(&occ.end_at, FORMAT),
+    ) {
+        (Ok(start), Ok(end)) => end - start >= chrono::TimeDelta::hours(24),
+        _ => false,
+    }
 }
 
 fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> FeedOccurrence {
