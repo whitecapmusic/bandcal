@@ -2649,6 +2649,24 @@ END:VCALENDAR\r\n";
             .all(|o| o.feed_uid.starts_with("valid-rrule@test#")));
     }
 
+    /// D-07: der Warntext fuer eine uebersprungene Serie ist exakt der UI-SPEC-
+    /// Text (echte Umlaute, Gedankenstrich U+2013, kein Schlusspunkt).
+    #[test]
+    fn skip_warning_text_d07() {
+        let (_occ, warnings) = map_ics(&["UID:broken@test
+DTSTART;TZID=Europe/Berlin:20270602T180000
+DTEND;TZID=Europe/Berlin:20270602T190000
+RRULE:FREQ=BOGUS
+SUMMARY:Kaputte Serie"]);
+        assert_eq!(
+            warnings,
+            vec![
+                "Serie 'Kaputte Serie' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten"
+                    .to_string()
+            ]
+        );
+    }
+
     /// FEED-06: DTSTART+DURATION (PT2H) OHNE DTEND ergibt Ende = Start + 2h --
     /// greift VOR dem bisherigen 1h-Fallback.
     #[test]
