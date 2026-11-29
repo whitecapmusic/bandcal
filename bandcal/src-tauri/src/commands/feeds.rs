@@ -16,6 +16,9 @@ pub struct MemberFeed {
     pub event_count: Option<i64>,
     pub last_error: Option<String>,
     pub filter_mode: String, // 'all_day' | 'all'
+    /// AVL-08/D-11: Anzahl der Feed-Blocker, die bei einem roh leeren Feed
+    /// behalten wurden (end_at >= jetzt). NULL = kein Hinweis.
+    pub empty_kept_blockers: Option<i64>,
 }
 
 /// Result returned from feed URL validation.
@@ -166,12 +169,21 @@ pub async fn list_member_feeds(
     state: State<'_, AppState>,
     member_id: i64,
 ) -> Result<Vec<MemberFeed>> {
+    list_member_feeds_inner(&state.db, member_id).await
+}
+
+/// Pool-basierter Kern von [`list_member_feeds`] (testbar ohne Tauri-State).
+pub(crate) async fn list_member_feeds_inner(
+    pool: &sqlx::SqlitePool,
+    member_id: i64,
+) -> Result<Vec<MemberFeed>> {
     let feeds = sqlx::query_as::<_, MemberFeed>(
-        "SELECT id, member_id, url, label, enabled, last_synced_at, event_count, last_error, filter_mode \
+        "SELECT id, member_id, url, label, enabled, last_synced_at, event_count, last_error, filter_mode, \
+         empty_kept_blockers \
          FROM member_feeds WHERE member_id = ? ORDER BY id ASC"
     )
     .bind(member_id)
-    .fetch_all(&state.db)
+    .fetch_all(pool)
     .await?;
 
     Ok(feeds)
