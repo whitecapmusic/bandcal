@@ -895,6 +895,152 @@ END:VCALENDAR\r\n";
         );
     }
 
+    // -----------------------------------------------------------------------
+    // 06-05 (SEC-03, D-08/D-09/D-10): Expansion unter Iterations- und
+    // Zeitbudget. Die Tests pruefen Iterationszahlen und Ergebnisse, nie eine
+    // gemessene Dauer; die Zeit kommt ueber eine Uhr-Closure.
+    // -----------------------------------------------------------------------
+
+    fn far_deadline() -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs(3600)
+    }
+
+    /// Uhr, die fuer die ersten `fresh_calls` Aufrufe `t0` liefert und danach
+    /// `t0 + 1 h` (Frist `t0 + 1 s` ist dann abgelaufen).
+    fn scripted_clock(
+        t0: std::time::Instant,
+        fresh_calls: usize,
+    ) -> impl FnMut() -> std::time::Instant {
+        let mut calls = 0usize;
+        move || {
+            calls += 1;
+            if calls <= fresh_calls {
+                t0
+            } else {
+                t0 + std::time::Duration::from_secs(3600)
+            }
+        }
+    }
+
+    #[test]
+    fn rrule_budget_expand_hourly_from_1970_exceeds() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(1970, 1, 1, 0, 0, 0)
+            .unwrap();
+        let set = build_rruleset(dtstart, "FREQ=HOURLY;BYMINUTE=0", &[], &[]).unwrap();
+        let (window_start, window_end) = wide_window();
+        let budget = ExpansionBudget {
+            max_iterations: 1000,
+            deadline: far_deadline(),
+        };
+        let (dates, outcome) = expand_budgeted(set, window_start, window_end, &budget);
+        assert!(dates.is_empty(), "{} Treffer", dates.len());
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+    }
+
+    #[test]
+    fn rrule_budget_expand_expired_deadline() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 1, 10, 0, 0)
+            .unwrap();
+        let set = build_rruleset(dtstart, "FREQ=DAILY;COUNT=5", &[], &[]).unwrap();
+        let (window_start, window_end) = wide_window();
+        let budget = ExpansionBudget {
+            max_iterations: 1_000_000,
+            deadline: std::time::Instant::now(),
+        };
+        let (dates, outcome) = expand_budgeted(set, window_start, window_end, &budget);
+        assert!(dates.is_empty(), "{} Treffer", dates.len());
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+    }
+
+    /// Fester Planungsstand-Fixture: Fenster 2026-11-22 .. 2027-11-29 (Literale,
+    /// nie `Utc::now()`), Serie stuendlich seit 2010-01-01 (~148k Iterationen bis
+    /// zum 367er-Cap). Schlaegt der erste Assert fehl, liegt `MAX_SERIES_ITERATIONS`
+    /// unter dem realen Bedarf; der zweite beweist, dass die Fixture wirklich
+    /// mehr als 140k Iterationen braucht.
+    #[test]
+    fn rrule_budget_legit_hourly_since_2010_completes() {
+        let dtstart = chrono_tz::UTC
+            .with_ymd_and_hms(2010, 1, 1, 0, 0, 0)
+            .unwrap();
+        let window_start = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2026, 11, 22, 0, 0, 0)
+            .unwrap();
+        let window_end = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 11, 29, 0, 0, 0)
+            .unwrap();
+
+        let set = build_rruleset(dtstart, "FREQ=HOURLY", &[], &[]).unwrap();
+        let budget = ExpansionBudget {
+            max_iterations: MAX_SERIES_ITERATIONS,
+            deadline: far_deadline(),
+        };
+        let (dates, outcome) = expand_budgeted(set, window_start, window_end, &budget);
+        assert_ne!(
+            outcome,
+            Expansion::BudgetExceeded,
+            "MAX_SERIES_ITERATIONS liegt unter dem Bedarf einer legitimen Stundenserie seit 2010"
+        );
+        assert_eq!(dates.len(), usize::from(INSTANCE_CAP));
+
+        let set = build_rruleset(dtstart, "FREQ=HOURLY", &[], &[]).unwrap();
+        let tight = ExpansionBudget {
+            max_iterations: 140_000,
+            deadline: far_deadline(),
+        };
+        let (_, outcome) = expand_budgeted(set, window_start, window_end, &tight);
+        assert_eq!(
+            outcome,
+            Expansion::BudgetExceeded,
+            "die Fixture muss mehr als 140_000 Iterationen brauchen, sonst misst der Test nichts"
+        );
+    }
+
+    /// Die Frist wird nach JEDEM gelieferten Treffer geprueft, nicht nur in
+    /// Intervallen: eine Uhr, die ab dem 4. Aufruf abgelaufen ist, stoppt eine
+    /// 40-Treffer-Serie nach hoechstens 3 behaltenen Terminen.
+    #[test]
+    fn rrule_budget_deadline_checked_every_hit() {
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2027, 1, 1, 10, 0, 0)
+            .unwrap();
+        let set = build_rruleset(dtstart, "FREQ=DAILY;COUNT=40", &[], &[]).unwrap();
+        let (window_start, window_end) = wide_window();
+        let t0 = std::time::Instant::now();
+        let budget = ExpansionBudget {
+            max_iterations: 1_000_000,
+            deadline: t0 + std::time::Duration::from_secs(1),
+        };
+        let mut clock = scripted_clock(t0, 3);
+        let (dates, outcome) =
+            expand_budgeted_with_clock(set, window_start, window_end, &budget, &mut clock);
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+        assert!(dates.len() <= 3, "{} behaltene Termine", dates.len());
+    }
+
+    /// Checker-Szenario: dichte Schritte, seltene Treffer (29. Februar stuendlich
+    /// ab Jahr 1). Die Uhr ist ab dem zweiten Aufruf abgelaufen; es darf hoechstens
+    /// ein `next()` laufen. Kein Zeitvergleich -- der Test endet schnell, weil die
+    /// Schleife nach dem ersten Treffer stoppt.
+    #[test]
+    fn rrule_budget_sparse_rule_bounded() {
+        let dtstart = chrono_tz::UTC.with_ymd_and_hms(1, 1, 1, 0, 0, 0).unwrap();
+        let set = build_rruleset(dtstart, "FREQ=HOURLY;BYMONTH=2;BYMONTHDAY=29", &[], &[])
+            .expect("Jahr 1 muss der Validator akzeptieren");
+        let (window_start, window_end) = wide_window();
+        let t0 = std::time::Instant::now();
+        let budget = ExpansionBudget {
+            max_iterations: 1_000_000,
+            deadline: t0 + std::time::Duration::from_secs(1),
+        };
+        let mut clock = scripted_clock(t0, 1);
+        let (dates, outcome) =
+            expand_budgeted_with_clock(set, window_start, window_end, &budget, &mut clock);
+        assert_eq!(outcome, Expansion::BudgetExceeded);
+        assert!(dates.len() <= 1, "{} behaltene Termine", dates.len());
+    }
+
     #[test]
     fn cal_dt_to_berlin_covers_utc_and_floating() {
         let utc = icalendar::CalendarDateTime::Utc(

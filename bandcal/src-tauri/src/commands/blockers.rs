@@ -6017,4 +6017,69 @@ SUMMARY:Alt"])
             assert!(uids.iter().any(|u| u == "E"), "{uids:?}");
         });
     }
+
+    // -----------------------------------------------------------------------
+    // 06-05 (D-09/D-10): Budget pro Serie, injizierbar ueber `MappingBudget`.
+    // -----------------------------------------------------------------------
+
+    fn map_events_budgeted(events: &[&str], budget: &MappingBudget) -> MappedFeed {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        map_calendar_to_feed_budgeted(
+            &calendar,
+            "Testmitglied",
+            "all",
+            window_start,
+            window_end,
+            budget,
+        )
+    }
+
+    fn small_budget(max_series_iterations: u32) -> MappingBudget {
+        MappingBudget {
+            max_series_iterations,
+            series_time: std::time::Duration::from_secs(3600),
+        }
+    }
+
+    const SKIP_TEXT_BUDGET: &str = "Serie 'Takt-Serie' übersprungen: Berechnungslimit überschritten \u{2013} vorhandene Sperrtermine bleiben erhalten";
+    const PARTIAL_TEXT_BUDGET: &str = "Serie 'Takt-Serie' nur teilweise importiert: Berechnungslimit erreicht \u{2013} vorhandene Sperrtermine bleiben erhalten";
+
+    #[test]
+    fn rrule_budget_mapping_skips_over_budget_series() {
+        let series = sec_series("19700101T000000Z", "FREQ=HOURLY;BYMINUTE=0");
+        let mapped = map_events_budgeted(&[&series, SINGLE_E], &small_budget(1000));
+        assert!(
+            !mapped
+                .occurrences
+                .iter()
+                .any(|o| o.feed_uid.starts_with("sec#")),
+            "uebersprungene Serie darf keine Termine liefern"
+        );
+        assert!(mapped.occurrences.iter().any(|o| o.feed_uid == "E"));
+        assert!(
+            mapped.warnings.iter().any(|w| w == SKIP_TEXT_BUDGET),
+            "{:?}",
+            mapped.warnings
+        );
+        assert_eq!(mapped.protected_uids, vec!["sec".to_string()]);
+    }
+
+    #[test]
+    fn rrule_budget_mapping_partial_import() {
+        let series = sec_series("20260101T000000Z", "FREQ=DAILY");
+        let mapped = map_events_budgeted(&[&series], &small_budget(10));
+        let n = mapped
+            .occurrences
+            .iter()
+            .filter(|o| o.feed_uid.starts_with("sec#"))
+            .count();
+        assert!((1..=10).contains(&n), "{n} Termine");
+        assert!(
+            mapped.warnings.iter().any(|w| w == PARTIAL_TEXT_BUDGET),
+            "{:?}",
+            mapped.warnings
+        );
+        assert_eq!(mapped.protected_uids, vec!["sec".to_string()]);
+    }
 }
