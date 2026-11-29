@@ -128,6 +128,17 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
     }
   }
 
+  // C-WR-01: der Sync schreibt last_error / empty_kept_blockers in member_feeds.
+  // Danach die Feed-Liste neu laden (auch wenn der Sync mit Fehler endete),
+  // sonst zeigt das offene Modal veraltete Chips und einen veralteten S1-Hinweis.
+  async function handleMemberSync(id: number) {
+    try {
+      await triggerMemberSync(id);
+    } finally {
+      onFeedsChanged();
+    }
+  }
+
   function handleCancelAdd() {
     setShowAddSection(false);
     setNewUrl('');
@@ -147,7 +158,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
             type="button"
             variant="ghost"
             size="sm"
-            onClick={() => triggerMemberSync(memberId)}
+            onClick={() => void handleMemberSync(memberId)}
             disabled={isSyncing}
             className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
             title="Feeds dieses Mitglieds synchronisieren"
