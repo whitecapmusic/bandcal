@@ -2912,6 +2912,74 @@ END:VCALENDAR\r\n";
         );
     }
 
+    /// AVL-01 (06-07): ganztaegige Tagesserie mit `UNTIL=20270131` ohne `Z`
+    /// (Google/Apple-Muster) expandiert 62 Tage, das Enddatum inklusiv; die
+    /// Serie wird nicht uebersprungen.
+    #[test]
+    fn map_calendar_until_without_z_allday() {
+        let (occurrences, warnings) = map_ics(&["UID:g1
+DTSTART;VALUE=DATE:20261201
+RRULE:FREQ=DAILY;UNTIL=20270131
+SUMMARY:Urlaub"]);
+        assert!(warnings.is_empty(), "keine Skip-Warnung: {warnings:?}");
+        assert_eq!(occurrences.len(), 62, "01.12.2026 ..= 31.01.2027");
+        assert!(
+            occurrences
+                .iter()
+                .any(|o| o.feed_uid == "g1#2026-12-01T00:00:00.000Z"),
+            "erster Schluessel stabil"
+        );
+        assert!(
+            occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-31T00:00:00.000Z"),
+            "UNTIL-Tag ist inklusiv"
+        );
+        assert!(
+            !occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-02-01T00:00:00.000Z"),
+            "nichts nach dem UNTIL-Tag"
+        );
+    }
+
+    /// AVL-01: ein schwebender DATE-TIME-UNTIL wird in der DTSTART-Zone
+    /// gelesen -- die Instanz vom 05.01.2027 19:00 Berlin ist noch enthalten.
+    #[test]
+    fn map_calendar_until_floating_datetime_timed() {
+        let (occurrences, warnings) = map_ics(&["UID:g2
+DTSTART;TZID=Europe/Berlin:20261201T190000
+DTEND;TZID=Europe/Berlin:20261201T200000
+RRULE:FREQ=WEEKLY;UNTIL=20270105T190000
+SUMMARY:Probe"]);
+        assert!(warnings.is_empty(), "keine Skip-Warnung: {warnings:?}");
+        assert_eq!(occurrences.len(), 6, "01.12. + 5 Wochen bis 05.01.");
+        assert!(
+            occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-05T19:00:00.000Z"),
+            "letzte Instanz am UNTIL-Zeitpunkt"
+        );
+        assert!(
+            !occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-12T19:00:00.000Z"),
+            "nichts nach UNTIL"
+        );
+    }
+
+    /// AVL-01: der Schluessel `UNTIL` wird ohne Beachtung der Gross-/
+    /// Kleinschreibung gefunden.
+    #[test]
+    fn map_calendar_until_lowercase_key() {
+        let (occurrences, warnings) = map_ics(&["UID:g3
+DTSTART;VALUE=DATE:20261201
+RRULE:freq=daily;until=20270131
+SUMMARY:Urlaub"]);
+        assert!(warnings.is_empty(), "keine Skip-Warnung: {warnings:?}");
+        assert_eq!(occurrences.len(), 62);
+    }
+
     /// RDATE-only-Serie (B13, Gegencheck): DTSTART + 2 RDATEs OHNE RRULE
     /// erzeugt 3 Okkurrenzen, alle mit '#'-Suffix (es IST eine Serie).
     #[test]
