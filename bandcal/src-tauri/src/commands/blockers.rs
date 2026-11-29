@@ -2281,6 +2281,254 @@ END:VCALENDAR\r\n";
     }
 
     // -----------------------------------------------------------------------
+    // AVL-05 (D-01..D-04): kaputte Endzeiten werden an EINER Stelle repariert.
+    // Alle Tests laufen ueber `map_calendar_to_occurrences` (nie ueber
+    // `guard_mapping`) und pruefen die exakten gespeicherten Strings.
+    // -----------------------------------------------------------------------
+
+    /// Baut aus VEVENT-Bodies (eine Eigenschaft je Zeile) einen ICS-Kalender.
+    fn ics_with(events: &[&str]) -> String {
+        let mut ics = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        for body in events {
+            ics.push_str("BEGIN:VEVENT\r\n");
+            for line in body.lines() {
+                ics.push_str(line.trim());
+                ics.push_str("\r\n");
+            }
+            ics.push_str("END:VEVENT\r\n");
+        }
+        ics.push_str("END:VCALENDAR\r\n");
+        ics
+    }
+
+    fn map_ics(events: &[&str]) -> (Vec<FeedOccurrence>, Vec<String>) {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end)
+    }
+
+    const ONE_REPAIRED: &str = "1 Termin mit ungültiger Endzeit korrigiert";
+
+    /// D-01: timed DTEND vor DTSTART -> Start + 1 h, nie getauscht, gezaehlt.
+    #[test]
+    fn compute_end_timed_dtend_before_start() {
+        let (occ, warnings) = map_ics(&["UID:a@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DTEND;TZID=Europe/Berlin:20270115T180000"]);
+        assert_eq!(occ.len(), 1);
+        assert_eq!(occ[0].start_at, "2027-01-15T20:00:00.000Z");
+        assert_eq!(occ[0].end_at, "2027-01-15T21:00:00.000Z");
+        assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
+    }
+
+    /// D-01: DTEND == DTSTART (timed) -> Start + 1 h.
+    #[test]
+    fn compute_end_timed_dtend_equal_start() {
+        let (occ, warnings) = map_ics(&["UID:a@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DTEND;TZID=Europe/Berlin:20270115T200000"]);
+        assert_eq!(occ[0].end_at, "2027-01-15T21:00:00.000Z");
+        assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
+    }
+
+    /// D-03: negative DURATION -> Fallback Start + 1 h.
+    #[test]
+    fn compute_end_negative_duration() {
+        let (occ, warnings) = map_ics(&["UID:a@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DURATION:-PT1H"]);
+        assert_eq!(occ[0].end_at, "2027-01-15T21:00:00.000Z");
+        assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
+    }
+
+    /// D-03: DURATION null -> Fallback Start + 1 h.
+    #[test]
+    fn compute_end_zero_duration() {
+        let (occ, warnings) = map_ics(&["UID:a@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DURATION:PT0S"]);
+        assert_eq!(occ[0].end_at, "2027-01-15T21:00:00.000Z");
+        assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
+    }
+
+    /// D-02: ganztaegig DTEND == DTSTART -> Eintages-Blocker, still (nicht gezaehlt).
+    #[test]
+    fn compute_end_allday_dtend_equal_start_silent() {
+        let (occ, warnings) = map_ics(&["UID:a@test
+DTSTART;VALUE=DATE:20270115
+DTEND;VALUE=DATE:20270115"]);
+        assert_eq!(occ[0].start_at, "2027-01-15T00:00:00.000Z");
+        assert_eq!(occ[0].end_at, "2027-01-15T23:59:59.000Z");
+        assert!(
+            warnings.is_empty(),
+            "D-02 wird nicht gezaehlt: {warnings:?}"
+        );
+    }
+
+    /// D-03: ganztaegig DTEND < DTSTART -> Ganztags-Fallback, gezaehlt.
+    #[test]
+    fn compute_end_allday_dtend_before_start_counted() {
+        let (occ, warnings) = map_ics(&["UID:a@test
+DTSTART;VALUE=DATE:20270115
+DTEND;VALUE=DATE:20270110"]);
+        assert_eq!(occ[0].end_at, "2027-01-15T23:59:59.000Z");
+        assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
+    }
+
+    /// Invariante ueber einen gemischten Feed: JEDE Okkurrenz hat als gespeicherter
+    /// Berlin-Wallclock-String end > start (so vergleicht conflicts.rs), Endjahr
+    /// <= 9999 (kein '+'-Praefix). Deckt die Oktober-Wiederholstunde ab.
+    #[test]
+    fn compute_end_never_inverted_mixed_feed() {
+        let (occ, _warnings) = map_ics(&[
+            // 1-6: D-01/D-02/D-03-Faelle
+            "UID:before@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DTEND;TZID=Europe/Berlin:20270115T180000",
+            "UID:equal@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DTEND;TZID=Europe/Berlin:20270115T200000",
+            "UID:negdur@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DURATION:-PT1H",
+            "UID:zerodur@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DURATION:PT0S",
+            "UID:adequal@test
+DTSTART;VALUE=DATE:20270115
+DTEND;VALUE=DATE:20270115",
+            "UID:adbefore@test
+DTSTART;VALUE=DATE:20270115
+DTEND;VALUE=DATE:20270110",
+            // 7: Serien-Master mit DTEND vor DTSTART
+            "UID:seriesbad@test
+DTSTART;TZID=Europe/Berlin:20270201T200000
+DTEND;TZID=Europe/Berlin:20270201T180000
+RRULE:FREQ=WEEKLY;COUNT=3",
+            // 8-10: Oktober-Wiederholstunde (02:00-03:00 doppelt)
+            "UID:octsingle@test
+DTSTART:20271031T003000Z
+DTEND:20271031T011500Z",
+            "UID:octnoend@test
+DTSTART:20271031T003000Z",
+            "UID:octseries@test
+DTSTART:20271024T003000Z
+DTEND:20271024T011500Z
+RRULE:FREQ=WEEKLY;COUNT=2",
+            // 11-12: Serien, deren Spanne ueber Jahr 9999 hinausreichen wuerde
+            "UID:yearlytimed@test
+DTSTART:20000101T100000Z
+DTEND:99991231T100000Z
+RRULE:FREQ=YEARLY",
+            "UID:yearlyallday@test
+DTSTART;VALUE=DATE:20000101
+DTEND;VALUE=DATE:99991231
+RRULE:FREQ=YEARLY",
+            // 13-14: Einzeltermine am Rand von Jahr 9999
+            "UID:edge@test
+DTSTART;TZID=Europe/Berlin:99991231T233000",
+            "UID:beyond@test
+DTSTART:99991231T230000Z",
+        ]);
+
+        assert!(!occ.is_empty());
+        for o in &occ {
+            assert!(
+                o.end_at.as_str() > o.start_at.as_str(),
+                "{}: end {} <= start {}",
+                o.feed_uid,
+                o.end_at,
+                o.start_at
+            );
+            assert!(!o.end_at.starts_with('+'), "{}: {}", o.feed_uid, o.end_at);
+            assert_eq!(o.end_at.len(), 24, "{}: {}", o.feed_uid, o.end_at);
+            assert!(
+                o.end_at.as_str() <= "9999-12-31T23:59:59.999Z",
+                "{}: {}",
+                o.feed_uid,
+                o.end_at
+            );
+        }
+
+        let by_uid = |uid: &str| -> Vec<&FeedOccurrence> {
+            occ.iter().filter(|o| o.feed_uid.starts_with(uid)).collect()
+        };
+        let oct_single = by_uid("octsingle@test");
+        assert_eq!(oct_single[0].start_at, "2027-10-31T02:30:00.000Z");
+        assert_eq!(oct_single[0].end_at, "2027-10-31T03:15:00.000Z");
+        let oct_noend = by_uid("octnoend@test");
+        assert_eq!(oct_noend[0].end_at, "2027-10-31T03:30:00.000Z");
+        let oct_series = by_uid("octseries@test");
+        let inst = oct_series
+            .iter()
+            .find(|o| o.start_at == "2027-10-31T02:30:00.000Z")
+            .expect("Instanz vom 31.10.");
+        assert_eq!(inst.end_at, "2027-10-31T03:15:00.000Z");
+        let edge = by_uid("edge@test");
+        assert_eq!(edge[0].end_at, "9999-12-31T23:59:59.000Z");
+        assert!(
+            by_uid("beyond@test").is_empty(),
+            "Start in Jahr 10000 -> keine Okkurrenz"
+        );
+    }
+
+    /// Serien-Spanne ueber Jahr 9999: Fallback-Spanne EINMAL pro Serie, einmal
+    /// gezaehlt (Serien-Ebene), jede Instanz Start + 1 h.
+    #[test]
+    fn series_span_year_cap_counted_once() {
+        let (occ, warnings) = map_ics(&["UID:yearly@test
+DTSTART:20000101T100000Z
+DTEND:99991231T100000Z
+RRULE:FREQ=YEARLY"]);
+        assert!(occ.len() >= 5, "mehrere Instanzen im Fenster erwartet");
+        for o in &occ {
+            assert_eq!(
+                o.end_at,
+                o.start_at.replace("T11:00:00", "T12:00:00"),
+                "Instanz {} muss Start + 1 h enden",
+                o.feed_uid
+            );
+        }
+        assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
+    }
+
+    /// D-04: drei reparierte Termine + ein D-02-Termin (nicht gezaehlt) -> genau
+    /// EINE Warnung mit Plural.
+    #[test]
+    fn invalid_end_warning_counts_per_feed() {
+        let (_occ, warnings) = map_ics(&[
+            "UID:a@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DTEND;TZID=Europe/Berlin:20270115T180000",
+            "UID:b@test
+DTSTART;TZID=Europe/Berlin:20270116T200000
+DURATION:-PT1H",
+            "UID:c@test
+DTSTART;TZID=Europe/Berlin:20270117T200000
+DURATION:P100000000D",
+            "UID:d@test
+DTSTART;VALUE=DATE:20270118
+DTEND;VALUE=DATE:20270118",
+            "UID:e@test
+DTSTART;TZID=Europe/Berlin:20270119T200000
+DTEND;TZID=Europe/Berlin:20270119T220000",
+        ]);
+        assert_eq!(
+            warnings,
+            vec!["3 Termine mit ungültiger Endzeit korrigiert".to_string()]
+        );
+    }
+
+    /// D-04: Singular bei genau einem reparierten Termin.
+    #[test]
+    fn invalid_end_warning_singular() {
+        let (_occ, warnings) = map_ics(&["UID:a@test
+DTSTART;TZID=Europe/Berlin:20270115T200000
+DTEND;TZID=Europe/Berlin:20270115T180000"]);
+        assert_eq!(warnings, vec!["1 Termin mit ungültiger Endzeit korrigiert"]);
+    }
+
+    // -----------------------------------------------------------------------
     // FEED-10 (Task 3, AUD-062): Skip-Zaehler zaehlt nur aktive Mitglieder.
     // -----------------------------------------------------------------------
 
