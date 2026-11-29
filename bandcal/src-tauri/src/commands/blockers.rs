@@ -6347,6 +6347,66 @@ SUMMARY:Absurd"],
         assert!(end > ws, "jedes Ende liegt nach dem Fensterbeginn");
     }
 
+    /// D-15: `filter_mode = "all_day"` laesst Zeit-Termine ab 24 h durch (eine
+    /// Tour von Mo bis Fr ist kein Probentermin); kuerzere bleiben gefiltert.
+    #[test]
+    fn filter_all_day_long_timed() {
+        let mapped = map_in(
+            &[
+                "UID:tour
+DTSTART;TZID=Europe/Berlin:20270201T100000
+DTEND;TZID=Europe/Berlin:20270205T180000
+SUMMARY:Tour",
+                "UID:probe
+DTSTART;TZID=Europe/Berlin:20270202T190000
+DTEND;TZID=Europe/Berlin:20270202T220000
+SUMMARY:Probe",
+                "UID:frei
+DTSTART;VALUE=DATE:20270210
+DTEND;VALUE=DATE:20270211
+SUMMARY:Frei",
+            ],
+            "all_day",
+            wide_window(),
+        );
+        let uids: Vec<&str> = mapped
+            .occurrences
+            .iter()
+            .map(|o| o.feed_uid.as_str())
+            .collect();
+        assert!(uids.contains(&"tour"), "Tour ab 24 h bleibt: {uids:?}");
+        assert!(uids.contains(&"frei"), "Ganztaegig bleibt: {uids:?}");
+        assert!(
+            !uids.contains(&"probe"),
+            "3-h-Probe wird gefiltert: {uids:?}"
+        );
+    }
+
+    /// D-15 Grenze: genau 24 h passen, 23:59 h nicht.
+    #[test]
+    fn filter_all_day_exactly_24h() {
+        let mapped = map_in(
+            &[
+                "UID:t24
+DTSTART;TZID=Europe/Berlin:20270201T100000
+DTEND;TZID=Europe/Berlin:20270202T100000
+SUMMARY:24 h",
+                "UID:t23
+DTSTART;TZID=Europe/Berlin:20270203T100000
+DTEND;TZID=Europe/Berlin:20270204T095900
+SUMMARY:23:59 h",
+            ],
+            "all_day",
+            wide_window(),
+        );
+        let uids: Vec<&str> = mapped
+            .occurrences
+            .iter()
+            .map(|o| o.feed_uid.as_str())
+            .collect();
+        assert_eq!(uids, vec!["t24"], "{uids:?}");
+    }
+
     /// T-06-08: UIDs sind Angreifer-Daten. `%`/`_` in einer geschuetzten UID
     /// duerfen keine Nachbar-UID stempeln (kein LIKE-Wildcard).
     #[test]
