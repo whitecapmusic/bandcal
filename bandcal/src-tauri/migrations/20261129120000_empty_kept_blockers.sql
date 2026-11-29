@@ -1,0 +1,25 @@
+-- AVL-08 / D-11 / D-16 (Phase 06, Plan 09): Hinweis "Feed lieferte keine Termine,
+-- aeltere Sperrtermine bleiben bestehen".
+--
+-- Warum eine Spalte statt Ableitung: der Zero-Events-Guard loescht bei einem
+-- Feed ohne VEVENT-Komponenten nichts (Schutz vor leerem Body bei 200 OK). Ob
+-- ein Feed gerade in diesem Zustand steht, laesst sich spaeter weder aus den
+-- Blockern noch aus event_count ableiten -- ein Feed mit nur vergangenen
+-- Terminen sieht von aussen genauso aus. Also merkt sich der Persist die Zahl
+-- der behaltenen, noch wirksamen Blocker selbst, in derselben Transaktion.
+--
+-- Semantik:
+--   NULL = kein Hinweis (Normalfall, auch fuer alle Bestandszeilen).
+--   n >= 1 = der letzte Vollabruf lieferte KEINE VEVENT-Komponenten und n
+--            Feed-Blocker mit end_at >= jetzt (Berlin-Pseudo-UTC) blieben stehen.
+--   0 wird nie geschrieben (D-16): nur vergangene Blocker -> NULL.
+--
+-- Zuruecksetzen: der naechste Sync, der mindestens eine Okkurrenz abbildet (oder
+-- eine UID schuetzt), schreibt NULL in derselben Transaktion. Ein Feed, der
+-- VEVENTs enthaelt, aber nach Status/Fenster/all_day-Filter auf null Okkurrenzen
+-- faellt, zeigt keinen Hinweis (D-16) und schreibt ebenfalls NULL.
+--
+-- Der HTTP-304-Pfad (`handle_not_modified`) fasst die Spalte nie an: der Server
+-- hat bestaetigt, dass sich nichts geaendert hat, der Hinweis bleibt also
+-- stehen, bis ein Vollabruf etwas anderes ergibt.
+ALTER TABLE member_feeds ADD COLUMN empty_kept_blockers INTEGER;

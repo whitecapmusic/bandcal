@@ -210,6 +210,12 @@ pub(crate) struct MappedFeed {
     /// war erschoepft, das Mapping hat weitere Gruppen ausgelassen. Der Persist
     /// darf dann nichts loeschen -- die ausgelassenen UIDs stehen noch im Feed.
     pub(crate) feed_budget_hit: bool,
+    /// AVL-08/D-16: Anzahl ALLER `VEVENT`-Komponenten im Kalender, gezaehlt VOR
+    /// Status-, UID-, Fenster- und Filterpruefung. Nur diese Zahl unterscheidet
+    /// einen wirklich leeren Feed (0 -> D-11-Hinweis moeglich) von einem Feed,
+    /// dessen Termine alle herausgefiltert wurden (> 0, kein Hinweis). Aus
+    /// `occurrences.is_empty()` laesst sich das NICHT ableiten.
+    pub(crate) raw_event_count: usize,
 }
 
 /// Schutz-Eingaben fuer den Persist (D-05/D-06). `Default` = keine Schutz-UIDs
@@ -220,11 +226,20 @@ pub(crate) struct PersistGuards<'a> {
     /// D-10: nur upserten -- kein Schutz-UPDATE, kein Generation-Delete, kein
     /// Legacy-Cleanup (Feed-Budget erschoepft, siehe `MappedFeed::feed_budget_hit`).
     pub(crate) skip_generation_delete: bool,
+    /// AVL-08/D-16: der Feed lieferte null `VEVENT`-Komponenten
+    /// (`MappedFeed::raw_event_count == 0`). Nur dann darf der Persist den
+    /// D-11-Hinweis (`member_feeds.empty_kept_blockers`) setzen.
+    pub(crate) raw_empty: bool,
 }
 
-/// Ergebnis des Persists; spaetere Plaene ergaenzen Felder.
+/// Ergebnis des Persists.
 pub(crate) struct PersistOutcome {
     pub(crate) upsert_count: usize,
+    /// AVL-08/D-11: `Some(n)`, wenn der Feed roh leer war und n >= 1 noch
+    /// wirksame Feed-Blocker (end_at >= jetzt) bestehen blieben. Sonst `None`.
+    // Uebergang: erst Task 2 (D-11-Toast-Zeile in `ingest_feed_body`) liest das Feld.
+    #[allow(dead_code)]
+    pub(crate) kept_empty: Option<i64>,
 }
 
 /// Konvertiert ein `DatePerhapsTime` in ein `CalendarDateTime` -- ganztaegige
@@ -770,10 +785,15 @@ fn map_calendar_to_feed_budgeted(
     // (sortiert), damit der Persist je UID genau ein UPDATE ausfuehrt (T-06-10).
     let mut protected_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
+    // AVL-08/D-16: jede VEVENT-Komponente zaehlt, auch abgesagte/UID-lose --
+    // gezaehlt wird vor allen Filtern (siehe `MappedFeed::raw_event_count`).
+    let mut raw_event_count: usize = 0;
+
     for component in &calendar.components {
         let CalendarComponent::Event(event) = component else {
             continue;
         };
+        raw_event_count += 1;
         if let Some(icalendar::EventStatus::Cancelled) = event.get_status() {
             continue;
         }
@@ -1205,6 +1225,7 @@ fn map_calendar_to_feed_budgeted(
         warnings,
         protected_uids: protected_uids.into_iter().collect(),
         feed_budget_hit,
+        raw_event_count,
     }
 }
 
@@ -1273,6 +1294,8 @@ pub(crate) async fn ingest_feed_body(
     let guards = PersistGuards {
         protected_uids: &mapped.protected_uids,
         skip_generation_delete: mapped.feed_budget_hit,
+        // D-16: roh leer = null VEVENTs, NICHT "null Okkurrenzen nach Filter".
+        raw_empty: mapped.raw_event_count == 0,
     };
     let outcome = persist_feed_occurrences_guarded(
         db,
@@ -1546,10 +1569,15 @@ pub(crate) async fn persist_feed_occurrences_guarded(
             feed_id,
             guards.protected_uids.len()
         );
+        // AVL-08: Upsert-only-Lauf (Budget/Schutz-Obergrenze) setzt den Hinweis zurueck.
+        set_empty_kept_blockers(&mut tx, feed_id, None).await?;
         tx.commit()
             .await
             .map_err(|e| format!("DB-Fehler beim Transaktions-Commit: {}", e))?;
-        return Ok(PersistOutcome { upsert_count });
+        return Ok(PersistOutcome {
+            upsert_count,
+            kept_empty: None,
+        });
     }
 
     // D-05/D-06: Schutz-UIDs mit der aktuellen Generation stempeln, bevor der
@@ -1572,6 +1600,8 @@ pub(crate) async fn persist_feed_occurrences_guarded(
         .map_err(|e| format!("DB-Fehler beim Schuetzen uebersprungener Serien: {}", e))?;
     }
 
+    let mut kept_empty: Option<i64> = None;
+
     if occurrences.is_empty() && guards.protected_uids.is_empty() {
         // Zero-Events-Guard (jetzt feed_id-gescoped statt member_id-gescoped):
         // liefert der Feed 0 Events, aber es existieren bereits Feed-Blocker
@@ -1591,6 +1621,25 @@ pub(crate) async fn persist_feed_occurrences_guarded(
                 feed_id, existing_count
             );
             // Skip deletion entirely -- keep existing blockers safe
+        }
+        // AVL-08/D-11/D-16: nur ein ROH leerer Feed (null VEVENTs) setzt den
+        // Hinweis, und nur mit der Zahl der noch wirksamen Blocker. Ein Feed mit
+        // VEVENTs, die der Filter auf null Okkurrenzen reduziert hat, bleibt
+        // hinweislos (`kept_empty` None). `end_at` steht als Berlin-Pseudo-UTC in
+        // der DB -- gebunden wird `now_berlin_canonical()`, nie SQLite
+        // `datetime('now')` (anderes Format, sortiert am selben Tag falsch).
+        if guards.raw_empty {
+            let effective: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM blockers \
+                 WHERE feed_id = ? AND source = 'feed' AND end_at >= ?",
+            )
+            .bind(feed_id)
+            .bind(crate::dateutil::now_berlin_canonical())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| format!("DB-Fehler: {}", e))?;
+            // D-16: 0 wird nie geschrieben -- nur vergangene Blocker = kein Hinweis.
+            kept_empty = (effective > 0).then_some(effective);
         }
         // else: keine existierenden Feed-Blocker und keine neuen -- nichts zu tun.
     } else {
@@ -1622,11 +1671,36 @@ pub(crate) async fn persist_feed_occurrences_guarded(
         .map_err(|e| format!("DB-Fehler beim Legacy-Cleanup: {}", e))?;
     }
 
+    // AVL-08: Spalte in DERSELBEN Transaktion setzen/zuruecksetzen. Jeder Zweig
+    // ausser dem roh leeren Feed schreibt NULL (naechster nicht-leerer Sync
+    // setzt den Hinweis zurueck).
+    set_empty_kept_blockers(&mut tx, feed_id, kept_empty).await?;
+
     tx.commit()
         .await
         .map_err(|e| format!("DB-Fehler beim Transaktions-Commit: {}", e))?;
 
-    Ok(PersistOutcome { upsert_count })
+    Ok(PersistOutcome {
+        upsert_count,
+        kept_empty,
+    })
+}
+
+/// AVL-08/D-16: schreibt `member_feeds.empty_kept_blockers` ueber die laufende
+/// Persist-Transaktion (`None` = NULL = kein Hinweis). Fehlt die Feed-Zeile
+/// (waehrend des Syncs geloescht), trifft das UPDATE null Zeilen -- kein Fehler.
+async fn set_empty_kept_blockers(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    feed_id: i64,
+    value: Option<i64>,
+) -> std::result::Result<(), String> {
+    sqlx::query("UPDATE member_feeds SET empty_kept_blockers = ? WHERE id = ?")
+        .bind(value)
+        .bind(feed_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| format!("DB-Fehler beim Setzen von empty_kept_blockers: {}", e))?;
+    Ok(())
 }
 
 /// Test-Huelle um [`persist_feed_occurrences_guarded`] ohne Schutz-UIDs
@@ -5787,6 +5861,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
             &PersistGuards {
                 protected_uids: &mapped.protected_uids,
                 skip_generation_delete: mapped.feed_budget_hit,
+                raw_empty: mapped.raw_event_count == 0,
             },
         )
         .await
@@ -6051,6 +6126,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
             &PersistGuards {
                 protected_uids: &mapped.protected_uids,
                 skip_generation_delete: mapped.feed_budget_hit,
+                raw_empty: mapped.raw_event_count == 0,
             },
         )
         .await
@@ -7400,5 +7476,79 @@ SUMMARY:Alt"])
         );
         assert_eq!(mapped.warnings.len(), 52, "{:?}", mapped.warnings);
         assert_eq!(mapped.protected_uids.len(), 60);
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-09 (AVL-08, D-11/D-16): member_feeds.empty_kept_blockers.
+    // -----------------------------------------------------------------------
+
+    const EMPTY_ICS: &str = "BEGIN:VCALENDAR
+VERSION:2.0
+END:VCALENDAR
+";
+
+    /// Feed-Blocker mit frei waehlbarem Ende (Pseudo-UTC-Format wie in der DB).
+    fn occ_ending(uid: &str, end_at: &str) -> FeedOccurrence {
+        FeedOccurrence {
+            feed_uid: uid.to_string(),
+            title: "T".to_string(),
+            start_at: "1999-01-01T10:00:00.000Z".to_string(),
+            end_at: end_at.to_string(),
+            all_day: false,
+        }
+    }
+
+    /// Leerer Feed (null VEVENT-Komponenten) -> bewachter Persist, genau wie
+    /// `ingest_feed_body` ihn aufruft (ohne member_feeds-UPDATE).
+    async fn persist_raw_empty(pool: &sqlx::SqlitePool, generation: &str) -> PersistOutcome {
+        let calendar: icalendar::Calendar = EMPTY_ICS.parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert_eq!(mapped.raw_event_count, 0);
+        persist_feed_occurrences_guarded(
+            pool,
+            1,
+            10,
+            &mapped.occurrences,
+            generation,
+            &PersistGuards {
+                protected_uids: &mapped.protected_uids,
+                skip_generation_delete: mapped.feed_budget_hit,
+                raw_empty: mapped.raw_event_count == 0,
+            },
+        )
+        .await
+        .expect("persist raw empty")
+    }
+
+    /// D-11: leerer Feed + 3 noch wirksame Blocker (Ende 2099) + 1 vergangener
+    /// (Ende 2000) -> n = 3 in der Spalte, alle 4 Blocker bleiben, die Liste
+    /// liefert den Wert ans Frontend.
+    #[test]
+    fn empty_kept_blockers_set_on_raw_empty_feed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let seed = [
+                occ_ending("a", "2099-01-01T10:00:00.000Z"),
+                occ_ending("b", "2099-02-01T10:00:00.000Z"),
+                occ_ending("c", "2099-03-01T10:00:00.000Z"),
+                occ_ending("old", "2000-01-01T10:00:00.000Z"),
+            ];
+            persist_feed_occurrences(&pool, 1, 10, &seed, "gen-1")
+                .await
+                .expect("seed");
+
+            let outcome = persist_raw_empty(&pool, "gen-2").await;
+            assert_eq!(outcome.kept_empty, Some(3));
+            assert_eq!(feed_uids_of_feed_10(&pool).await.len(), 4);
+
+            let feeds = crate::commands::feeds::list_member_feeds_inner(&pool, 1)
+                .await
+                .expect("list");
+            let feed = feeds.iter().find(|f| f.id == 10).expect("feed 10");
+            assert_eq!(feed.empty_kept_blockers, Some(3));
+        });
     }
 }
