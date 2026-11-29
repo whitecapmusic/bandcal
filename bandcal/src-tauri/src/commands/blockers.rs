@@ -816,6 +816,11 @@ fn map_calendar_to_feed_budgeted(
     // AVL-08/D-16: jede VEVENT-Komponente zaehlt, auch abgesagte/UID-lose --
     // gezaehlt wird vor allen Filtern (siehe `MappedFeed::raw_event_count`).
     let mut raw_event_count: usize = 0;
+    // Je UID die Schluessel abgesagter Einzelinstanzen (siehe Pass 1).
+    let mut cancelled_instance_keys: std::collections::HashMap<
+        String,
+        std::collections::HashSet<String>,
+    > = std::collections::HashMap::new();
 
     for component in &calendar.components {
         let CalendarComponent::Event(event) = component else {
@@ -823,6 +828,23 @@ fn map_calendar_to_feed_budgeted(
         };
         raw_event_count += 1;
         if let Some(icalendar::EventStatus::Cancelled) = event.get_status() {
+            // Abgesagter Override (STATUS:CANCELLED + RECURRENCE-ID): sagt genau EINE
+            // Instanz der Serie ab, oft ohne EXDATE (Exchange/Outlook). Den Schluessel
+            // der Original-Instanz merken, damit der Master sie nicht wieder erzeugt.
+            // Ein nicht lesbarer RECURRENCE-ID-Wert liefert None -> Serie bleibt
+            // unveraendert (belegt statt frei). Ein abgesagter Master (ohne
+            // RECURRENCE-ID) bleibt wie bisher einfach verworfen.
+            if let (Some(uid), Some(rid)) = (event.get_uid(), event.get_recurrence_id()) {
+                cancelled_instance_keys
+                    .entry(uid.to_string())
+                    .or_default()
+                    .insert(crate::recurrence::occurrence_key(
+                        uid,
+                        &format_berlin_pseudo_utc(crate::recurrence::cal_dt_to_berlin(
+                            &to_calendar_dt_lossy(rid),
+                        )),
+                    ));
+            }
             continue;
         }
         let Some(uid) = event.get_uid() else {
@@ -1150,7 +1172,7 @@ fn map_calendar_to_feed_budgeted(
         // tatsaechlich aufgenommenen Okkurrenzen gezaehlt (Vorfenster-Instanzen
         // des Lookbacks fallen sonst aus dem Fenster und wuerden mitzaehlen).
         let mut capped_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let master_occurrences: Vec<crate::recurrence::Occurrence> = dates
+        let mut master_occurrences: Vec<crate::recurrence::Occurrence> = dates
             .into_iter()
             .map(|start| {
                 let occ =
@@ -1162,6 +1184,13 @@ fn map_calendar_to_feed_budgeted(
                 occ
             })
             .collect();
+        // Abgesagte Einzelinstanzen (STATUS:CANCELLED-Override) entfernen -- gilt
+        // fuer RRULE- und RDATE-only-Serien gleichermassen. VOR `merge_overrides`:
+        // ein lebender Override gleichen Schluessels haengt sich danach als
+        // Standalone wieder an.
+        if let Some(cancelled) = cancelled_instance_keys.get(uid) {
+            master_occurrences.retain(|occ| !cancelled.contains(&occ.key));
+        }
 
         let mut override_repaired: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
