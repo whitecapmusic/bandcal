@@ -198,6 +198,28 @@ pub(crate) struct FeedOccurrence {
     pub(crate) all_day: bool,
 }
 
+/// Ergebnis des Feed-Mappings (D-05/D-17): neben den Okkurrenzen und
+/// Warnungen die UIDs, die das Mapping ueberspringen musste, obwohl sie im Feed
+/// stehen. Der Persist haelt deren bereits importierte Blocker am Leben. Spaetere
+/// Plaene erweitern die Struktur (Budget-Treffer, Roh-Eventzahl).
+pub(crate) struct MappedFeed {
+    pub(crate) occurrences: Vec<FeedOccurrence>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) protected_uids: Vec<String>,
+}
+
+/// Schutz-Eingaben fuer den Persist (D-05/D-06). `Default` = keine Schutz-UIDs
+/// (altes Verhalten).
+#[derive(Default)]
+pub(crate) struct PersistGuards<'a> {
+    pub(crate) protected_uids: &'a [String],
+}
+
+/// Ergebnis des Persists; spaetere Plaene ergaenzen Felder.
+pub(crate) struct PersistOutcome {
+    pub(crate) upsert_count: usize,
+}
+
 /// Konvertiert ein `DatePerhapsTime` in ein `CalendarDateTime` -- ganztaegige
 /// (`Date`) Werte werden als Berlin-lokale Mitternacht behandelt (Floating),
 /// Zeit-Werte unveraendert durchgereicht. Gemeinsamer Baustein fuer die
@@ -561,6 +583,15 @@ fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
     })
 }
 
+/// D-07: Nutzer-Warnung fuer eine uebersprungene Serie (UI-SPEC-Text, echte
+/// Umlaute, Gedankenstrich U+2013, kein Schlusspunkt). Wird bei jedem Sync
+/// erneut gezeigt; Plan 06-05 (D-08) nutzt denselben Text wieder.
+fn skip_warning_unsupported(summary: &str) -> String {
+    format!(
+        "Serie '{summary}' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten"
+    )
+}
+
 /// ICS-Parsing -> UID-Gruppierung (Pattern 3) -> RRULE/RDATE-Expansion
 /// (FEED-02) -> Override-Merge (D-05) -> `FeedOccurrence`-Mapping. Netzwerk-
 /// und DB-frei (Testnaht, 03-05-PLAN.md Task 2e) -- der HTTP-Fetch bleibt
@@ -571,13 +602,17 @@ fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
 /// Feeds laeuft weiter, niemals Panic, niemals stiller Drop. `window_start`
 /// ist zugleich die untere Fenstergrenze (−7 Tage) UND der bestehende
 /// Einzeltermin-Cutoff (D-02: beides ist dieselbe Grenze).
-fn map_calendar_to_occurrences(
+///
+/// D-05/D-17: `MappedFeed::protected_uids` nennt die UIDs, die das Mapping
+/// ueberspringen musste, obwohl sie im Feed stehen -- ihre bereits importierten
+/// Blocker bleiben im Persist erhalten.
+fn map_calendar_to_feed(
     calendar: &icalendar::Calendar,
     member_name: &str,
     filter_mode: &str,
     window_start: chrono::DateTime<chrono_tz::Tz>,
     window_end: chrono::DateTime<chrono_tz::Tz>,
-) -> (Vec<FeedOccurrence>, Vec<String>) {
+) -> MappedFeed {
     use icalendar::CalendarComponent;
 
     struct EventGroup<'a> {
@@ -599,6 +634,8 @@ fn map_calendar_to_occurrences(
             continue;
         }
         let Some(uid) = event.get_uid() else {
+            // D-17: ohne UID gibt es nichts zu schuetzen -- nur loggen.
+            log::warn!("Feed-VEVENT ohne UID ignoriert");
             continue;
         };
         let uid = uid.to_string();
@@ -618,6 +655,9 @@ fn map_calendar_to_occurrences(
 
     let mut occurrences: Vec<FeedOccurrence> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    // D-05/D-17: UIDs, die im Feed stehen, aber uebersprungen werden. Ein Set
+    // (sortiert), damit der Persist je UID genau ein UPDATE ausfuehrt (T-06-10).
+    let mut protected_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // D-04: Anzahl reparierter Enden, nur fuer tatsaechlich aufgenommene Okkurrenzen.
     let mut repaired_ends: usize = 0;
 
@@ -642,6 +682,15 @@ fn map_calendar_to_occurrences(
                     if pushed && repaired {
                         repaired_ends += 1;
                     }
+                } else {
+                    // D-17: unbrauchbarer Override (kein DTSTART/RECURRENCE-ID
+                    // oder jenseits Jahr 9999) -- UID schuetzen, im Zweifel
+                    // belegt statt frei.
+                    log::warn!(
+                        "Feed-Override von {} unbrauchbar (RECURRENCE-ID/DTSTART) -- UID geschuetzt",
+                        uid
+                    );
+                    protected_uids.insert(uid.clone());
                 }
             }
             continue;
@@ -651,7 +700,7 @@ fn map_calendar_to_occurrences(
         let has_rdate = master.multi_properties().get("RDATE").is_some();
 
         if !has_rrule && !has_rdate {
-            // Bestehender Einzeltermin-Pfad, UNVERAENDERT.
+            // Bestehender Einzeltermin-Pfad.
             if let Some((occ, repaired)) =
                 build_single_occurrence(master, member_name, window_start)
             {
@@ -659,12 +708,22 @@ fn map_calendar_to_occurrences(
                 if pushed && repaired {
                     repaired_ends += 1;
                 }
+            } else if master.get_start().is_none() {
+                // D-17: NUR fehlendes DTSTART ist ein Schutzfall. `None` aus
+                // build_single_occurrence heisst sonst vor dem Cutoff oder
+                // jenseits Jahr 9999 -- diese bewusst NICHT schuetzen, sonst
+                // blieben vergangene Blocker ewig stehen.
+                log::warn!("Feed-Termin {} ohne DTSTART -- UID geschuetzt", uid);
+                protected_uids.insert(uid.clone());
             }
             continue;
         }
 
         // Serien-Pfad (RRULE ODER RDATE, B13).
         let Some(dtstart_dpt) = master.get_start() else {
+            // D-17: Serie ohne DTSTART nicht expandierbar -- UID schuetzen.
+            log::warn!("Feed-Serie {} ohne DTSTART -- UID geschuetzt", uid);
+            protected_uids.insert(uid.clone());
             continue;
         };
         let all_day = matches!(dtstart_dpt, icalendar::DatePerhapsTime::Date(_));
@@ -734,10 +793,10 @@ fn map_calendar_to_occurrences(
                         uid,
                         e
                     );
-                    warnings.push(format!(
-                        "Serie '{}' uebersprungen: Wiederholungsregel nicht unterstuetzt",
-                        summary
-                    ));
+                    warnings.push(skip_warning_unsupported(&summary));
+                    // D-05: die UID steht weiter im Feed -- ihre bereits
+                    // importierten Blocker duerfen nicht frei werden.
+                    protected_uids.insert(uid.clone());
                     continue;
                 }
             }
@@ -774,7 +833,19 @@ fn map_calendar_to_occurrences(
         let override_occurrences: Vec<crate::recurrence::Occurrence> = group
             .overrides
             .iter()
-            .filter_map(|&over| build_override_occurrence(uid, over, member_name))
+            .filter_map(|&over| {
+                let built = build_override_occurrence(uid, over, member_name);
+                if built.is_none() {
+                    // D-17: Override ohne verwertbares RECURRENCE-ID/DTSTART --
+                    // die Master-UID schuetzen; die uebrigen Instanzen laufen weiter.
+                    log::warn!(
+                        "Feed-Override von {} unbrauchbar (RECURRENCE-ID/DTSTART) -- UID geschuetzt",
+                        uid
+                    );
+                    protected_uids.insert(uid.clone());
+                }
+                built
+            })
             .map(|(occ, _own_all_day, repaired)| {
                 if repaired {
                     override_repairs += 1;
@@ -806,7 +877,104 @@ fn map_calendar_to_occurrences(
         ));
     }
 
-    (occurrences, warnings)
+    MappedFeed {
+        occurrences,
+        warnings,
+        protected_uids: protected_uids.into_iter().collect(),
+    }
+}
+
+/// Test-Huelle um [`map_calendar_to_feed`] (Legacy-Signatur). Die Produktion
+/// ruft `map_calendar_to_feed` ueber `ingest_feed_body`; als Nicht-Test-Code
+/// waere diese Funktion tot und `cargo clippy -D warnings` brach den Commit.
+#[cfg(test)]
+fn map_calendar_to_occurrences(
+    calendar: &icalendar::Calendar,
+    member_name: &str,
+    filter_mode: &str,
+    window_start: chrono::DateTime<chrono_tz::Tz>,
+    window_end: chrono::DateTime<chrono_tz::Tz>,
+) -> (Vec<FeedOccurrence>, Vec<String>) {
+    let mapped = map_calendar_to_feed(calendar, member_name, filter_mode, window_start, window_end);
+    (mapped.occurrences, mapped.warnings)
+}
+
+/// Roh-Ergebnis eines Feed-Fetches, das `ingest_feed_body` verarbeitet.
+pub(crate) struct FetchedFeed {
+    pub(crate) body: String,
+    pub(crate) etag: Option<String>,
+    pub(crate) last_modified: Option<String>,
+}
+
+/// HTTP-freie zweite Haelfte des Feed-Syncs: ICS-Parse -> bewachtes Mapping ->
+/// bewachter Persist -> member_feeds-UPDATE. `sync_member_feed_inner` holt nur
+/// noch (Fetch, 304, Status, Header) und uebergibt hierher -- dadurch ist die
+/// Uebergabe `MappedFeed.protected_uids` -> `PersistGuards` testbar
+/// (`persist_protected_ingest_seam_keeps_skipped_series`). Fenster werden
+/// injiziert; Tests nutzen feste Fenster, nie `Utc::now()`.
+pub(crate) async fn ingest_feed_body(
+    db: &sqlx::SqlitePool,
+    feed: &FeedRow,
+    fetched: FetchedFeed,
+    window_start: chrono::DateTime<chrono_tz::Tz>,
+    window_end: chrono::DateTime<chrono_tz::Tz>,
+) -> std::result::Result<(usize, Vec<String>), String> {
+    use icalendar::Calendar;
+
+    // Parse ICS
+    let calendar: Calendar = fetched
+        .body
+        .parse()
+        .map_err(|_| "Ungultiges ICS-Format".to_string())?;
+
+    // D-18: ein Panic im Mapping bricht nur DIESEN Feed ab (Err), nicht den Sync-Lauf.
+    let mapped = guard_mapping(|| {
+        map_calendar_to_feed(
+            &calendar,
+            &feed.member_name,
+            &feed.filter_mode,
+            window_start,
+            window_end,
+        )
+    })?;
+
+    // Generation-Token fuer diesen Sync-Lauf -- traegt jede upserted Zeile
+    // (last_seen_sync) und ist die Grundlage sowohl fuer das Generation-Delete
+    // (FEED-04) als auch fuer den ersatz-gedeckten Legacy-Cleanup (Runde 4).
+    let sync_generation = uuid::Uuid::new_v4().to_string();
+    // Alle Felder explizit (kein `..Default::default()`): ein spaeter ergaenztes
+    // Feld ist hier ein Compile-Fehler, bis es verdrahtet ist.
+    let guards = PersistGuards {
+        protected_uids: &mapped.protected_uids,
+    };
+    let outcome = persist_feed_occurrences_guarded(
+        db,
+        feed.member_id,
+        feed.id,
+        &mapped.occurrences,
+        &sync_generation,
+        &guards,
+    )
+    .await?;
+    let upsert_count = outcome.upsert_count;
+
+    // Update member_feeds row: last_synced_at, event_count, last_error = NULL,
+    // etag/last_modified (FEED-11/D-04). WHERE id = ? statt des fruegeren
+    // fragilen URL-Matches (member_id, url) -- die id ist jetzt ueberall ueber
+    // FeedRow.id verfuegbar.
+    sqlx::query(
+        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?, last_error = NULL, \
+         etag = ?, last_modified = ? WHERE id = ?"
+    )
+    .bind(upsert_count as i64)
+    .bind(&fetched.etag)
+    .bind(&fetched.last_modified)
+    .bind(feed.id)
+    .execute(db)
+    .await
+    .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds: {}", e))?;
+
+    Ok((upsert_count, mapped.warnings))
 }
 
 pub(crate) async fn sync_member_feed_inner(
@@ -814,7 +982,6 @@ pub(crate) async fn sync_member_feed_inner(
     feed: &FeedRow,
 ) -> std::result::Result<(usize, Vec<String>), String> {
     use chrono::Utc;
-    use icalendar::Calendar;
 
     // Normalize webcal:// → https://
     let normalized_url = normalize_feed_url(&feed.url);
@@ -882,11 +1049,6 @@ pub(crate) async fn sync_member_feed_inner(
     )
     .await?;
 
-    // Parse ICS
-    let calendar: Calendar = body
-        .parse()
-        .map_err(|_| "Ungultiges ICS-Format".to_string())?;
-
     // D-02: rollendes Fenster fuer die RRULE/RDATE-Expansion -- untere Grenze
     // deckt sich mit dem bestehenden 7-Tage-Cutoff des Einzeltermin-Pfads.
     let now_berlin = Utc::now().with_timezone(&chrono_tz::Europe::Berlin);
@@ -895,42 +1057,14 @@ pub(crate) async fn sync_member_feed_inner(
         .checked_add_months(chrono::Months::new(12))
         .unwrap_or_else(|| now_berlin + chrono::Duration::days(366));
 
-    // D-18: ein Panic im Mapping bricht nur DIESEN Feed ab (Err), nicht den Sync-Lauf.
-    let (occurrences, warnings) = guard_mapping(|| {
-        map_calendar_to_occurrences(
-            &calendar,
-            &feed.member_name,
-            &feed.filter_mode,
-            window_start,
-            window_end,
-        )
-    })?;
-
-    // Generation-Token fuer diesen Sync-Lauf -- traegt jede upserted Zeile
-    // (last_seen_sync) und ist die Grundlage sowohl fuer das Generation-Delete
-    // (FEED-04) als auch fuer den ersatz-gedeckten Legacy-Cleanup (Runde 4).
-    let sync_generation = uuid::Uuid::new_v4().to_string();
-    let upsert_count =
-        persist_feed_occurrences(db, feed.member_id, feed.id, &occurrences, &sync_generation)
-            .await?;
-
-    // Update member_feeds row: last_synced_at, event_count, last_error = NULL,
-    // etag/last_modified (FEED-11/D-04). WHERE id = ? statt des fruegeren
-    // fragilen URL-Matches (member_id, url) -- die id ist jetzt ueberall ueber
-    // FeedRow.id verfuegbar.
-    sqlx::query(
-        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?, last_error = NULL, \
-         etag = ?, last_modified = ? WHERE id = ?"
-    )
-    .bind(upsert_count as i64)
-    .bind(&new_etag)
-    .bind(&new_last_modified)
-    .bind(feed.id)
-    .execute(db)
-    .await
-    .map_err(|e| format!("DB-Fehler beim Aktualisieren von member_feeds: {}", e))?;
-
-    Ok((upsert_count, warnings))
+    // Alles ab hier (Parse, bewachtes Mapping, bewachter Persist, member_feeds-
+    // UPDATE) laeuft HTTP-frei in der Testnaht der zweiten Sync-Haelfte.
+    let fetched = FetchedFeed {
+        body,
+        etag: new_etag,
+        last_modified: new_last_modified,
+    };
+    ingest_feed_body(db, feed, fetched, window_start, window_end).await
 }
 
 /// FEED-11/D-04: 304-Handling-Pfad, extrahiert als eigener Helper fuer
@@ -1006,13 +1140,20 @@ async fn handle_not_modified(
 /// scheiternden) hinterlaesst damit garantiert keinen Teilzustand mehr --
 /// die vormals dokumentierte Luecke ("bis Plan 03-06 eine Transaktion legt,
 /// laeuft Upsert -> Legacy-Delete ungeschuetzt") ist damit geschlossen.
-pub(crate) async fn persist_feed_occurrences(
+///
+/// D-05/D-06 (`guards.protected_uids`): UIDs, die das Mapping ueberspringen
+/// musste, obwohl sie im Feed stehen, werden in der Transaktion VOR dem
+/// Generation-Delete mit der aktuellen Generation gestempelt -- ihre bereits
+/// importierten Blocker ueberleben. UIDs, die aus dem Feed verschwunden sind,
+/// bleiben ungestempelt und fallen im normalen Generation-Delete.
+pub(crate) async fn persist_feed_occurrences_guarded(
     pool: &sqlx::SqlitePool,
     member_id: i64,
     feed_id: i64,
     occurrences: &[FeedOccurrence],
     sync_generation: &str,
-) -> std::result::Result<usize, String> {
+    guards: &PersistGuards<'_>,
+) -> std::result::Result<PersistOutcome, String> {
     let mut tx = pool
         .begin()
         .await
@@ -1058,7 +1199,27 @@ pub(crate) async fn persist_feed_occurrences(
         upsert_count += 1;
     }
 
-    if occurrences.is_empty() {
+    // D-05/D-06: Schutz-UIDs mit der aktuellen Generation stempeln, bevor der
+    // Generation-Delete laeuft. Ausschliesslich gebundene Parameter; Praefix-
+    // Vergleich per Funktion statt Muster-Operator, weil UIDs Angreifer-Daten
+    // sind: ein Muster-Operator wuerde `%`/`_` als Wildcard lesen und Gross-/
+    // Kleinschreibung ignorieren (stempelte fremde UIDs mit). Der `#`-Trenner
+    // verhindert, dass `abc` auch `abcd#...` schuetzt.
+    for uid in guards.protected_uids {
+        sqlx::query(
+            "UPDATE blockers SET last_seen_sync = ? \
+             WHERE feed_id = ? AND source = 'feed' AND (feed_uid = ? OR instr(feed_uid, ?) = 1)",
+        )
+        .bind(sync_generation)
+        .bind(feed_id)
+        .bind(uid)
+        .bind(format!("{uid}#"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("DB-Fehler beim Schuetzen uebersprungener Serien: {}", e))?;
+    }
+
+    if occurrences.is_empty() && guards.protected_uids.is_empty() {
         // Zero-Events-Guard (jetzt feed_id-gescoped statt member_id-gescoped):
         // liefert der Feed 0 Events, aber es existieren bereits Feed-Blocker
         // dieses Feeds, ist das vermutlich ein Server-Glitch (leerer Body bei
@@ -1112,7 +1273,29 @@ pub(crate) async fn persist_feed_occurrences(
         .await
         .map_err(|e| format!("DB-Fehler beim Transaktions-Commit: {}", e))?;
 
-    Ok(upsert_count)
+    Ok(PersistOutcome { upsert_count })
+}
+
+/// Test-Huelle um [`persist_feed_occurrences_guarded`] ohne Schutz-UIDs
+/// (Legacy-Signatur). Die Produktion laeuft ueber `ingest_feed_body`.
+#[cfg(test)]
+pub(crate) async fn persist_feed_occurrences(
+    pool: &sqlx::SqlitePool,
+    member_id: i64,
+    feed_id: i64,
+    occurrences: &[FeedOccurrence],
+    sync_generation: &str,
+) -> std::result::Result<usize, String> {
+    let outcome = persist_feed_occurrences_guarded(
+        pool,
+        member_id,
+        feed_id,
+        occurrences,
+        sync_generation,
+        &PersistGuards::default(),
+    )
+    .await?;
+    Ok(outcome.upsert_count)
 }
 
 // ---------------------------------------------------------------------------
@@ -2503,6 +2686,24 @@ END:VCALENDAR\r\n";
         assert!(occurrences
             .iter()
             .all(|o| o.feed_uid.starts_with("valid-rrule@test#")));
+    }
+
+    /// D-07: der Warntext fuer eine uebersprungene Serie ist exakt der UI-SPEC-
+    /// Text (echte Umlaute, Gedankenstrich U+2013, kein Schlusspunkt).
+    #[test]
+    fn skip_warning_text_d07() {
+        let (_occ, warnings) = map_ics(&["UID:broken@test
+DTSTART;TZID=Europe/Berlin:20270602T180000
+DTEND;TZID=Europe/Berlin:20270602T190000
+RRULE:FREQ=BOGUS
+SUMMARY:Kaputte Serie"]);
+        assert_eq!(
+            warnings,
+            vec![
+                "Serie 'Kaputte Serie' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten"
+                    .to_string()
+            ]
+        );
     }
 
     /// FEED-06: DTSTART+DURATION (PT2H) OHNE DTEND ergibt Ende = Start + 2h --
@@ -5098,6 +5299,452 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 synced, full,
                 "der 304 aktualisiert last_synced_at, aber NICHT last_full_fetch_at"
             );
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-04 (D-05/D-06): Bestandsschutz fuer uebersprungene Serien. Seam-Tests
+    // laufen Mapping -> Persist auf einer In-Memory-DB mit echten Migrationen.
+    // -----------------------------------------------------------------------
+
+    /// Mitglied 1 + Feed 10 (FKs sind AN), passend zu `feed_row_with`.
+    async fn seed_member_and_feed(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "INSERT INTO members (id, name, email, active) VALUES (1, 'M1', 'm1@test.local', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("member 1");
+        sqlx::query(
+            "INSERT INTO member_feeds (id, member_id, url, enabled) \
+             VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("feed 10");
+    }
+
+    /// Alle Feed-UIDs von Feed 10, sortiert.
+    async fn feed_uids_of_feed_10(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT feed_uid FROM blockers WHERE feed_id = 10 AND source = 'feed' ORDER BY feed_uid",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("feed uids")
+    }
+
+    fn uids_starting_with(uids: &[String], prefix: &str) -> usize {
+        uids.iter().filter(|u| u.starts_with(prefix)).count()
+    }
+
+    /// Ganztaegige Wochenserie mit UID `S` (COUNT=5 -> 5 Zeilen, nie am 365er-Cap).
+    fn series_s(rrule: &str) -> String {
+        format!("UID:S\nDTSTART;VALUE=DATE:20270104\nRRULE:{rrule}\nSUMMARY:Serie S")
+    }
+
+    const SINGLE_E: &str =
+        "UID:E\nDTSTART:20270301T100000Z\nDTEND:20270301T110000Z\nSUMMARY:Einzel E";
+
+    /// Mapping -> bewachter Persist (genau die Uebergabe, die `ingest_feed_body`
+    /// in der Produktion macht, hier ohne den member_feeds-UPDATE).
+    async fn map_and_persist(
+        pool: &sqlx::SqlitePool,
+        events: &[&str],
+        generation: &str,
+    ) -> MappedFeed {
+        let calendar: icalendar::Calendar = ics_with(events).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        persist_feed_occurrences_guarded(
+            pool,
+            1,
+            10,
+            &mapped.occurrences,
+            generation,
+            &PersistGuards {
+                protected_uids: &mapped.protected_uids,
+            },
+        )
+        .await
+        .expect("guarded persist");
+        mapped
+    }
+
+    fn occ_for(uid: &str) -> FeedOccurrence {
+        FeedOccurrence {
+            feed_uid: uid.to_string(),
+            title: "T".to_string(),
+            start_at: "2027-03-01T10:00:00.000Z".to_string(),
+            end_at: "2027-03-01T11:00:00.000Z".to_string(),
+            all_day: false,
+        }
+    }
+
+    /// D-05: eine uebersprungene Serie (RRULE nicht unterstuetzt) behaelt ihre
+    /// importierten Blocker; ein normaler Termin im selben Feed loest trotzdem
+    /// den Generation-Delete aus (das war die Luecke).
+    #[test]
+    fn persist_protected_uid_survives_skipped_series() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let first = map_and_persist(
+                &pool,
+                &[&series_s("FREQ=WEEKLY;COUNT=5"), SINGLE_E],
+                "gen-1",
+            )
+            .await;
+            assert!(first.protected_uids.is_empty());
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "S#"), 5, "{uids:?}");
+
+            let second = map_and_persist(&pool, &[&series_s("FREQ=FOO"), SINGLE_E], "gen-2").await;
+            assert_eq!(second.protected_uids, vec!["S".to_string()]);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(
+                uids_starting_with(&uids, "S#"),
+                5,
+                "die Serie S darf nicht frei werden: {uids:?}"
+            );
+            assert!(uids.iter().any(|u| u == "E"), "E bleibt: {uids:?}");
+        });
+    }
+
+    /// D-06: verschwindet die Serien-UID komplett aus dem Feed, loescht der
+    /// normale Generation-Delete ihre Blocker.
+    #[test]
+    fn persist_protected_uid_vanished_uid_deleted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            map_and_persist(
+                &pool,
+                &[&series_s("FREQ=WEEKLY;COUNT=5"), SINGLE_E],
+                "gen-1",
+            )
+            .await;
+            map_and_persist(&pool, &[&series_s("FREQ=FOO"), SINGLE_E], "gen-2").await;
+            let third = map_and_persist(&pool, &[SINGLE_E], "gen-3").await;
+            assert!(third.protected_uids.is_empty());
+
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "S#"), 0, "{uids:?}");
+            assert!(uids.iter().any(|u| u == "E"), "{uids:?}");
+        });
+    }
+
+    /// D-06 (nur uebersprungene Serien im Feed): keine Okkurrenzen, aber
+    /// Schutz-UIDs -> Schutz-UPDATE, dann Generation-Delete -- die verschwundene
+    /// Einzel-UID V wird geloescht, die geschuetzte Serie S bleibt.
+    #[test]
+    fn persist_protected_only_feed_deletes_vanished() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let v = "UID:V\nDTSTART:20270302T100000Z\nDTEND:20270302T110000Z\nSUMMARY:Einzel V";
+
+            map_and_persist(&pool, &[&series_s("FREQ=WEEKLY;COUNT=5"), v], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids.len(), 6, "{uids:?}");
+
+            let second = map_and_persist(&pool, &[&series_s("FREQ=FOO")], "gen-2").await;
+            assert!(second.occurrences.is_empty());
+            assert_eq!(second.protected_uids, vec!["S".to_string()]);
+
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "S#"), 5, "S bleibt: {uids:?}");
+            assert!(
+                !uids.iter().any(|u| u == "V"),
+                "V ist verschwunden: {uids:?}"
+            );
+        });
+    }
+
+    /// T-06-08: UIDs sind Angreifer-Daten. `%`/`_` in einer geschuetzten UID
+    /// duerfen keine Nachbar-UID stempeln (kein LIKE-Wildcard).
+    #[test]
+    fn persist_protected_uid_wildcard_is_literal() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let seed = [occ_for("a%_#1"), occ_for("abc#1"), occ_for("abcd#1")];
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &seed,
+                "gen-1",
+                &PersistGuards::default(),
+            )
+            .await
+            .expect("seed");
+
+            let protected = vec!["a%_".to_string()];
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &[occ_for("E")],
+                "gen-2",
+                &PersistGuards {
+                    protected_uids: &protected,
+                },
+            )
+            .await
+            .expect("guarded");
+
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert!(uids.iter().any(|u| u == "a%_#1"), "geschuetzt: {uids:?}");
+            assert!(
+                !uids.iter().any(|u| u == "abc#1"),
+                "`a%_` ist kein Muster, abc#1 muss fallen: {uids:?}"
+            );
+            assert!(!uids.iter().any(|u| u == "abcd#1"), "{uids:?}");
+        });
+    }
+
+    /// Der `#`-Trenner verhindert, dass `abc` die UID `abcd` mitschuetzt.
+    #[test]
+    fn persist_protected_uid_prefix_needs_separator() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let seed = [occ_for("abc#1"), occ_for("abcd#1"), occ_for("abc")];
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &seed,
+                "gen-1",
+                &PersistGuards::default(),
+            )
+            .await
+            .expect("seed");
+
+            let protected = vec!["abc".to_string()];
+            persist_feed_occurrences_guarded(
+                &pool,
+                1,
+                10,
+                &[occ_for("E")],
+                "gen-2",
+                &PersistGuards {
+                    protected_uids: &protected,
+                },
+            )
+            .await
+            .expect("guarded");
+
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert!(uids.iter().any(|u| u == "abc#1"), "{uids:?}");
+            assert!(uids.iter().any(|u| u == "abc"), "{uids:?}");
+            assert!(!uids.iter().any(|u| u == "abcd#1"), "{uids:?}");
+        });
+    }
+
+    /// Naht durch die Produktions-Uebergabe: `ingest_feed_body` muss
+    /// `MappedFeed.protected_uids` an den Persist reichen. Wird dort eine leere
+    /// Liste uebergeben, loescht der Generation-Delete (E laeuft mit) die
+    /// S-Zeilen -- dieser Test faellt dann.
+    #[test]
+    fn persist_protected_ingest_seam_keeps_skipped_series() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let feed = feed_row_with(None, None);
+            let (window_start, window_end) = wide_window();
+
+            let ics_1 = ics_with(&[&series_s("FREQ=WEEKLY;COUNT=5"), SINGLE_E]);
+            let (count_1, _warnings) = ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ics_1,
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+            )
+            .await
+            .expect("ingest 1");
+            assert_eq!(count_1, 6);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "S#"), 5, "{uids:?}");
+
+            let ics_2 = ics_with(&[&series_s("FREQ=FOO"), SINGLE_E]);
+            let (count_2, warnings) = ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ics_2,
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+            )
+            .await
+            .expect("ingest 2");
+            assert!(
+                warnings.iter().any(|w| w.contains("Serie S")),
+                "{warnings:?}"
+            );
+
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(
+                uids_starting_with(&uids, "S#"),
+                5,
+                "uebersprungene Serie muss ueber die Naht geschuetzt bleiben: {uids:?}"
+            );
+            assert!(uids.iter().any(|u| u == "E"), "{uids:?}");
+
+            let event_count: i64 =
+                sqlx::query_scalar("SELECT event_count FROM member_feeds WHERE id = 10")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("event_count");
+            assert_eq!(event_count, count_2 as i64);
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // 06-04 (D-17): Events ohne UID/DTSTART werden nur geloggt; die (Master-)UID
+    // wird geschuetzt, damit ein defekter Eintrag das Mitglied nicht frei macht.
+    // -----------------------------------------------------------------------
+
+    /// D-17: Serien-Master mit RRULE, aber ohne DTSTART -> UID geschuetzt, keine
+    /// Nutzer-Warnung, importierte Zeilen bleiben (das normale Event E loest den
+    /// Generation-Delete aus).
+    #[test]
+    fn d17_master_without_dtstart_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let good =
+                "UID:M\nDTSTART;VALUE=DATE:20270111\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M";
+            let broken = "UID:M\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M";
+
+            map_and_persist(&pool, &[good, SINGLE_E], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "M#"), 3, "{uids:?}");
+
+            let second = map_and_persist(&pool, &[broken, SINGLE_E], "gen-2").await;
+            assert!(second.protected_uids.contains(&"M".to_string()));
+            assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "M#"), 3, "{uids:?}");
+        });
+    }
+
+    /// D-17: Einzeltermin ohne DTSTART -> UID geschuetzt, Zeile bleibt.
+    #[test]
+    fn d17_single_without_dtstart_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let good = "UID:M\nDTSTART:20270310T100000Z\nDTEND:20270310T110000Z\nSUMMARY:Einzel M";
+            let broken = "UID:M\nSUMMARY:Einzel M";
+
+            map_and_persist(&pool, &[good, SINGLE_E], "gen-1").await;
+            let second = map_and_persist(&pool, &[broken, SINGLE_E], "gen-2").await;
+            assert!(second.protected_uids.contains(&"M".to_string()));
+            assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert!(uids.iter().any(|u| u == "M"), "M bleibt: {uids:?}");
+        });
+    }
+
+    /// D-17 (Gegenprobe): ein Einzeltermin VOR dem Fenster-Cutoff ist KEIN
+    /// Schutzfall -- sonst blieben vergangene Blocker ewig stehen.
+    #[test]
+    fn d17_past_single_is_not_protected() {
+        let calendar: icalendar::Calendar = ics_with(&["UID:old@test
+DTSTART:20190101T100000Z
+DTEND:20190101T110000Z
+SUMMARY:Alt"])
+        .parse()
+        .unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(mapped.occurrences.is_empty());
+        assert!(
+            mapped.protected_uids.is_empty(),
+            "{:?}",
+            mapped.protected_uids
+        );
+    }
+
+    /// D-17: Override ohne DTSTART -> Master-UID geschuetzt, die uebrigen
+    /// Serien-Instanzen werden weiter ausgegeben.
+    #[test]
+    fn d17_override_without_dtstart_protects_master() {
+        let calendar: icalendar::Calendar = ics_with(&[
+            "UID:M\nDTSTART;VALUE=DATE:20270111\nRRULE:FREQ=WEEKLY;COUNT=3\nSUMMARY:Serie M",
+            "UID:M\nRECURRENCE-ID;VALUE=DATE:20270118\nSUMMARY:Override ohne Start",
+        ])
+        .parse()
+        .unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(
+            mapped.protected_uids.contains(&"M".to_string()),
+            "{:?}",
+            mapped.protected_uids
+        );
+        assert_eq!(
+            mapped
+                .occurrences
+                .iter()
+                .filter(|o| o.feed_uid.starts_with("M#"))
+                .count(),
+            3,
+            "die restlichen Instanzen bleiben erhalten"
+        );
+    }
+
+    /// D-17: VEVENT ohne UID -> nichts zu schuetzen, nur Log; kein Panic, keine
+    /// Okkurrenz, keine Warnung.
+    #[test]
+    fn d17_event_without_uid_is_ignored() {
+        let calendar: icalendar::Calendar =
+            ics_with(&["DTSTART:20270301T100000Z\nDTEND:20270301T110000Z\nSUMMARY:Ohne UID"])
+                .parse()
+                .unwrap();
+        let (window_start, window_end) = wide_window();
+        let mapped =
+            map_calendar_to_feed(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(mapped.occurrences.is_empty());
+        assert!(mapped.warnings.is_empty());
+        assert!(mapped.protected_uids.is_empty());
+    }
+
+    /// D-17: masterloser Override (nur RECURRENCE-ID-Events im Feed) ohne
+    /// DTSTART -> UID geschuetzt, importierte Zeile bleibt.
+    #[test]
+    fn d17_masterless_override_without_dtstart_protects_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let good = "UID:O\nRECURRENCE-ID:20270118T100000Z\nDTSTART:20270119T100000Z\nDTEND:20270119T110000Z\nSUMMARY:Override O";
+            let broken = "UID:O\nRECURRENCE-ID:20270118T100000Z\nSUMMARY:Override O";
+
+            map_and_persist(&pool, &[good, SINGLE_E], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "O#"), 1, "{uids:?}");
+
+            let second = map_and_persist(&pool, &[broken, SINGLE_E], "gen-2").await;
+            assert!(second.protected_uids.contains(&"O".to_string()));
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "O#"), 1, "{uids:?}");
         });
     }
 }
