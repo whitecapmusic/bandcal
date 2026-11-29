@@ -469,8 +469,10 @@ fn resolve_title(event: &icalendar::Event, member_name: &str) -> String {
 
 /// Einzeltermin-Pfad (KEIN RRULE/RDATE, Pitfall 3: KEIN '#'-Suffix -- der
 /// Unique-Key aller Bestands-Einzeltermine bleibt die rohe UID). `cutoff` ist
-/// die untere Fenstergrenze (−7 Tage, D-02) -- Events davor werden
-/// uebersprungen.
+/// die untere Fenstergrenze (−7 Tage, D-02). AVL-04/D-14: Ueberlappung statt
+/// Start-Cutoff -- ein Termin zaehlt, wenn sein ENDE nach `cutoff` liegt, auch
+/// wenn er davor begann (z. B. eine mehrwoechige Tour); eine Hoechstdauer gibt
+/// es nicht. Termine, die am oder vor `cutoff` enden, werden uebersprungen.
 fn build_single_occurrence(
     event: &icalendar::Event,
     member_name: &str,
@@ -481,9 +483,6 @@ fn build_single_occurrence(
     let all_day = matches!(dtstart_dpt, icalendar::DatePerhapsTime::Date(_));
     let dtstart_berlin = to_berlin_datetime(dtstart_dpt);
 
-    if dtstart_berlin < cutoff {
-        return None;
-    }
     // Einzeltermine haben keine obere Fenstergrenze: ein Start am/nach
     // 9999-12-31T23:59:59 deckt keinen speicherbaren Zeitraum ab.
     if start_beyond_max(dtstart_berlin) {
@@ -495,6 +494,11 @@ fn build_single_occurrence(
     }
 
     let ComputedEnd { end, repaired } = compute_end_berlin(event, dtstart_berlin, all_day);
+    // D-14: Ueberlappungsregel auf dem (jahr-geprueften) Ende. `repaired` wird
+    // nur fuer tatsaechlich aufgenommene Okkurrenzen gemeldet (06-01).
+    if end <= cutoff {
+        return None;
+    }
     let end_berlin = wallclock_ordered_end(dtstart_berlin, end);
     let title = resolve_title(event, member_name);
 
@@ -859,7 +863,7 @@ fn map_calendar_to_feed_budgeted(
                 }
             } else if master.get_start().is_none() {
                 // D-17: NUR fehlendes DTSTART ist ein Schutzfall. `None` aus
-                // build_single_occurrence heisst sonst vor dem Cutoff oder
+                // build_single_occurrence heisst sonst vollstaendig vor dem Cutoff (Ende davor) oder
                 // jenseits Jahr 9999 -- diese bewusst NICHT schuetzen, sonst
                 // blieben vergangene Blocker ewig stehen.
                 log::warn!("Feed-Termin {} ohne DTSTART -- UID geschuetzt", uid);
