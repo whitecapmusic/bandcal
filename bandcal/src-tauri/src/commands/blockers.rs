@@ -827,6 +827,12 @@ fn map_calendar_to_feed_budgeted(
                 if let Some((occ, own_all_day, repaired)) =
                     build_override_occurrence(uid, over, member_name)
                 {
+                    // AVL-04/D-14: dieselbe Ueberlappungsregel wie im Serienpfad;
+                    // ein vor dem Fenster beendeter Override wird bewusst NICHT
+                    // geschuetzt (wie vergangene Einzeltermine, D-17).
+                    if occ.end <= window_start {
+                        continue;
+                    }
                     let pushed = push_occurrence(
                         &mut occurrences,
                         filter_mode,
@@ -925,6 +931,24 @@ fn map_calendar_to_feed_budgeted(
         } else {
             crate::recurrence::SeriesSpan::Exact(master_end_berlin - dtstart_berlin)
         };
+        // AVL-04/D-14: Instanzen, die VOR `window_start` beginnen und danach
+        // enden, zaehlen. Der Scan beginnt deshalb um die Serienspanne frueher
+        // (ganztaegig +1 Tag Reserve gegen 23/25-h-DST-Tage und eine
+        // `window_start` spaet am Tag). Ueberlauf -> kein Lookback (Pitfall 9).
+        // Trade-off: Vorfenster-Instanzen zaehlen gegen INSTANCE_CAP und das
+        // Iterationsbudget; das kann eine Serie nur frueher begrenzen bzw.
+        // blockieren lassen -- die sichere Richtung. Die Spanne stammt aus dem
+        // jahr-geprueften Master-Ende (Schicht a), ein absurdes DTEND ist hier
+        // schon die Fallback-Spanne.
+        let lookback = match span {
+            crate::recurrence::SeriesSpan::Exact(d) => d,
+            crate::recurrence::SeriesSpan::AllDayDays(n) => {
+                chrono::Duration::days(i64::from(n) + 1)
+            }
+        };
+        let scan_start = window_start
+            .checked_sub_signed(lookback)
+            .unwrap_or(window_start);
         let summary = resolve_title(master, member_name);
 
         // D-10: mehr als `max_rdate_exdate_values` Werte je Property -> Serie
@@ -972,12 +996,7 @@ fn map_calendar_to_feed_budgeted(
                         deadline: (std::time::Instant::now() + budget.series_time)
                             .min(feed_deadline),
                     };
-                    crate::recurrence::expand_budgeted(
-                        set,
-                        window_start,
-                        window_end,
-                        &series_budget,
-                    )
+                    crate::recurrence::expand_budgeted(set, scan_start, window_end, &series_budget)
                 }
                 Err(e) => {
                     log::warn!(
@@ -1004,7 +1023,7 @@ fn map_calendar_to_feed_budgeted(
                 dtstart_berlin,
                 &rdates,
                 &exdates,
-                window_start,
+                scan_start,
                 window_end,
             );
             let outcome = if limited {
@@ -1061,7 +1080,11 @@ fn map_calendar_to_feed_budgeted(
         }
 
         // Schicht (b): jede Instanz einzeln gegen Jahr 9999 kappen.
-        let mut instance_caps: usize = 0;
+        // D-04/AVL-04: gekappte Instanzen und reparierte Overrides werden ueber
+        // ihren Schluessel gemerkt und erst NACH dem Ueberlappungsfilter fuer die
+        // tatsaechlich aufgenommenen Okkurrenzen gezaehlt (Vorfenster-Instanzen
+        // des Lookbacks fallen sonst aus dem Fenster und wuerden mitzaehlen).
+        let mut capped_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
         let master_occurrences: Vec<crate::recurrence::Occurrence> = dates
             .into_iter()
             .map(|start| {
@@ -1069,13 +1092,14 @@ fn map_calendar_to_feed_budgeted(
                     crate::recurrence::master_occurrence_span(uid, start, span, summary.clone());
                 let (occ, capped) = cap_instance_end(occ, all_day);
                 if capped {
-                    instance_caps += 1;
+                    capped_keys.insert(occ.key.clone());
                 }
                 occ
             })
             .collect();
 
-        let mut override_repairs: usize = 0;
+        let mut override_repaired: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         let override_occurrences: Vec<crate::recurrence::Occurrence> = group
             .overrides
             .iter()
@@ -1093,29 +1117,44 @@ fn map_calendar_to_feed_budgeted(
                 built
             })
             .map(|(occ, _own_all_day, repaired)| {
-                if repaired {
-                    override_repairs += 1;
-                }
+                override_repaired.insert(occ.key.clone(), repaired);
                 occ
             })
             .collect();
 
-        let merged = crate::recurrence::merge_overrides(master_occurrences, override_occurrences);
+        // AVL-04/D-14: Ueberlappungsregel NACH dem Merge. Wuerde sie vorher auf
+        // die Overrides wirken, bliebe die ersetzte Original-Instanz eines aus
+        // dem Fenster verschobenen Overrides stehen und kaeme zurueck.
+        let merged: Vec<crate::recurrence::Occurrence> =
+            crate::recurrence::merge_overrides(master_occurrences, override_occurrences)
+                .into_iter()
+                .filter(|occ| occ.end > window_start)
+                .collect();
         let mut emitted_any = false;
+        let mut occurrence_repairs: usize = 0;
         for occ in merged {
             if occurrences.len() >= feed_cap {
                 feed_budget_hit = true;
                 break;
             }
-            emitted_any |= push_occurrence(
+            // Ein Override ersetzt die Instanz gleichen Schluessels; in `merged`
+            // steht nur eines von beiden, also entscheidet der Override.
+            let repaired_here = override_repaired
+                .get(&occ.key)
+                .copied()
+                .unwrap_or_else(|| capped_keys.contains(&occ.key));
+            if push_occurrence(
                 &mut occurrences,
                 filter_mode,
                 occurrence_from_series(occ, all_day),
-            );
+            ) {
+                emitted_any = true;
+                occurrence_repairs += usize::from(repaired_here);
+            }
         }
         // Serien-Reparatur zaehlt einmal pro Serie, nur wenn die Serie etwas liefert.
         if emitted_any {
-            repaired_ends += usize::from(series_repaired) + instance_caps + override_repairs;
+            repaired_ends += usize::from(series_repaired) + occurrence_repairs;
         }
     }
 
