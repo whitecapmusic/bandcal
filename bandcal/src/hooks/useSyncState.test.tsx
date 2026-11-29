@@ -6,6 +6,7 @@ import {
   formatSyncResult,
   collectFullSyncWarnings,
   formatFullSyncPartialSummary,
+  joinWarnings,
 } from '@/hooks/useSyncState';
 import type { FullSyncResult, SyncResult } from '@/lib/api';
 
@@ -520,6 +521,48 @@ describe('useSyncState -- collectFullSyncWarnings/formatSyncResult (B6/B7/B8, 03
 
     expect(mockToast.success).toHaveBeenCalled();
     expect(mockToast.warning).not.toHaveBeenCalled();
+  });
+});
+
+describe('joinWarnings (Phase 6 S2 cap)', () => {
+  const warnings = (n: number) => Array.from({ length: n }, (_, i) => `w${i + 1}`);
+
+  it('leere Liste liefert einen leeren String', () => {
+    expect(joinWarnings([])).toBe('');
+  });
+
+  it('zwei Eintraege werden mit "; " verbunden', () => {
+    expect(joinWarnings(['a', 'b'])).toBe('a; b');
+  });
+
+  it('genau 5 Eintraege: kein Suffix', () => {
+    expect(joinWarnings(warnings(5))).toBe('w1; w2; w3; w4; w5');
+  });
+
+  it('6 Eintraege: erste 5 plus "… und 1 weitere"', () => {
+    expect(joinWarnings(warnings(6))).toBe('w1; w2; w3; w4; w5; … und 1 weitere');
+  });
+
+  it('12 Eintraege: erste 5 plus "… und 7 weitere"', () => {
+    expect(joinWarnings(warnings(12))).toBe('w1; w2; w3; w4; w5; … und 7 weitere');
+  });
+
+  it('formatSyncResult: 8 feedWarnings werden gekappt (kein w6 in der Description)', () => {
+    const { description } = formatSyncResult({
+      succeeded: 1,
+      failed: [],
+      skippedNoFeed: 0,
+      feedWarnings: warnings(8),
+    });
+
+    expect(description).toContain('Warnungen: w1; w2; w3; w4; w5; … und 3 weitere');
+    expect(description).not.toContain('w6');
+  });
+
+  it('collectFullSyncWarnings: 8 feedWarnings werden gekappt', () => {
+    const lines = collectFullSyncWarnings(makeFullSyncResult({ feedWarnings: warnings(8) }));
+
+    expect(lines).toEqual(['Feed-Warnungen: w1; w2; w3; w4; w5; … und 3 weitere']);
   });
 });
 
