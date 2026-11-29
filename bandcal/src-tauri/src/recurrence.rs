@@ -103,6 +103,64 @@ impl From<rrule::RRuleError> for SeriesError {
     }
 }
 
+/// AVL-01: schreibt einen `UNTIL` ohne `Z` auf Stringebene in die UTC-Form um.
+///
+/// Warum Stringebene: `rrule` 0.14 parst einen schwebenden `UNTIL` beim
+/// `from_str` in `Tz::LOCAL` (Maschinenzone) und `validate` lehnt ihn danach
+/// gegen ein chrono-tz-DTSTART ab; das Feld `until` ist danach nur noch
+/// `pub(crate)`, also nicht mehr korrigierbar. Google/Apple liefern genau dieses
+/// Muster (ganztaegige Serie, `UNTIL=20270131`).
+///
+/// - Schluessel `UNTIL` wird ohne Beachtung der Gross-/Kleinschreibung gefunden;
+///   alle anderen Teile bleiben in Inhalt und Reihenfolge byte-identisch.
+/// - Wert mit `Z` bleibt unveraendert; nicht lesbare Werte ebenfalls (fail-closed:
+///   die Crate lehnt ab, der Aufrufer ueberspringt die Serie und schuetzt die UID).
+/// - DATE (`YYYYMMDD`) gilt inklusiv: 23:59:59 am selben Tag in der DTSTART-Zone.
+/// - Schwebender DATE-TIME (`YYYYMMDDTHHMMSS`) wird in der DTSTART-Zone gelesen;
+///   mehrdeutige Ortszeit -> spaetere, Luecke (DST) -> Wert als UTC (hoechstens
+///   eine Stunde Versatz am Serienende, nie eine verworfene Serie).
+/// - Ausgabe `%Y%m%dT%H%M%SZ` (UTC).
+///
+/// Schluessel bleiben stabil: `feed_uid` haengt nur am Instanzstart
+/// ([`occurrence_key`]), nie am UNTIL.
+pub(crate) fn normalize_until(rrule_value: &str, zone: ChronoTz) -> String {
+    rrule_value
+        .split(';')
+        .map(|part| match part.split_once('=') {
+            Some((key, value)) if key.trim().eq_ignore_ascii_case("UNTIL") => {
+                match until_value_to_utc(value, zone) {
+                    Some(utc) => format!("{key}={utc}"),
+                    None => part.to_string(),
+                }
+            }
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// Wert eines schwebenden `UNTIL` -> UTC-String; `None` = unveraendert lassen.
+fn until_value_to_utc(value: &str, zone: ChronoTz) -> Option<String> {
+    use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
+
+    let value = value.trim();
+    let naive: NaiveDateTime = if value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()) {
+        NaiveDate::parse_from_str(value, "%Y%m%d")
+            .ok()?
+            .and_hms_opt(23, 59, 59)?
+    } else if value.len() == 15 && !value.ends_with(['Z', 'z']) {
+        NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?
+    } else {
+        return None;
+    };
+    let utc = match zone.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => dt.with_timezone(&Utc),
+        chrono::LocalResult::Ambiguous(_, later) => later.with_timezone(&Utc),
+        chrono::LocalResult::None => Utc.from_utc_datetime(&naive),
+    };
+    Some(utc.format("%Y%m%dT%H%M%SZ").to_string())
+}
+
 /// Baut ein `RRuleSet` aus den rohen ICS-Werten eines Master-VEVENTs.
 ///
 /// `dtstart` MUSS in der QUELLZONE kommen ([`cal_dt_in_source_zone`], HI-01) --
@@ -124,7 +182,9 @@ pub(crate) fn build_rruleset(
     let rr_tz: RRuleTz = dtstart.timezone().into();
     let dtstart_rr: DateTime<RRuleTz> = dtstart.with_timezone(&rr_tz);
 
-    let rrule: RRule<Unvalidated> = RRule::from_str(rrule_value)?;
+    // AVL-01: UNTIL ohne Z vor dem Parsen in die UTC-Form bringen.
+    let rrule_value = normalize_until(rrule_value, dtstart.timezone());
+    let rrule: RRule<Unvalidated> = RRule::from_str(&rrule_value)?;
     // D-08 (SEC-03): Sekunden-/Minutentakt ab altem DTSTART ist der klassische
     // Expansions-Bomber (172.800 Schritte pro Tag Abstand zum Fenster). Die
     // Frequenz wird vor `validate` und vor jedem Set-Bau abgelehnt; der Aufrufer
@@ -622,6 +682,79 @@ mod tests {
             .unwrap();
         let occ = master_occurrence("x@test", start, chrono::TimeDelta::MAX, "T".to_string());
         assert!(occ.end > occ.start);
+    }
+
+    // -----------------------------------------------------------------------
+    // AVL-01 (06-07): normalize_until
+    // -----------------------------------------------------------------------
+
+    /// DATE-UNTIL gilt inklusiv: 23:59:59 Berlin = 22:59:59Z (Winter); andere
+    /// Teile und ihre Reihenfolge bleiben byte-identisch.
+    #[test]
+    fn normalize_until_rewrites_date_inclusive() {
+        let berlin = chrono_tz::Europe::Berlin;
+        assert_eq!(
+            normalize_until("FREQ=DAILY;UNTIL=20270131", berlin),
+            "FREQ=DAILY;UNTIL=20270131T225959Z"
+        );
+        // Sommerzeit: 23:59:59 CEST = 21:59:59Z; Schluessel klein, Reihenfolge bleibt.
+        assert_eq!(
+            normalize_until("until=20260715;FREQ=DAILY;INTERVAL=2", berlin),
+            "until=20260715T215959Z;FREQ=DAILY;INTERVAL=2"
+        );
+        // Schwebender DATE-TIME in der DTSTART-Zone: 19:00 CET = 18:00Z.
+        assert_eq!(
+            normalize_until("FREQ=WEEKLY;UNTIL=20270105T190000", berlin),
+            "FREQ=WEEKLY;UNTIL=20270105T180000Z"
+        );
+    }
+
+    /// DST: mehrdeutige Ortszeit -> spaetere Lesart (CET), Luecke -> als UTC.
+    #[test]
+    fn normalize_until_dst_edges() {
+        let berlin = chrono_tz::Europe::Berlin;
+        // 25.10.2026 02:30 existiert zweimal; spaeter = CET = 01:30Z.
+        assert_eq!(
+            normalize_until("FREQ=DAILY;UNTIL=20261025T023000", berlin),
+            "FREQ=DAILY;UNTIL=20261025T013000Z"
+        );
+        // 28.03.2027 02:30 existiert nicht (Luecke) -> Wert als UTC.
+        assert_eq!(
+            normalize_until("FREQ=DAILY;UNTIL=20270328T023000", berlin),
+            "FREQ=DAILY;UNTIL=20270328T023000Z"
+        );
+    }
+
+    /// Ein bereits UTC-markierter Wert (auch ohne Aenderung am Rest) bleibt
+    /// byte-identisch.
+    #[test]
+    fn normalize_until_keeps_z_value() {
+        let berlin = chrono_tz::Europe::Berlin;
+        for input in [
+            "FREQ=DAILY;UNTIL=20270131T225959Z",
+            "FREQ=DAILY;until=20270131T225959z;COUNT=9",
+            "FREQ=DAILY;COUNT=5",
+        ] {
+            assert_eq!(normalize_until(input, berlin), input);
+        }
+    }
+
+    /// Nicht lesbarer UNTIL bleibt unveraendert (fail-closed, T-06-17): die
+    /// Crate lehnt ab, der Aufrufer ueberspringt die Serie.
+    #[test]
+    fn normalize_until_keeps_unparseable_value() {
+        let berlin = chrono_tz::Europe::Berlin;
+        for input in [
+            "FREQ=DAILY;UNTIL=2027-01-31",
+            "FREQ=DAILY;UNTIL=20270231",
+            "FREQ=DAILY;UNTIL=",
+            "FREQ=DAILY;UNTIL=20270131T2500",
+            "FREQ=DAILY;UNTIL=garbage",
+        ] {
+            assert_eq!(normalize_until(input, berlin), input, "{input}");
+        }
+        let start = berlin.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        assert!(build_rruleset(start, "FREQ=DAILY;UNTIL=2027-01-31", &[], &[]).is_err());
     }
 
     // -----------------------------------------------------------------------

@@ -2912,6 +2912,74 @@ END:VCALENDAR\r\n";
         );
     }
 
+    /// AVL-01 (06-07): ganztaegige Tagesserie mit `UNTIL=20270131` ohne `Z`
+    /// (Google/Apple-Muster) expandiert 62 Tage, das Enddatum inklusiv; die
+    /// Serie wird nicht uebersprungen.
+    #[test]
+    fn map_calendar_until_without_z_allday() {
+        let (occurrences, warnings) = map_ics(&["UID:g1
+DTSTART;VALUE=DATE:20261201
+RRULE:FREQ=DAILY;UNTIL=20270131
+SUMMARY:Urlaub"]);
+        assert!(warnings.is_empty(), "keine Skip-Warnung: {warnings:?}");
+        assert_eq!(occurrences.len(), 62, "01.12.2026 ..= 31.01.2027");
+        assert!(
+            occurrences
+                .iter()
+                .any(|o| o.feed_uid == "g1#2026-12-01T00:00:00.000Z"),
+            "erster Schluessel stabil"
+        );
+        assert!(
+            occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-31T00:00:00.000Z"),
+            "UNTIL-Tag ist inklusiv"
+        );
+        assert!(
+            !occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-02-01T00:00:00.000Z"),
+            "nichts nach dem UNTIL-Tag"
+        );
+    }
+
+    /// AVL-01: ein schwebender DATE-TIME-UNTIL wird in der DTSTART-Zone
+    /// gelesen -- die Instanz vom 05.01.2027 19:00 Berlin ist noch enthalten.
+    #[test]
+    fn map_calendar_until_floating_datetime_timed() {
+        let (occurrences, warnings) = map_ics(&["UID:g2
+DTSTART;TZID=Europe/Berlin:20261201T190000
+DTEND;TZID=Europe/Berlin:20261201T200000
+RRULE:FREQ=WEEKLY;UNTIL=20270105T190000
+SUMMARY:Probe"]);
+        assert!(warnings.is_empty(), "keine Skip-Warnung: {warnings:?}");
+        assert_eq!(occurrences.len(), 6, "01.12. + 5 Wochen bis 05.01.");
+        assert!(
+            occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-05T19:00:00.000Z"),
+            "letzte Instanz am UNTIL-Zeitpunkt"
+        );
+        assert!(
+            !occurrences
+                .iter()
+                .any(|o| o.start_at == "2027-01-12T19:00:00.000Z"),
+            "nichts nach UNTIL"
+        );
+    }
+
+    /// AVL-01: der Schluessel `UNTIL` wird ohne Beachtung der Gross-/
+    /// Kleinschreibung gefunden.
+    #[test]
+    fn map_calendar_until_lowercase_key() {
+        let (occurrences, warnings) = map_ics(&["UID:g3
+DTSTART;VALUE=DATE:20261201
+RRULE:freq=daily;until=20270131
+SUMMARY:Urlaub"]);
+        assert!(warnings.is_empty(), "keine Skip-Warnung: {warnings:?}");
+        assert_eq!(occurrences.len(), 62);
+    }
+
     /// RDATE-only-Serie (B13, Gegencheck): DTSTART + 2 RDATEs OHNE RRULE
     /// erzeugt 3 Okkurrenzen, alle mit '#'-Suffix (es IST eine Serie).
     #[test]
@@ -5755,6 +5823,99 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 !uids.iter().any(|u| u == "V"),
                 "V ist verschwunden: {uids:?}"
             );
+        });
+    }
+
+    /// Ganztaegige Tagesserie 01.12.2026 .. UNTIL (62 Tage bis 31.01.2027).
+    fn until_series(until: &str) -> String {
+        format!(
+            "UID:G\nDTSTART;VALUE=DATE:20261201\nRRULE:FREQ=DAILY;UNTIL={until}\nSUMMARY:Urlaub"
+        )
+    }
+
+    /// Anzahl Zeilen von Feed 10 mit exakt dieser `last_seen_sync`-Generation.
+    async fn rows_with_generation(pool: &sqlx::SqlitePool, generation: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM blockers WHERE feed_id = 10 AND source = 'feed' \
+             AND last_seen_sync = ?",
+        )
+        .bind(generation)
+        .fetch_one(pool)
+        .await
+        .expect("generation count")
+    }
+
+    /// AVL-01 (Schluesselstabilitaet): dieselbe Serie mit `UNTIL=...Z` und mit
+    /// schwebendem `UNTIL=20270131` liefert dieselben 62 `feed_uid`s -- die
+    /// bereits importierten Instanzen werden an Ort und Stelle aktualisiert,
+    /// keine wird geloescht. Die 62 im zweiten Mapping werden ausdruecklich
+    /// geprueft: die Zeilenzahl allein bliebe durch den 06-04-Schutz auch ohne
+    /// Fix gruen.
+    #[test]
+    fn until_key_stability_across_z_forms() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let first = map_and_persist(&pool, &[&until_series("20270131T225959Z")], "gen-1").await;
+            assert_eq!(first.occurrences.len(), 62);
+            let uids_gen1 = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_gen1.len(), 62, "{uids_gen1:?}");
+
+            let second = map_and_persist(&pool, &[&until_series("20270131")], "gen-2").await;
+            assert_eq!(
+                second.occurrences.len(),
+                62,
+                "die Serie muss expandiert werden, nicht nur geschuetzt sein"
+            );
+            assert!(second.warnings.is_empty(), "{:?}", second.warnings);
+            assert!(second.protected_uids.is_empty(), "nicht uebersprungen");
+
+            let uids_gen2 = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_gen2, uids_gen1, "identische feed_uid-Menge");
+            assert_eq!(
+                rows_with_generation(&pool, "gen-1").await,
+                0,
+                "alle Zeilen wurden per Upsert auf gen-2 gehoben"
+            );
+            assert_eq!(rows_with_generation(&pool, "gen-2").await, 62);
+        });
+    }
+
+    /// AVL-01: Zeilen aus gen-1 bleiben erhalten, wenn die Serie in gen-2 wegen
+    /// eines unlesbaren UNTIL uebersprungen wird (geschuetzt, D-07-Warnung);
+    /// ist der UNTIL in gen-3 schwebend/lesbar, expandiert sie wieder mit
+    /// denselben Schluesseln.
+    #[test]
+    fn until_skipped_then_fixed_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let first = map_and_persist(&pool, &[&until_series("20270131T225959Z")], "gen-1").await;
+            assert_eq!(first.occurrences.len(), 62);
+            let uids_gen1 = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_gen1.len(), 62);
+
+            // gen-2: UNTIL unlesbar -> Serie uebersprungen, UID geschuetzt.
+            let second = map_and_persist(&pool, &[&until_series("2027-01-31")], "gen-2").await;
+            assert!(second.occurrences.is_empty());
+            assert_eq!(second.protected_uids, vec!["G".to_string()]);
+            assert_eq!(
+                second.warnings,
+                vec![
+                    "Serie 'Urlaub' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten"
+                        .to_string()
+                ]
+            );
+            assert_eq!(feed_uids_of_feed_10(&pool).await, uids_gen1);
+
+            // gen-3: schwebender UNTIL -> wieder 62 Instanzen, gleiche Schluessel.
+            let third = map_and_persist(&pool, &[&until_series("20270131")], "gen-3").await;
+            assert_eq!(third.occurrences.len(), 62);
+            assert!(third.warnings.is_empty(), "{:?}", third.warnings);
+            assert_eq!(feed_uids_of_feed_10(&pool).await, uids_gen1);
+            assert_eq!(rows_with_generation(&pool, "gen-3").await, 62);
         });
     }
 
