@@ -5918,4 +5918,103 @@ SUMMARY:Alt"])
             "Original-Instanz muss verdraengt sein: {starts:?}"
         );
     }
+
+    // -----------------------------------------------------------------------
+    // 06-05 (SEC-03, D-08): FREQ=SECONDLY/MINUTELY wird vor jeder Expansion
+    // abgelehnt. Startwerte bewusst nahe am Testfenster (2020-01-01), damit
+    // auch ein roter Lauf (alte Expansion) nie haengt.
+    // -----------------------------------------------------------------------
+
+    /// Serie `sec` mit der gegebenen Frequenz plus ein normaler Einzeltermin E.
+    fn sec_series(dtstart: &str, rrule: &str) -> String {
+        format!("UID:sec\nDTSTART:{dtstart}\nRRULE:{rrule}\nSUMMARY:Takt-Serie")
+    }
+
+    /// D-07-Text exakt (echte Umlaute, U+2013, kein Schlusspunkt) -- bewusst als
+    /// Literal und nicht ueber `skip_warning_unsupported`, sonst waere der
+    /// Vergleich tautologisch.
+    const SKIP_TEXT_TAKT: &str = "Serie 'Takt-Serie' übersprungen: Wiederholungsregel nicht unterstützt \u{2013} vorhandene Sperrtermine bleiben erhalten";
+
+    fn assert_freq_rejected_via_mapping(dtstart: &str, rrule: &str) {
+        let series = sec_series(dtstart, rrule);
+        let calendar: icalendar::Calendar = ics_with(&[&series, SINGLE_E]).parse().unwrap();
+        let (window_start, window_end) = wide_window();
+        let (occurrences, warnings) =
+            map_calendar_to_occurrences(&calendar, "Testmitglied", "all", window_start, window_end);
+        assert!(
+            !occurrences.iter().any(|o| o.feed_uid.starts_with("sec#")),
+            "{rrule}: die Serie darf nicht expandiert werden: {} Treffer",
+            occurrences
+                .iter()
+                .filter(|o| o.feed_uid.starts_with("sec#"))
+                .count()
+        );
+        assert!(
+            occurrences.iter().any(|o| o.feed_uid == "E"),
+            "der Einzeltermin im selben Feed muss weiter importiert werden"
+        );
+        assert!(
+            warnings.iter().any(|w| w == SKIP_TEXT_TAKT),
+            "D-07-Text fehlt: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn rrule_budget_secondly_rejected_via_mapping() {
+        // 2 Tage vor dem Fenster: ein roter Lauf braucht ~173k Iterationen (~0.6 s debug).
+        assert_freq_rejected_via_mapping("20191230T000000Z", "FREQ=SECONDLY");
+    }
+
+    #[test]
+    fn rrule_budget_minutely_rejected_via_mapping() {
+        // 31 Tage vor dem Fenster: ~45k Iterationen.
+        assert_freq_rejected_via_mapping("20191201T000000Z", "FREQ=MINUTELY");
+    }
+
+    #[test]
+    fn rrule_budget_minutely_rejected_build() {
+        use chrono::TimeZone;
+        let dtstart = chrono_tz::Europe::Berlin
+            .with_ymd_and_hms(2026, 6, 2, 18, 0, 0)
+            .unwrap();
+        for rule in [
+            "FREQ=MINUTELY",
+            "FREQ=SECONDLY;COUNT=5",
+            "FREQ=MINUTELY;COUNT=3",
+        ] {
+            assert!(
+                crate::recurrence::build_rruleset(dtstart, rule, &[], &[]).is_err(),
+                "{rule} muss schon beim Bauen des Sets abgelehnt werden"
+            );
+        }
+        // Gegenprobe: HOURLY bleibt erlaubt.
+        assert!(crate::recurrence::build_rruleset(dtstart, "FREQ=HOURLY", &[], &[]).is_ok());
+    }
+
+    /// D-05 ueber die D-08-Ablehnung: eine zuvor importierte Serie `sec` bleibt
+    /// stehen, wenn der Feed sie jetzt als SECONDLY liefert (E loest den
+    /// Generation-Delete aus).
+    #[test]
+    fn rrule_budget_secondly_protects_existing_blockers() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+
+            let good = sec_series("20270104T100000Z", "FREQ=DAILY;COUNT=5");
+            map_and_persist(&pool, &[&good, SINGLE_E], "gen-1").await;
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(uids_starting_with(&uids, "sec#"), 5, "{uids:?}");
+
+            let bad = sec_series("20191230T000000Z", "FREQ=SECONDLY");
+            let second = map_and_persist(&pool, &[&bad, SINGLE_E], "gen-2").await;
+            assert_eq!(second.protected_uids, vec!["sec".to_string()]);
+            let uids = feed_uids_of_feed_10(&pool).await;
+            assert_eq!(
+                uids_starting_with(&uids, "sec#"),
+                5,
+                "abgelehnte Serie darf ihre Blocker nicht verlieren: {uids:?}"
+            );
+            assert!(uids.iter().any(|u| u == "E"), "{uids:?}");
+        });
+    }
 }
