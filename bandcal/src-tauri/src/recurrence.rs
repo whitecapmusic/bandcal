@@ -22,7 +22,7 @@
 
 use chrono::DateTime;
 use chrono_tz::Tz as ChronoTz;
-use rrule::{RRule, RRuleSet, Tz as RRuleTz, Unvalidated};
+use rrule::{Frequency, RRule, RRuleSet, Tz as RRuleTz, Unvalidated};
 use std::str::FromStr;
 
 use crate::dateutil::{format_berlin_pseudo_utc, resolve_tzid_in_source_zone};
@@ -68,6 +68,34 @@ pub(crate) fn cal_dt_in_source_zone(cal_dt: &icalendar::CalendarDateTime) -> Dat
     }
 }
 
+/// Grund, warum eine Serie nicht expandiert wird (D-06/D-08). Beide Varianten
+/// behandelt der Aufrufer gleich: Serie ueberspringen, Warnung zeigen, UID
+/// schuetzen. `Display` ist deutsch und fuer Log-Zeilen gedacht.
+#[derive(Debug)]
+pub(crate) enum SeriesError {
+    /// RRULE unparsebar oder von der Crate abgelehnt.
+    Rrule(rrule::RRuleError),
+    /// Frequenz, die wir aus Aufwandsgruenden nie expandieren (SECONDLY/MINUTELY).
+    UnsupportedFrequency(Frequency),
+}
+
+impl std::fmt::Display for SeriesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SeriesError::Rrule(e) => write!(f, "Wiederholungsregel ungültig: {e}"),
+            SeriesError::UnsupportedFrequency(freq) => {
+                write!(f, "Wiederholungsfrequenz {freq} wird nicht unterstützt")
+            }
+        }
+    }
+}
+
+impl From<rrule::RRuleError> for SeriesError {
+    fn from(e: rrule::RRuleError) -> Self {
+        SeriesError::Rrule(e)
+    }
+}
+
 /// Baut ein `RRuleSet` aus den rohen ICS-Werten eines Master-VEVENTs.
 ///
 /// `dtstart` MUSS in der QUELLZONE kommen ([`cal_dt_in_source_zone`], HI-01) --
@@ -84,12 +112,19 @@ pub(crate) fn build_rruleset(
     rrule_value: &str,
     exdates: &[DateTime<ChronoTz>],
     rdates: &[DateTime<ChronoTz>],
-) -> Result<RRuleSet, rrule::RRuleError> {
+) -> Result<RRuleSet, SeriesError> {
     // Hinein: impl From<chrono_tz::Tz> for rrule::Tz (core/timezone_impl.rs).
     let rr_tz: RRuleTz = dtstart.timezone().into();
     let dtstart_rr: DateTime<RRuleTz> = dtstart.with_timezone(&rr_tz);
 
     let rrule: RRule<Unvalidated> = RRule::from_str(rrule_value)?;
+    // D-08 (SEC-03): Sekunden-/Minutentakt ab altem DTSTART ist der klassische
+    // Expansions-Bomber (172.800 Schritte pro Tag Abstand zum Fenster). Die
+    // Frequenz wird vor `validate` und vor jedem Set-Bau abgelehnt; der Aufrufer
+    // behandelt das wie eine nicht unterstuetzte Regel (Skip + UID-Schutz).
+    if matches!(rrule.get_freq(), Frequency::Secondly | Frequency::Minutely) {
+        return Err(SeriesError::UnsupportedFrequency(rrule.get_freq()));
+    }
     let validated = rrule.validate(dtstart_rr)?;
 
     let mut set = RRuleSet::new(dtstart_rr).rrule(validated);
