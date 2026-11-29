@@ -36,6 +36,7 @@ const testFeed: MemberFeed = {
   event_count: 3,
   last_error: null,
   filter_mode: 'all_day',
+  empty_kept_blockers: null,
 };
 
 describe('FeedChipList — FEED-09 Löschbestätigung', () => {
@@ -73,5 +74,74 @@ describe('FeedChipList — FEED-09 Löschbestätigung', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }));
 
     expect(mockDeleteMemberFeed).not.toHaveBeenCalled();
+  });
+});
+
+// Phase 6 / AVL-08 / UI-SPEC S1: persistenter Amber-Hinweis unter dem Feed-Chip,
+// gespeist aus MemberFeed.empty_kept_blockers (list_member_feeds).
+describe('FeedChipList — Leer-Feed-Hinweis (Phase 6 S1)', () => {
+  const PLURAL_12 =
+    'Feed lieferte zuletzt keine Termine – 12 ältere Sperrtermine bleiben vorerst bestehen.';
+  const SINGULAR =
+    'Feed lieferte zuletzt keine Termine – 1 älterer Sperrtermin bleibt vorerst bestehen.';
+
+  function renderFeed(overrides: Partial<MemberFeed>) {
+    return render(
+      <FeedChipList
+        memberId={1}
+        feeds={[{ ...testFeed, ...overrides }]}
+        onFeedsChanged={vi.fn()}
+      />,
+    );
+  }
+
+  it('rendert den Plural-Text für empty_kept_blockers 12 an einem aktiven Feed', () => {
+    renderFeed({ empty_kept_blockers: 12 });
+    expect(screen.getByText(PLURAL_12)).toBeInTheDocument();
+  });
+
+  it('rendert den Singular-Text für empty_kept_blockers 1', () => {
+    renderFeed({ empty_kept_blockers: 1 });
+    expect(screen.getByText(SINGULAR)).toBeInTheDocument();
+  });
+
+  it('rendert nichts für null und für 0', () => {
+    const { unmount } = renderFeed({ empty_kept_blockers: null });
+    expect(screen.queryByText(/Feed lieferte zuletzt keine Termine/)).not.toBeInTheDocument();
+    unmount();
+    renderFeed({ empty_kept_blockers: 0 });
+    expect(screen.queryByText(/Feed lieferte zuletzt keine Termine/)).not.toBeInTheDocument();
+  });
+
+  it('rendert nichts für einen deaktivierten Feed (enabled 0) mit 12', () => {
+    renderFeed({ enabled: 0, empty_kept_blockers: 12 });
+    expect(screen.queryByText(/Feed lieferte zuletzt keine Termine/)).not.toBeInTheDocument();
+  });
+
+  it('zeigt "Fehler:" (rot) und die Amber-Zeile gleichzeitig, Amber nach der Metadaten-Zeile', () => {
+    renderFeed({ last_error: 'HTTP 500', empty_kept_blockers: 3 });
+    const errorSpan = screen.getByText(/Fehler: HTTP 500/);
+    const amber = screen.getByText(/Feed lieferte zuletzt keine Termine – 3 ältere/);
+    expect(errorSpan.className).toContain('text-red-400');
+    // Amber-Zeile steht in der DOM-Reihenfolge nach dem Fehler-Span (eigene Zeile, nicht verschmolzen).
+    expect(
+      errorSpan.compareDocumentPosition(amber) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(amber.contains(errorSpan)).toBe(false);
+    expect(errorSpan.contains(amber)).toBe(false);
+  });
+
+  it('Amber-Zeile ist per Tastatur erreichbar (tabIndex 0), ohne Button, Icon aria-hidden', () => {
+    renderFeed({ empty_kept_blockers: 12 });
+    const row = screen.getByText(PLURAL_12).closest('div');
+    expect(row).not.toBeNull();
+    expect(row).toHaveAttribute('tabindex', '0');
+    expect(row?.className).toContain('text-amber-700');
+    expect(row?.className).toContain('dark:text-amber-300');
+    // D-13: kein Button/Menü zum Löschen der behaltenen Sperrtermine
+    expect(row?.querySelector('button')).toBeNull();
+    const svg = row?.querySelector('svg');
+    expect(svg).not.toBeNull();
+    expect(svg).toHaveAttribute('aria-hidden', 'true');
   });
 });
