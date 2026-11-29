@@ -634,6 +634,8 @@ fn map_calendar_to_feed(
             continue;
         }
         let Some(uid) = event.get_uid() else {
+            // D-17: ohne UID gibt es nichts zu schuetzen -- nur loggen.
+            log::warn!("Feed-VEVENT ohne UID ignoriert");
             continue;
         };
         let uid = uid.to_string();
@@ -680,6 +682,15 @@ fn map_calendar_to_feed(
                     if pushed && repaired {
                         repaired_ends += 1;
                     }
+                } else {
+                    // D-17: unbrauchbarer Override (kein DTSTART/RECURRENCE-ID
+                    // oder jenseits Jahr 9999) -- UID schuetzen, im Zweifel
+                    // belegt statt frei.
+                    log::warn!(
+                        "Feed-Override von {} unbrauchbar (RECURRENCE-ID/DTSTART) -- UID geschuetzt",
+                        uid
+                    );
+                    protected_uids.insert(uid.clone());
                 }
             }
             continue;
@@ -689,7 +700,7 @@ fn map_calendar_to_feed(
         let has_rdate = master.multi_properties().get("RDATE").is_some();
 
         if !has_rrule && !has_rdate {
-            // Bestehender Einzeltermin-Pfad, UNVERAENDERT.
+            // Bestehender Einzeltermin-Pfad.
             if let Some((occ, repaired)) =
                 build_single_occurrence(master, member_name, window_start)
             {
@@ -697,12 +708,22 @@ fn map_calendar_to_feed(
                 if pushed && repaired {
                     repaired_ends += 1;
                 }
+            } else if master.get_start().is_none() {
+                // D-17: NUR fehlendes DTSTART ist ein Schutzfall. `None` aus
+                // build_single_occurrence heisst sonst vor dem Cutoff oder
+                // jenseits Jahr 9999 -- diese bewusst NICHT schuetzen, sonst
+                // blieben vergangene Blocker ewig stehen.
+                log::warn!("Feed-Termin {} ohne DTSTART -- UID geschuetzt", uid);
+                protected_uids.insert(uid.clone());
             }
             continue;
         }
 
         // Serien-Pfad (RRULE ODER RDATE, B13).
         let Some(dtstart_dpt) = master.get_start() else {
+            // D-17: Serie ohne DTSTART nicht expandierbar -- UID schuetzen.
+            log::warn!("Feed-Serie {} ohne DTSTART -- UID geschuetzt", uid);
+            protected_uids.insert(uid.clone());
             continue;
         };
         let all_day = matches!(dtstart_dpt, icalendar::DatePerhapsTime::Date(_));
@@ -812,7 +833,19 @@ fn map_calendar_to_feed(
         let override_occurrences: Vec<crate::recurrence::Occurrence> = group
             .overrides
             .iter()
-            .filter_map(|&over| build_override_occurrence(uid, over, member_name))
+            .filter_map(|&over| {
+                let built = build_override_occurrence(uid, over, member_name);
+                if built.is_none() {
+                    // D-17: Override ohne verwertbares RECURRENCE-ID/DTSTART --
+                    // die Master-UID schuetzen; die uebrigen Instanzen laufen weiter.
+                    log::warn!(
+                        "Feed-Override von {} unbrauchbar (RECURRENCE-ID/DTSTART) -- UID geschuetzt",
+                        uid
+                    );
+                    protected_uids.insert(uid.clone());
+                }
+                built
+            })
             .map(|(occ, _own_all_day, repaired)| {
                 if repaired {
                     override_repairs += 1;
