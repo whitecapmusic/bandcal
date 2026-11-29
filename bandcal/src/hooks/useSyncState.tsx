@@ -35,6 +35,24 @@ const SyncContext = createContext<SyncState | null>(null);
 
 const LS_KEY = 'bandcal-last-sync-at';
 
+/** Hoechstzahl der Feed-Warnungen, die ein Sync-Toast auflistet. */
+export const MAX_TOAST_WARNINGS = 5;
+
+/**
+ * Verbindet Warnungen mit '; ' und kappt auf `max` Eintraege; der Rest wird als
+ * '; … und {k} weitere' zusammengefasst (UI-SPEC S2, Overflow).
+ *
+ * Warum 5: Der Toast-Stack fasst 3 Toasts mit je ~356 px Breite. Ab Phase 6
+ * entsteht pro uebersprungener Serie (D-07) und pro Budget-Treffer (D-09/D-10)
+ * eine Warnung; ohne Kappe flutet ein kaputter Feed den Stack. Die volle
+ * Liste bleibt im Rust-Log erhalten.
+ */
+export function joinWarnings(list: string[], max = MAX_TOAST_WARNINGS): string {
+  const shown = list.slice(0, max).join('; ');
+  const remaining = list.length - max;
+  return remaining > 0 ? `${shown}; … und ${remaining} weitere` : shown;
+}
+
 // C6: exportiert fuer den Pure-Test in useSyncState.test.tsx (war modul-privat).
 export function formatSyncResult(result: SyncResult): { message: string; description?: string } {
   const total = result.succeeded + result.failed.length + result.skippedNoFeed;
@@ -54,7 +72,7 @@ export function formatSyncResult(result: SyncResult): { message: string; descrip
   // Sync nicht still verschwinden -- formatSyncResult ist der einzige Ort, an
   // dem triggerMemberSync seine Toast-Beschreibung baut.
   if (result.feedWarnings.length > 0) {
-    parts.push(`Warnungen: ${result.feedWarnings.join('; ')}`);
+    parts.push(`Warnungen: ${joinWarnings(result.feedWarnings)}`);
   }
 
   return {
@@ -167,7 +185,7 @@ function collectFullSyncPartialErrors(result: FullSyncResult): string[] {
 export function collectFullSyncWarnings(result: FullSyncResult): string[] {
   const lines: string[] = [];
   if (result.feedWarnings.length > 0) {
-    lines.push(`Feed-Warnungen: ${result.feedWarnings.join('; ')}`);
+    lines.push(`Feed-Warnungen: ${joinWarnings(result.feedWarnings)}`);
   }
   if (result.icloudWarnings.length > 0) {
     lines.push(`iCloud-Warnungen: ${result.icloudWarnings.join('; ')}`);
