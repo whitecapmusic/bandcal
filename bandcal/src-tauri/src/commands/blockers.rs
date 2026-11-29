@@ -644,7 +644,9 @@ fn map_calendar_to_feed(
 
     let mut occurrences: Vec<FeedOccurrence> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    let protected_uids: Vec<String> = Vec::new();
+    // D-05/D-17: UIDs, die im Feed stehen, aber uebersprungen werden. Ein Set
+    // (sortiert), damit der Persist je UID genau ein UPDATE ausfuehrt (T-06-10).
+    let mut protected_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     // D-04: Anzahl reparierter Enden, nur fuer tatsaechlich aufgenommene Okkurrenzen.
     let mut repaired_ends: usize = 0;
 
@@ -765,6 +767,9 @@ fn map_calendar_to_feed(
                         "Serie '{}' uebersprungen: Wiederholungsregel nicht unterstuetzt",
                         summary
                     ));
+                    // D-05: die UID steht weiter im Feed -- ihre bereits
+                    // importierten Blocker duerfen nicht frei werden.
+                    protected_uids.insert(uid.clone());
                     continue;
                 }
             }
@@ -836,7 +841,7 @@ fn map_calendar_to_feed(
     MappedFeed {
         occurrences,
         warnings,
-        protected_uids,
+        protected_uids: protected_uids.into_iter().collect(),
     }
 }
 
@@ -1153,6 +1158,26 @@ pub(crate) async fn persist_feed_occurrences_guarded(
         })?;
 
         upsert_count += 1;
+    }
+
+    // D-05/D-06: Schutz-UIDs mit der aktuellen Generation stempeln, bevor der
+    // Generation-Delete laeuft. Ausschliesslich gebundene Parameter; Praefix-
+    // Vergleich per Funktion statt Muster-Operator, weil UIDs Angreifer-Daten
+    // sind: ein Muster-Operator wuerde `%`/`_` als Wildcard lesen und Gross-/
+    // Kleinschreibung ignorieren (stempelte fremde UIDs mit). Der `#`-Trenner
+    // verhindert, dass `abc` auch `abcd#...` schuetzt.
+    for uid in guards.protected_uids {
+        sqlx::query(
+            "UPDATE blockers SET last_seen_sync = ? \
+             WHERE feed_id = ? AND source = 'feed' AND (feed_uid = ? OR instr(feed_uid, ?) = 1)",
+        )
+        .bind(sync_generation)
+        .bind(feed_id)
+        .bind(uid)
+        .bind(format!("{uid}#"))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| format!("DB-Fehler beim Schuetzen uebersprungener Serien: {}", e))?;
     }
 
     if occurrences.is_empty() && guards.protected_uids.is_empty() {
