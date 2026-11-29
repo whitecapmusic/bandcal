@@ -592,6 +592,61 @@ fn skip_warning_unsupported(summary: &str) -> String {
     )
 }
 
+/// D-09: Nutzer-Warnung, wenn das Berechnungsbudget einer Serie erschoepft war,
+/// bevor ein Termin im Fenster lag (UI-SPEC S2: echte Umlaute, U+2013, kein
+/// Schlusspunkt).
+fn skip_warning_budget(summary: &str) -> String {
+    format!(
+        "Serie '{summary}' übersprungen: Berechnungslimit überschritten \u{2013} vorhandene Sperrtermine bleiben erhalten"
+    )
+}
+
+/// D-09: Nutzer-Warnung, wenn das Budget nach einigen Terminen im Fenster
+/// erschoepft war; diese Termine werden importiert.
+fn partial_warning_budget(summary: &str) -> String {
+    format!(
+        "Serie '{summary}' nur teilweise importiert: Berechnungslimit erreicht \u{2013} vorhandene Sperrtermine bleiben erhalten"
+    )
+}
+
+/// Berechnungsbudget pro RRULE-Serie (D-08/D-10). Die Produktion nutzt
+/// [`MappingBudget::production`]; Naht-Tests injizieren kleine Werte.
+pub(crate) struct MappingBudget {
+    pub(crate) max_series_iterations: u32,
+    pub(crate) series_time: std::time::Duration,
+}
+
+impl MappingBudget {
+    pub(crate) fn production() -> Self {
+        Self {
+            max_series_iterations: crate::recurrence::MAX_SERIES_ITERATIONS,
+            series_time: crate::recurrence::SERIES_TIME_BUDGET,
+        }
+    }
+}
+
+/// Test-Huelle um [`map_calendar_to_feed_budgeted`] mit dem Produktionsbudget.
+/// Die Produktion ruft `map_calendar_to_feed_budgeted` ueber `ingest_feed_body`;
+/// als Nicht-Test-Code waere diese Funktion tot und `cargo clippy -D warnings`
+/// brach den Commit.
+#[cfg(test)]
+fn map_calendar_to_feed(
+    calendar: &icalendar::Calendar,
+    member_name: &str,
+    filter_mode: &str,
+    window_start: chrono::DateTime<chrono_tz::Tz>,
+    window_end: chrono::DateTime<chrono_tz::Tz>,
+) -> MappedFeed {
+    map_calendar_to_feed_budgeted(
+        calendar,
+        member_name,
+        filter_mode,
+        window_start,
+        window_end,
+        &MappingBudget::production(),
+    )
+}
+
 /// ICS-Parsing -> UID-Gruppierung (Pattern 3) -> RRULE/RDATE-Expansion
 /// (FEED-02) -> Override-Merge (D-05) -> `FeedOccurrence`-Mapping. Netzwerk-
 /// und DB-frei (Testnaht, 03-05-PLAN.md Task 2e) -- der HTTP-Fetch bleibt
@@ -606,12 +661,17 @@ fn skip_warning_unsupported(summary: &str) -> String {
 /// D-05/D-17: `MappedFeed::protected_uids` nennt die UIDs, die das Mapping
 /// ueberspringen musste, obwohl sie im Feed stehen -- ihre bereits importierten
 /// Blocker bleiben im Persist erhalten.
-fn map_calendar_to_feed(
+///
+/// D-08/D-09: jede RRULE-Serie laeuft unter `budget` (Iterationszaehler + Frist).
+/// Erschoepftes Budget ohne Treffer ueberspringt die Serie, mit Treffern
+/// importiert es diese teilweise; beides schuetzt die UID.
+fn map_calendar_to_feed_budgeted(
     calendar: &icalendar::Calendar,
     member_name: &str,
     filter_mode: &str,
     window_start: chrono::DateTime<chrono_tz::Tz>,
     window_end: chrono::DateTime<chrono_tz::Tz>,
+    budget: &MappingBudget,
 ) -> MappedFeed {
     use icalendar::CalendarComponent;
 
@@ -789,13 +849,25 @@ fn map_calendar_to_feed(
         let rdates =
             crate::recurrence::extract_multi_datetimes(master, "RDATE", default_tzid, all_day);
 
-        let (dates, limited) = if has_rrule {
+        let (dates, outcome) = if has_rrule {
             let rrule_value = master
                 .property_value("RRULE")
                 .expect("has_rrule wurde soeben geprueft");
             match crate::recurrence::build_rruleset(dtstart_anchor, rrule_value, &exdates, &rdates)
             {
-                Ok(set) => crate::recurrence::expand(set, window_start, window_end),
+                Ok(set) => {
+                    // D-08: eigene Frist pro Serie, nicht pro Feed.
+                    let series_budget = crate::recurrence::ExpansionBudget {
+                        max_iterations: budget.max_series_iterations,
+                        deadline: std::time::Instant::now() + budget.series_time,
+                    };
+                    crate::recurrence::expand_budgeted(
+                        set,
+                        window_start,
+                        window_end,
+                        &series_budget,
+                    )
+                }
                 Err(e) => {
                     log::warn!(
                         "Feed-Serie '{}' (UID {}) uebersprungen: {}",
@@ -811,17 +883,48 @@ fn map_calendar_to_feed(
                 }
             }
         } else {
-            crate::recurrence::expand_rdate_only(
+            // RDATE-only-Serien sind endlich und unberuehrt vom Budget (Plan 06-06).
+            let (dates, limited) = crate::recurrence::expand_rdate_only(
                 dtstart_berlin,
                 &rdates,
                 &exdates,
                 window_start,
                 window_end,
-            )
+            );
+            let outcome = if limited {
+                crate::recurrence::Expansion::CapReached
+            } else {
+                crate::recurrence::Expansion::Complete
+            };
+            (dates, outcome)
         };
 
-        if limited {
-            warnings.push(format!("Serie '{}' auf 365 Termine begrenzt", summary));
+        match outcome {
+            crate::recurrence::Expansion::Complete => {}
+            crate::recurrence::Expansion::CapReached => {
+                warnings.push(format!("Serie '{}' auf 365 Termine begrenzt", summary));
+            }
+            crate::recurrence::Expansion::BudgetExceeded => {
+                // D-09: in jedem Fall UID schuetzen -- ob nichts oder nur ein Teil
+                // der Serie importiert wird, die alten Blocker duerfen nicht frei
+                // werden.
+                protected_uids.insert(uid.clone());
+                if dates.is_empty() {
+                    log::warn!(
+                        "Feed-Serie '{}' (UID {}) uebersprungen: Berechnungsbudget erschoepft",
+                        summary,
+                        uid
+                    );
+                    warnings.push(skip_warning_budget(&summary));
+                    continue;
+                }
+                log::warn!(
+                    "Feed-Serie '{}' (UID {}) nur teilweise importiert: Berechnungsbudget erschoepft",
+                    summary,
+                    uid
+                );
+                warnings.push(partial_warning_budget(&summary));
+            }
         }
 
         // Schicht (b): jede Instanz einzeln gegen Jahr 9999 kappen.
@@ -928,6 +1031,7 @@ pub(crate) async fn ingest_feed_body(
     fetched: FetchedFeed,
     window_start: chrono::DateTime<chrono_tz::Tz>,
     window_end: chrono::DateTime<chrono_tz::Tz>,
+    budget: &MappingBudget,
 ) -> std::result::Result<(usize, Vec<String>), String> {
     use icalendar::Calendar;
 
@@ -939,12 +1043,13 @@ pub(crate) async fn ingest_feed_body(
 
     // D-18: ein Panic im Mapping bricht nur DIESEN Feed ab (Err), nicht den Sync-Lauf.
     let mapped = guard_mapping(|| {
-        map_calendar_to_feed(
+        map_calendar_to_feed_budgeted(
             &calendar,
             &feed.member_name,
             &feed.filter_mode,
             window_start,
             window_end,
+            budget,
         )
     })?;
 
@@ -1074,7 +1179,15 @@ pub(crate) async fn sync_member_feed_inner(
         etag: new_etag,
         last_modified: new_last_modified,
     };
-    ingest_feed_body(db, feed, fetched, window_start, window_end).await
+    ingest_feed_body(
+        db,
+        feed,
+        fetched,
+        window_start,
+        window_end,
+        &MappingBudget::production(),
+    )
+    .await
 }
 
 /// FEED-11/D-04: 304-Handling-Pfad, extrahiert als eigener Helper fuer
@@ -5581,6 +5694,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 },
                 window_start,
                 window_end,
+                &MappingBudget::production(),
             )
             .await
             .expect("ingest 1");
@@ -5599,6 +5713,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 },
                 window_start,
                 window_end,
+                &MappingBudget::production(),
             )
             .await
             .expect("ingest 2");
@@ -5791,6 +5906,7 @@ SUMMARY:Alt"])
             },
             window_start,
             window_end,
+            &MappingBudget::production(),
         )
         .await
         .expect("ingest");
