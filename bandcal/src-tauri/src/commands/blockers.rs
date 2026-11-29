@@ -653,6 +653,30 @@ impl MappingBudget {
     }
 }
 
+/// D-10: Obergrenze der Serien-Warnungen je Feed. Ein 25-MB-Feed mit Tausenden
+/// kaputter Serien liesse sonst den Warnungs-Vektor (und das Sync-Ergebnis an
+/// die UI) mitwachsen; das Frontend zeigt ohnehin nur 5 (06-02). Der Rest wird
+/// zu EINER Sammelzeile verdichtet, Details stehen im Log.
+const MAX_WARNINGS_PER_FEED: usize = 50;
+
+/// D-10: Obergrenze der Schutz-UIDs, ab der der Persist wie bei erschoepftem
+/// Feed-Budget nur noch upsertet. Je Schutz-UID laeuft ein UPDATE in der EINEN
+/// Schreibtransaktion (SQLite-Schreibsperre); tausende UPDATEs wuerden sie lange
+/// halten. Verzicht auf Schutz + Delete ist die sichere Richtung (nichts geht
+/// verloren, veraltete Blocker bleiben bis zum naechsten normalen Sync).
+const MAX_PROTECTED_UIDS: usize = 1_000;
+
+/// D-10: reiht eine Serien-Warnung ein, solange die Obergrenze nicht erreicht
+/// ist; weitere werden nur gezaehlt (Sammelzeile nach Pass 2).
+fn push_series_warning(warnings: &mut Vec<String>, dropped: &mut usize, message: String) {
+    if warnings.len() < MAX_WARNINGS_PER_FEED {
+        warnings.push(message);
+    } else {
+        *dropped += 1;
+        log::warn!("Feed-Warnung unterdrueckt: {message}");
+    }
+}
+
 /// D-10: Nutzer-Warnung, wenn das Feed-Budget erschoepft war (UI-SPEC-Text,
 /// echte Umlaute, U+2013, kein Schlusspunkt). Feed-weite Zeile, zaehlt nie
 /// gegen die Warnungsobergrenze.
@@ -763,7 +787,10 @@ fn map_calendar_to_feed_budgeted(
     }
 
     let mut occurrences: Vec<FeedOccurrence> = Vec::new();
+    // D-10: waehrend Pass 2 enthaelt `warnings` nur Serien-Warnungen (begrenzt
+    // ueber `push_series_warning`); feed-weite Zeilen folgen erst danach.
     let mut warnings: Vec<String> = Vec::new();
+    let mut dropped_warnings: usize = 0;
     // D-04: Anzahl reparierter Enden, nur fuer tatsaechlich aufgenommene Okkurrenzen.
     let mut repaired_ends: usize = 0;
     // D-10: gemeinsame Frist und Obergrenze fuer das gesamte Feed-Mapping. Die
@@ -919,7 +946,11 @@ fn map_calendar_to_feed_budgeted(
                 summary,
                 uid
             );
-            warnings.push(skip_warning_budget(&summary));
+            push_series_warning(
+                &mut warnings,
+                &mut dropped_warnings,
+                skip_warning_budget(&summary),
+            );
             protected_uids.insert(uid.clone());
             continue;
         };
@@ -951,7 +982,11 @@ fn map_calendar_to_feed_budgeted(
                         uid,
                         e
                     );
-                    warnings.push(skip_warning_unsupported(&summary));
+                    push_series_warning(
+                        &mut warnings,
+                        &mut dropped_warnings,
+                        skip_warning_unsupported(&summary),
+                    );
                     // D-05: die UID steht weiter im Feed -- ihre bereits
                     // importierten Blocker duerfen nicht frei werden.
                     protected_uids.insert(uid.clone());
@@ -979,7 +1014,11 @@ fn map_calendar_to_feed_budgeted(
         match outcome {
             crate::recurrence::Expansion::Complete => {}
             crate::recurrence::Expansion::CapReached => {
-                warnings.push(format!("Serie '{}' auf 365 Termine begrenzt", summary));
+                push_series_warning(
+                    &mut warnings,
+                    &mut dropped_warnings,
+                    format!("Serie '{}' auf 365 Termine begrenzt", summary),
+                );
             }
             crate::recurrence::Expansion::BudgetExceeded => {
                 // D-09: in jedem Fall UID schuetzen -- ob nichts oder nur ein Teil
@@ -997,7 +1036,11 @@ fn map_calendar_to_feed_budgeted(
                         summary,
                         uid
                     );
-                    warnings.push(skip_warning_budget(&summary));
+                    push_series_warning(
+                        &mut warnings,
+                        &mut dropped_warnings,
+                        skip_warning_budget(&summary),
+                    );
                     continue;
                 }
                 log::warn!(
@@ -1005,7 +1048,11 @@ fn map_calendar_to_feed_budgeted(
                     summary,
                     uid
                 );
-                warnings.push(partial_warning_budget(&summary));
+                push_series_warning(
+                    &mut warnings,
+                    &mut dropped_warnings,
+                    partial_warning_budget(&summary),
+                );
             }
         }
 
@@ -1066,6 +1113,14 @@ fn map_calendar_to_feed_budgeted(
         if emitted_any {
             repaired_ends += usize::from(series_repaired) + instance_caps + override_repairs;
         }
+    }
+
+    // D-10: Sammelzeile fuer die unterdrueckten Serien-Warnungen; die feed-weiten
+    // Zeilen darunter (D-04, Feed-Limit) zaehlen nie gegen die Obergrenze.
+    if dropped_warnings > 0 {
+        warnings.push(format!(
+            "\u{2026} und {dropped_warnings} weitere Hinweise zu diesem Feed (Details im Protokoll)"
+        ));
     }
 
     if repaired_ends == 1 {
@@ -1423,10 +1478,13 @@ pub(crate) async fn persist_feed_occurrences_guarded(
     // UIDs noch im Feed stehen. Nur upserten; kein Schutz-UPDATE, kein
     // Generation-Delete, kein Legacy-Cleanup, damit kein vorhandener Blocker
     // verloren geht.
-    if guards.skip_generation_delete {
+    // Mehr als MAX_PROTECTED_UIDS Schutz-UIDs verhalten sich genauso (sichere
+    // Richtung, vermeidet tausende UPDATEs in einer Schreibtransaktion).
+    if guards.skip_generation_delete || guards.protected_uids.len() > MAX_PROTECTED_UIDS {
         log::warn!(
-            "Feed {}: Feed-Budget erschoepft -- Upsert ohne Loeschung (vorhandene Blocker bleiben)",
-            feed_id
+            "Feed {}: Feed-Budget erschoepft oder {} Schutz-UIDs -- Upsert ohne Loeschung (vorhandene Blocker bleiben)",
+            feed_id,
+            guards.protected_uids.len()
         );
         tx.commit()
             .await
