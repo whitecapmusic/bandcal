@@ -220,43 +220,186 @@ fn to_berlin_datetime(dpt: icalendar::DatePerhapsTime) -> chrono::DateTime<chron
 /// §3.3.6) -> 1h-Fallback (timed) / gleicher Tag 23:59:59 (all-day). Gemeinsam
 /// genutzt vom Einzeltermin-, Master-Dauer- UND Override-Pfad -- die
 /// Endzeit-Berechnung existiert dadurch nur EINMAL statt dreifach dupliziert.
+///
+/// AVL-05 (D-01..D-04): kaputte Enden werden HIER und nur hier repariert --
+/// timed DTEND <= DTSTART, negative/Null-/unlesbare/ueberlaufende DURATION,
+/// ganztaegig DTEND < DTSTART und jedes Ende nach Jahr 9999 fallen auf das
+/// Fallback-Ende zurueck (timed +1 h, ganztaegig gleicher Tag 23:59:59) und
+/// werden ueber `ComputedEnd::repaired` fuer die D-04-Warnung gemeldet.
+/// Ausnahme D-02: ganztaegig DTEND == DTSTART ist ein gueltiger Eintages-Blocker
+/// (still, nicht gezaehlt). Fehlt DTEND UND DURATION, greift derselbe Fallback
+/// ohne `repaired` (kein Fehler, nur fehlende Angabe).
 fn compute_end_berlin(
     event: &icalendar::Event,
     dtstart_berlin: chrono::DateTime<chrono_tz::Tz>,
     all_day: bool,
-) -> chrono::DateTime<chrono_tz::Tz> {
-    if let Some(end_dpt) = event.get_end() {
-        return match end_dpt {
+) -> ComputedEnd {
+    let fallback = |repaired: bool| {
+        let (end, clamped) = fallback_end(dtstart_berlin, all_day);
+        ComputedEnd {
+            end,
+            repaired: repaired || clamped,
+        }
+    };
+
+    let candidate = if let Some(end_dpt) = event.get_end() {
+        let end = match end_dpt {
             icalendar::DatePerhapsTime::DateTime(cal_dt) => {
                 crate::recurrence::cal_dt_to_berlin(&cal_dt)
             }
             icalendar::DatePerhapsTime::Date(d) => {
+                // D-02: ganztaegig DTEND == DTSTART -> Eintages-Blocker, still.
+                if all_day && d == dtstart_berlin.date_naive() {
+                    return fallback(false);
+                }
                 // All-day DTEND ist exklusiv (RFC 5545): 1 Tag zurueck, 23:59:59.
                 let d = d.pred_opt().unwrap_or(d);
-                crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(
-                    d.and_hms_opt(23, 59, 59).unwrap(),
-                ))
+                let naive = d
+                    .and_hms_opt(23, 59, 59)
+                    .unwrap_or_else(|| d.and_time(chrono::NaiveTime::MIN));
+                crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(naive))
             }
         };
-    }
+        // D-01 / D-03: Ende nicht nach dem Start -> Fallback (nie tauschen).
+        if end <= dtstart_berlin {
+            return fallback(true);
+        }
+        end
+    } else if let Some(raw) = event.property_value("DURATION") {
+        // FEED-06: DTSTART+DURATION VOR dem 1h/23:59-Fallback.
+        // SEC-04 / D-03: unlesbar, <= 0 oder Ueberlauf -> Fallback, gezaehlt.
+        match crate::dateutil::parse_ics_duration(raw)
+            .filter(|dur| *dur > chrono::TimeDelta::zero())
+            .and_then(|dur| dtstart_berlin.checked_add_signed(dur))
+        {
+            Some(end) => end,
+            None => return fallback(true),
+        }
+    } else {
+        return fallback(false);
+    };
 
-    // FEED-06: DTSTART+DURATION VOR dem bisherigen 1h/23:59-Fallback.
-    // SEC-04: `checked_add_signed` -- ein Ueberlauf faellt auf den Fallback durch.
-    if let Some(end) = event
-        .property_value("DURATION")
-        .and_then(crate::dateutil::parse_ics_duration)
-        .and_then(|dur| dtstart_berlin.checked_add_signed(dur))
-    {
-        return end;
+    // Pseudo-UTC-Strings sortieren ab Jahr 10000 falsch ('+'-Praefix, RESEARCH A4).
+    if candidate.year() > MAX_YEAR {
+        return fallback(true);
     }
+    ComputedEnd {
+        end: candidate,
+        repaired: false,
+    }
+}
 
-    if all_day {
-        let naive = dtstart_berlin.date_naive().and_hms_opt(23, 59, 59).unwrap();
+/// Ergebnis von [`compute_end_berlin`]: das (ggf. reparierte) Ende plus die
+/// Information, ob eine ungueltige Eingabe repariert wurde (D-04-Zaehlung).
+struct ComputedEnd {
+    end: chrono::DateTime<chrono_tz::Tz>,
+    repaired: bool,
+}
+
+/// Letztes Jahr, dessen Pseudo-UTC-Strings (`YYYY-MM-DDTHH:MM:SS.000Z`) noch
+/// lexikographisch korrekt sortieren und die 24-Zeichen-Form behalten.
+const MAX_YEAR: i32 = 9999;
+
+/// Spaetestes speicherbares Ende: 9999-12-31T23:59:59 Berlin-Wallclock.
+fn max_end_berlin() -> chrono::DateTime<chrono_tz::Tz> {
+    use chrono::TimeZone;
+    chrono_tz::Europe::Berlin
+        .with_ymd_and_hms(MAX_YEAR, 12, 31, 23, 59, 59)
+        .latest()
+        .unwrap_or_else(|| {
+            chrono::DateTime::<chrono::Utc>::MAX_UTC.with_timezone(&chrono_tz::Europe::Berlin)
+        })
+}
+
+/// D-03-Fallback-Ende relativ zu `start`: timed +1 h, ganztaegig gleicher Tag
+/// 23:59:59. Liegt das Ergebnis hinter [`max_end_berlin`], wird dorthin gekappt
+/// (zweiter Rueckgabewert `true`).
+fn fallback_end(
+    start: chrono::DateTime<chrono_tz::Tz>,
+    all_day: bool,
+) -> (chrono::DateTime<chrono_tz::Tz>, bool) {
+    let end = if all_day {
+        let date = start.date_naive();
+        let naive = date
+            .and_hms_opt(23, 59, 59)
+            .unwrap_or_else(|| date.and_time(chrono::NaiveTime::MIN));
         crate::recurrence::cal_dt_to_berlin(&icalendar::CalendarDateTime::Floating(naive))
     } else {
-        dtstart_berlin
+        start
             .checked_add_signed(chrono::Duration::hours(1))
-            .unwrap_or(dtstart_berlin)
+            .unwrap_or(start)
+    };
+    let max = max_end_berlin();
+    if end > max {
+        (max, true)
+    } else {
+        (end, false)
+    }
+}
+
+/// Starts ab 9999-12-31T23:59:59 (Berlin) decken keinen speicherbaren Zeitraum
+/// mehr ab -- es gibt nichts zu blockieren.
+fn start_beyond_max(start: chrono::DateTime<chrono_tz::Tz>) -> bool {
+    start >= max_end_berlin()
+}
+
+/// Per-Instanz-Kappe (Schicht b): ein Instanz-Ende nach Jahr 9999 wird durch das
+/// Fallback-Ende relativ zum Instanz-Start ersetzt. Unerreichbar, solange die
+/// Serien-Pruefung (Schicht a) greift; hier als zweite Absicherung.
+fn cap_instance_end(
+    mut occ: crate::recurrence::Occurrence,
+    all_day: bool,
+) -> (crate::recurrence::Occurrence, bool) {
+    if occ.end.year() > MAX_YEAR {
+        occ.end = fallback_end(occ.start, all_day).0;
+        (occ, true)
+    } else {
+        (occ, false)
+    }
+}
+
+/// `format_berlin_pseudo_utc` speichert Berliner WALLCLOCK-Zeit. In der
+/// Oktober-Wiederholstunde (02:00-03:00 doppelt) liefern zeitlich geordnete
+/// Instants daher invertierte oder gleiche Strings (`02:30` CEST -> `02:15`
+/// CET), und `conflicts.rs` vergleicht genau diese Strings. Ist
+/// `end <= start` als String, wird das Ende auf der Wanduhr berechnet
+/// (Start-Wanduhr + Instant-Dauer, mind. 1 h). Das Ende wird dadurch nie
+/// frueher als das Instant-Ende -- der Blocker waechst nur (sichere Richtung).
+/// Nicht gezaehlt: die Eingabe ist gueltig, die Inversion ein Artefakt des
+/// Speicherformats.
+fn wallclock_ordered_end(
+    start: chrono::DateTime<chrono_tz::Tz>,
+    end: chrono::DateTime<chrono_tz::Tz>,
+) -> chrono::DateTime<chrono_tz::Tz> {
+    use chrono::TimeZone;
+
+    if format_berlin_pseudo_utc(end) > format_berlin_pseudo_utc(start) {
+        return end;
+    }
+    let max = max_end_berlin();
+    let instant_span = end - start;
+    let span = if instant_span > chrono::TimeDelta::zero() {
+        instant_span
+    } else {
+        chrono::TimeDelta::hours(1)
+    };
+    let resolve = |naive: chrono::NaiveDateTime| {
+        chrono_tz::Europe::Berlin
+            .from_local_datetime(&naive)
+            .latest()
+    };
+    let one_hour = chrono::TimeDelta::hours(1);
+    let ordered = start
+        .naive_local()
+        .checked_add_signed(span)
+        .and_then(|naive| {
+            // Fruehjahrs-Luecke: Wanduhrzeit existiert nicht -> +1 h und erneut aufloesen.
+            resolve(naive).or_else(|| naive.checked_add_signed(one_hour).and_then(resolve))
+        });
+    match ordered {
+        Some(dt) if dt > max => max,
+        Some(dt) => dt,
+        None => end,
     }
 }
 
@@ -278,7 +421,7 @@ fn build_single_occurrence(
     event: &icalendar::Event,
     member_name: &str,
     cutoff: chrono::DateTime<chrono_tz::Tz>,
-) -> Option<FeedOccurrence> {
+) -> Option<(FeedOccurrence, bool)> {
     let uid = event.get_uid()?.to_string();
     let dtstart_dpt = event.get_start()?;
     let all_day = matches!(dtstart_dpt, icalendar::DatePerhapsTime::Date(_));
@@ -287,17 +430,30 @@ fn build_single_occurrence(
     if dtstart_berlin < cutoff {
         return None;
     }
+    // Einzeltermine haben keine obere Fenstergrenze: ein Start am/nach
+    // 9999-12-31T23:59:59 deckt keinen speicherbaren Zeitraum ab.
+    if start_beyond_max(dtstart_berlin) {
+        log::warn!(
+            "Feed-Termin {} liegt jenseits von Jahr 9999 -- uebersprungen",
+            uid
+        );
+        return None;
+    }
 
-    let end_berlin = compute_end_berlin(event, dtstart_berlin, all_day);
+    let ComputedEnd { end, repaired } = compute_end_berlin(event, dtstart_berlin, all_day);
+    let end_berlin = wallclock_ordered_end(dtstart_berlin, end);
     let title = resolve_title(event, member_name);
 
-    Some(FeedOccurrence {
-        feed_uid: uid,
-        title,
-        start_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(dtstart_berlin)),
-        end_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(end_berlin)),
-        all_day,
-    })
+    Some((
+        FeedOccurrence {
+            feed_uid: uid,
+            title,
+            start_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(dtstart_berlin)),
+            end_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(end_berlin)),
+            all_day,
+        },
+        repaired,
+    ))
 }
 
 /// Baut eine Override-Okkurrenz (D-05) aus einem RECURRENCE-ID-VEVENT: die
@@ -309,34 +465,52 @@ fn build_override_occurrence(
     uid: &str,
     over: &icalendar::Event,
     member_name: &str,
-) -> Option<(crate::recurrence::Occurrence, bool)> {
+) -> Option<(crate::recurrence::Occurrence, bool, bool)> {
     let recurrence_id_dpt = over.get_recurrence_id()?;
     let recurrence_id_cal = to_calendar_dt_lossy(recurrence_id_dpt);
     let own_start_dpt = over.get_start()?;
     let own_all_day = matches!(own_start_dpt, icalendar::DatePerhapsTime::Date(_));
     let own_start = to_berlin_datetime(own_start_dpt);
-    let own_end = compute_end_berlin(over, own_start, own_all_day);
+    if start_beyond_max(own_start) {
+        log::warn!(
+            "Override von {} liegt jenseits von Jahr 9999 -- uebersprungen",
+            uid
+        );
+        return None;
+    }
+    let ComputedEnd {
+        end: own_end,
+        repaired,
+    } = compute_end_berlin(over, own_start, own_all_day);
     let title = resolve_title(over, member_name);
     let occ =
         crate::recurrence::override_occurrence(uid, &recurrence_id_cal, own_start, own_end, title);
-    Some((occ, own_all_day))
+    Some((occ, own_all_day, repaired))
 }
 
 /// Reiht eine fertige Okkurrenz ein, sofern der Feed-`filter_mode` sie nicht
-/// ausschliesst (`"all_day"` filtert Zeit-Termine heraus).
-fn push_occurrence(occurrences: &mut Vec<FeedOccurrence>, filter_mode: &str, occ: FeedOccurrence) {
+/// ausschliesst (`"all_day"` filtert Zeit-Termine heraus). Liefert `true`, wenn
+/// die Okkurrenz tatsaechlich aufgenommen wurde (Basis der D-04-Zaehlung).
+fn push_occurrence(
+    occurrences: &mut Vec<FeedOccurrence>,
+    filter_mode: &str,
+    occ: FeedOccurrence,
+) -> bool {
     if filter_mode == "all_day" && !occ.all_day {
-        return;
+        return false;
     }
     occurrences.push(occ);
+    true
 }
 
 fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> FeedOccurrence {
+    // Wallclock-Reihenfolge fuer den gespeicherten String (Oktober-Wiederholstunde).
+    let end = wallclock_ordered_end(occ.start, occ.end);
     FeedOccurrence {
         feed_uid: occ.key,
         title: occ.title,
         start_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(occ.start)),
-        end_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(occ.end)),
+        end_at: normalize_datetime_to_canonical(&format_berlin_pseudo_utc(end)),
         all_day,
     }
 }
@@ -398,6 +572,8 @@ fn map_calendar_to_occurrences(
 
     let mut occurrences: Vec<FeedOccurrence> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    // D-04: Anzahl reparierter Enden, nur fuer tatsaechlich aufgenommene Okkurrenzen.
+    let mut repaired_ends: usize = 0;
 
     // Pass 2: pro UID-Gruppe verarbeiten.
     for uid in &group_order {
@@ -409,13 +585,17 @@ fn map_calendar_to_occurrences(
             // Override(s) ohne zugehoerigen Master -- je Standalone-Eintrag
             // (D-05-Leitmotiv: Belegt-Zeiten muessen exakt stimmen).
             for &over in &group.overrides {
-                if let Some((occ, own_all_day)) = build_override_occurrence(uid, over, member_name)
+                if let Some((occ, own_all_day, repaired)) =
+                    build_override_occurrence(uid, over, member_name)
                 {
-                    push_occurrence(
+                    let pushed = push_occurrence(
                         &mut occurrences,
                         filter_mode,
                         occurrence_from_series(occ, own_all_day),
                     );
+                    if pushed && repaired {
+                        repaired_ends += 1;
+                    }
                 }
             }
             continue;
@@ -426,8 +606,13 @@ fn map_calendar_to_occurrences(
 
         if !has_rrule && !has_rdate {
             // Bestehender Einzeltermin-Pfad, UNVERAENDERT.
-            if let Some(occ) = build_single_occurrence(master, member_name, window_start) {
-                push_occurrence(&mut occurrences, filter_mode, occ);
+            if let Some((occ, repaired)) =
+                build_single_occurrence(master, member_name, window_start)
+            {
+                let pushed = push_occurrence(&mut occurrences, filter_mode, occ);
+                if pushed && repaired {
+                    repaired_ends += 1;
+                }
             }
             continue;
         }
@@ -449,7 +634,29 @@ fn map_calendar_to_occurrences(
         // Weitere (Dauer, Fensterlogik, Ausgabe) bleibt Berlin -- `expand`
         // dreht die Ergebnis-Okkurrenzen ohnehin zurueck.
         let dtstart_anchor = crate::recurrence::cal_dt_in_source_zone(&dtstart_cal);
-        let master_end_berlin = compute_end_berlin(master, dtstart_berlin, all_day);
+        if start_beyond_max(dtstart_berlin) {
+            // Keine Instanz kann im Fenster liegen (Starts >= DTSTART).
+            log::warn!(
+                "Feed-Serie {} startet jenseits von Jahr 9999 -- uebersprungen",
+                uid
+            );
+            continue;
+        }
+        let ComputedEnd {
+            end: mut master_end_berlin,
+            repaired: mut series_repaired,
+        } = compute_end_berlin(master, dtstart_berlin, all_day);
+        // Schicht (a), einmal pro Serie: Instanz-Starts reichen bis `window_end`,
+        // Instanz-Ende = Start + Spanne. Wuerde das Ende einer solchen Instanz
+        // hinter Jahr 9999 liegen (oder chronos Bereich sprengen), gilt fuer die
+        // ganze Serie die Fallback-Spanne. Begrenzt damit auch den Lookback.
+        let span_too_long = window_end
+            .checked_add_signed(master_end_berlin - dtstart_berlin)
+            .is_none_or(|latest_end| latest_end.year() > MAX_YEAR);
+        if span_too_long {
+            master_end_berlin = fallback_end(dtstart_berlin, all_day).0;
+            series_repaired = true;
+        }
         let duration = master_end_berlin - dtstart_berlin;
         let summary = resolve_title(master, member_name);
 
@@ -493,28 +700,55 @@ fn map_calendar_to_occurrences(
             warnings.push(format!("Serie '{}' auf 365 Termine begrenzt", summary));
         }
 
+        // Schicht (b): jede Instanz einzeln gegen Jahr 9999 kappen.
+        let mut instance_caps: usize = 0;
         let master_occurrences: Vec<crate::recurrence::Occurrence> = dates
             .into_iter()
             .map(|start| {
-                crate::recurrence::master_occurrence(uid, start, duration, summary.clone())
+                let occ =
+                    crate::recurrence::master_occurrence(uid, start, duration, summary.clone());
+                let (occ, capped) = cap_instance_end(occ, all_day);
+                if capped {
+                    instance_caps += 1;
+                }
+                occ
             })
             .collect();
 
+        let mut override_repairs: usize = 0;
         let override_occurrences: Vec<crate::recurrence::Occurrence> = group
             .overrides
             .iter()
             .filter_map(|&over| build_override_occurrence(uid, over, member_name))
-            .map(|(occ, _own_all_day)| occ)
+            .map(|(occ, _own_all_day, repaired)| {
+                if repaired {
+                    override_repairs += 1;
+                }
+                occ
+            })
             .collect();
 
         let merged = crate::recurrence::merge_overrides(master_occurrences, override_occurrences);
+        let mut emitted_any = false;
         for occ in merged {
-            push_occurrence(
+            emitted_any |= push_occurrence(
                 &mut occurrences,
                 filter_mode,
                 occurrence_from_series(occ, all_day),
             );
         }
+        // Serien-Reparatur zaehlt einmal pro Serie, nur wenn die Serie etwas liefert.
+        if emitted_any {
+            repaired_ends += usize::from(series_repaired) + instance_caps + override_repairs;
+        }
+    }
+
+    if repaired_ends == 1 {
+        warnings.push("1 Termin mit ungültiger Endzeit korrigiert".to_string());
+    } else if repaired_ends > 1 {
+        warnings.push(format!(
+            "{repaired_ends} Termine mit ungültiger Endzeit korrigiert"
+        ));
     }
 
     (occurrences, warnings)
@@ -2490,6 +2724,40 @@ RRULE:FREQ=YEARLY"]);
             );
         }
         assert_eq!(warnings, vec![ONE_REPAIRED.to_string()]);
+    }
+
+    /// Schicht (b): ein Instanz-Ende nach Jahr 9999 wird relativ zum Instanz-Start
+    /// ersetzt und als repariert gemeldet; ein normales Ende bleibt unberuehrt.
+    #[test]
+    fn cap_instance_end_caps_year_beyond_9999() {
+        use chrono::TimeZone;
+        let berlin = chrono_tz::Europe::Berlin;
+        let make = |end: chrono::DateTime<chrono_tz::Tz>| crate::recurrence::Occurrence {
+            key: "k".to_string(),
+            title: "t".to_string(),
+            start: berlin.with_ymd_and_hms(2027, 1, 1, 10, 0, 0).unwrap(),
+            end,
+        };
+        let far = berlin.with_ymd_and_hms(10025, 3, 1, 10, 0, 0).unwrap();
+
+        let (timed, repaired) = cap_instance_end(make(far), false);
+        assert!(repaired);
+        assert_eq!(
+            timed.end,
+            berlin.with_ymd_and_hms(2027, 1, 1, 11, 0, 0).unwrap()
+        );
+
+        let (all_day, repaired) = cap_instance_end(make(far), true);
+        assert!(repaired);
+        assert_eq!(
+            all_day.end,
+            berlin.with_ymd_and_hms(2027, 1, 1, 23, 59, 59).unwrap()
+        );
+
+        let normal_end = berlin.with_ymd_and_hms(2027, 1, 1, 12, 0, 0).unwrap();
+        let (unchanged, repaired) = cap_instance_end(make(normal_end), false);
+        assert!(!repaired);
+        assert_eq!(unchanged.end, normal_end);
     }
 
     /// D-04: drei reparierte Termine + ein D-02-Termin (nicht gezaehlt) -> genau
