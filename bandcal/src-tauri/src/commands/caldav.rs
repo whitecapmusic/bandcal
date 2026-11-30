@@ -8920,4 +8920,754 @@ mod tests {
             }
         });
     }
+
+    // ----- 07-05 (D-07/D-08): Erstlauf und Loeschsperren festnageln -----
+
+    /// D-08 (T-07-13): Reachability der Selbstmigration ueber den ECHTEN Pull-Pfad
+    /// (`sync_caldav_blockers_inner`, Fake-Server). Altzeilen vor Phase 7 tragen
+    /// keinen Stempel: die Master-Zeile der Serie ("S", nackte UID) und die
+    /// nicht mehr gelieferte UID ("GONE") verschwinden beim ersten sauberen Lauf,
+    /// der Einzeltermin "E" bleibt ueber den Upsert auf dieselbe Zeile (gleiche id).
+    #[test]
+    fn blocker_pull_e2e_first_run_replaces_legacy_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            for uid in ["S", "E", "GONE"] {
+                insert_caldav_row(&pool, 1, uid).await;
+            }
+            let legacy: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, feed_uid, last_seen_sync FROM blockers \
+                 WHERE source = 'caldav' ORDER BY feed_uid",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(legacy.len(), 3);
+            assert!(
+                legacy.iter().all(|(_, _, stamp)| stamp.is_none()),
+                "Altbestand ohne Stempel: {legacy:?}"
+            );
+            let e_id_before = legacy
+                .iter()
+                .find(|(_, uid, _)| uid == "E")
+                .map(|(id, _, _)| *id)
+                .expect("Zeile E");
+
+            let fmt = |d: chrono::DateTime<chrono::Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
+            let series_start = chrono::Utc::now() - chrono::Duration::days(60);
+            let single_start = chrono::Utc::now() + chrono::Duration::days(30);
+            let series_ics = blocker_ics(&[vev(&[
+                "UID:S",
+                "DTSTAMP:20260101T000000Z",
+                &format!("DTSTART:{}", fmt(series_start)),
+                &format!("DTEND:{}", fmt(series_start + chrono::Duration::hours(1))),
+                "RRULE:FREQ=WEEKLY",
+                "SUMMARY:MM",
+            ])]);
+            let single_ics = blocker_ics(&[vev(&[
+                "UID:E",
+                "DTSTAMP:20260101T000000Z",
+                &format!("DTSTART:{}", fmt(single_start)),
+                &format!("DTEND:{}", fmt(single_start + chrono::Duration::hours(1))),
+                "SUMMARY:MM",
+            ])]);
+            fake.set_ctag(Some("b1"));
+            fake.set_report_raw(&[("series-1", &series_ics), ("single-1", &single_ics)]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+            let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, feed_uid, last_seen_sync FROM blockers \
+                 WHERE source = 'caldav' ORDER BY feed_uid",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let uids: Vec<&str> = rows.iter().map(|(_, u, _)| u.as_str()).collect();
+            assert!(
+                !uids.contains(&"S"),
+                "Master-Altzeile bleibt nicht: {uids:?}"
+            );
+            assert!(
+                !uids.contains(&"GONE"),
+                "verschwundene UID bleibt nicht: {uids:?}"
+            );
+            assert!(
+                uids.iter().any(|u| u.starts_with("S#")),
+                "Instanz-Zeilen S#... entstehen: {uids:?}"
+            );
+            let e_row = rows
+                .iter()
+                .find(|(_, uid, _)| uid == "E")
+                .expect("Einzeltermin E behaelt seine Zeile");
+            assert_eq!(
+                e_row.0, e_id_before,
+                "Upsert auf dieselbe Zeile (gleiche id)"
+            );
+            assert!(e_row.2.is_some(), "E ist gestempelt");
+            assert!(
+                rows.iter().all(|(_, _, stamp)| stamp.is_some()),
+                "alle verbleibenden Zeilen sind gestempelt: {rows:?}"
+            );
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
+            assert!(stored.is_some(), "sauberer Lauf speichert den CTag");
+        });
+    }
+
+    /// D-07/D-08: der Stempel-Delete und der Schutz-Stempel sind auf iCloud-Zeilen
+    /// begrenzt und nehmen eigene Push-Blocker aus (Quelltext-Pin der Konstanten;
+    /// das Verhalten pinnen die `blocker_pull_reconcile_*`-Tests).
+    #[test]
+    fn blocker_pull_reconcile_sql_scoped() {
+        for needle in [
+            "source = 'caldav'",
+            "last_seen_sync IS NULL",
+            "caldav_push_log",
+        ] {
+            assert!(
+                CALDAV_BLOCKER_STALE_DELETE_SQL.contains(needle),
+                "STALE_DELETE_SQL ohne `{needle}`"
+            );
+        }
+        for needle in ["source = 'caldav'", "instr(feed_uid"] {
+            assert!(
+                CALDAV_BLOCKER_PROTECT_SQL.contains(needle),
+                "PROTECT_SQL ohne `{needle}`"
+            );
+        }
+    }
+
+    // ----- 07-05 Task 2 (D-07): jede Loeschsperre einzeln gepinnt -----
+
+    /// Ein Lauf der Naht mit frei waehlbaren Mitgliedern, Budget und Abbruch-Flag.
+    async fn ingest_with(
+        pool: &sqlx::SqlitePool,
+        members: &[(i64, &str)],
+        entries: Vec<crate::caldav::client::RawEntry>,
+        budget: &crate::commands::blockers::MappingBudget,
+        cancel: bool,
+    ) -> BlockerPullOutcome {
+        let members: Vec<(i64, String)> = members
+            .iter()
+            .map(|(id, name)| (*id, name.to_string()))
+            .collect();
+        let (window_start, window_end) = blocker_window();
+        ingest_blocker_events(
+            pool,
+            entries,
+            &members,
+            window_start,
+            window_end,
+            budget,
+            &AtomicBool::new(cancel),
+        )
+        .await
+        .expect("ingest_blocker_events")
+    }
+
+    /// Gemeinsames Setup: Mitglied 1 "Max Muster"; ein sauberer Lauf 1 stempelt
+    /// die Einzeltermine K und V (beide "MM").
+    async fn seed_stamped_k_and_v(pool: &sqlx::SqlitePool) {
+        insert_member(pool, 1, "Max Muster").await;
+        let ics = blocker_ics(&[
+            single_event("K", Some("MM"), &[]),
+            single_event("V", Some("MM"), &[]),
+        ]);
+        let out = run_ingest(pool, &[(1, "Max Muster")], &[ics]).await;
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert!(out.clean, "Lauf 1 ist sauber");
+        assert_eq!(caldav_uids(pool).await, vec!["K", "V"]);
+        let rows = caldav_rows(pool).await;
+        assert!(
+            rows.iter().all(|(_, _, stamp)| stamp.is_some()),
+            "Lauf 1 stempelt: {rows:?}"
+        );
+    }
+
+    /// Lauf-2-Eintrag mit genau dem Einzeltermin `uid` ("MM") im Fenster.
+    fn single_entry(i: usize, uid: &str, summary: &str) -> crate::caldav::client::RawEntry {
+        let ics = blocker_ics(&[single_event(uid, Some(summary), &[])]);
+        raw_entry(i, &ics, Some(uid))
+    }
+
+    /// Lauf 2 liefert nur K, nicht V.
+    fn k_only() -> Vec<crate::caldav::client::RawEntry> {
+        vec![single_entry(0, "K", "MM")]
+    }
+
+    async fn v_exists(pool: &sqlx::SqlitePool) -> bool {
+        caldav_uids(pool).await.contains(&"V".to_string())
+    }
+
+    /// D-07: ein DB-Fehler im Lauf (Mitglied 99 existiert nicht, FKs sind AN) sperrt
+    /// den Delete -- V bleibt, der Lauf ist nicht sauber.
+    #[test]
+    fn blocker_pull_reconcile_upsert_error_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let entries = vec![single_entry(0, "K", "MM + KK")];
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster"), (99, "Kai Kurz")],
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(
+                out.errors.iter().any(|e| e.contains("Mitglied 99")),
+                "FK-Fehler fuer Mitglied 99 erwartet: {:?}",
+                out.errors
+            );
+            assert!(!out.clean);
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "DB-Fehler: V bleibt");
+        });
+    }
+
+    /// D-07: ein Budget-Treffer des Mappers (zwei Okkurrenzen, Obergrenze 1) sperrt
+    /// den Delete. Zwei Stellen halten ihn (Cleanup-Zweig und `protect_overflow`);
+    /// die Revert-Mutation entfernt beide gemeinsam.
+    #[test]
+    fn blocker_pull_reconcile_budget_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let entries = vec![single_entry(0, "K", "MM"), single_entry(1, "K2", "MM")];
+            let tiny = crate::commands::blockers::MappingBudget {
+                max_feed_occurrences: 1,
+                ..crate::commands::blockers::MappingBudget::production()
+            };
+
+            let out = ingest_with(&pool, &[(1, "Max Muster")], entries, &tiny, false).await;
+            assert!(!out.clean, "Budget-Treffer: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "Budget-Treffer: V bleibt");
+        });
+    }
+
+    /// D-07: ein unvollstaendig expandierter Lauf (Serien-Iterationslimit) ist nie
+    /// "clean" und darf den CTag nicht speichern -- auch wenn der Delete (die
+    /// Serie steht in der Schutzmenge) lief: V ist weg, `clean` bleibt false.
+    #[test]
+    fn blocker_pull_reconcile_incomplete_budget_not_clean() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let ics = blocker_ics(&[
+                weekly_series("S", "MM", &[]),
+                single_event("K", Some("MM"), &[]),
+            ]);
+            let entries = vec![raw_entry(0, &ics, Some("S"))];
+            let low_iterations = crate::commands::blockers::MappingBudget {
+                max_series_iterations: 1,
+                ..crate::commands::blockers::MappingBudget::production()
+            };
+
+            let out =
+                ingest_with(&pool, &[(1, "Max Muster")], entries, &low_iterations, false).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(
+                !v_exists(&pool).await,
+                "Delete lief (kein Budget-Treffer des Feeds): V ist weg"
+            );
+            assert!(
+                !out.clean,
+                "unvollstaendige Serien-Expansion: kein sauberer Lauf"
+            );
+        });
+    }
+
+    /// D-07/D-11: Abbruch durch den Nutzer sperrt den Delete. Zwei Pruefungen
+    /// greifen bei `cancel = true` (Schleifenkopf und direkt vor dem Delete); die
+    /// Revert-Mutation entfernt beide gemeinsam.
+    #[test]
+    fn blocker_pull_reconcile_cancel_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                true,
+            )
+            .await;
+            assert!(out.cancelled);
+            assert!(!out.clean);
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "Abbruch: V bleibt");
+        });
+    }
+
+    /// D-07: ein leerer REPORT loescht nichts (er sieht aus wie ein Ausfall).
+    #[test]
+    fn blocker_pull_reconcile_empty_report_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                Vec::new(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(!out.clean, "leerer REPORT: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["K", "V"],
+                "leerer REPORT: K und V bleiben"
+            );
+        });
+    }
+
+    /// D-07: Loeschsperre bei mehr als 10 % unlesbaren Eintraegen. Die zwei
+    /// Tiefe-9-Eintraege tragen eigene UIDs (D1, D2 -- weder K noch V), damit nicht
+    /// die UID-lose Skip-Sperre aus 07-04 den Delete blockiert, sondern allein die
+    /// Loeschsperre greift.
+    #[test]
+    fn blocker_pull_reconcile_suspended_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let mut entries = vec![single_entry(0, "K", "MM")];
+            for i in 1..=7 {
+                entries.push(single_entry(i, &format!("ev-{i}"), "MM"));
+            }
+            for (i, uid) in [(8, "D1"), (9, "D2")] {
+                let deep = deep_raw_vevent(&format!("UID:{uid}"), "MM");
+                entries.push(raw_entry(i, &deep, Some(uid)));
+            }
+            assert_eq!(entries.len(), 10);
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            let warning = out.sync_warning.expect("sichtbarer Hinweis");
+            assert!(warning.contains("Lösch-Erkennung"), "{warning}");
+            assert!(!out.clean);
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "Loeschsperre: V bleibt");
+        });
+    }
+
+    /// Positivkontrolle + Fremdzeilen: der Lauf ist sauber (V wird geloescht), aber
+    /// Feed- und manuelle Blocker desselben Mitglieds ueberleben. Beide tragen eine
+    /// feed_uid (eine NULL-feed_uid ueberlebt `NOT IN` ohnehin).
+    #[test]
+    fn blocker_pull_reconcile_foreign_rows_survive() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) \
+                 VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, 10, 'F2', 'feed', '2027-03-05T00:00:00.000Z', '2027-03-06T00:00:00.000Z', 'Feed')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, NULL, 'F1', 'manual', '2027-03-07T00:00:00.000Z', '2027-03-08T00:00:00.000Z', 'Manuell')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "Positivkontrolle: der Delete lief");
+            assert!(!v_exists(&pool).await, "Positivkontrolle: V ist weg");
+            let foreign: Vec<(String, String)> = sqlx::query_as(
+                "SELECT source, feed_uid FROM blockers WHERE source <> 'caldav' ORDER BY source",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                foreign,
+                vec![
+                    ("feed".to_string(), "F2".to_string()),
+                    ("manual".to_string(), "F1".to_string())
+                ],
+                "Feed- und manuelle Zeile ueberleben den CalDAV-Pull"
+            );
+        });
+    }
+
+    /// Eigene Push-Blocker: eine CalDAV-Zeile, deren UID im `caldav_push_log` steht
+    /// und nicht im REPORT ist, wird nicht geloescht (Positivkontrolle: V schon).
+    #[test]
+    fn blocker_pull_reconcile_push_log_rows_survive() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            insert_caldav_row(&pool, 1, "P1").await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                 VALUES ('blocker_segment', 998, 'P1')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "Positivkontrolle: der Delete lief");
+            assert!(!v_exists(&pool).await, "Positivkontrolle: V ist weg");
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["K", "P1"],
+                "Push-Log-UID P1 ueberlebt"
+            );
+        });
+    }
+
+    /// RESEARCH F1 (dokumentierte Verhaltensaenderung): CalDAV-Zeilen eines
+    /// inaktiven Mitglieds (nicht in `members`) loescht der naechste saubere Lauf.
+    #[test]
+    fn blocker_pull_reconcile_inactive_member_rows_deleted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) \
+                 VALUES (2, 'Ina Inaktiv', 'ina@example.com', 0)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            insert_caldav_row(&pool, 2, "I1").await;
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean);
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["K"],
+                "Zeile des inaktiven Mitglieds (I1) und V sind weg"
+            );
+        });
+    }
+
+    // ----- 07-05 Task 3: Guard B, Einzeltermin-Paritaet, D-04-Vorfilter -----
+
+    /// Festes "jetzt" des Push-SELECTs (vor `FAR_FUTURE_END`, uhrunabhaengig).
+    const PUSH_NOW: &str = "2026-11-27T12:00:00.000Z";
+    const FAR_FUTURE_END: &str = "2099-01-01T00:00:00.000Z";
+
+    /// Blocker-Zeile mit Ende in ferner Zukunft (`feed_id` nur fuer `source = 'feed'`).
+    async fn insert_far_row(
+        pool: &sqlx::SqlitePool,
+        member_id: i64,
+        feed_id: Option<i64>,
+        feed_uid: &str,
+        source: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+             VALUES (?, ?, ?, ?, '2026-06-01T00:00:00.000Z', ?, 'MM')",
+        )
+        .bind(member_id)
+        .bind(feed_id)
+        .bind(feed_uid)
+        .bind(source)
+        .bind(FAR_FUTURE_END)
+        .execute(pool)
+        .await
+        .expect("insert far row");
+    }
+
+    /// Sortierte `feed_uid`s, die der Blocker-Push jetzt senden wuerde.
+    async fn pushed_uids_now(pool: &sqlx::SqlitePool) -> Vec<String> {
+        let rows = fetch_push_blocker_rows_at(pool, PUSH_NOW)
+            .await
+            .expect("push select");
+        let mut uids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get::<Option<String>, _>("feed_uid"))
+            .collect();
+        uids.sort();
+        uids
+    }
+
+    /// Seed fuer die Guard-B-Tests: Mitglieder 1/2, Feed 10 von Mitglied 1, zwei
+    /// Feed-Instanzzeilen `S#A`/`S#B` von Mitglied 1 und die CalDAV-Zeile `S#A` von
+    /// Mitglied 1 (echter Zwilling) sowie `S#B` von Mitglied 2 (fremder Zwilling).
+    async fn seed_series_twins(pool: &sqlx::SqlitePool) -> (String, String) {
+        insert_member(pool, 1, "Max Muster").await;
+        insert_member(pool, 2, "Kai Kurz").await;
+        sqlx::query(
+            "INSERT INTO member_feeds (id, member_id, url, enabled) \
+             VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("feed 10");
+        let a = series_key("S", WINDOW_MONDAYS[0]);
+        let b = series_key("S", WINDOW_MONDAYS[1]);
+        insert_far_row(pool, 1, Some(10), &a, "feed").await;
+        insert_far_row(pool, 1, Some(10), &b, "feed").await;
+        insert_far_row(pool, 1, None, &a, "caldav").await;
+        insert_far_row(pool, 2, None, &b, "caldav").await;
+        (a, b)
+    }
+
+    /// Guard B / D-17 (beabsichtigte Entdopplung): die Feed-Instanz `S#A` faellt
+    /// aus dem Push, weil dasselbe Mitglied eine CalDAV-Zeile mit identischem
+    /// feed_uid hat; `S#B` bleibt, denn ihr CalDAV-Zwilling gehoert Mitglied 2.
+    #[test]
+    fn push_blocker_select_series_twin_excluded() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (_a, b) = seed_series_twins(&pool).await;
+
+            assert_eq!(
+                pushed_uids_now(&pool).await,
+                vec![b],
+                "S#A (eigener Zwilling) entfaellt, S#B (fremder Zwilling) bleibt"
+            );
+        });
+    }
+
+    /// Reversibilitaet (T-07-12): verschwindet die CalDAV-Zeile `S#A`, erscheint die
+    /// Feed-Zeile `S#A` wieder im SELECT und wird neu gepusht.
+    #[test]
+    fn push_blocker_select_series_twin_removed_repushes() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (a, b) = seed_series_twins(&pool).await;
+            sqlx::query(
+                "DELETE FROM blockers WHERE source = 'caldav' AND member_id = 1 AND feed_uid = ?",
+            )
+            .bind(&a)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let mut expected = vec![a, b];
+            expected.sort();
+            assert_eq!(pushed_uids_now(&pool).await, expected);
+        });
+    }
+
+    /// VEVENT-Block eines Termins am 2027-03-10 mit freien Datumszeilen.
+    fn parity_event(uid: &str, date_lines: &[&str]) -> String {
+        let uid_line = format!("UID:{uid}");
+        let mut lines = vec![uid_line.as_str(), "DTSTAMP:20260101T000000Z"];
+        lines.extend_from_slice(date_lines);
+        lines.push("SUMMARY:MM");
+        vev(&lines)
+    }
+
+    /// (feed_uid, start_at, end_at, all_day) aller caldav-Zeilen, sortiert.
+    async fn caldav_times(pool: &sqlx::SqlitePool) -> Vec<(String, String, String, i64)> {
+        sqlx::query_as(
+            "SELECT feed_uid, start_at, end_at, all_day FROM blockers \
+             WHERE source = 'caldav' ORDER BY feed_uid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn times(uid: &str, start: &str, end: &str, all_day: i64) -> (String, String, String, i64) {
+        (uid.to_string(), start.to_string(), end.to_string(), all_day)
+    }
+
+    /// Paritaets-Pin: Einzeltermine behalten nach dem Umbau die Werte des alten
+    /// Pfads (`parse_ics_event` + `date_perhaps_time_to_utc`): UTC -> Berlin-
+    /// Wanduhr, Floating und TZID Europe/Berlin unveraendert, Ganztag mit
+    /// exklusivem DTEND -> Vortag 23:59:59, Ganztag ohne DTEND -> Starttag 23:59:59,
+    /// zeitgebunden ohne DTEND -> +1 h. Die Literale stammen aus dem ALTEN Pfad
+    /// (2027-03-10 liegt vor der Zeitumstellung am 28.03.: Berlin = UTC+1).
+    #[test]
+    fn blocker_pull_parity_single_events() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[
+                parity_event(
+                    "P-utc",
+                    &["DTSTART:20270310T170000Z", "DTEND:20270310T190000Z"],
+                ),
+                parity_event(
+                    "P-float",
+                    &["DTSTART:20270310T180000", "DTEND:20270310T200000"],
+                ),
+                parity_event(
+                    "P-berlin",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DTEND;TZID=Europe/Berlin:20270310T200000",
+                    ],
+                ),
+                parity_event(
+                    "P-allday",
+                    &["DTSTART;VALUE=DATE:20270310", "DTEND;VALUE=DATE:20270311"],
+                ),
+                parity_event("P-allday-noend", &["DTSTART;VALUE=DATE:20270310"]),
+                parity_event("P-noend", &["DTSTART;TZID=Europe/Berlin:20270310T180000"]),
+            ]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let s18 = "2027-03-10T18:00:00.000Z";
+            let e20 = "2027-03-10T20:00:00.000Z";
+            assert_eq!(
+                caldav_times(&pool).await,
+                vec![
+                    times(
+                        "P-allday",
+                        "2027-03-10T00:00:00.000Z",
+                        "2027-03-10T23:59:59.000Z",
+                        1
+                    ),
+                    times(
+                        "P-allday-noend",
+                        "2027-03-10T00:00:00.000Z",
+                        "2027-03-10T23:59:59.000Z",
+                        1
+                    ),
+                    times("P-berlin", s18, e20, 0),
+                    times("P-float", s18, e20, 0),
+                    times("P-noend", s18, "2027-03-10T19:00:00.000Z", 0),
+                    times("P-utc", s18, e20, 0),
+                ]
+            );
+        });
+    }
+
+    /// F3c (bewusste Aenderung gegenueber dem alten Pfad, der `end < start`
+    /// unrepariert speicherte): zeitgebunden mit DTEND < DTSTART oder DTEND ==
+    /// DTSTART -> Ende = Start + 1 h. FEED-06: DTSTART + DURATION wird VOR dem
+    /// 1-h-Fallback ausgewertet.
+    #[test]
+    fn blocker_pull_parity_timed_dtend_repaired() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[
+                parity_event(
+                    "P-before",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DTEND;TZID=Europe/Berlin:20270310T170000",
+                    ],
+                ),
+                parity_event(
+                    "P-equal",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DTEND;TZID=Europe/Berlin:20270310T180000",
+                    ],
+                ),
+                parity_event(
+                    "P-duration",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DURATION:PT2H",
+                    ],
+                ),
+            ]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let s18 = "2027-03-10T18:00:00.000Z";
+            assert_eq!(
+                caldav_times(&pool).await,
+                vec![
+                    times("P-before", s18, "2027-03-10T19:00:00.000Z", 0),
+                    times("P-duration", s18, "2027-03-10T20:00:00.000Z", 0),
+                    times("P-equal", s18, "2027-03-10T19:00:00.000Z", 0),
+                ]
+            );
+        });
+    }
+
+    /// D-04 (T-07-11): ein eigener Push-Blocker (UID im `caldav_push_log`) erzeugt
+    /// auch als Serie MIT Override keine Zeile; ein anderer Eintrag desselben
+    /// Laufs wird normal importiert.
+    #[test]
+    fn blocker_pull_own_push_prefilter() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                 VALUES ('blocker_segment', 997, 'OWN')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let own_override = vev(&[
+                "UID:OWN",
+                "DTSTAMP:20260101T000000Z",
+                "RECURRENCE-ID;TZID=Europe/Berlin:20270308T180000",
+                "DTSTART;TZID=Europe/Berlin:20270308T190000",
+                "DTEND;TZID=Europe/Berlin:20270308T210000",
+                "SUMMARY:MM",
+            ]);
+            let own_ics = blocker_ics(&[weekly_series("OWN", "MM", &[]), own_override]);
+            let other_ics = blocker_ics(&[single_event("OTHER", Some("MM"), &[])]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[own_ics, other_ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["OTHER"],
+                "eigener Push-Blocker (Serie + Override) erzeugt keine Zeile"
+            );
+        });
+    }
 }
