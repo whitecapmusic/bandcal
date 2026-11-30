@@ -1776,11 +1776,24 @@ pub async fn sync_caldav(state: State<'_, AppState>) -> Result<SyncCaldavRespons
 /// constraint" scheitert (non-fatal, in `errors` gesammelt -> stiller
 /// Totalausfall des iCloud-Blocker-Imports).
 pub(crate) const CALDAV_BLOCKER_UPSERT_SQL: &str = "INSERT INTO blockers \
-     (member_id, feed_uid, source, title, note, start_at, end_at, all_day, created_at) \
-     VALUES (?, ?, 'caldav', ?, NULL, ?, ?, ?, datetime('now')) \
+     (member_id, feed_uid, source, title, note, start_at, end_at, all_day, last_seen_sync, created_at) \
+     VALUES (?, ?, 'caldav', ?, NULL, ?, ?, ?, ?, datetime('now')) \
      ON CONFLICT(member_id, feed_uid) WHERE source = 'caldav' DO UPDATE SET \
        title=excluded.title, start_at=excluded.start_at, \
-       end_at=excluded.end_at, all_day=excluded.all_day";
+       end_at=excluded.end_at, all_day=excluded.all_day, \
+       last_seen_sync=excluded.last_seen_sync";
+
+/// 07-03 (D-05/D-07/D-08): Stempel-Delete des Blocker-Pulls. Loescht jede
+/// iCloud-Zeile, die dieser Lauf nicht gestempelt hat (`last_seen_sync` anders
+/// oder NULL: Altzeilen vor Phase 7 fallen beim ersten sauberen Lauf) -- ersetzt
+/// das alte `feed_uid NOT IN raw_uids`, das jede `uid#start`-Zeile geloescht
+/// haette. Nur `source = 'caldav'`; eigene Push-Blocker bleiben ausgenommen.
+/// Einziger Parameter: die Generation dieses Laufs.
+pub(crate) const CALDAV_BLOCKER_STALE_DELETE_SQL: &str = "DELETE FROM blockers \
+     WHERE source = 'caldav' \
+     AND (last_seen_sync IS NULL OR last_seen_sync <> ?) \
+     AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log \
+                          WHERE item_type IN ('blocker', 'blocker_segment'))";
 
 /// CAL-08 (AUD-025, B10): reine, testbare Kuerzel-Match-Funktion, extrahiert
 /// 1:1 aus `sync_caldav_blockers_inner`'s bisheriger Inline-Logik. Parst das
@@ -1806,17 +1819,19 @@ fn match_blocker_members(
     target_member_ids
 }
 
-/// Upsert-Helper fuer den caldav-Blocker-Pull, extrahiert aus
-/// `sync_caldav_blockers_inner`'s Insert-Loop (B1). Semantik ansonsten
-/// UNVERAENDERT (CAL-08-Skip-Logik kommt in Plan 03-04).
+/// Upsert-Helper fuer den caldav-Blocker-Pull (B1). 07-03: laeuft auf der
+/// Verbindung der Pull-Transaktion und stempelt die Zeile mit der Generation des
+/// Laufs (`last_seen_sync`), auf der der Stempel-Delete aufsetzt.
+#[allow(clippy::too_many_arguments)]
 async fn upsert_caldav_blocker(
-    db: &sqlx::SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     member_id: i64,
     uid: &str,
     title: &str,
     start_at: &str,
     end_at: &str,
     all_day: i64,
+    generation: &str,
 ) -> sqlx::Result<sqlx::sqlite::SqliteQueryResult> {
     sqlx::query(CALDAV_BLOCKER_UPSERT_SQL)
         .bind(member_id)
@@ -1825,8 +1840,312 @@ async fn upsert_caldav_blocker(
         .bind(start_at)
         .bind(end_at)
         .bind(all_day)
-        .execute(db)
+        .bind(generation)
+        .execute(conn)
         .await
+}
+
+/// Ergebnis von [`ingest_blocker_events`] (07-03, D-13).
+pub(crate) struct BlockerPullOutcome {
+    pub(crate) synced: usize,
+    pub(crate) deleted: usize,
+    pub(crate) errors: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) sync_warning: Option<String>,
+    pub(crate) cancelled: bool,
+    /// Sauberer Lauf: Stale-Delete lief fehlerfrei, kein Abbruch, kein Budget-
+    /// Treffer. Nur dann darf der Aufrufer den CTag speichern.
+    pub(crate) clean: bool,
+}
+
+/// Zusammengefuehrte Roheintraege eines REPORTs (siehe [`merge_blocker_entries`]).
+struct MergedBlockerEntries {
+    /// Alle fremden VEVENT-Komponenten aller lesbaren Eintraege (D-01, Q1).
+    calendar: icalendar::Calendar,
+    /// Eintraege mit mindestens einem VEVENT mit UID.
+    parsed_count: usize,
+    /// Kennungen (UID oder href) uebersprungener Eintraege (D-11): Vorpruefung
+    /// abgelehnt, unparsebar oder ohne VEVENT mit UID.
+    skipped: Vec<String>,
+}
+
+/// Synchroner Teil des Pulls (laeuft in `spawn_blocking`): Vorpruefung + Parse je
+/// Eintrag (SEC-02/D-09), eigene Push-Blocker auf der nackten UID verwerfen
+/// (D-04) und die uebrigen VEVENTs in EINEN Calendar sammeln (Q1).
+fn merge_blocker_entries(
+    entries: Vec<crate::caldav::client::RawEntry>,
+    pushed_uids: &std::collections::HashSet<String>,
+) -> MergedBlockerEntries {
+    use icalendar::{Calendar, CalendarComponent, Component};
+
+    let mut calendar = Calendar::new();
+    let mut parsed_count = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+
+    for entry in entries {
+        let ident = entry.uid.clone().unwrap_or_else(|| entry.href.clone());
+        let parsed = match crate::ics_guard::parse_calendar_checked(
+            &entry.ics,
+            crate::ics_guard::MAX_ICS_ENTRY_BYTES,
+        ) {
+            Ok(c) => c,
+            Err(reason) => {
+                log::warn!(
+                    "CalDAV Blocker-Sync: Eintrag {} uebersprungen: {}",
+                    ident,
+                    reason
+                );
+                skipped.push(ident);
+                continue;
+            }
+        };
+        let mut has_uid_event = false;
+        for component in parsed.components {
+            let CalendarComponent::Event(event) = component else {
+                continue;
+            };
+            let Some(uid) = event.get_uid() else {
+                continue;
+            };
+            has_uid_event = true;
+            if pushed_uids.contains(uid) {
+                log::debug!(
+                    "CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}",
+                    uid
+                );
+                continue;
+            }
+            calendar.components.push(CalendarComponent::Event(event));
+        }
+        if has_uid_event {
+            parsed_count += 1;
+        } else {
+            log::warn!(
+                "CalDAV Blocker-Sync: Eintrag {} ohne VEVENT mit UID uebersprungen",
+                ident
+            );
+            skipped.push(ident);
+        }
+    }
+
+    MergedBlockerEntries {
+        calendar,
+        parsed_count,
+        skipped,
+    }
+}
+
+/// 07-03 (AVL-02/03/06, D-01..D-05, D-07, D-13): HTTP-freie Naht des iCloud-
+/// Blocker-Pulls. Rohe REPORT-Eintraege -> Vorpruefung + Parse -> Phase-6-Mapper
+/// (Serien, Ausnahmen, Absagen) -> Zuordnung je Instanz ueber den eigenen Titel
+/// -> EINE Transaktion mit Stempel-Upsert und gegatetem Stale-Delete.
+///
+/// Strenge Sperre (T-07-07): uebersprungene Eintraege, Schutz-UIDs des Mappers,
+/// Fehler, Budget-Treffer, Abbruch, Loeschsperre und ein leerer REPORT verhindern
+/// den Delete -- ein Mitglied darf nie still frei erscheinen. Die gezielte
+/// Lockerung per Schutz-Stempel folgt in 07-04.
+pub(crate) async fn ingest_blocker_events(
+    db: &sqlx::SqlitePool,
+    entries: Vec<crate::caldav::client::RawEntry>,
+    members: &[(i64, String)],
+    window_start: chrono::DateTime<chrono_tz::Tz>,
+    window_end: chrono::DateTime<chrono_tz::Tz>,
+    budget: &crate::commands::blockers::MappingBudget,
+    cancel: &AtomicBool,
+) -> Result<BlockerPullOutcome> {
+    let raw_count = entries.len();
+
+    // Alle Lesezugriffe VOR der Transaktion (Testpool: eine Verbindung).
+    let pushed_uids: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+    log::info!(
+        "CalDAV Blocker-Sync: {} eigene Push-UIDs werden uebersprungen",
+        pushed_uids.len()
+    );
+
+    // D-09: Vorpruefung + Parse in spawn_blocking (kein async-Worker blockiert).
+    let merged = tauri::async_runtime::spawn_blocking({
+        let pushed_uids = pushed_uids.clone();
+        move || merge_blocker_entries(entries, &pushed_uids)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("ICS-Parse-Task fehlgeschlagen: {e}")))?;
+    let parsed_count = merged.parsed_count;
+    let skipped = merged.skipped;
+
+    // D-08/D-09 (CAL-03): Ueberspringquote wie im Event-Pull.
+    let suspend_deletion_detection = deletion_detection_suspended(raw_count, parsed_count);
+    let sync_warning: Option<String> = if suspend_deletion_detection {
+        let msg = format!(
+            "Lösch-Erkennung für diesen Lauf ausgesetzt — {} von {} Kalendereinträgen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        );
+        log::warn!("{}", msg);
+        Some(msg)
+    } else {
+        None
+    };
+
+    // D-01/Q1: ein Mapper-Aufruf ueber alle Eintraege; Panic -> Err, nichts
+    // geschrieben (D-18).
+    let mapped = crate::commands::blockers::guard_mapping(|| {
+        crate::commands::blockers::map_calendar_to_feed_budgeted(
+            &merged.calendar,
+            "",
+            "all",
+            window_start,
+            window_end,
+            budget,
+        )
+    })
+    .map_err(AppError::Other)?;
+
+    // Kuerzel -> Mitglieder.
+    let mut initials_map: std::collections::HashMap<String, Vec<i64>> =
+        std::collections::HashMap::new();
+    for (id, name) in members {
+        initials_map
+            .entry(crate::caldav::push::derive_initials(name))
+            .or_default()
+            .push(*id);
+    }
+    for (initials, ids) in &initials_map {
+        if ids.len() > 1 {
+            log::warn!(
+                "CalDAV Blocker-Sync: Kuerzel-Kollision '{}' betrifft {} Mitglieder (IDs: {:?})",
+                initials,
+                ids.len(),
+                ids
+            );
+        }
+    }
+    log::info!(
+        "CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen: {:?}",
+        members.len(),
+        initials_map.len(),
+        initials_map
+            .iter()
+            .map(|(k, v)| format!("{}({})", k, v.len()))
+            .collect::<Vec<_>>()
+    );
+
+    let mut synced = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut was_cancelled = false;
+
+    // EINE Transaktion fuer Upsert und Stale-Delete (D-07).
+    let generation = uuid::Uuid::new_v4().to_string();
+    let mut tx = db.begin().await?;
+
+    for occ in &mapped.occurrences {
+        // D-11/CAL-06: Cancel am Schleifenkopf; ein Teil-Lauf loescht nichts.
+        if cancel.load(Ordering::SeqCst) {
+            log::info!("CalDAV Blocker-Sync abgebrochen durch Benutzer");
+            was_cancelled = true;
+            break;
+        }
+
+        // D-03: Zuordnung ueber den EIGENEN Titel der Instanz.
+        let target_member_ids: Vec<i64> = match_blocker_members(&occ.title, &initials_map);
+
+        // CAL-08 (AUD-025): kein Kuerzel-Match -> UEBERSPRINGEN (kein Zufalls-
+        // mitglied, kein Band-Blocker). Warnung im nicht-fatalen `warnings`-Kanal
+        // (B8), NICHT in `errors` (sonst kippt `compute_success`, D-12).
+        if target_member_ids.is_empty() {
+            warnings.push(format!(
+                "Blocker '{}' konnte keinem Mitglied zugeordnet werden (kein Kuerzel-Match) — uebersprungen",
+                occ.title
+            ));
+            continue;
+        }
+
+        let all_day_val: i64 = if occ.all_day { 1 } else { 0 };
+        for member_id in &target_member_ids {
+            let result = upsert_caldav_blocker(
+                &mut tx,
+                *member_id,
+                &occ.feed_uid,
+                &occ.title,
+                &occ.start_at,
+                &occ.end_at,
+                all_day_val,
+                &generation,
+            )
+            .await;
+            match result {
+                Ok(_) => synced += 1,
+                Err(e) => errors.push(format!(
+                    "DB-Fehler fuer Blocker {} / Mitglied {}: {}",
+                    occ.feed_uid, member_id, e
+                )),
+            }
+        }
+    }
+
+    // Stale-Delete NUR nach sauberem Lauf (D-07, strenge Sperre).
+    let mut deleted = 0usize;
+    let mut delete_ran = false;
+    if was_cancelled || cancel.load(Ordering::SeqCst) {
+        was_cancelled = true;
+        log::info!(
+            "CalDAV Blocker-Sync: Reconciliation-Cleanup uebersprungen (Abbruch durch Benutzer)"
+        );
+    } else if suspend_deletion_detection {
+        log::warn!("CalDAV Blocker-Sync: Loesch-Erkennung ausgesetzt - Reconciliation-Cleanup uebersprungen");
+    } else if raw_count == 0 {
+        log::warn!("CalDAV Blocker-Sync: Keine Events im REPORT - ueberspringe Cleanup");
+    } else if !errors.is_empty() {
+        log::warn!("CalDAV Blocker-Sync: Fehler im Lauf - Reconciliation-Cleanup uebersprungen");
+    } else if mapped.feed_budget_hit {
+        log::warn!(
+            "CalDAV Blocker-Sync: Mapping-Budget erschoepft - Reconciliation-Cleanup uebersprungen"
+        );
+    } else if !mapped.protected_uids.is_empty() {
+        log::warn!(
+            "CalDAV Blocker-Sync: {} Schutz-UIDs - Reconciliation-Cleanup uebersprungen",
+            mapped.protected_uids.len()
+        );
+    } else if !skipped.is_empty() {
+        log::warn!(
+            "CalDAV Blocker-Sync: {} uebersprungene Eintraege ({:?}) - Reconciliation-Cleanup uebersprungen",
+            skipped.len(),
+            skipped
+        );
+    } else {
+        match sqlx::query(CALDAV_BLOCKER_STALE_DELETE_SQL)
+            .bind(&generation)
+            .execute(&mut *tx)
+            .await
+        {
+            Ok(r) => {
+                deleted = r.rows_affected() as usize;
+                delete_ran = true;
+            }
+            Err(e) => errors.push(format!("Blocker-Cleanup-Fehler: {}", e)),
+        }
+    }
+
+    tx.commit().await?;
+
+    let clean = delete_ran && errors.is_empty() && !was_cancelled && !mapped.incomplete_budget;
+
+    Ok(BlockerPullOutcome {
+        synced,
+        deleted,
+        errors,
+        warnings,
+        sync_warning,
+        cancelled: was_cancelled,
+        clean,
+    })
 }
 
 pub async fn sync_caldav_blockers_inner(
@@ -1845,13 +2164,24 @@ pub async fn sync_caldav_blockers_inner(
         }
     };
 
-    // Calculate time range: 7 days ago to 1 year from now (same as sync_caldav_inner)
+    // F6: EIN `now` fuer REPORT-Bereich und Mapper-Fenster. Fenster wie im
+    // Feed-Pfad (Berlin, -7 Tage ... +12 Monate); der REPORT fragt dieselben
+    // Grenzen in UTC ab.
     let now = chrono::Utc::now();
-    let start = now - chrono::Duration::days(7);
-    let end = now + chrono::Duration::days(365);
+    let now_berlin = now.with_timezone(&chrono_tz::Europe::Berlin);
+    let window_start = now_berlin - chrono::Duration::days(7);
+    let window_end = now_berlin
+        .checked_add_months(chrono::Months::new(12))
+        .unwrap_or_else(|| now_berlin + chrono::Duration::days(366));
 
-    let start_utc = start.format("%Y%m%dT%H%M%SZ").to_string();
-    let end_utc = end.format("%Y%m%dT%H%M%SZ").to_string();
+    let start_utc = window_start
+        .with_timezone(&chrono::Utc)
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string();
+    let end_utc = window_end
+        .with_timezone(&chrono::Utc)
+        .format("%Y%m%dT%H%M%SZ")
+        .to_string();
 
     // Build CalDAV client
     let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
@@ -1899,8 +2229,9 @@ pub async fn sync_caldav_blockers_inner(
         return Ok(SyncCaldavResponse::default());
     }
 
-    // Fetch events from the blocker calendar
-    let fetch_result = match caldav::client::fetch_events(
+    // 07-03: rohe REPORT-Eintraege (Serien, Ausnahmen, Absagen brauchen das volle
+    // ICS jedes Eintrags) statt vorgeparster Einzel-Events.
+    let entries = match caldav::client::fetch_calendar_entries(
         &client,
         &calendar_url,
         &username,
@@ -1931,25 +2262,6 @@ pub async fn sync_caldav_blockers_inner(
         }
     };
 
-    // D-08/D-09 (CAL-03): same skip-ratio gate as sync_caldav_inner.
-    let raw_count = fetch_result.raw_count;
-    let parsed_count = fetch_result.parsed_count;
-    let suspend_deletion_detection = deletion_detection_suspended(raw_count, parsed_count);
-    let sync_warning: Option<String> = if suspend_deletion_detection {
-        let msg = format!(
-            "Lösch-Erkennung für diesen Lauf ausgesetzt — {} von {} Kalendereinträgen nicht lesbar",
-            raw_count - parsed_count,
-            raw_count
-        );
-        log::warn!("{}", msg);
-        Some(msg)
-    } else {
-        None
-    };
-
-    let events = fetch_result.events;
-    let raw_uids = fetch_result.raw_uids;
-
     // Query all active members with names for initials matching
     let member_rows = sqlx::query("SELECT id, name FROM members WHERE active = 1")
         .fetch_all(db)
@@ -1959,172 +2271,35 @@ pub async fn sync_caldav_blockers_inner(
         log::warn!("CalDAV Blocker-Sync: Keine aktiven Mitglieder gefunden");
         return Ok(SyncCaldavResponse::default());
     }
+    let members: Vec<(i64, String)> = member_rows
+        .iter()
+        .map(|row| (row.get::<i64, _>("id"), row.get::<String, _>("name")))
+        .collect();
 
-    // Build initials -> member_id map
-    let mut initials_map: std::collections::HashMap<String, Vec<i64>> =
-        std::collections::HashMap::new();
-    for row in &member_rows {
-        let id: i64 = row.get("id");
-        let name: String = row.get("name");
-        let initials = crate::caldav::push::derive_initials(&name);
-        initials_map.entry(initials).or_default().push(id);
-    }
-    // Log warning for any initials collisions
-    for (initials, ids) in &initials_map {
-        if ids.len() > 1 {
-            log::warn!(
-                "CalDAV Blocker-Sync: Kuerzel-Kollision '{}' betrifft {} Mitglieder (IDs: {:?})",
-                initials,
-                ids.len(),
-                ids
-            );
-        }
-    }
-
-    log::info!(
-        "CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen: {:?}",
-        member_rows.len(),
-        initials_map.len(),
-        initials_map
-            .iter()
-            .map(|(k, v)| format!("{}({})", k, v.len()))
-            .collect::<Vec<_>>()
-    );
-
-    // Load pushed blocker UIDs to avoid re-importing BandCal's own pushes
-    let pushed_uids: std::collections::HashSet<String> = sqlx::query_scalar(
-        "SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
+    let outcome = ingest_blocker_events(
+        db,
+        entries,
+        &members,
+        window_start,
+        window_end,
+        &crate::commands::blockers::MappingBudget::production(),
+        cancel,
     )
-    .fetch_all(db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
-
-    log::info!(
-        "CalDAV Blocker-Sync: {} eigene Push-UIDs werden uebersprungen",
-        pushed_uids.len()
-    );
-
-    let mut synced = 0usize;
-    let mut errors: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-    let mut was_cancelled = false;
-
-    // Upsert each fetched event as a blocker for MATCHED members (by initials)
-    for event in &events {
-        // D-11/CAL-06: billiger Cancel-Check am Kopf des aeusseren Event-Loops.
-        // Bei Abbruch wird die destruktive Reconciliation-DELETE-Phase unten
-        // uebersprungen -- ein Teil-Upsert-Lauf darf keine Loesch-Erkennung fahren.
-        if cancel.load(Ordering::SeqCst) {
-            log::info!("CalDAV Blocker-Sync abgebrochen durch Benutzer");
-            was_cancelled = true;
-            break;
-        }
-        if pushed_uids.contains(&event.uid) {
-            log::debug!(
-                "CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}",
-                event.uid
-            );
-            continue;
-        }
-        let all_day_val: i64 = if event.all_day { 1 } else { 0 };
-
-        // B10: Kuerzel-Match als reine, testbare Funktion.
-        let target_member_ids: Vec<i64> = match_blocker_members(&event.title, &initials_map);
-
-        // CAL-08 (AUD-025): kein Kuerzel-Match -> Event UEBERSPRINGEN (kein
-        // Zufallsmitglied, kein Band-Blocker). Der Skip landet als deutsche
-        // Warnung im nicht-fatalen `warnings`-Kanal (B8) -- NICHT in `errors`,
-        // sonst wuerde `compute_success` bei jedem fremden iCloud-Termin ohne
-        // "+"-Kuerzel kippen (D-12-Regression, siehe Struct-Doc oben).
-        if target_member_ids.is_empty() {
-            warnings.push(format!(
-                "Blocker '{}' konnte keinem Mitglied zugeordnet werden (kein Kuerzel-Match) — uebersprungen",
-                event.title
-            ));
-            continue;
-        }
-
-        // Defense-in-depth: normalize datetimes before DB write
-        let norm_start = crate::dateutil::normalize_datetime_to_canonical(&event.start_at);
-        let norm_end = crate::dateutil::normalize_datetime_to_canonical(&event.end_at);
-
-        // Insert one blocker per matched member (not all members)
-        for member_id in &target_member_ids {
-            let result = upsert_caldav_blocker(
-                db,
-                *member_id,
-                &event.uid,
-                &event.title,
-                &norm_start,
-                &norm_end,
-                all_day_val,
-            )
-            .await;
-
-            match result {
-                Ok(_) => synced += 1,
-                Err(e) => errors.push(format!(
-                    "DB-Fehler fuer Blocker {} / Mitglied {}: {}",
-                    event.uid, member_id, e
-                )),
-            }
-        }
-    }
-
-    // Reconciliation: delete blocker entries for events no longer on iCloud.
-    // D-07 (CAL-03): build from raw_uids, not just successfully parsed events.
-    let fetched_uids: Vec<&str> = raw_uids.iter().map(|s| s.as_str()).collect();
-    let mut deleted = 0usize;
-
-    // D-11/CAL-06: ein per Cancel abgebrochener Teil-Lauf darf die destruktive
-    // Reconciliation-DELETE-Phase nicht ausfuehren (gleiche Schutzlogik wie
-    // der bestehende D-08/CAL-03-Skip bei ausgesetzter Loesch-Erkennung).
-    if was_cancelled {
-        log::info!(
-            "CalDAV Blocker-Sync: Reconciliation-Cleanup uebersprungen (Abbruch durch Benutzer)"
-        );
-    } else if suspend_deletion_detection {
-        log::warn!(
-            "CalDAV Blocker-Sync: Loesch-Erkennung ausgesetzt ({} von {} Eintraegen nicht parsebar) - Reconciliation-Cleanup uebersprungen",
-            raw_count - parsed_count,
-            raw_count
-        );
-    } else if fetched_uids.is_empty() {
-        log::warn!("CalDAV Blocker-Sync: Keine Events im REPORT - ueberspringe Cleanup");
-    } else {
-        // Bind live UIDs as one JSON-array via json_each (L01: avoids
-        // SQLITE_MAX_VARIABLE_NUMBER on large blocker REPORTs).
-        let uids_json = serde_json::to_string(&fetched_uids).unwrap_or_else(|_| "[]".to_string());
-        let delete_sql = "DELETE FROM blockers WHERE source = 'caldav' \
-             AND feed_uid NOT IN (SELECT value FROM json_each(?)) \
-             AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment'))";
-        let delete_query = sqlx::query(delete_sql).bind(&uids_json);
-        match delete_query.execute(db).await {
-            Ok(r) => deleted = r.rows_affected() as usize,
-            Err(e) => errors.push(format!("Blocker-Cleanup-Fehler: {}", e)),
-        }
-    }
+    .await?;
 
     // D-14: den VOR dem REPORT gelesenen Pull-Schluessel nur nach einem sauberen
-    // vollen Lauf merken (keine Fehler, nicht abgebrochen, Loesch-Erkennung nicht
-    // ausgesetzt). Eigene Blocker-PUTs liefen im full_sync schon VOR diesem Pull,
-    // der gelesene CTag enthaelt sie also bereits.
-    // Review WR-01: a 0-entry REPORT skipped the cleanup above and is therefore
-    // not "clean" either -- never remember the CTag after it.
-    let clean = !was_cancelled
-        && !suspend_deletion_detection
-        && errors.is_empty()
-        && !fetched_uids.is_empty()
-        && !cancel.load(Ordering::SeqCst);
+    // vollen Lauf merken (keine Fehler, nicht abgebrochen, Loeschung gelaufen,
+    // kein Budget-Treffer). Eigene Blocker-PUTs liefen im full_sync schon VOR
+    // diesem Pull, der gelesene CTag enthaelt sie also bereits.
+    // Review WR-01: ein REPORT ohne Eintraege ueberspringt den Cleanup und ist
+    // damit ebenfalls nicht "clean".
     if let Err(e) = finish_ctag(
         db,
         CtagKind::Blockers,
         pull_key.as_deref(),
         &calendar_url,
         &today,
-        clean,
+        outcome.clean,
     )
     .await
     {
@@ -2136,21 +2311,21 @@ pub async fn sync_caldav_blockers_inner(
 
     log::info!(
         "CalDAV Blocker-Sync abgeschlossen: {} synchronisiert, {} geloescht, {} Fehler",
-        synced,
-        deleted,
-        errors.len()
+        outcome.synced,
+        outcome.deleted,
+        outcome.errors.len()
     );
-    for err in &errors {
+    for err in &outcome.errors {
         log::error!("CalDAV Blocker-Sync-Fehler: {}", err);
     }
 
     Ok(SyncCaldavResponse {
-        synced,
-        deleted,
-        errors,
-        cancelled: was_cancelled,
-        sync_warning,
-        warnings,
+        synced: outcome.synced,
+        deleted: outcome.deleted,
+        errors: outcome.errors,
+        cancelled: outcome.cancelled,
+        sync_warning: outcome.sync_warning,
+        warnings: outcome.warnings,
     })
 }
 
@@ -3752,6 +3927,7 @@ mod tests {
     fn caldav_upsert_conflict_target_matches_schema() {
         assert!(CALDAV_BLOCKER_UPSERT_SQL
             .contains("ON CONFLICT(member_id, feed_uid) WHERE source = 'caldav'"));
+        assert!(CALDAV_BLOCKER_UPSERT_SQL.contains("last_seen_sync=excluded.last_seen_sync"));
 
         block_on(async {
             let pool = setup_pool().await;
@@ -3762,28 +3938,46 @@ mod tests {
             .await
             .expect("member");
 
+            // setup_pool hat max_connections(1): die Verbindung vor jeder
+            // folgenden Pool-Abfrage freigeben.
+            let mut conn = pool.acquire().await.expect("conn");
             upsert_caldav_blocker(
-                &pool,
+                &mut conn,
                 1,
                 "ic-uid-1",
                 "Erstversion",
                 "2026-06-01T00:00:00.000Z",
                 "2026-06-01T23:59:59.000Z",
                 0,
+                "gen-1",
             )
             .await
             .expect("first upsert");
             upsert_caldav_blocker(
-                &pool,
+                &mut conn,
                 1,
                 "ic-uid-1",
                 "Aktualisiert",
                 "2026-06-01T00:00:00.000Z",
                 "2026-06-01T23:59:59.000Z",
                 0,
+                "gen-2",
             )
             .await
             .expect("second upsert (same key) must update, not error");
+            drop(conn);
+
+            let stamp: Option<String> = sqlx::query_scalar(
+                "SELECT last_seen_sync FROM blockers WHERE feed_uid = 'ic-uid-1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("stamp");
+            assert_eq!(
+                stamp.as_deref(),
+                Some("gen-2"),
+                "der Konflikt-Zweig muss den Stempel fortschreiben"
+            );
 
             let rows: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_uid = 'ic-uid-1'")
@@ -3802,17 +3996,20 @@ mod tests {
                     .expect("title");
             assert_eq!(title, "Aktualisiert");
 
+            let mut conn = pool.acquire().await.expect("conn");
             upsert_caldav_blocker(
-                &pool,
+                &mut conn,
                 1,
                 "ic-uid-2",
                 "Zweiter Termin",
                 "2026-06-02T00:00:00.000Z",
                 "2026-06-02T23:59:59.000Z",
                 0,
+                "gen-2",
             )
             .await
             .expect("third upsert (different uid)");
+            drop(conn);
 
             let total: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE source = 'caldav'")
@@ -7703,6 +7900,269 @@ mod tests {
                 vec![FOLDED_FULL_UID.to_string()],
                 "gefaltete UID darf im selben Lauf nicht geloescht werden"
             );
+        });
+    }
+
+    // ----- 07-03 (AVL-02/03/06): iCloud-Blocker-Pull ueber Serien -----
+
+    /// Ein VEVENT-Block aus Zeilen (CRLF, kein `<`/`&`).
+    fn vev(lines: &[&str]) -> String {
+        format!("BEGIN:VEVENT\r\n{}\r\nEND:VEVENT\r\n", lines.join("\r\n"))
+    }
+
+    /// Gesamt-ICS aus fertigen VEVENT-Bloecken.
+    fn blocker_ics(vevents: &[String]) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\n{}END:VCALENDAR",
+            vevents.concat()
+        )
+    }
+
+    /// Reachability: Serie mit Masterstart 60 Tage in der Vergangenheit ueber den
+    /// ECHTEN Pull-Pfad (`sync_caldav_blockers_inner`, Fake-Server). Vor 07-03
+    /// entstand nur die eine Master-Zeile "S".
+    #[test]
+    fn blocker_pull_e2e_series_via_fake_caldav() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) \
+                 VALUES (1, 'Max Muster', 'max@example.com', 1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let fmt = |d: chrono::DateTime<chrono::Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
+            let start = chrono::Utc::now() - chrono::Duration::days(60);
+            let ics = blocker_ics(&[vev(&[
+                "UID:S",
+                "DTSTAMP:20260101T000000Z",
+                &format!("DTSTART:{}", fmt(start)),
+                &format!("DTEND:{}", fmt(start + chrono::Duration::hours(1))),
+                "RRULE:FREQ=WEEKLY",
+                "SUMMARY:MM",
+            ])]);
+            fake.set_ctag(Some("b1"));
+            fake.set_report_raw(&[("series-1", &ics)]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT feed_uid, start_at FROM blockers WHERE source = 'caldav' ORDER BY start_at",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert!(
+                rows.len() >= 50,
+                "mind. 50 Instanzen im Fenster erwartet, gefunden {}",
+                rows.len()
+            );
+            assert!(
+                rows.iter().all(|(uid, _)| uid.starts_with("S#")),
+                "{rows:?}"
+            );
+            assert!(
+                !rows.iter().any(|(uid, _)| uid == "S"),
+                "keine nackte Master-Zeile"
+            );
+            let lower = crate::dateutil::format_utc_canonical(
+                chrono::Utc::now() - chrono::Duration::days(8),
+            );
+            assert!(
+                rows.iter()
+                    .all(|(_, start)| start.as_str() >= lower.as_str()),
+                "keine Instanz vor dem Fenster: {:?}",
+                rows.first()
+            );
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
+            assert!(stored.is_some(), "sauberer Lauf speichert den CTag");
+        });
+    }
+
+    /// Festes Fenster (nie `Utc::now()`): Berlin 2027-03-01 00:00 ... 2027-03-29 00:00.
+    fn blocker_window() -> (
+        chrono::DateTime<chrono_tz::Tz>,
+        chrono::DateTime<chrono_tz::Tz>,
+    ) {
+        use chrono::TimeZone;
+        (
+            chrono_tz::Europe::Berlin
+                .with_ymd_and_hms(2027, 3, 1, 0, 0, 0)
+                .unwrap(),
+            chrono_tz::Europe::Berlin
+                .with_ymd_and_hms(2027, 3, 29, 0, 0, 0)
+                .unwrap(),
+        )
+    }
+
+    /// Montage im Fenster, ab dem Masterstart 2027-01-04 18:00 woechentlich.
+    const WINDOW_MONDAYS: [&str; 4] = ["2027-03-01", "2027-03-08", "2027-03-15", "2027-03-22"];
+
+    /// `S#<Montag>T18:00:00.000Z` -- Schluessel einer Instanz der Testserie.
+    fn series_key(uid: &str, day: &str) -> String {
+        format!("{uid}#{day}T18:00:00.000Z")
+    }
+
+    /// VEVENT-Block der woechentlichen Testserie (Masterstart weit vor dem
+    /// Fenster, Berlin-Wandzeit 18:00-20:00); `extra` haengt weitere Zeilen an.
+    fn weekly_series(uid: &str, summary: &str, extra: &[&str]) -> String {
+        let uid_line = format!("UID:{uid}");
+        let summary_line = format!("SUMMARY:{summary}");
+        let mut lines = vec![
+            uid_line.as_str(),
+            "DTSTAMP:20260101T000000Z",
+            "DTSTART;TZID=Europe/Berlin:20270104T180000",
+            "DTEND;TZID=Europe/Berlin:20270104T200000",
+            "RRULE:FREQ=WEEKLY",
+            summary_line.as_str(),
+        ];
+        lines.extend_from_slice(extra);
+        vev(&lines)
+    }
+
+    async fn insert_member(pool: &sqlx::SqlitePool, id: i64, name: &str) {
+        sqlx::query("INSERT INTO members (id, name, email, active) VALUES (?, ?, ?, 1)")
+            .bind(id)
+            .bind(name)
+            .bind(format!("m{id}@example.com"))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    /// Ein Lauf der HTTP-freien Naht; jedes ICS wird als eigener REPORT-Eintrag
+    /// `e<i>` geliefert.
+    async fn run_ingest(
+        pool: &sqlx::SqlitePool,
+        members: &[(i64, &str)],
+        icss: &[String],
+    ) -> BlockerPullOutcome {
+        let entries: Vec<crate::caldav::client::RawEntry> = icss
+            .iter()
+            .enumerate()
+            .map(|(i, ics)| crate::caldav::client::RawEntry {
+                href: format!("/block/e{i}.ics"),
+                etag: format!("\"e{i}\""),
+                ics: ics.clone(),
+                uid: Some(format!("e{i}")),
+            })
+            .collect();
+        let members: Vec<(i64, String)> = members
+            .iter()
+            .map(|(id, name)| (*id, name.to_string()))
+            .collect();
+        let (window_start, window_end) = blocker_window();
+        ingest_blocker_events(
+            pool,
+            entries,
+            &members,
+            window_start,
+            window_end,
+            &crate::commands::blockers::MappingBudget::production(),
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("ingest_blocker_events")
+    }
+
+    /// (member_id, feed_uid, last_seen_sync) aller caldav-Zeilen.
+    async fn caldav_rows(pool: &sqlx::SqlitePool) -> Vec<(i64, String, Option<String>)> {
+        sqlx::query_as(
+            "SELECT member_id, feed_uid, last_seen_sync FROM blockers \
+             WHERE source = 'caldav' ORDER BY feed_uid, member_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn row_keys(rows: &[(i64, String, Option<String>)]) -> Vec<(i64, String)> {
+        rows.iter().map(|(m, u, _)| (*m, u.clone())).collect()
+    }
+
+    /// AVL-02/D-01/D-05: Serie mit Masterstart weit vor dem Fenster -> je
+    /// Instanz im Fenster eine Zeile, `feed_uid = uid#Originalstart`, alle mit
+    /// demselben Lauf-Stempel. Erwartung aus den Fixture-Daten (4 Montage).
+    #[test]
+    fn blocker_pull_series_master_before_window() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[weekly_series("S", "MM", &[])]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert_eq!(out.synced, 4);
+
+            let rows = caldav_rows(&pool).await;
+            let expected: Vec<(i64, String)> = WINDOW_MONDAYS
+                .iter()
+                .map(|d| (1, series_key("S", d)))
+                .collect();
+            assert_eq!(row_keys(&rows), expected);
+            let stamp = rows[0].2.clone().expect("Stempel gesetzt");
+            assert!(
+                rows.iter()
+                    .all(|(_, _, s)| s.as_deref() == Some(stamp.as_str())),
+                "alle Zeilen tragen die Generation dieses Laufs: {rows:?}"
+            );
+        });
+    }
+
+    /// AVL-02: EXDATE nimmt genau eine Fenster-Instanz aus.
+    #[test]
+    fn blocker_pull_series_exdate() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[weekly_series(
+                "S",
+                "MM",
+                &["EXDATE;TZID=Europe/Berlin:20270308T180000"],
+            )]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let expected: Vec<(i64, String)> = WINDOW_MONDAYS
+                .iter()
+                .filter(|d| **d != "2027-03-08")
+                .map(|d| (1, series_key("S", d)))
+                .collect();
+            assert_eq!(row_keys(&caldav_rows(&pool).await), expected);
+        });
+    }
+
+    /// AVL-02: ein RDATE im Fenster (Donnerstag 2027-03-11 19:00) erzeugt eine
+    /// zusaetzliche Instanz.
+    #[test]
+    fn blocker_pull_series_rdate() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[weekly_series(
+                "S",
+                "MM",
+                &["RDATE;TZID=Europe/Berlin:20270311T190000"],
+            )]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let mut expected: Vec<(i64, String)> = WINDOW_MONDAYS
+                .iter()
+                .map(|d| (1, series_key("S", d)))
+                .collect();
+            expected.push((1, "S#2027-03-11T19:00:00.000Z".to_string()));
+            expected.sort();
+            let mut actual = row_keys(&caldav_rows(&pool).await);
+            actual.sort();
+            assert_eq!(actual, expected);
         });
     }
 }

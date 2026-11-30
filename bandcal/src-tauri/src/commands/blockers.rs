@@ -636,7 +636,7 @@ fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> 
 /// Pflicht, und die Regressionstests rufen `map_calendar_to_occurrences`
 /// absichtlich OHNE diesen Guard, damit ein Revert nicht hinter `catch_unwind`
 /// gruen bleibt. Nur fuer synchronen Code -- niemals um `.await` wickeln.
-fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
+pub(crate) fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
         let detail = payload
             .downcast_ref::<&str>()
@@ -718,14 +718,14 @@ impl MappingBudget {
 /// kaputter Serien liesse sonst den Warnungs-Vektor (und das Sync-Ergebnis an
 /// die UI) mitwachsen; das Frontend zeigt ohnehin nur 5 (06-02). Der Rest wird
 /// zu EINER Sammelzeile verdichtet, Details stehen im Log.
-const MAX_WARNINGS_PER_FEED: usize = 50;
+pub(crate) const MAX_WARNINGS_PER_FEED: usize = 50;
 
 /// D-10: Obergrenze der Schutz-UIDs, ab der der Persist wie bei erschoepftem
 /// Feed-Budget nur noch upsertet. Je Schutz-UID laeuft ein UPDATE in der EINEN
 /// Schreibtransaktion (SQLite-Schreibsperre); tausende UPDATEs wuerden sie lange
 /// halten. Verzicht auf Schutz + Delete ist die sichere Richtung (nichts geht
 /// verloren, veraltete Blocker bleiben bis zum naechsten normalen Sync).
-const MAX_PROTECTED_UIDS: usize = 1_000;
+pub(crate) const MAX_PROTECTED_UIDS: usize = 1_000;
 
 /// D-10: reiht eine Serien-Warnung ein, solange die Obergrenze nicht erreicht
 /// ist; weitere werden nur gezaehlt (Sammelzeile nach Pass 2).
@@ -800,7 +800,7 @@ fn map_calendar_to_feed(
 /// D-08/D-09: jede RRULE-Serie laeuft unter `budget` (Iterationszaehler + Frist).
 /// Erschoepftes Budget ohne Treffer ueberspringt die Serie, mit Treffern
 /// importiert es diese teilweise; beides schuetzt die UID.
-fn map_calendar_to_feed_budgeted(
+pub(crate) fn map_calendar_to_feed_budgeted(
     calendar: &icalendar::Calendar,
     member_name: &str,
     filter_mode: &str,
