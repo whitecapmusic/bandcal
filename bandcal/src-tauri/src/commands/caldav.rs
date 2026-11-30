@@ -2041,6 +2041,17 @@ pub(crate) async fn ingest_blocker_events(
     let mut warnings: Vec<String> = Vec::new();
     let mut was_cancelled = false;
 
+    // Mapper-Warnungen (Serien uebersprungen, Budget, ...) mit Herkunftspraefix.
+    for w in &mapped.warnings {
+        warnings.push(format!("iCloud-Sperrkalender: {w}"));
+    }
+
+    // Titel-Fallback des Mappers bei leerem SUMMARY (`derive_initials("")`, "??").
+    // Er ist kein Nutzertitel und darf nie ein Mitglied treffen (T-07-11).
+    let empty_title_fallback = crate::caldav::push::derive_initials("");
+    // F3d: Zuordnungs-Warnung je Titel einmal, hoechstens MAX_WARNINGS_PER_FEED.
+    let mut warned_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
+
     // EINE Transaktion fuer Upsert und Stale-Delete (D-07).
     let generation = uuid::Uuid::new_v4().to_string();
     let mut tx = db.begin().await?;
@@ -2053,6 +2064,14 @@ pub(crate) async fn ingest_blocker_events(
             break;
         }
 
+        if occ.title == empty_title_fallback {
+            log::debug!(
+                "CalDAV Blocker-Sync: Instanz {} ohne SUMMARY uebersprungen",
+                occ.feed_uid
+            );
+            continue;
+        }
+
         // D-03: Zuordnung ueber den EIGENEN Titel der Instanz.
         let target_member_ids: Vec<i64> = match_blocker_members(&occ.title, &initials_map);
 
@@ -2060,10 +2079,17 @@ pub(crate) async fn ingest_blocker_events(
         // mitglied, kein Band-Blocker). Warnung im nicht-fatalen `warnings`-Kanal
         // (B8), NICHT in `errors` (sonst kippt `compute_success`, D-12).
         if target_member_ids.is_empty() {
-            warnings.push(format!(
+            let message = format!(
                 "Blocker '{}' konnte keinem Mitglied zugeordnet werden (kein Kuerzel-Match) — uebersprungen",
                 occ.title
-            ));
+            );
+            if warned_titles.insert(occ.title.clone()) {
+                if warned_titles.len() <= crate::commands::blockers::MAX_WARNINGS_PER_FEED {
+                    warnings.push(message);
+                } else {
+                    log::warn!("Blocker-Warnung unterdrueckt: {message}");
+                }
+            }
             continue;
         }
 
@@ -8025,6 +8051,24 @@ mod tests {
         vev(&lines)
     }
 
+    /// VEVENT-Block eines Einzeltermins im Fenster (2027-03-10 18:00 Berlin);
+    /// `summary: None` laesst die SUMMARY-Zeile weg.
+    fn single_event(uid: &str, summary: Option<&str>, extra: &[&str]) -> String {
+        let uid_line = format!("UID:{uid}");
+        let summary_line = summary.map(|s| format!("SUMMARY:{s}"));
+        let mut lines = vec![
+            uid_line.as_str(),
+            "DTSTAMP:20260101T000000Z",
+            "DTSTART;TZID=Europe/Berlin:20270310T180000",
+            "DTEND;TZID=Europe/Berlin:20270310T200000",
+        ];
+        if let Some(line) = summary_line.as_deref() {
+            lines.push(line);
+        }
+        lines.extend_from_slice(extra);
+        vev(&lines)
+    }
+
     async fn insert_member(pool: &sqlx::SqlitePool, id: i64, name: &str) {
         sqlx::query("INSERT INTO members (id, name, email, active) VALUES (?, ?, ?, 1)")
             .bind(id)
@@ -8163,6 +8207,230 @@ mod tests {
             let mut actual = row_keys(&caldav_rows(&pool).await);
             actual.sort();
             assert_eq!(actual, expected);
+        });
+    }
+
+    // ----- 07-03 Task 2: Absagen, Kuerzelwechsel, Override-Kuerzel, leerer Titel -----
+
+    /// Override-VEVENT einer Instanz der Testserie `S` (Original = Montag
+    /// `day`, 18:00 Berlin); `extra` setzt SUMMARY/STATUS.
+    fn series_override(uid: &str, day: &str, extra: &[&str]) -> String {
+        let uid_line = format!("UID:{uid}");
+        let compact = day.replace('-', "");
+        let rid = format!("RECURRENCE-ID;TZID=Europe/Berlin:{compact}T180000");
+        let dtstart = format!("DTSTART;TZID=Europe/Berlin:{compact}T180000");
+        let dtend = format!("DTEND;TZID=Europe/Berlin:{compact}T200000");
+        let mut lines = vec![
+            uid_line.as_str(),
+            "DTSTAMP:20260101T000000Z",
+            rid.as_str(),
+            dtstart.as_str(),
+            dtend.as_str(),
+        ];
+        lines.extend_from_slice(extra);
+        vev(&lines)
+    }
+
+    /// AVL-03: STATUS:CANCELLED am Master -> die zuvor importierte Zeile
+    /// verschwindet im naechsten sauberen Lauf, es entsteht keine neue.
+    #[test]
+    fn blocker_pull_cancelled_master() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let members = [(1, "Max Muster")];
+
+            let live = blocker_ics(&[single_event("U", Some("MM"), &[])]);
+            run_ingest(&pool, &members, &[live]).await;
+            assert_eq!(
+                row_keys(&caldav_rows(&pool).await),
+                vec![(1, "U".to_string())]
+            );
+
+            let cancelled = blocker_ics(&[single_event("U", Some("MM"), &["STATUS:CANCELLED"])]);
+            let out = run_ingest(&pool, &members, &[cancelled]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert_eq!(out.deleted, 1);
+            assert!(caldav_rows(&pool).await.is_empty(), "abgesagt blockt nicht");
+        });
+    }
+
+    /// AVL-03: CANCELLED-Override ohne EXDATE nimmt genau eine Instanz weg.
+    #[test]
+    fn blocker_pull_cancelled_override() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let members = [(1, "Max Muster")];
+
+            run_ingest(
+                &pool,
+                &members,
+                &[blocker_ics(&[weekly_series("S", "MM", &[])])],
+            )
+            .await;
+            assert_eq!(caldav_rows(&pool).await.len(), 4);
+
+            let ics = blocker_ics(&[
+                weekly_series("S", "MM", &[]),
+                series_override("S", "2027-03-08", &["SUMMARY:MM", "STATUS:CANCELLED"]),
+            ]);
+            let out = run_ingest(&pool, &members, &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let expected: Vec<(i64, String)> = WINDOW_MONDAYS
+                .iter()
+                .filter(|d| **d != "2027-03-08")
+                .map(|d| (1, series_key("S", d)))
+                .collect();
+            assert_eq!(row_keys(&caldav_rows(&pool).await), expected);
+        });
+    }
+
+    /// AVL-06/D-05: Kuerzel A -> B verschiebt die Zeile von Mitglied 1 zu 2.
+    /// Der alte `NOT IN raw_uids`-Delete liesse die Zeile bei 1 stehen (die UID
+    /// ist ja noch im REPORT).
+    #[test]
+    fn blocker_pull_initials_changed_moves_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_member(&pool, 2, "Anna Berg").await;
+            let members = [(1, "Max Muster"), (2, "Anna Berg")];
+
+            run_ingest(
+                &pool,
+                &members,
+                &[blocker_ics(&[single_event("U", Some("MM"), &[])])],
+            )
+            .await;
+            assert_eq!(
+                row_keys(&caldav_rows(&pool).await),
+                vec![(1, "U".to_string())]
+            );
+
+            let out = run_ingest(
+                &pool,
+                &members,
+                &[blocker_ics(&[single_event("U", Some("AB"), &[])])],
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert_eq!(
+                row_keys(&caldav_rows(&pool).await),
+                vec![(2, "U".to_string())],
+                "Zeile bei A weg, bei B da"
+            );
+        });
+    }
+
+    /// AVL-06: Kuerzel entfernt -> Zeile weg, Warnung "konnte keinem Mitglied
+    /// zugeordnet werden".
+    #[test]
+    fn blocker_pull_initials_removed_deletes_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let members = [(1, "Max Muster")];
+
+            run_ingest(
+                &pool,
+                &members,
+                &[blocker_ics(&[single_event("U", Some("MM"), &[])])],
+            )
+            .await;
+            assert_eq!(caldav_rows(&pool).await.len(), 1);
+
+            let out = run_ingest(
+                &pool,
+                &members,
+                &[blocker_ics(&[single_event("U", Some("Zahnarzt"), &[])])],
+            )
+            .await;
+            assert!(caldav_rows(&pool).await.is_empty());
+            assert!(
+                out.warnings
+                    .iter()
+                    .any(|w| w.contains("konnte keinem Mitglied zugeordnet werden")),
+                "{:?}",
+                out.warnings
+            );
+        });
+    }
+
+    /// D-03: ein Override mit anderem Kuerzel als der Master gehoert dem
+    /// Mitglied seines EIGENEN Titels; alle anderen Instanzen bleiben bei 1.
+    #[test]
+    fn blocker_pull_initials_override_other_member() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_member(&pool, 2, "Anna Berg").await;
+            let ics = blocker_ics(&[
+                weekly_series("S", "MM", &[]),
+                series_override("S", "2027-03-08", &["SUMMARY:AB"]),
+            ]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster"), (2, "Anna Berg")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let mut expected: Vec<(i64, String)> = WINDOW_MONDAYS
+                .iter()
+                .filter(|d| **d != "2027-03-08")
+                .map(|d| (1, series_key("S", d)))
+                .collect();
+            expected.push((2, series_key("S", "2027-03-08")));
+            expected.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+            assert_eq!(row_keys(&caldav_rows(&pool).await), expected);
+        });
+    }
+
+    /// T-07-11: ein VEVENT ohne SUMMARY bekommt vom Mapper den Titel-Fallback
+    /// "??" (derive_initials("")). Ein Mitglied mit leerem Namen hat dasselbe
+    /// Kuerzel -- ohne Guard entstuende ein Phantom-Blocker.
+    #[test]
+    fn blocker_pull_empty_title_no_blocker() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "").await;
+
+            let out = run_ingest(
+                &pool,
+                &[(1, "")],
+                &[blocker_ics(&[single_event("U", None, &[])])],
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(
+                caldav_rows(&pool).await.is_empty(),
+                "leerer SUMMARY erzeugt nie einen Blocker"
+            );
+        });
+    }
+
+    /// F3d: eine nicht zuordenbare Serie ("Zahnarzt", 28 Tagesinstanzen) erzeugt
+    /// genau EINE Zuordnungs-Warnung fuer diesen Titel.
+    #[test]
+    fn blocker_pull_initials_unmatched_warning_dedup() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[vev(&[
+                "UID:D",
+                "DTSTAMP:20260101T000000Z",
+                "DTSTART;TZID=Europe/Berlin:20270104T180000",
+                "DTEND;TZID=Europe/Berlin:20270104T200000",
+                "RRULE:FREQ=DAILY",
+                "SUMMARY:Zahnarzt",
+            ])]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            let matching: Vec<&String> = out
+                .warnings
+                .iter()
+                .filter(|w| w.contains("Zahnarzt") && w.contains("konnte keinem Mitglied"))
+                .collect();
+            assert_eq!(matching.len(), 1, "{:?}", out.warnings);
         });
     }
 }
