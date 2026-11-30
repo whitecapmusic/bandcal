@@ -6113,6 +6113,26 @@ mod tests {
             self.state.lock().unwrap().report_body = Self::report(entries);
         }
 
+        /// REPORT-Body mit (kennung, komplette ICS)-Paaren (07-02): href
+        /// `/cal/{id}.ics`, etag `"e-{id}"`, gleiche multistatus-Huelle wie
+        /// [`FakeCaldav::report`]. Die ICS darf weder `<` noch `&` enthalten
+        /// (kommt unescaped in `<c:calendar-data>`).
+        fn set_report_raw(&self, entries: &[(&str, &str)]) {
+            let mut body = String::from(
+                "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
+                 xmlns:c=\"urn:ietf:params:xml:ns:caldav\">",
+            );
+            for (id, data) in entries {
+                body.push_str(&format!(
+                    "<d:response><d:href>/cal/{id}.ics</d:href><d:propstat><d:prop>\
+                     <d:getetag>\"e-{id}\"</d:getetag><c:calendar-data>{data}</c:calendar-data>\
+                     </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+                ));
+            }
+            body.push_str("</d:multistatus>");
+            self.state.lock().unwrap().report_body = body;
+        }
+
         /// REPORT-Body mit (uid, titel)-Eintraegen, Start in 30 Tagen. Ein Eintrag
         /// mit uid "garbage" traegt unparsebare calendar-data.
         fn report(entries: &[(&str, &str)]) -> String {
@@ -7540,6 +7560,86 @@ mod tests {
             assert_eq!(synced, 1, "Positivkontrolle: Blocker importiert");
             let ctag = ctag.expect("Positivkontrolle: CTag gespeichert");
             assert!(ctag.starts_with("b1|"), "{ctag}");
+        });
+    }
+
+    // ----- 07-02 (SEC-05): gefaltete UID ueberlebt den Lauf -----
+
+    /// Die volle UID aus `uid_unfold_*`; unten gefaltet geschrieben.
+    const FOLDED_FULL_UID: &str = "folded-uid-0123456789-abcdefghij-0123456789@example.com";
+    /// Dieselbe UID als gefaltete Property-Zeile (CRLF + Leerzeichen).
+    const FOLDED_UID_LINE: &str =
+        "UID:folded-uid-0123456789-abc\r\n defghij-0123456789@example.com";
+
+    /// Ein VCALENDAR mit einem VEVENT (Start in 30 Tagen); `uid_line` ist die
+    /// komplette, ggf. gefaltete UID-Zeile ohne abschliessendes CRLF.
+    fn raw_vevent(uid_line: &str, summary: &str) -> String {
+        let start = chrono::Utc::now() + chrono::Duration::days(30);
+        let end = start + chrono::Duration::hours(2);
+        let fmt = |d: chrono::DateTime<chrono::Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+             {uid_line}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:{}\r\nDTEND:{}\r\n\
+             SUMMARY:{summary}\r\nEND:VEVENT\r\nEND:VCALENDAR",
+            fmt(start),
+            fmt(end)
+        )
+    }
+
+    /// SEC-05/D-12: ein Event mit gefalteter UID bleibt nach dem Lauf in
+    /// icloud_events (kein Zombie-Delete mit abgeschnittener raw_uids-UID).
+    #[test]
+    fn uid_unfold_e2e_event_pull_keeps_folded_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report_raw(&[("folded-1", &raw_vevent(FOLDED_UID_LINE, "Gefaltet"))]);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(
+                icloud_uids(&pool).await,
+                vec![FOLDED_FULL_UID.to_string()],
+                "gefaltete UID darf im selben Lauf nicht als Zombie geloescht werden"
+            );
+        });
+    }
+
+    /// SEC-05: ein Sperrtermin mit gefalteter UID bleibt als caldav-Blocker
+    /// stehen (NOT-IN-Delete des Blocker-Pulls mit voller UID).
+    #[test]
+    fn uid_unfold_e2e_blocker_pull_keeps_folded_uid() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) \
+                 VALUES (1, 'Max Muster', 'max@example.com', 1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            fake.set_ctag(Some("b1"));
+            fake.set_report_raw(&[("folded-b1", &raw_vevent(FOLDED_UID_LINE, "MM"))]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(!resp.cancelled);
+            let uids: Vec<String> = sqlx::query_scalar(
+                "SELECT feed_uid FROM blockers WHERE source = 'caldav' ORDER BY feed_uid",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                uids,
+                vec![FOLDED_FULL_UID.to_string()],
+                "gefaltete UID darf im selben Lauf nicht geloescht werden"
+            );
         });
     }
 }

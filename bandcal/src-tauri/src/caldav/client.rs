@@ -372,14 +372,30 @@ pub struct FetchEventsResult {
 
 /// Extract the UID from a raw ICS VEVENT fragment without requiring a full
 /// calendar parse (D-07: used as the `raw_uids` fallback identifier when
-/// `parse_ics_event` fails on the very same fragment). Scans line-by-line for
-/// a line starting with `UID:`, trims an optional trailing `\r`, and returns
-/// the trimmed value after the colon. Returns `None` if no such line exists.
+/// `parse_ics_event` fails on the very same fragment).
+///
+/// SEC-05/D-12: works on UNFOLDED text (`icalendar::parser::unfold`), the same
+/// view `Calendar::from_str` has, so a folded UID line yields the full value
+/// that `parse_ics_event` also returns -- otherwise the deletion bookkeeping
+/// (`raw_uids`) would hold a truncated UID and delete the freshly written row
+/// in the same run. The property name is the part before the first `:` or `;`
+/// and must equal `UID` ASCII-case-insensitively (so `UID;X-FOO=bar:abc` and
+/// `uid:abc` match, `X-ALT-UID:zzz` does not). The value is everything after
+/// the first `:`, trimmed. Simple rule: a quoted parameter value containing
+/// `:` is not handled (unusual for UID). Returns `None` if no UID line exists.
 fn extract_uid_from_ics(ics_data: &str) -> Option<String> {
-    for line in ics_data.lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("UID:") {
-            return Some(rest.trim().to_string());
+    let unfolded = icalendar::parser::unfold(ics_data);
+    for line in unfolded.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(name_end) = line.find([':', ';']) else {
+            continue;
+        };
+        if !line[..name_end].eq_ignore_ascii_case("UID") {
+            continue;
+        }
+        // Wert = Rest nach dem ersten ':' (nach etwaigen Parametern).
+        if let Some(colon) = line.find(':') {
+            return Some(line[colon + 1..].trim().to_string());
         }
     }
     None
@@ -1085,6 +1101,66 @@ mod tests {
                       END:VEVENT\r\n\
                       END:VCALENDAR\r\n";
         assert_eq!(extract_uid_from_ics(no_uid), None);
+    }
+
+    /// Ein VCALENDAR mit einem VEVENT, `uid_line` roh eingesetzt (ggf. gefaltet,
+    /// parametrisiert oder klein geschrieben), `eol` als Zeilenende.
+    fn vevent_with_uid_line(uid_line: &str, eol: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR{eol}VERSION:2.0{eol}BEGIN:VEVENT{eol}{uid_line}{eol}\
+             DTSTART:20260601T190000Z{eol}DTEND:20260601T210000Z{eol}\
+             SUMMARY:Test{eol}END:VEVENT{eol}END:VCALENDAR{eol}"
+        )
+    }
+
+    /// SEC-05/D-12: die UID kommt aus entfaltetem Text (CRLF-, LF-, Tab-Faltung),
+    /// `UID;PARAM=..:` und Kleinschreibung zaehlen, `X-...UID` nicht.
+    #[test]
+    fn uid_unfold_extract_variants() {
+        let crlf = vevent_with_uid_line("UID:abc-123\r\n def-456", "\r\n");
+        assert_eq!(extract_uid_from_ics(&crlf), Some("abc-123def-456".into()));
+
+        let lf = vevent_with_uid_line("UID:abc-123\n def-456", "\n");
+        assert_eq!(extract_uid_from_ics(&lf), Some("abc-123def-456".into()));
+
+        let tab = vevent_with_uid_line("UID:abc-123\r\n\tdef-456", "\r\n");
+        assert_eq!(extract_uid_from_ics(&tab), Some("abc-123def-456".into()));
+
+        let param = vevent_with_uid_line("UID;X-FOO=bar:abc", "\r\n");
+        assert_eq!(extract_uid_from_ics(&param), Some("abc".into()));
+
+        let lower = vevent_with_uid_line("uid:abc", "\r\n");
+        assert_eq!(extract_uid_from_ics(&lower), Some("abc".into()));
+
+        let x_prop = vevent_with_uid_line("X-ALT-UID:zzz\r\nUID:abc", "\r\n");
+        assert_eq!(extract_uid_from_ics(&x_prop), Some("abc".into()));
+
+        let none = vevent_with_uid_line("X-ALT-UID:zzz", "\r\n");
+        assert_eq!(extract_uid_from_ics(&none), None);
+    }
+
+    /// SEC-05 Konsistenz-Pin: wo `parse_ics_event` ein Event liefert, ist die
+    /// fuer die Loesch-Buchhaltung gelesene UID dieselbe wie die des Events.
+    #[test]
+    fn uid_unfold_consistency_pin() {
+        let variants = [
+            ("UID:plain-1", "\r\n"),
+            ("UID:abc-123\r\n def-456", "\r\n"),
+            ("UID:abc-123\n def-456", "\n"),
+            ("UID:abc-123\r\n\tdef-456", "\r\n"),
+            ("UID;X-FOO=bar:param-1", "\r\n"),
+            ("UID;X-FOO=bar:abc-123\r\n def-456", "\r\n"),
+        ];
+        for (uid_line, eol) in variants {
+            let ics = vevent_with_uid_line(uid_line, eol);
+            let ev = parse_ics_event(&ics)
+                .unwrap_or_else(|| panic!("Variante muss parsen: {uid_line:?}"));
+            assert_eq!(
+                extract_uid_from_ics(&ics),
+                Some(ev.uid),
+                "UID-Auslesen muss mit dem geparsten Event uebereinstimmen: {uid_line:?}"
+            );
+        }
     }
 
     #[test]
