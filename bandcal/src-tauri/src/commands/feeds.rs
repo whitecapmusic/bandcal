@@ -33,8 +33,6 @@ pub struct FeedValidationResult {
 /// Does not access the database.
 #[tauri::command]
 pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
-    use icalendar::{Calendar, CalendarComponent};
-
     // Normalize webcal://webcals:// to https:// (FEED-08, shared module --
     // ersetzt die frühere Inline-Logik hier, die nur lowercase "webcal://"
     // kannte und "webcals://" gar nicht behandelte, AUD-059).
@@ -65,17 +63,7 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
     .await
     .map_err(AppError::Other)?;
 
-    // Parse the ICS body
-    let calendar: Calendar = body
-        .parse()
-        .map_err(|_| AppError::Other("Ungultiges ICS-Format".to_string()))?;
-
-    // Count VEVENT components
-    let event_count = calendar
-        .components
-        .iter()
-        .filter(|c| matches!(c, CalendarComponent::Event(_)))
-        .count();
+    let event_count = validate_feed_body(body).await?;
 
     log::info!("Feed validiert: {} Events", event_count);
 
@@ -84,6 +72,29 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
         event_count,
         converted,
     })
+}
+
+/// HTTP-freier Kern von `validate_feed` (SEC-02, D-09): Tiefen-/Groessen-
+/// Vorpruefung, Parse in `spawn_blocking`, Zaehlung der VEVENTs. Ein
+/// abgelehnter oder nicht parsbarer Body liefert `Ungultiges ICS-Format`; der
+/// Grund geht nur ins Log.
+pub(crate) async fn validate_feed_body(body: String) -> Result<usize> {
+    use icalendar::CalendarComponent;
+
+    let calendar =
+        crate::ics_guard::parse_calendar_guarded(body, crate::caldav::client::MAX_HTTP_BODY_BYTES)
+            .await
+            .map_err(|reason| {
+                log::warn!("Feed-Validierung: ICS abgelehnt: {}", reason);
+                AppError::Other("Ungultiges ICS-Format".to_string())
+            })?;
+
+    // Count VEVENT components
+    Ok(calendar
+        .components
+        .iter()
+        .filter(|c| matches!(c, CalendarComponent::Event(_)))
+        .count())
 }
 
 /// Add a feed URL for a member. Returns the new feed row id.
@@ -377,6 +388,43 @@ mod tests {
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tauri::async_runtime::block_on(fut)
+    }
+
+    // SEC-02 (07-01, D-09): validate_feed_body ist der HTTP-freie Kern von
+    // validate_feed und parst nur noch ueber den ics_guard.
+
+    #[test]
+    fn ics_guard_validate_feed_body_counts_events() {
+        let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+                   BEGIN:VEVENT\r\nUID:A\r\nDTSTART:20270301T100000Z\r\nEND:VEVENT\r\n\
+                   BEGIN:VEVENT\r\nUID:B\r\nDTSTART:20270302T100000Z\r\nEND:VEVENT\r\n\
+                   END:VCALENDAR\r\n";
+        let n = block_on(validate_feed_body(ics.to_string())).expect("gueltig");
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn ics_guard_validate_feed_body_rejects_deep() {
+        // Gesamttiefe 9: VCALENDAR + 8 X-A (Testtiefe nie ueber 9, D-14).
+        let mut ics = String::from(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n\
+             BEGIN:VEVENT\r\nUID:A\r\nDTSTART:20270301T100000Z\r\nEND:VEVENT\r\n",
+        );
+        for _ in 0..8 {
+            ics.push_str("BEGIN:X-A\r\n");
+        }
+        for _ in 0..8 {
+            ics.push_str("END:X-A\r\n");
+        }
+        ics.push_str("END:VCALENDAR\r\n");
+        let err = block_on(validate_feed_body(ics)).expect_err("zu tief");
+        assert!(err.to_string().contains("Ungultiges ICS-Format"), "{err}");
+    }
+
+    #[test]
+    fn ics_guard_validate_feed_body_rejects_garbage() {
+        let err = block_on(validate_feed_body("kein ics".to_string())).expect_err("Muell");
+        assert!(err.to_string().contains("Ungultiges ICS-Format"), "{err}");
     }
 
     /// Seed one member, two enabled feeds, two feed_id-belegte Feed-Blocker
