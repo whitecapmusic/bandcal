@@ -7607,6 +7607,69 @@ mod tests {
         });
     }
 
+    /// SEC-02/D-11: ein Tiefe-9-Eintrag unter 10 Eintraegen stuerzt nicht ab, zaehlt
+    /// als uebersprungen (1 von 10 = 10 %, Schwelle ist > 10 % -> keine Warnung),
+    /// und seine UID schuetzt eine bereits gespeicherte Zeile vor dem Zombie-Delete.
+    #[test]
+    fn ics_guard_caldav_e2e_deep_entry_counts_skipped() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_ctag(Some("c1"));
+
+            // VCALENDAR (1) + 8 X-A-Ebenen = Tiefe 9, danach ein gueltiges VEVENT.
+            let nest = format!(
+                "VERSION:2.0\r\n{}{}",
+                "BEGIN:X-A\r\n".repeat(8),
+                "END:X-A\r\n".repeat(8)
+            );
+            let deep = raw_vevent("UID:deep-1", "Tief").replacen("VERSION:2.0\r\n", &nest, 1);
+            let normals: Vec<(String, String)> = (1..=9)
+                .map(|i| {
+                    (
+                        format!("ev-{i}"),
+                        raw_vevent(&format!("UID:ev-{i}"), &format!("Normal {i}")),
+                    )
+                })
+                .collect();
+            let mut entries: Vec<(&str, &str)> = normals
+                .iter()
+                .map(|(id, ics)| (id.as_str(), ics.as_str()))
+                .collect();
+            entries.push(("deep-1", deep.as_str()));
+            fake.set_report_raw(&entries);
+
+            // Zeile fuer die tiefe UID liegt schon in der DB (von einem frueheren Lauf).
+            let future = format_utc_canonical(chrono::Utc::now() + chrono::Duration::days(30));
+            sqlx::query(
+                "INSERT INTO icloud_events (uid, etag, title, start_at, end_at, all_day) \
+                 VALUES ('deep-1', 'e', 'Tief alt', ?, ?, 0)",
+            )
+            .bind(&future)
+            .bind(&future)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(resp.sync_warning, None, "1 von 10 liegt nicht ueber 10 %");
+            let uids = icloud_uids(&pool).await;
+            assert_eq!(uids.len(), 10, "9 neue + die geschuetzte deep-1: {uids:?}");
+            assert!(uids.contains(&"deep-1".to_string()));
+            let title: String =
+                sqlx::query_scalar("SELECT title FROM icloud_events WHERE uid = 'deep-1'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                title, "Tief alt",
+                "tiefer Eintrag wurde nicht geparst/ueberschrieben"
+            );
+        });
+    }
+
     /// SEC-05: ein Sperrtermin mit gefalteter UID bleibt als caldav-Blocker
     /// stehen (NOT-IN-Delete des Blocker-Pulls mit voller UID).
     #[test]

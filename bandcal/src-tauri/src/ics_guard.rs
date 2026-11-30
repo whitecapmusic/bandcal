@@ -14,6 +14,14 @@
 /// Faktor 12 unter der Schwelle und Faktor 2 ueber realen Daten.
 pub(crate) const MAX_ICS_NESTING_DEPTH: usize = 8;
 
+/// Maximale Groesse eines einzelnen CalDAV-REPORT-Eintrags (ein VCALENDAR).
+///
+/// Der RDATE/EXDATE-Deckel liegt bei 10 000 Werten je Property (je ca. 25 Byte,
+/// zusammen etwa 250 KB); 1 MiB ist damit vierfache Reserve. Annahme ohne Korpus
+/// echter iCloud-Eintraege (RESEARCH A4). Zu klein waere sicher: der Eintrag
+/// zaehlt als uebersprungen und loest keine Loeschung aus.
+pub(crate) const MAX_ICS_ENTRY_BYTES: usize = 1024 * 1024;
+
 /// Prueft Groesse und Verschachtelungstiefe, ohne zu parsen.
 ///
 /// Die Groesse wird auf `ics.len()` geprueft, BEVOR `unfold` alloziert. Die
