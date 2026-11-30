@@ -8920,4 +8920,126 @@ mod tests {
             }
         });
     }
+
+    // ----- 07-05 (D-07/D-08): Erstlauf und Loeschsperren festnageln -----
+
+    /// D-08 (T-07-13): Reachability der Selbstmigration ueber den ECHTEN Pull-Pfad
+    /// (`sync_caldav_blockers_inner`, Fake-Server). Altzeilen vor Phase 7 tragen
+    /// keinen Stempel: die Master-Zeile der Serie ("S", nackte UID) und die
+    /// nicht mehr gelieferte UID ("GONE") verschwinden beim ersten sauberen Lauf,
+    /// der Einzeltermin "E" bleibt ueber den Upsert auf dieselbe Zeile (gleiche id).
+    #[test]
+    fn blocker_pull_e2e_first_run_replaces_legacy_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            for uid in ["S", "E", "GONE"] {
+                insert_caldav_row(&pool, 1, uid).await;
+            }
+            let legacy: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, feed_uid, last_seen_sync FROM blockers \
+                 WHERE source = 'caldav' ORDER BY feed_uid",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(legacy.len(), 3);
+            assert!(
+                legacy.iter().all(|(_, _, stamp)| stamp.is_none()),
+                "Altbestand ohne Stempel: {legacy:?}"
+            );
+            let e_id_before = legacy
+                .iter()
+                .find(|(_, uid, _)| uid == "E")
+                .map(|(id, _, _)| *id)
+                .expect("Zeile E");
+
+            let fmt = |d: chrono::DateTime<chrono::Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
+            let series_start = chrono::Utc::now() - chrono::Duration::days(60);
+            let single_start = chrono::Utc::now() + chrono::Duration::days(30);
+            let series_ics = blocker_ics(&[vev(&[
+                "UID:S",
+                "DTSTAMP:20260101T000000Z",
+                &format!("DTSTART:{}", fmt(series_start)),
+                &format!("DTEND:{}", fmt(series_start + chrono::Duration::hours(1))),
+                "RRULE:FREQ=WEEKLY",
+                "SUMMARY:MM",
+            ])]);
+            let single_ics = blocker_ics(&[vev(&[
+                "UID:E",
+                "DTSTAMP:20260101T000000Z",
+                &format!("DTSTART:{}", fmt(single_start)),
+                &format!("DTEND:{}", fmt(single_start + chrono::Duration::hours(1))),
+                "SUMMARY:MM",
+            ])]);
+            fake.set_ctag(Some("b1"));
+            fake.set_report_raw(&[("series-1", &series_ics), ("single-1", &single_ics)]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+            let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+                "SELECT id, feed_uid, last_seen_sync FROM blockers \
+                 WHERE source = 'caldav' ORDER BY feed_uid",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let uids: Vec<&str> = rows.iter().map(|(_, u, _)| u.as_str()).collect();
+            assert!(
+                !uids.contains(&"S"),
+                "Master-Altzeile bleibt nicht: {uids:?}"
+            );
+            assert!(
+                !uids.contains(&"GONE"),
+                "verschwundene UID bleibt nicht: {uids:?}"
+            );
+            assert!(
+                uids.iter().any(|u| u.starts_with("S#")),
+                "Instanz-Zeilen S#... entstehen: {uids:?}"
+            );
+            let e_row = rows
+                .iter()
+                .find(|(_, uid, _)| uid == "E")
+                .expect("Einzeltermin E behaelt seine Zeile");
+            assert_eq!(
+                e_row.0, e_id_before,
+                "Upsert auf dieselbe Zeile (gleiche id)"
+            );
+            assert!(e_row.2.is_some(), "E ist gestempelt");
+            assert!(
+                rows.iter().all(|(_, _, stamp)| stamp.is_some()),
+                "alle verbleibenden Zeilen sind gestempelt: {rows:?}"
+            );
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
+            assert!(stored.is_some(), "sauberer Lauf speichert den CTag");
+        });
+    }
+
+    /// D-07/D-08: der Stempel-Delete und der Schutz-Stempel sind auf iCloud-Zeilen
+    /// begrenzt und nehmen eigene Push-Blocker aus (Quelltext-Pin der Konstanten;
+    /// das Verhalten pinnen die `blocker_pull_reconcile_*`-Tests).
+    #[test]
+    fn blocker_pull_reconcile_sql_scoped() {
+        for needle in [
+            "source = 'caldav'",
+            "last_seen_sync IS NULL",
+            "caldav_push_log",
+        ] {
+            assert!(
+                CALDAV_BLOCKER_STALE_DELETE_SQL.contains(needle),
+                "STALE_DELETE_SQL ohne `{needle}`"
+            );
+        }
+        for needle in ["source = 'caldav'", "instr(feed_uid"] {
+            assert!(
+                CALDAV_BLOCKER_PROTECT_SQL.contains(needle),
+                "PROTECT_SQL ohne `{needle}`"
+            );
+        }
+    }
 }
