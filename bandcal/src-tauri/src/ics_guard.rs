@@ -75,8 +75,9 @@ pub(crate) fn parse_calendar_checked(
         .map_err(|e| format!("ICS-Parse-Fehler: {e}"))
 }
 
-/// Vorpruefung auf dem aufrufenden Thread, der eigentliche Parse in
-/// `spawn_blocking` (blockiert keinen async-Worker).
+/// Vorpruefung (inkl. `unfold`) UND Parse in `spawn_blocking`: der async-Worker
+/// macht weder die Voll-Kopie des Entfaltens noch den rekursiven Parse. Die
+/// Fehlertexte sind identisch zu `parse_calendar_checked`.
 ///
 /// `tauri::async_runtime::spawn_blocking`, nie `tokio::task::spawn_blocking`:
 /// `tokio` ist im Crate ohne das `rt`-Feature deklariert.
@@ -84,7 +85,6 @@ pub(crate) async fn parse_calendar_guarded(
     ics: String,
     max_bytes: usize,
 ) -> Result<icalendar::Calendar, String> {
-    check_ics_limits(&ics, max_bytes)?;
     tauri::async_runtime::spawn_blocking(move || parse_calendar_checked(&ics, max_bytes))
         .await
         .map_err(|e| format!("ICS-Parse-Task fehlgeschlagen: {e}"))?
@@ -202,5 +202,27 @@ mod tests {
         let deep = nested(8, "\r\n", false);
         let res = tauri::async_runtime::block_on(parse_calendar_guarded(deep, BIG));
         assert!(res.is_err());
+    }
+
+    /// WR-04: `parse_calendar_guarded` prueft nur noch im Blocking-Task, der
+    /// Fehler nach aussen bleibt dabei identisch zu `parse_calendar_checked`
+    /// (Groesse, Tiefe, Parse-Fehler).
+    #[test]
+    fn ics_guard_guarded_errors_identical_to_checked() {
+        let deep = nested(8, "\r\n", false);
+        let small = nested(1, "\r\n", false);
+        let mut mismatched = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        mismatched.push_str("BEGIN:X-A\r\nEND:X-B\r\nEND:VCALENDAR\r\n");
+        let cases: Vec<(String, usize)> = vec![
+            (deep, BIG),
+            (small.clone(), small.len() - 1),
+            (mismatched, BIG),
+        ];
+        for (ics, max) in cases {
+            let sync_err = parse_calendar_checked(&ics, max).expect_err("sync muss fehlschlagen");
+            let guarded_err = tauri::async_runtime::block_on(parse_calendar_guarded(ics, max))
+                .expect_err("guarded muss fehlschlagen");
+            assert_eq!(sync_err, guarded_err);
+        }
     }
 }
