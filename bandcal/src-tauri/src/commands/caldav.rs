@@ -445,9 +445,25 @@ async fn blocker_members_fingerprint(db: &sqlx::SqlitePool) -> Result<String> {
     Ok(parts.join(","))
 }
 
-/// Pull-Schluessel des Blocker-Kalenders: CTag plus Mitglieder-Fingerprint.
+/// Version des Blocker-Pull-Algorithmus (D-18). Erhoehen, sobald der Blocker-Pull
+/// aus denselben Kalenderdaten andere Zeilen ableitet (z. B. neue Serien-
+/// oder Zuordnungslogik). Der Wert haengt am Ende des Pull-Schluessels
+/// ([`blockers_pull_key`]): der erste Lauf nach einem Update findet im
+/// CTag-Zustand den Schluessel der Vorversion, umgeht damit den CTag-Kurzschluss
+/// und leitet die Zeilen sofort neu ab, statt erst am Folgetag. Das Altformat ohne
+/// Versions-Segment (`ctag|fingerprint`) gilt implizit als Version 1.
+const BLOCKER_PULL_ALGO_VERSION: &str = "algo2";
+
+/// Pull-Schluessel des Blocker-Kalenders: `ctag|fingerprint|version`. Der CTag
+/// meldet Aenderungen am Kalender, der Mitglieder-Fingerprint Aenderungen der
+/// Kuerzel-Zuordnung und [`BLOCKER_PULL_ALGO_VERSION`] Aenderungen am Algorithmus
+/// selbst; weicht eines davon vom gespeicherten Schluessel ab, laeuft ein voller
+/// Pull. Vergleich und Speichern gehen ausschliesslich ueber diese Funktion.
 fn blockers_pull_key(ctag: &str, members_fingerprint: &str) -> String {
-    format!("{}|{}", ctag, members_fingerprint)
+    format!(
+        "{}|{}|{}",
+        ctag, members_fingerprint, BLOCKER_PULL_ALGO_VERSION
+    )
 }
 
 /// Ergebnis des REPORT-/Upsert-/Zombie-Abschnitts eines Event-Pulls (CAL-05).
@@ -2289,7 +2305,9 @@ pub async fn sync_caldav_blockers_inner(
 
     // D-14 / CAL-05: CTag-Kurzschluss auch fuer den Blocker-Kalender. Der Pull-
     // Schluessel enthaelt zusaetzlich den Mitglieder-Fingerprint, weil die
-    // Zuordnung ueber Mitglieds-Kuerzel laeuft. Jeder Fehler -> voller Pull.
+    // Zuordnung ueber Mitglieds-Kuerzel laeuft, und die Algorithmus-Version
+    // (D-18): ein gespeicherter Schluessel der Vorversion erzwingt einmalig einen
+    // vollen Pull. Jeder Fehler -> voller Pull.
     let today = ctag_today(now);
     let current_ctag: Option<String> =
         match caldav::client::fetch_ctag(&client, &calendar_url, &username, &password).await {
@@ -8602,6 +8620,78 @@ mod tests {
             let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
             assert!(stored.is_some(), "sauberer Lauf speichert den CTag");
         });
+    }
+
+    // ----- 07-04 (D-18): Algorithmus-Version im Blocker-Pull-Schluessel -----
+
+    /// D-18 (T-07-20): ein gespeicherter Schluessel im Altformat (`ctag|fingerprint`,
+    /// vor Phase 7) erzwingt genau einen vollen Pull trotz gleichem CTag,
+    /// Kalender und Tag; danach gilt der Skip mit der neuen Version wie bisher.
+    #[test]
+    fn blocker_pull_algo_version_legacy_key_forces_full_pull() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            fake.set_ctag(Some("b1"));
+            fake.set_report(&[("blk-1", "MM")]);
+            let cancel = no_cancel();
+
+            // Lauf 1: voller Pull, CTag gespeichert.
+            let r1 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 1");
+            assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+            assert_eq!(fake.counts(), (1, 1));
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap().unwrap();
+
+            // Gespeicherten Schluessel auf das Altformat zurueckdrehen; Kalender und
+            // Tag bleiben, damit nur der Schluessel abweicht.
+            let fp = blocker_members_fingerprint(&pool).await.unwrap();
+            let legacy = format!("b1|{fp}");
+            store_ctag(
+                &pool,
+                CtagKind::Blockers,
+                &legacy,
+                &stored.calendar,
+                &stored.day,
+            )
+            .await
+            .unwrap();
+
+            // Lauf 2: voller Pull trotz gleichem CTag, Kalender und Tag.
+            let r2 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 2");
+            assert!(r2.errors.is_empty(), "{:?}", r2.errors);
+            assert_eq!(
+                fake.counts(),
+                (2, 2),
+                "Altschluessel erzwingt den REPORT (D-18)"
+            );
+            let after = load_ctag(&pool, CtagKind::Blockers).await.unwrap().unwrap();
+            assert_eq!(after.ctag, blockers_pull_key("b1", &fp));
+            assert_ne!(after.ctag, legacy, "Schluessel im neuen Format gespeichert");
+
+            // Lauf 3: gleiche Version behaelt den Skip.
+            let r3 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 3");
+            assert!(r3.errors.is_empty() && !r3.cancelled);
+            assert_eq!(fake.counts(), (3, 2), "gleiche Version: kein REPORT");
+        });
+    }
+
+    /// D-18: die Version steht am ENDE des Schluessels, damit Asserts auf das
+    /// Praefix `ctag|` weiter gelten und das Altformat nie gleich dem neuen ist.
+    #[test]
+    fn blocker_pull_algo_version_key_suffix() {
+        let fp = "1:MM,2:AB";
+        let key = blockers_pull_key("b1", fp);
+        assert!(key.starts_with(&format!("b1|{fp}|")), "{key}");
+        assert!(key.ends_with(BLOCKER_PULL_ALGO_VERSION), "{key}");
+        assert_ne!(key, format!("b1|{fp}"), "Altformat != aktueller Schluessel");
     }
 
     /// REPORT-Eintrag mit frei waehlbarer (ggf. fehlender) UID fuer die HTTP-freie
