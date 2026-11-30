@@ -8603,4 +8603,231 @@ mod tests {
             assert!(stored.is_some(), "sauberer Lauf speichert den CTag");
         });
     }
+
+    /// REPORT-Eintrag mit frei waehlbarer (ggf. fehlender) UID fuer die HTTP-freie
+    /// Naht; die UID ist die, die `fetch_calendar_entries` entfaltet liefern wuerde.
+    fn raw_entry(i: usize, ics: &str, uid: Option<&str>) -> crate::caldav::client::RawEntry {
+        crate::caldav::client::RawEntry {
+            href: format!("/block/r{i}.ics"),
+            etag: format!("\"r{i}\""),
+            ics: ics.to_string(),
+            uid: uid.map(str::to_string),
+        }
+    }
+
+    /// 9 gueltige Einzeltermine "MM" im Fenster (UIDs `ev-1`..`ev-9`) als Eintraege.
+    fn nine_window_entries() -> Vec<crate::caldav::client::RawEntry> {
+        (1..=9)
+            .map(|i| {
+                let uid = format!("ev-{i}");
+                let ics = blocker_ics(&[single_event(&uid, Some("MM"), &[])]);
+                raw_entry(i, &ics, Some(&uid))
+            })
+            .collect()
+    }
+
+    /// Ein Lauf der Naht mit fertigen Eintraegen (Mitglied 1 "Max Muster") und
+    /// frei waehlbarem Budget.
+    async fn ingest_raw(
+        pool: &sqlx::SqlitePool,
+        entries: Vec<crate::caldav::client::RawEntry>,
+        budget: &crate::commands::blockers::MappingBudget,
+    ) -> BlockerPullOutcome {
+        let (window_start, window_end) = blocker_window();
+        ingest_blocker_events(
+            pool,
+            entries,
+            &[(1, "Max Muster".to_string())],
+            window_start,
+            window_end,
+            budget,
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("ingest_blocker_events")
+    }
+
+    /// D-06: eine vom Mapper uebersprungene Serie (nicht unterstuetzte RRULE)
+    /// behaelt alle Instanz-Zeilen; verschwundene Einzeltermine werden geloescht.
+    #[test]
+    fn blocker_pull_series_skipped_series_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+
+            // Lauf 1: Serie S (4 Instanzen im Fenster) + Einzeltermin V.
+            let ics1 = blocker_ics(&[
+                weekly_series("S", "MM", &[]),
+                single_event("V", Some("MM"), &[]),
+            ]);
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics1]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            let s_rows: Vec<(i64, String)> = WINDOW_MONDAYS
+                .iter()
+                .map(|d| (1, series_key("S", d)))
+                .collect();
+            let mut expected1 = s_rows.clone();
+            expected1.push((1, "V".to_string()));
+            expected1.sort();
+            assert_eq!(row_keys(&caldav_rows(&pool).await), expected1);
+
+            // Lauf 2: S mit nicht unterstuetzter Frequenz, V fehlt, E ist neu.
+            let skipped_series = vev(&[
+                "UID:S",
+                "DTSTAMP:20260101T000000Z",
+                "DTSTART;TZID=Europe/Berlin:20270104T180000",
+                "DTEND;TZID=Europe/Berlin:20270104T200000",
+                "RRULE:FREQ=FOO",
+                "SUMMARY:MM",
+            ]);
+            let ics2 = blocker_ics(&[skipped_series, single_event("E", Some("MM"), &[])]);
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics2]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "sauberer Lauf: Delete lief trotz Schutz-UID");
+
+            let mut expected2 = s_rows;
+            expected2.push((1, "E".to_string()));
+            expected2.sort();
+            assert_eq!(
+                row_keys(&caldav_rows(&pool).await),
+                expected2,
+                "S#-Zeilen bleiben, V verschwindet, E kommt dazu"
+            );
+        });
+    }
+
+    /// SEC-05 nach dem Umbau (E2E ueber FakeCaldav -> fetch_calendar_entries ->
+    /// extract_uid_from_ics): ein uebersprungener Eintrag mit GEFALTETER UID
+    /// schuetzt die Zeile der vollen UID. Ohne Entfaltung stuende nur das
+    /// Praefix der ersten physischen Zeile zur Verfuegung und die Zeile K fiele
+    /// dem Stempel-Delete zum Opfer.
+    #[test]
+    fn blocker_pull_reconcile_folded_uid_skipped_entry_keeps_rows() {
+        block_on(async {
+            const K: &str =
+                "folded-skip-uid-0123456789-abcdefghij-0123456789-klmnopqrstuvwxyz@example.com";
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, K).await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            fake.set_ctag(Some("b1"));
+            // Erste physische Zeile = echtes Praefix von K (kein `#` danach).
+            let deep = deep_raw_vevent(
+                "UID:folded-skip-uid-0123456789-abcdefghij\r\n -0123456789-klmnopqrstuvwxyz@example.com",
+                "MM",
+            );
+            set_report_with_extra(&fake, &[("deep-1", deep.as_str())]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            let uids = caldav_uids(&pool).await;
+            assert!(
+                uids.contains(&K.to_string()),
+                "Zeile der gefalteten UID bleibt: {uids:?}"
+            );
+            assert!(
+                !uids.contains(&"V-gone".to_string()),
+                "verschwundene UID wird im selben Lauf geloescht: {uids:?}"
+            );
+        });
+    }
+
+    /// F1a: ein uebersprungener Eintrag OHNE gewinnbare UID sperrt den Delete:
+    /// V bleibt, der Lauf ist nicht sauber, ein sichtbarer Hinweis steht in
+    /// `sync_warning`.
+    #[test]
+    fn blocker_pull_reconcile_uidless_skip_blocks_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            let mut entries = nine_window_entries();
+            entries.push(raw_entry(10, "THIS IS NOT ICS", None));
+
+            let out = ingest_raw(
+                &pool,
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(!out.clean, "UID-loser Skip: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            let warning = out.sync_warning.expect("sichtbarer Hinweis");
+            assert!(warning.contains("ohne lesbare UID"), "{warning}");
+            assert!(
+                caldav_uids(&pool).await.contains(&"V-gone".to_string()),
+                "Delete gesperrt, V bleibt"
+            );
+        });
+    }
+
+    /// T-07-08: die Schutz-UID `a%_` wird woertlich verglichen. Mit LIKE wuerde
+    /// `a%_#` die Zeile `abc#...` mitschuetzen. Positivkontrolle: die Zeile der
+    /// woertlichen UID bleibt, und der Lauf loescht trotzdem.
+    #[test]
+    fn blocker_pull_reconcile_protect_wildcard_literal() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "abc#2027-03-01T18:00:00.000Z").await;
+            insert_caldav_row(&pool, 1, "a%_#2027-03-01T18:00:00.000Z").await;
+            let mut entries = nine_window_entries();
+            let deep = deep_raw_vevent("UID:a%_", "MM");
+            entries.push(raw_entry(10, &deep, Some("a%_")));
+
+            let out = ingest_raw(
+                &pool,
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "Delete lief");
+            let uids = caldav_uids(&pool).await;
+            assert!(
+                uids.contains(&"a%_#2027-03-01T18:00:00.000Z".to_string()),
+                "woertliche UID schuetzt ihre Instanz: {uids:?}"
+            );
+            assert!(
+                !uids.contains(&"abc#2027-03-01T18:00:00.000Z".to_string()),
+                "a%_ ist kein Wildcard-Muster: {uids:?}"
+            );
+        });
+    }
+
+    /// T-07-19: ein Budget-Treffer des Mappers setzt weder Stempel noch Delete,
+    /// auch wenn ein uebersprungener Eintrag eine UID traegt.
+    #[test]
+    fn blocker_pull_reconcile_protect_overflow_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "K-deep").await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            let mut entries = nine_window_entries();
+            let deep = deep_raw_vevent("UID:K-deep", "MM");
+            entries.push(raw_entry(10, &deep, Some("K-deep")));
+            let tiny = crate::commands::blockers::MappingBudget {
+                max_feed_occurrences: 1,
+                ..crate::commands::blockers::MappingBudget::production()
+            };
+
+            let out = ingest_raw(&pool, entries, &tiny).await;
+            assert!(!out.clean, "Budget-Treffer: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            let rows = caldav_rows(&pool).await;
+            for uid in ["K-deep", "V-gone"] {
+                let row = rows
+                    .iter()
+                    .find(|(_, u, _)| u == uid)
+                    .unwrap_or_else(|| panic!("{uid} bleibt: {rows:?}"));
+                assert_eq!(row.2, None, "{uid}: kein Schutz-Stempel bei Budget-Treffer");
+            }
+        });
+    }
 }
