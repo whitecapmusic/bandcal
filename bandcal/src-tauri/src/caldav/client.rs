@@ -372,36 +372,61 @@ pub struct FetchEventsResult {
 
 /// Extract the UID from a raw ICS VEVENT fragment without requiring a full
 /// calendar parse (D-07: used as the `raw_uids` fallback identifier when
-/// `parse_ics_event` fails on the very same fragment). Scans line-by-line for
-/// a line starting with `UID:`, trims an optional trailing `\r`, and returns
-/// the trimmed value after the colon. Returns `None` if no such line exists.
+/// `parse_ics_event` fails on the very same fragment).
+///
+/// SEC-05/D-12: works on UNFOLDED text (`icalendar::parser::unfold`), the same
+/// view `Calendar::from_str` has, so a folded UID line yields the full value
+/// that `parse_ics_event` also returns -- otherwise the deletion bookkeeping
+/// (`raw_uids`) would hold a truncated UID and delete the freshly written row
+/// in the same run. The property name is the part before the first `:` or `;`
+/// and must equal `UID` ASCII-case-insensitively (so `UID;X-FOO=bar:abc` and
+/// `uid:abc` match, `X-ALT-UID:zzz` does not). The value is everything after
+/// the first `:`, trimmed. Simple rule: a quoted parameter value containing
+/// `:` is not handled (unusual for UID). Returns `None` if no UID line exists.
 fn extract_uid_from_ics(ics_data: &str) -> Option<String> {
-    for line in ics_data.lines() {
-        let line = line.trim_end_matches('\r');
-        if let Some(rest) = line.strip_prefix("UID:") {
-            return Some(rest.trim().to_string());
+    let unfolded = icalendar::parser::unfold(ics_data);
+    for line in unfolded.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some(name_end) = line.find([':', ';']) else {
+            continue;
+        };
+        if !line[..name_end].eq_ignore_ascii_case("UID") {
+            continue;
+        }
+        // Wert = Rest nach dem ersten ':' (nach etwaigen Parametern).
+        if let Some(colon) = line.find(':') {
+            return Some(line[colon + 1..].trim().to_string());
         }
     }
     None
 }
 
-/// Fetch events from a specific calendar within a time range.
+/// One raw CalDAV REPORT entry, before any ICS parse (07-02, D-02).
+///
+/// `uid` is the UNFOLDED UID from [`extract_uid_from_ics`]; `None` if the entry
+/// carries no UID line. Even unparsable entries are returned, so callers can
+/// keep their deletion bookkeeping (raw UIDs) independent from parse success.
+pub struct RawEntry {
+    pub href: String,
+    pub etag: String,
+    pub ics: String,
+    pub uid: Option<String>,
+}
+
+/// REPORT a calendar within a time range and return every response entry raw
+/// (href, etag, ICS text, unfolded UID) -- unparsable entries included (D-02).
 ///
 /// `calendar_url` is the full URL to the calendar resource
 /// (e.g., `https://p34-caldav.icloud.com/12345/calendars/ABC-DEF/`).
-///
 /// `start_utc` and `end_utc` must be in CalDAV format: `YYYYMMDDTHHMMSSZ`.
-///
-/// Parses the VCALENDAR/VEVENT data from each response entry using the
-/// `icalendar` crate (same pattern as feed sync in blockers.rs).
-pub async fn fetch_events(
+pub async fn fetch_calendar_entries(
     client: &reqwest::Client,
     calendar_url: &str,
     username: &str,
     password: &str,
     start_utc: &str,
     end_utc: &str,
-) -> Result<FetchEventsResult, CaldavError> {
+) -> Result<Vec<RawEntry>, CaldavError> {
     let query_body = xml::build_calendar_query(start_utc, end_utc);
 
     let resp = caldav_request(
@@ -416,33 +441,68 @@ pub async fn fetch_events(
     .await?;
 
     let raw_events = xml::parse_calendar_events(&resp).map_err(CaldavError::Other)?;
-    let raw_count = raw_events.len();
-    let mut events = Vec::new();
-    let mut raw_uids: Vec<String> = Vec::with_capacity(raw_count);
+    Ok(raw_events
+        .into_iter()
+        .map(|(href, etag, ics)| RawEntry {
+            uid: extract_uid_from_ics(&ics),
+            href,
+            etag,
+            ics,
+        })
+        .collect())
+}
 
-    for (href, etag, ics_data) in raw_events {
-        // D-07: every raw entry contributes an identifier to raw_uids
-        // regardless of whether it parses below -- a parse-skip must still
-        // count as "lebt noch auf iCloud" for deletion-detection purposes.
-        raw_uids.push(extract_uid_from_ics(&ics_data).unwrap_or_else(|| href.clone()));
+/// Fetch events from a specific calendar within a time range.
+///
+/// Fetches the raw entries via [`fetch_calendar_entries`] and parses the
+/// VCALENDAR/VEVENT data of ALL entries in ONE
+/// `tauri::async_runtime::spawn_blocking` (D-09, no async worker is blocked by
+/// the parse of a large REPORT). Parsing goes through `ics_guard` (depth/size
+/// limits, SEC-02) inside [`parse_ics_event`].
+pub async fn fetch_events(
+    client: &reqwest::Client,
+    calendar_url: &str,
+    username: &str,
+    password: &str,
+    start_utc: &str,
+    end_utc: &str,
+) -> Result<FetchEventsResult, CaldavError> {
+    let entries =
+        fetch_calendar_entries(client, calendar_url, username, password, start_utc, end_utc)
+            .await?;
+    let raw_count = entries.len();
 
-        match parse_ics_event(&ics_data) {
-            Some(mut ev) => {
-                ev.href = Some(href);
-                ev.etag = Some(etag);
-                ev.raw_ics = Some(ics_data);
-                events.push(ev);
-            }
-            None => {
-                log::warn!(
-                    "iCloud-Eintrag uebersprungen (kein VEVENT parsebar): href={}, data_len={}",
-                    href,
-                    ics_data.len()
-                );
-                continue;
+    // D-07: every raw entry contributes an identifier to raw_uids regardless
+    // of whether it parses below -- a parse-skip must still count as "lebt
+    // noch auf iCloud" for deletion-detection purposes.
+    let raw_uids: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.uid.clone().unwrap_or_else(|| entry.href.clone()))
+        .collect();
+
+    let events = tauri::async_runtime::spawn_blocking(move || {
+        let mut events = Vec::new();
+        for entry in entries {
+            match parse_ics_event(&entry.ics) {
+                Some(mut ev) => {
+                    ev.href = Some(entry.href);
+                    ev.etag = Some(entry.etag);
+                    ev.raw_ics = Some(entry.ics);
+                    events.push(ev);
+                }
+                None => {
+                    log::warn!(
+                        "iCloud-Eintrag uebersprungen (kein VEVENT parsebar): href={}, data_len={}",
+                        entry.href,
+                        entry.ics.len()
+                    );
+                }
             }
         }
-    }
+        events
+    })
+    .await
+    .map_err(|e| CaldavError::Other(format!("ICS-Parse-Task fehlgeschlagen: {e}")))?;
 
     log::info!(
         "iCloud Events: {} von {} XML-Eintraegen erfolgreich geparst",
@@ -473,7 +533,12 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
         ics_data.chars().take(200).collect::<String>()
     );
 
-    let calendar: Calendar = match ics_data.parse() {
+    // SEC-02/D-09/D-11: Tiefen-/Groessen-Vorpruefung vor dem rekursiven Parser;
+    // Err zaehlt als uebersprungen (None) und greift in die Loeschsperre.
+    let calendar: Calendar = match crate::ics_guard::parse_calendar_checked(
+        ics_data,
+        crate::ics_guard::MAX_ICS_ENTRY_BYTES,
+    ) {
         Ok(cal) => cal,
         Err(e) => {
             log::warn!(
@@ -1085,6 +1150,119 @@ mod tests {
                       END:VEVENT\r\n\
                       END:VCALENDAR\r\n";
         assert_eq!(extract_uid_from_ics(no_uid), None);
+    }
+
+    /// Ein VCALENDAR mit einem VEVENT, `uid_line` roh eingesetzt (ggf. gefaltet,
+    /// parametrisiert oder klein geschrieben), `eol` als Zeilenende.
+    fn vevent_with_uid_line(uid_line: &str, eol: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR{eol}VERSION:2.0{eol}BEGIN:VEVENT{eol}{uid_line}{eol}\
+             DTSTART:20260601T190000Z{eol}DTEND:20260601T210000Z{eol}\
+             SUMMARY:Test{eol}END:VEVENT{eol}END:VCALENDAR{eol}"
+        )
+    }
+
+    /// VCALENDAR mit `levels` verschachtelten `X-A`-Ebenen (vor dem VEVENT) und
+    /// einem gueltigen VEVENT; Tiefe = 1 + levels.
+    fn deep_vevent_ics(levels: usize) -> String {
+        let mut s = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        for _ in 0..levels {
+            s.push_str("BEGIN:X-A\r\n");
+        }
+        for _ in 0..levels {
+            s.push_str("END:X-A\r\n");
+        }
+        s.push_str(
+            "BEGIN:VEVENT\r\nUID:deep-1\r\nDTSTART:20260601T190000Z\r\n\
+             DTEND:20260601T210000Z\r\nSUMMARY:Tief\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        s
+    }
+
+    /// SEC-02/D-09/D-11: ein zu tief verschachtelter CalDAV-Eintrag wird nicht
+    /// geparst (zaehlt als uebersprungen); Tiefe 8 geht noch durch.
+    #[test]
+    fn ics_guard_caldav_deep_entry_skipped() {
+        assert!(
+            parse_ics_event(&deep_vevent_ics(7)).is_some(),
+            "Positivkontrolle: Tiefe 8 parst"
+        );
+        assert!(
+            parse_ics_event(&deep_vevent_ics(8)).is_none(),
+            "Tiefe 9 muss vor dem Parse abgelehnt werden"
+        );
+    }
+
+    /// SEC-02: ein Eintrag ueber MAX_ICS_ENTRY_BYTES wird nicht geparst.
+    #[test]
+    fn ics_guard_caldav_oversize_entry_skipped() {
+        let big = |n: usize| {
+            format!(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:big-1\r\n\
+                 DTSTART:20260601T190000Z\r\nDTEND:20260601T210000Z\r\nSUMMARY:Gross\r\n\
+                 DESCRIPTION:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                "a".repeat(n)
+            )
+        };
+        let limit = crate::ics_guard::MAX_ICS_ENTRY_BYTES;
+        // Positivkontrolle: deutlich unter dem Limit parst.
+        assert!(parse_ics_event(&big(1000)).is_some());
+        let over = big(limit);
+        assert!(over.len() > limit);
+        assert!(
+            parse_ics_event(&over).is_none(),
+            "Eintrag ueber MAX_ICS_ENTRY_BYTES muss uebersprungen werden"
+        );
+    }
+
+    /// SEC-05/D-12: die UID kommt aus entfaltetem Text (CRLF-, LF-, Tab-Faltung),
+    /// `UID;PARAM=..:` und Kleinschreibung zaehlen, `X-...UID` nicht.
+    #[test]
+    fn uid_unfold_extract_variants() {
+        let crlf = vevent_with_uid_line("UID:abc-123\r\n def-456", "\r\n");
+        assert_eq!(extract_uid_from_ics(&crlf), Some("abc-123def-456".into()));
+
+        let lf = vevent_with_uid_line("UID:abc-123\n def-456", "\n");
+        assert_eq!(extract_uid_from_ics(&lf), Some("abc-123def-456".into()));
+
+        let tab = vevent_with_uid_line("UID:abc-123\r\n\tdef-456", "\r\n");
+        assert_eq!(extract_uid_from_ics(&tab), Some("abc-123def-456".into()));
+
+        let param = vevent_with_uid_line("UID;X-FOO=bar:abc", "\r\n");
+        assert_eq!(extract_uid_from_ics(&param), Some("abc".into()));
+
+        let lower = vevent_with_uid_line("uid:abc", "\r\n");
+        assert_eq!(extract_uid_from_ics(&lower), Some("abc".into()));
+
+        let x_prop = vevent_with_uid_line("X-ALT-UID:zzz\r\nUID:abc", "\r\n");
+        assert_eq!(extract_uid_from_ics(&x_prop), Some("abc".into()));
+
+        let none = vevent_with_uid_line("X-ALT-UID:zzz", "\r\n");
+        assert_eq!(extract_uid_from_ics(&none), None);
+    }
+
+    /// SEC-05 Konsistenz-Pin: wo `parse_ics_event` ein Event liefert, ist die
+    /// fuer die Loesch-Buchhaltung gelesene UID dieselbe wie die des Events.
+    #[test]
+    fn uid_unfold_consistency_pin() {
+        let variants = [
+            ("UID:plain-1", "\r\n"),
+            ("UID:abc-123\r\n def-456", "\r\n"),
+            ("UID:abc-123\n def-456", "\n"),
+            ("UID:abc-123\r\n\tdef-456", "\r\n"),
+            ("UID;X-FOO=bar:param-1", "\r\n"),
+            ("UID;X-FOO=bar:abc-123\r\n def-456", "\r\n"),
+        ];
+        for (uid_line, eol) in variants {
+            let ics = vevent_with_uid_line(uid_line, eol);
+            let ev = parse_ics_event(&ics)
+                .unwrap_or_else(|| panic!("Variante muss parsen: {uid_line:?}"));
+            assert_eq!(
+                extract_uid_from_ics(&ics),
+                Some(ev.uid),
+                "UID-Auslesen muss mit dem geparsten Event uebereinstimmen: {uid_line:?}"
+            );
+        }
     }
 
     #[test]
