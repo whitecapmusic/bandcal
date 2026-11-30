@@ -1881,7 +1881,10 @@ pub(crate) struct BlockerPullOutcome {
     pub(crate) sync_warning: Option<String>,
     pub(crate) cancelled: bool,
     /// Sauberer Lauf: Stale-Delete lief fehlerfrei, kein Abbruch, kein Budget-
-    /// Treffer. Nur dann darf der Aufrufer den CTag speichern.
+    /// Treffer und kein uebersprungener Eintrag MIT UID (dessen Zeilen bleiben
+    /// nur per Schutz-Stempel unveraendert und muessen beim naechsten Lauf neu
+    /// versucht werden, Review WR-01). Nur dann darf der Aufrufer den CTag
+    /// speichern. `clean` steuert ausschliesslich das Speichern des CTags.
     pub(crate) clean: bool,
 }
 
@@ -2110,6 +2113,18 @@ pub(crate) async fn ingest_blocker_events(
         warnings.push(format!("iCloud-Sperrkalender: {w}"));
     }
 
+    // Review WR-01: uebersprungene Eintraege MIT UID (Vorpruefung abgelehnt,
+    // unparsebar, ohne VEVENT mit UID) halten ihre Zeilen per Schutz-Stempel mit
+    // den alten Zeiten. Das muss in der UI sichtbar werden (Sammelzeile, nicht-
+    // fatal) und verhindert das Speichern des CTags (siehe `clean`), damit der
+    // naechste Sync erneut voll zieht. UID-lose Skips melden `sync_warning`.
+    let skipped_with_uid = skipped.len().saturating_sub(skipped_uidless);
+    if skipped_with_uid > 0 {
+        warnings.push(format!(
+            "{skipped_with_uid} iCloud-Sperrtermin(e) konnten nicht gelesen werden und wurden unverändert behalten"
+        ));
+    }
+
     // Titel-Fallback des Mappers bei leerem SUMMARY (`derive_initials("")`, "??").
     // Er ist kein Nutzertitel und darf nie ein Mitglied treffen (T-07-11).
     let empty_title_fallback = crate::caldav::push::derive_initials("");
@@ -2254,7 +2269,11 @@ pub(crate) async fn ingest_blocker_events(
 
     tx.commit().await?;
 
-    let clean = delete_ran && errors.is_empty() && !was_cancelled && !mapped.incomplete_budget;
+    let clean = delete_ran
+        && errors.is_empty()
+        && !was_cancelled
+        && !mapped.incomplete_budget
+        && skipped_with_uid == 0;
 
     Ok(BlockerPullOutcome {
         synced,
@@ -2410,7 +2429,7 @@ pub async fn sync_caldav_blockers_inner(
 
     // D-14: den VOR dem REPORT gelesenen Pull-Schluessel nur nach einem sauberen
     // vollen Lauf merken (keine Fehler, nicht abgebrochen, Loeschung gelaufen,
-    // kein Budget-Treffer). Eigene Blocker-PUTs liefen im full_sync schon VOR
+    // kein Budget-Treffer, kein uebersprungener Eintrag mit UID). Eigene Blocker-PUTs liefen im full_sync schon VOR
     // diesem Pull, der gelesene CTag enthaelt sie also bereits.
     // Review WR-01: ein REPORT ohne Eintraege ueberspringt den Cleanup und ist
     // damit ebenfalls nicht "clean".
@@ -8619,8 +8638,99 @@ mod tests {
                 "verschwundene UID wird im selben Lauf geloescht: {uids:?}"
             );
             assert_eq!(uids.len(), 10, "9 neue + K-deep: {uids:?}");
+            // WR-01: der Skip mit UID ist sichtbar, der CTag wird nicht gespeichert.
+            assert!(
+                resp.warnings
+                    .iter()
+                    .any(|w| w.contains("konnten nicht gelesen werden")),
+                "{:?}",
+                resp.warnings
+            );
             let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
-            assert!(stored.is_some(), "sauberer Lauf speichert den CTag");
+            assert!(stored.is_none(), "Skip mit UID: kein CTag gespeichert");
+        });
+    }
+
+    /// WR-01: ein Eintrag MIT UID, den `ics_guard` ablehnt (Tiefe 9), erscheint als
+    /// deutsche Sammelzeile in `warnings`, seine alte Zeile bleibt unveraendert,
+    /// der CTag wird NICHT gespeichert und der naechste Sync zieht den REPORT
+    /// erneut voll. Die verschwundene UID wird im selben Lauf trotzdem geloescht
+    /// (Stale-Delete mit Schutz-Stempel laeuft weiter). Positivkontrolle: ohne
+    /// unlesbaren Eintrag keine Warnung und der CTag wird gespeichert.
+    #[test]
+    fn blocker_pull_skipped_uid_entry_warns_and_withholds_ctag() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "K-deep").await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            let times_before: (String, String) =
+                sqlx::query_as("SELECT start_at, end_at FROM blockers WHERE feed_uid = 'K-deep'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            fake.set_ctag(Some("b1"));
+            let deep = deep_raw_vevent("UID:K-deep", "MM");
+            set_report_with_extra(&fake, &[("deep-1", deep.as_str())]);
+            let cancel = no_cancel();
+
+            let r1 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 1");
+            assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+            assert_eq!(
+                r1.warnings,
+                vec![
+                    "1 iCloud-Sperrtermin(e) konnten nicht gelesen werden und wurden unverändert behalten"
+                        .to_string()
+                ]
+            );
+            let times_after: (String, String) =
+                sqlx::query_as("SELECT start_at, end_at FROM blockers WHERE feed_uid = 'K-deep'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(times_after, times_before, "alte Zeile bleibt unveraendert");
+            assert!(
+                !caldav_uids(&pool).await.contains(&"V-gone".to_string()),
+                "Stale-Delete lief trotz Skip mit UID"
+            );
+            assert!(
+                load_ctag(&pool, CtagKind::Blockers)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "kein CTag gespeichert"
+            );
+            assert_eq!(fake.counts(), (1, 1));
+
+            // Lauf 2 am selben Tag mit gleichem CTag: voller REPORT, kein Kurzschluss.
+            let r2 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 2");
+            assert!(r2.errors.is_empty(), "{:?}", r2.errors);
+            assert_eq!(fake.counts(), (2, 2), "ohne CTag erneut voller Pull");
+
+            // Positivkontrolle: nur lesbare Eintraege -> keine Warnung, CTag gespeichert.
+            fake.set_report_raw(
+                &nine_valid_entries()
+                    .iter()
+                    .map(|(id, ics)| (id.as_str(), ics.as_str()))
+                    .collect::<Vec<_>>(),
+            );
+            let r3 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 3");
+            assert!(r3.warnings.is_empty(), "{:?}", r3.warnings);
+            assert!(
+                load_ctag(&pool, CtagKind::Blockers)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "sauberer Lauf speichert den CTag"
+            );
         });
     }
 
@@ -8879,7 +8989,9 @@ mod tests {
             )
             .await;
             assert!(out.errors.is_empty(), "{:?}", out.errors);
-            assert!(out.clean, "Delete lief");
+            // Der Delete lief (abc# unten ist weg); der Skip mit UID macht den Lauf
+            // aber nicht "clean" (kein CTag, WR-01).
+            assert!(!out.clean, "Skip mit UID: CTag wird nicht gespeichert");
             let uids = caldav_uids(&pool).await;
             assert!(
                 uids.contains(&"a%_#2027-03-01T18:00:00.000Z".to_string()),
