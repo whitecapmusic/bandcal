@@ -9397,4 +9397,277 @@ mod tests {
             );
         });
     }
+
+    // ----- 07-05 Task 3: Guard B, Einzeltermin-Paritaet, D-04-Vorfilter -----
+
+    /// Festes "jetzt" des Push-SELECTs (vor `FAR_FUTURE_END`, uhrunabhaengig).
+    const PUSH_NOW: &str = "2026-11-27T12:00:00.000Z";
+    const FAR_FUTURE_END: &str = "2099-01-01T00:00:00.000Z";
+
+    /// Blocker-Zeile mit Ende in ferner Zukunft (`feed_id` nur fuer `source = 'feed'`).
+    async fn insert_far_row(
+        pool: &sqlx::SqlitePool,
+        member_id: i64,
+        feed_id: Option<i64>,
+        feed_uid: &str,
+        source: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+             VALUES (?, ?, ?, ?, '2026-06-01T00:00:00.000Z', ?, 'MM')",
+        )
+        .bind(member_id)
+        .bind(feed_id)
+        .bind(feed_uid)
+        .bind(source)
+        .bind(FAR_FUTURE_END)
+        .execute(pool)
+        .await
+        .expect("insert far row");
+    }
+
+    /// Sortierte `feed_uid`s, die der Blocker-Push jetzt senden wuerde.
+    async fn pushed_uids_now(pool: &sqlx::SqlitePool) -> Vec<String> {
+        let rows = fetch_push_blocker_rows_at(pool, PUSH_NOW)
+            .await
+            .expect("push select");
+        let mut uids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.get::<Option<String>, _>("feed_uid"))
+            .collect();
+        uids.sort();
+        uids
+    }
+
+    /// Seed fuer die Guard-B-Tests: Mitglieder 1/2, Feed 10 von Mitglied 1, zwei
+    /// Feed-Instanzzeilen `S#A`/`S#B` von Mitglied 1 und die CalDAV-Zeile `S#A` von
+    /// Mitglied 1 (echter Zwilling) sowie `S#B` von Mitglied 2 (fremder Zwilling).
+    async fn seed_series_twins(pool: &sqlx::SqlitePool) -> (String, String) {
+        insert_member(pool, 1, "Max Muster").await;
+        insert_member(pool, 2, "Kai Kurz").await;
+        sqlx::query(
+            "INSERT INTO member_feeds (id, member_id, url, enabled) \
+             VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("feed 10");
+        let a = series_key("S", WINDOW_MONDAYS[0]);
+        let b = series_key("S", WINDOW_MONDAYS[1]);
+        insert_far_row(pool, 1, Some(10), &a, "feed").await;
+        insert_far_row(pool, 1, Some(10), &b, "feed").await;
+        insert_far_row(pool, 1, None, &a, "caldav").await;
+        insert_far_row(pool, 2, None, &b, "caldav").await;
+        (a, b)
+    }
+
+    /// Guard B / D-17 (beabsichtigte Entdopplung): die Feed-Instanz `S#A` faellt
+    /// aus dem Push, weil dasselbe Mitglied eine CalDAV-Zeile mit identischem
+    /// feed_uid hat; `S#B` bleibt, denn ihr CalDAV-Zwilling gehoert Mitglied 2.
+    #[test]
+    fn push_blocker_select_series_twin_excluded() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (_a, b) = seed_series_twins(&pool).await;
+
+            assert_eq!(
+                pushed_uids_now(&pool).await,
+                vec![b],
+                "S#A (eigener Zwilling) entfaellt, S#B (fremder Zwilling) bleibt"
+            );
+        });
+    }
+
+    /// Reversibilitaet (T-07-12): verschwindet die CalDAV-Zeile `S#A`, erscheint die
+    /// Feed-Zeile `S#A` wieder im SELECT und wird neu gepusht.
+    #[test]
+    fn push_blocker_select_series_twin_removed_repushes() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (a, b) = seed_series_twins(&pool).await;
+            sqlx::query(
+                "DELETE FROM blockers WHERE source = 'caldav' AND member_id = 1 AND feed_uid = ?",
+            )
+            .bind(&a)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let mut expected = vec![a, b];
+            expected.sort();
+            assert_eq!(pushed_uids_now(&pool).await, expected);
+        });
+    }
+
+    /// VEVENT-Block eines Termins am 2027-03-10 mit freien Datumszeilen.
+    fn parity_event(uid: &str, date_lines: &[&str]) -> String {
+        let uid_line = format!("UID:{uid}");
+        let mut lines = vec![uid_line.as_str(), "DTSTAMP:20260101T000000Z"];
+        lines.extend_from_slice(date_lines);
+        lines.push("SUMMARY:MM");
+        vev(&lines)
+    }
+
+    /// (feed_uid, start_at, end_at, all_day) aller caldav-Zeilen, sortiert.
+    async fn caldav_times(pool: &sqlx::SqlitePool) -> Vec<(String, String, String, i64)> {
+        sqlx::query_as(
+            "SELECT feed_uid, start_at, end_at, all_day FROM blockers \
+             WHERE source = 'caldav' ORDER BY feed_uid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    fn times(uid: &str, start: &str, end: &str, all_day: i64) -> (String, String, String, i64) {
+        (uid.to_string(), start.to_string(), end.to_string(), all_day)
+    }
+
+    /// Paritaets-Pin: Einzeltermine behalten nach dem Umbau die Werte des alten
+    /// Pfads (`parse_ics_event` + `date_perhaps_time_to_utc`): UTC -> Berlin-
+    /// Wanduhr, Floating und TZID Europe/Berlin unveraendert, Ganztag mit
+    /// exklusivem DTEND -> Vortag 23:59:59, Ganztag ohne DTEND -> Starttag 23:59:59,
+    /// zeitgebunden ohne DTEND -> +1 h. Die Literale stammen aus dem ALTEN Pfad
+    /// (2027-03-10 liegt vor der Zeitumstellung am 28.03.: Berlin = UTC+1).
+    #[test]
+    fn blocker_pull_parity_single_events() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[
+                parity_event(
+                    "P-utc",
+                    &["DTSTART:20270310T170000Z", "DTEND:20270310T190000Z"],
+                ),
+                parity_event(
+                    "P-float",
+                    &["DTSTART:20270310T180000", "DTEND:20270310T200000"],
+                ),
+                parity_event(
+                    "P-berlin",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DTEND;TZID=Europe/Berlin:20270310T200000",
+                    ],
+                ),
+                parity_event(
+                    "P-allday",
+                    &["DTSTART;VALUE=DATE:20270310", "DTEND;VALUE=DATE:20270311"],
+                ),
+                parity_event("P-allday-noend", &["DTSTART;VALUE=DATE:20270310"]),
+                parity_event("P-noend", &["DTSTART;TZID=Europe/Berlin:20270310T180000"]),
+            ]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let s18 = "2027-03-10T18:00:00.000Z";
+            let e20 = "2027-03-10T20:00:00.000Z";
+            assert_eq!(
+                caldav_times(&pool).await,
+                vec![
+                    times(
+                        "P-allday",
+                        "2027-03-10T00:00:00.000Z",
+                        "2027-03-10T23:59:59.000Z",
+                        1
+                    ),
+                    times(
+                        "P-allday-noend",
+                        "2027-03-10T00:00:00.000Z",
+                        "2027-03-10T23:59:59.000Z",
+                        1
+                    ),
+                    times("P-berlin", s18, e20, 0),
+                    times("P-float", s18, e20, 0),
+                    times("P-noend", s18, "2027-03-10T19:00:00.000Z", 0),
+                    times("P-utc", s18, e20, 0),
+                ]
+            );
+        });
+    }
+
+    /// F3c (bewusste Aenderung gegenueber dem alten Pfad, der `end < start`
+    /// unrepariert speicherte): zeitgebunden mit DTEND < DTSTART oder DTEND ==
+    /// DTSTART -> Ende = Start + 1 h. FEED-06: DTSTART + DURATION wird VOR dem
+    /// 1-h-Fallback ausgewertet.
+    #[test]
+    fn blocker_pull_parity_timed_dtend_repaired() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            let ics = blocker_ics(&[
+                parity_event(
+                    "P-before",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DTEND;TZID=Europe/Berlin:20270310T170000",
+                    ],
+                ),
+                parity_event(
+                    "P-equal",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DTEND;TZID=Europe/Berlin:20270310T180000",
+                    ],
+                ),
+                parity_event(
+                    "P-duration",
+                    &[
+                        "DTSTART;TZID=Europe/Berlin:20270310T180000",
+                        "DURATION:PT2H",
+                    ],
+                ),
+            ]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+
+            let s18 = "2027-03-10T18:00:00.000Z";
+            assert_eq!(
+                caldav_times(&pool).await,
+                vec![
+                    times("P-before", s18, "2027-03-10T19:00:00.000Z", 0),
+                    times("P-duration", s18, "2027-03-10T20:00:00.000Z", 0),
+                    times("P-equal", s18, "2027-03-10T19:00:00.000Z", 0),
+                ]
+            );
+        });
+    }
+
+    /// D-04 (T-07-11): ein eigener Push-Blocker (UID im `caldav_push_log`) erzeugt
+    /// auch als Serie MIT Override keine Zeile; ein anderer Eintrag desselben
+    /// Laufs wird normal importiert.
+    #[test]
+    fn blocker_pull_own_push_prefilter() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                 VALUES ('blocker_segment', 997, 'OWN')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let own_override = vev(&[
+                "UID:OWN",
+                "DTSTAMP:20260101T000000Z",
+                "RECURRENCE-ID;TZID=Europe/Berlin:20270308T180000",
+                "DTSTART;TZID=Europe/Berlin:20270308T190000",
+                "DTEND;TZID=Europe/Berlin:20270308T210000",
+                "SUMMARY:MM",
+            ]);
+            let own_ics = blocker_ics(&[weekly_series("OWN", "MM", &[]), own_override]);
+            let other_ics = blocker_ics(&[single_event("OTHER", Some("MM"), &[])]);
+
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[own_ics, other_ics]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["OTHER"],
+                "eigener Push-Blocker (Serie + Override) erzeugt keine Zeile"
+            );
+        });
+    }
 }
