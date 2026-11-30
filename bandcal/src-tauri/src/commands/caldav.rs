@@ -9042,4 +9042,359 @@ mod tests {
             );
         }
     }
+
+    // ----- 07-05 Task 2 (D-07): jede Loeschsperre einzeln gepinnt -----
+
+    /// Ein Lauf der Naht mit frei waehlbaren Mitgliedern, Budget und Abbruch-Flag.
+    async fn ingest_with(
+        pool: &sqlx::SqlitePool,
+        members: &[(i64, &str)],
+        entries: Vec<crate::caldav::client::RawEntry>,
+        budget: &crate::commands::blockers::MappingBudget,
+        cancel: bool,
+    ) -> BlockerPullOutcome {
+        let members: Vec<(i64, String)> = members
+            .iter()
+            .map(|(id, name)| (*id, name.to_string()))
+            .collect();
+        let (window_start, window_end) = blocker_window();
+        ingest_blocker_events(
+            pool,
+            entries,
+            &members,
+            window_start,
+            window_end,
+            budget,
+            &AtomicBool::new(cancel),
+        )
+        .await
+        .expect("ingest_blocker_events")
+    }
+
+    /// Gemeinsames Setup: Mitglied 1 "Max Muster"; ein sauberer Lauf 1 stempelt
+    /// die Einzeltermine K und V (beide "MM").
+    async fn seed_stamped_k_and_v(pool: &sqlx::SqlitePool) {
+        insert_member(pool, 1, "Max Muster").await;
+        let ics = blocker_ics(&[
+            single_event("K", Some("MM"), &[]),
+            single_event("V", Some("MM"), &[]),
+        ]);
+        let out = run_ingest(pool, &[(1, "Max Muster")], &[ics]).await;
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert!(out.clean, "Lauf 1 ist sauber");
+        assert_eq!(caldav_uids(pool).await, vec!["K", "V"]);
+        let rows = caldav_rows(pool).await;
+        assert!(
+            rows.iter().all(|(_, _, stamp)| stamp.is_some()),
+            "Lauf 1 stempelt: {rows:?}"
+        );
+    }
+
+    /// Lauf-2-Eintrag mit genau dem Einzeltermin `uid` ("MM") im Fenster.
+    fn single_entry(i: usize, uid: &str, summary: &str) -> crate::caldav::client::RawEntry {
+        let ics = blocker_ics(&[single_event(uid, Some(summary), &[])]);
+        raw_entry(i, &ics, Some(uid))
+    }
+
+    /// Lauf 2 liefert nur K, nicht V.
+    fn k_only() -> Vec<crate::caldav::client::RawEntry> {
+        vec![single_entry(0, "K", "MM")]
+    }
+
+    async fn v_exists(pool: &sqlx::SqlitePool) -> bool {
+        caldav_uids(pool).await.contains(&"V".to_string())
+    }
+
+    /// D-07: ein DB-Fehler im Lauf (Mitglied 99 existiert nicht, FKs sind AN) sperrt
+    /// den Delete -- V bleibt, der Lauf ist nicht sauber.
+    #[test]
+    fn blocker_pull_reconcile_upsert_error_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let entries = vec![single_entry(0, "K", "MM + KK")];
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster"), (99, "Kai Kurz")],
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(
+                out.errors.iter().any(|e| e.contains("Mitglied 99")),
+                "FK-Fehler fuer Mitglied 99 erwartet: {:?}",
+                out.errors
+            );
+            assert!(!out.clean);
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "DB-Fehler: V bleibt");
+        });
+    }
+
+    /// D-07: ein Budget-Treffer des Mappers (zwei Okkurrenzen, Obergrenze 1) sperrt
+    /// den Delete. Zwei Stellen halten ihn (Cleanup-Zweig und `protect_overflow`);
+    /// die Revert-Mutation entfernt beide gemeinsam.
+    #[test]
+    fn blocker_pull_reconcile_budget_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let entries = vec![single_entry(0, "K", "MM"), single_entry(1, "K2", "MM")];
+            let tiny = crate::commands::blockers::MappingBudget {
+                max_feed_occurrences: 1,
+                ..crate::commands::blockers::MappingBudget::production()
+            };
+
+            let out = ingest_with(&pool, &[(1, "Max Muster")], entries, &tiny, false).await;
+            assert!(!out.clean, "Budget-Treffer: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "Budget-Treffer: V bleibt");
+        });
+    }
+
+    /// D-07: ein unvollstaendig expandierter Lauf (Serien-Iterationslimit) ist nie
+    /// "clean" und darf den CTag nicht speichern -- auch wenn der Delete (die
+    /// Serie steht in der Schutzmenge) lief: V ist weg, `clean` bleibt false.
+    #[test]
+    fn blocker_pull_reconcile_incomplete_budget_not_clean() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let ics = blocker_ics(&[
+                weekly_series("S", "MM", &[]),
+                single_event("K", Some("MM"), &[]),
+            ]);
+            let entries = vec![raw_entry(0, &ics, Some("S"))];
+            let low_iterations = crate::commands::blockers::MappingBudget {
+                max_series_iterations: 1,
+                ..crate::commands::blockers::MappingBudget::production()
+            };
+
+            let out =
+                ingest_with(&pool, &[(1, "Max Muster")], entries, &low_iterations, false).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(
+                !v_exists(&pool).await,
+                "Delete lief (kein Budget-Treffer des Feeds): V ist weg"
+            );
+            assert!(
+                !out.clean,
+                "unvollstaendige Serien-Expansion: kein sauberer Lauf"
+            );
+        });
+    }
+
+    /// D-07/D-11: Abbruch durch den Nutzer sperrt den Delete. Zwei Pruefungen
+    /// greifen bei `cancel = true` (Schleifenkopf und direkt vor dem Delete); die
+    /// Revert-Mutation entfernt beide gemeinsam.
+    #[test]
+    fn blocker_pull_reconcile_cancel_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                true,
+            )
+            .await;
+            assert!(out.cancelled);
+            assert!(!out.clean);
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "Abbruch: V bleibt");
+        });
+    }
+
+    /// D-07: ein leerer REPORT loescht nichts (er sieht aus wie ein Ausfall).
+    #[test]
+    fn blocker_pull_reconcile_empty_report_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                Vec::new(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(!out.clean, "leerer REPORT: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["K", "V"],
+                "leerer REPORT: K und V bleiben"
+            );
+        });
+    }
+
+    /// D-07: Loeschsperre bei mehr als 10 % unlesbaren Eintraegen. Die zwei
+    /// Tiefe-9-Eintraege tragen eigene UIDs (D1, D2 -- weder K noch V), damit nicht
+    /// die UID-lose Skip-Sperre aus 07-04 den Delete blockiert, sondern allein die
+    /// Loeschsperre greift.
+    #[test]
+    fn blocker_pull_reconcile_suspended_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            let mut entries = vec![single_entry(0, "K", "MM")];
+            for i in 1..=7 {
+                entries.push(single_entry(i, &format!("ev-{i}"), "MM"));
+            }
+            for (i, uid) in [(8, "D1"), (9, "D2")] {
+                let deep = deep_raw_vevent(&format!("UID:{uid}"), "MM");
+                entries.push(raw_entry(i, &deep, Some(uid)));
+            }
+            assert_eq!(entries.len(), 10);
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            let warning = out.sync_warning.expect("sichtbarer Hinweis");
+            assert!(warning.contains("Lösch-Erkennung"), "{warning}");
+            assert!(!out.clean);
+            assert_eq!(out.deleted, 0);
+            assert!(v_exists(&pool).await, "Loeschsperre: V bleibt");
+        });
+    }
+
+    /// Positivkontrolle + Fremdzeilen: der Lauf ist sauber (V wird geloescht), aber
+    /// Feed- und manuelle Blocker desselben Mitglieds ueberleben. Beide tragen eine
+    /// feed_uid (eine NULL-feed_uid ueberlebt `NOT IN` ohnehin).
+    #[test]
+    fn blocker_pull_reconcile_foreign_rows_survive() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, enabled) \
+                 VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, 10, 'F2', 'feed', '2027-03-05T00:00:00.000Z', '2027-03-06T00:00:00.000Z', 'Feed')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+                 VALUES (1, NULL, 'F1', 'manual', '2027-03-07T00:00:00.000Z', '2027-03-08T00:00:00.000Z', 'Manuell')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "Positivkontrolle: der Delete lief");
+            assert!(!v_exists(&pool).await, "Positivkontrolle: V ist weg");
+            let foreign: Vec<(String, String)> = sqlx::query_as(
+                "SELECT source, feed_uid FROM blockers WHERE source <> 'caldav' ORDER BY source",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                foreign,
+                vec![
+                    ("feed".to_string(), "F2".to_string()),
+                    ("manual".to_string(), "F1".to_string())
+                ],
+                "Feed- und manuelle Zeile ueberleben den CalDAV-Pull"
+            );
+        });
+    }
+
+    /// Eigene Push-Blocker: eine CalDAV-Zeile, deren UID im `caldav_push_log` steht
+    /// und nicht im REPORT ist, wird nicht geloescht (Positivkontrolle: V schon).
+    #[test]
+    fn blocker_pull_reconcile_push_log_rows_survive() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            insert_caldav_row(&pool, 1, "P1").await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                 VALUES ('blocker_segment', 998, 'P1')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "Positivkontrolle: der Delete lief");
+            assert!(!v_exists(&pool).await, "Positivkontrolle: V ist weg");
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["K", "P1"],
+                "Push-Log-UID P1 ueberlebt"
+            );
+        });
+    }
+
+    /// RESEARCH F1 (dokumentierte Verhaltensaenderung): CalDAV-Zeilen eines
+    /// inaktiven Mitglieds (nicht in `members`) loescht der naechste saubere Lauf.
+    #[test]
+    fn blocker_pull_reconcile_inactive_member_rows_deleted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_stamped_k_and_v(&pool).await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, active) \
+                 VALUES (2, 'Ina Inaktiv', 'ina@example.com', 0)",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            insert_caldav_row(&pool, 2, "I1").await;
+
+            let out = ingest_with(
+                &pool,
+                &[(1, "Max Muster")],
+                k_only(),
+                &crate::commands::blockers::MappingBudget::production(),
+                false,
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean);
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["K"],
+                "Zeile des inaktiven Mitglieds (I1) und V sind weg"
+            );
+        });
+    }
 }
