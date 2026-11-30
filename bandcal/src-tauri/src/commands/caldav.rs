@@ -445,9 +445,25 @@ async fn blocker_members_fingerprint(db: &sqlx::SqlitePool) -> Result<String> {
     Ok(parts.join(","))
 }
 
-/// Pull-Schluessel des Blocker-Kalenders: CTag plus Mitglieder-Fingerprint.
+/// Version des Blocker-Pull-Algorithmus (D-18). Erhoehen, sobald der Blocker-Pull
+/// aus denselben Kalenderdaten andere Zeilen ableitet (z. B. neue Serien-
+/// oder Zuordnungslogik). Der Wert haengt am Ende des Pull-Schluessels
+/// ([`blockers_pull_key`]): der erste Lauf nach einem Update findet im
+/// CTag-Zustand den Schluessel der Vorversion, umgeht damit den CTag-Kurzschluss
+/// und leitet die Zeilen sofort neu ab, statt erst am Folgetag. Das Altformat ohne
+/// Versions-Segment (`ctag|fingerprint`) gilt implizit als Version 1.
+const BLOCKER_PULL_ALGO_VERSION: &str = "algo2";
+
+/// Pull-Schluessel des Blocker-Kalenders: `ctag|fingerprint|version`. Der CTag
+/// meldet Aenderungen am Kalender, der Mitglieder-Fingerprint Aenderungen der
+/// Kuerzel-Zuordnung und [`BLOCKER_PULL_ALGO_VERSION`] Aenderungen am Algorithmus
+/// selbst; weicht eines davon vom gespeicherten Schluessel ab, laeuft ein voller
+/// Pull. Vergleich und Speichern gehen ausschliesslich ueber diese Funktion.
 fn blockers_pull_key(ctag: &str, members_fingerprint: &str) -> String {
-    format!("{}|{}", ctag, members_fingerprint)
+    format!(
+        "{}|{}|{}",
+        ctag, members_fingerprint, BLOCKER_PULL_ALGO_VERSION
+    )
 }
 
 /// Ergebnis des REPORT-/Upsert-/Zombie-Abschnitts eines Event-Pulls (CAL-05).
@@ -1795,6 +1811,17 @@ pub(crate) const CALDAV_BLOCKER_STALE_DELETE_SQL: &str = "DELETE FROM blockers \
      AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log \
                           WHERE item_type IN ('blocker', 'blocker_segment'))";
 
+/// 07-04 (D-06/D-11, F1a): Schutz-Stempel des Blocker-Pulls. Haelt die Zeilen
+/// einer UID, die der Lauf nicht lesen oder abbilden konnte (uebersprungener
+/// Eintrag, vom Mapper uebersprungene Serie), vor dem Stempel-Delete: die nackte
+/// UID (Einzeltermin) und alle `uid#...`-Instanzen. Bindungen: Generation, uid,
+/// `format!("{uid}#")`. `instr(...) = 1` statt LIKE, weil UIDs Angreiferdaten sind
+/// (ein Muster-Operator laese `%`/`_` als Wildcard und ignoriere die Gross-/
+/// Kleinschreibung); der `#`-Trenner verhindert, dass `abc` auch `abcd#...` haelt.
+/// Nur `source = 'caldav'`.
+pub(crate) const CALDAV_BLOCKER_PROTECT_SQL: &str = "UPDATE blockers SET last_seen_sync = ? \
+     WHERE source = 'caldav' AND (feed_uid = ? OR instr(feed_uid, ?) = 1)";
+
 /// CAL-08 (AUD-025, B10): reine, testbare Kuerzel-Match-Funktion, extrahiert
 /// 1:1 aus `sync_caldav_blockers_inner`'s bisheriger Inline-Logik. Parst das
 /// SUMMARY-Feld eines Pull-Events ("FK + JL" -> ["FK", "JL"]) und loest jedes
@@ -1867,6 +1894,12 @@ struct MergedBlockerEntries {
     /// Kennungen (UID oder href) uebersprungener Eintraege (D-11): Vorpruefung
     /// abgelehnt, unparsebar oder ohne VEVENT mit UID.
     skipped: Vec<String>,
+    /// UIDs (entfaltet, aus `RawEntry.uid`) uebersprungener Eintraege, die eine
+    /// gewinnbare UID tragen -- Schutz-Stempel-Kandidaten (D-06, F1a).
+    skipped_uids: std::collections::BTreeSet<String>,
+    /// Uebersprungene Eintraege OHNE gewinnbare UID: sie lassen sich keinem
+    /// Bestand zuordnen und sperren deshalb den Delete des Laufs.
+    skipped_uidless: usize,
 }
 
 /// Synchroner Teil des Pulls (laeuft in `spawn_blocking`): Vorpruefung + Parse je
@@ -1881,9 +1914,22 @@ fn merge_blocker_entries(
     let mut calendar = Calendar::new();
     let mut parsed_count = 0usize;
     let mut skipped: Vec<String> = Vec::new();
+    let mut skipped_uids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut skipped_uidless = 0usize;
 
     for entry in entries {
         let ident = entry.uid.clone().unwrap_or_else(|| entry.href.clone());
+        // Leere UID (`UID:` ohne Wert) ist keine gewinnbare UID.
+        let skip_uid = entry.uid.clone().filter(|u| !u.is_empty());
+        let mut record_skip = |ident: String| {
+            match &skip_uid {
+                Some(uid) => {
+                    skipped_uids.insert(uid.clone());
+                }
+                None => skipped_uidless += 1,
+            }
+            skipped.push(ident);
+        };
         let parsed = match crate::ics_guard::parse_calendar_checked(
             &entry.ics,
             crate::ics_guard::MAX_ICS_ENTRY_BYTES,
@@ -1895,7 +1941,7 @@ fn merge_blocker_entries(
                     ident,
                     reason
                 );
-                skipped.push(ident);
+                record_skip(ident);
                 continue;
             }
         };
@@ -1924,7 +1970,7 @@ fn merge_blocker_entries(
                 "CalDAV Blocker-Sync: Eintrag {} ohne VEVENT mit UID uebersprungen",
                 ident
             );
-            skipped.push(ident);
+            record_skip(ident);
         }
     }
 
@@ -1932,6 +1978,8 @@ fn merge_blocker_entries(
         calendar,
         parsed_count,
         skipped,
+        skipped_uids,
+        skipped_uidless,
     }
 }
 
@@ -1940,10 +1988,14 @@ fn merge_blocker_entries(
 /// (Serien, Ausnahmen, Absagen) -> Zuordnung je Instanz ueber den eigenen Titel
 /// -> EINE Transaktion mit Stempel-Upsert und gegatetem Stale-Delete.
 ///
-/// Strenge Sperre (T-07-07): uebersprungene Eintraege, Schutz-UIDs des Mappers,
-/// Fehler, Budget-Treffer, Abbruch, Loeschsperre und ein leerer REPORT verhindern
-/// den Delete -- ein Mitglied darf nie still frei erscheinen. Die gezielte
-/// Lockerung per Schutz-Stempel folgt in 07-04.
+/// Delete-Sperre (T-07-07, gelockert in 07-04): Fehler, Budget-Treffer, Abbruch,
+/// Loeschsperre, ein leerer REPORT und ein uebersprungener Eintrag OHNE
+/// gewinnbare UID verhindern den Delete -- ein Mitglied darf nie still frei
+/// erscheinen. Uebersprungene Eintraege MIT UID und vom Mapper uebersprungene
+/// Serien (`protected_uids`) halten ihre Zeilen stattdessen per Schutz-Stempel
+/// ([`CALDAV_BLOCKER_PROTECT_SQL`]); verschwundene UIDs werden im selben sauberen
+/// Lauf geloescht. Mehr als `MAX_PROTECTED_UIDS` Schutz-UIDs oder ein Budget-
+/// Treffer: weder Stempel noch Delete.
 pub(crate) async fn ingest_blocker_events(
     db: &sqlx::SqlitePool,
     entries: Vec<crate::caldav::client::RawEntry>,
@@ -1978,10 +2030,12 @@ pub(crate) async fn ingest_blocker_events(
     .map_err(|e| AppError::Other(format!("ICS-Parse-Task fehlgeschlagen: {e}")))?;
     let parsed_count = merged.parsed_count;
     let skipped = merged.skipped;
+    let skipped_uids = merged.skipped_uids;
+    let skipped_uidless = merged.skipped_uidless;
 
     // D-08/D-09 (CAL-03): Ueberspringquote wie im Event-Pull.
     let suspend_deletion_detection = deletion_detection_suspended(raw_count, parsed_count);
-    let sync_warning: Option<String> = if suspend_deletion_detection {
+    let mut sync_warning: Option<String> = if suspend_deletion_detection {
         let msg = format!(
             "Lösch-Erkennung für diesen Lauf ausgesetzt — {} von {} Kalendereinträgen nicht lesbar",
             raw_count - parsed_count,
@@ -1992,6 +2046,14 @@ pub(crate) async fn ingest_blocker_events(
     } else {
         None
     };
+    // F1a: ein uebersprungener Eintrag ohne gewinnbare UID sperrt den Delete; das
+    // muss sichtbar sein. Der Text der >10-%-Loeschsperre hat Vorrang.
+    if skipped_uidless > 0 && sync_warning.is_none() {
+        sync_warning = Some(
+            "Ein iCloud-Sperrtermin ohne lesbare UID wurde übersprungen; Löschabgleich für diesen Lauf ausgesetzt."
+                .to_string(),
+        );
+    }
 
     // D-01/Q1: ein Mapper-Aufruf ueber alle Eintraege; Panic -> Err, nichts
     // geschrieben (D-18).
@@ -2119,7 +2181,36 @@ pub(crate) async fn ingest_blocker_events(
     // Stale-Delete NUR nach sauberem Lauf (D-07, strenge Sperre).
     let mut deleted = 0usize;
     let mut delete_ran = false;
-    if was_cancelled || cancel.load(Ordering::SeqCst) {
+
+    // D-06/D-11: Schutzmenge = vom Mapper uebersprungene Serien UND uebersprungene
+    // Eintraege mit UID (BTreeSet: dedupliziert, stabile Reihenfolge).
+    let mut protect_uids: std::collections::BTreeSet<&str> =
+        mapped.protected_uids.iter().map(String::as_str).collect();
+    protect_uids.extend(skipped_uids.iter().map(String::as_str));
+    // Budget-Treffer oder zu viele Schutz-UIDs: weder Stempel noch Delete (sichere
+    // Richtung, keine tausende UPDATEs in der Schreibtransaktion; T-07-19).
+    let protect_overflow = mapped.feed_budget_hit
+        || protect_uids.len() > crate::commands::blockers::MAX_PROTECTED_UIDS;
+    let cancelled_now = was_cancelled || cancel.load(Ordering::SeqCst);
+
+    // Schutz-Stempel in derselben Transaktion NACH den Upserts und VOR dem Delete.
+    // Ein Stempelfehler landet in `errors` und sperrt damit den Delete.
+    if !protect_overflow && !cancelled_now && !suspend_deletion_detection && errors.is_empty() {
+        for uid in &protect_uids {
+            if let Err(e) = sqlx::query(CALDAV_BLOCKER_PROTECT_SQL)
+                .bind(&generation)
+                .bind(*uid)
+                .bind(format!("{uid}#"))
+                .execute(&mut *tx)
+                .await
+            {
+                errors.push(format!("Schutz-Stempel-Fehler fuer UID {}: {}", uid, e));
+                break;
+            }
+        }
+    }
+
+    if cancelled_now {
         was_cancelled = true;
         log::info!(
             "CalDAV Blocker-Sync: Reconciliation-Cleanup uebersprungen (Abbruch durch Benutzer)"
@@ -2134,15 +2225,15 @@ pub(crate) async fn ingest_blocker_events(
         log::warn!(
             "CalDAV Blocker-Sync: Mapping-Budget erschoepft - Reconciliation-Cleanup uebersprungen"
         );
-    } else if !mapped.protected_uids.is_empty() {
+    } else if protect_overflow {
         log::warn!(
-            "CalDAV Blocker-Sync: {} Schutz-UIDs - Reconciliation-Cleanup uebersprungen",
-            mapped.protected_uids.len()
+            "CalDAV Blocker-Sync: {} Schutz-UIDs ueber der Obergrenze - Reconciliation-Cleanup uebersprungen",
+            protect_uids.len()
         );
-    } else if !skipped.is_empty() {
+    } else if skipped_uidless > 0 {
         log::warn!(
-            "CalDAV Blocker-Sync: {} uebersprungene Eintraege ({:?}) - Reconciliation-Cleanup uebersprungen",
-            skipped.len(),
+            "CalDAV Blocker-Sync: {} uebersprungene Eintraege ohne UID ({:?}) - Reconciliation-Cleanup uebersprungen",
+            skipped_uidless,
             skipped
         );
     } else {
@@ -2214,7 +2305,9 @@ pub async fn sync_caldav_blockers_inner(
 
     // D-14 / CAL-05: CTag-Kurzschluss auch fuer den Blocker-Kalender. Der Pull-
     // Schluessel enthaelt zusaetzlich den Mitglieder-Fingerprint, weil die
-    // Zuordnung ueber Mitglieds-Kuerzel laeuft. Jeder Fehler -> voller Pull.
+    // Zuordnung ueber Mitglieds-Kuerzel laeuft, und die Algorithmus-Version
+    // (D-18): ein gespeicherter Schluessel der Vorversion erzwingt einmalig einen
+    // vollen Pull. Jeder Fehler -> voller Pull.
     let today = ctag_today(now);
     let current_ctag: Option<String> =
         match caldav::client::fetch_ctag(&client, &calendar_url, &username, &password).await {
@@ -8431,6 +8524,400 @@ mod tests {
                 .filter(|w| w.contains("Zahnarzt") && w.contains("konnte keinem Mitglied"))
                 .collect();
             assert_eq!(matching.len(), 1, "{:?}", out.warnings);
+        });
+    }
+
+    // ----- 07-04 (D-06/D-11, F1a): Bestandsschutz fuer uebersprungene Eintraege -----
+
+    /// Direkt eingefuegte iCloud-Bestandszeile (`source = 'caldav'`, Start in 30
+    /// Tagen, ohne Stempel) fuer Mitglied `member_id`.
+    async fn insert_caldav_row(pool: &sqlx::SqlitePool, member_id: i64, feed_uid: &str) {
+        let start = format_utc_canonical(chrono::Utc::now() + chrono::Duration::days(30));
+        let end = format_utc_canonical(chrono::Utc::now() + chrono::Duration::days(30));
+        sqlx::query(
+            "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
+             VALUES (?, NULL, ?, 'caldav', ?, ?, 'MM')",
+        )
+        .bind(member_id)
+        .bind(feed_uid)
+        .bind(start)
+        .bind(end)
+        .execute(pool)
+        .await
+        .expect("insert caldav row");
+    }
+
+    /// Alle feed_uid der caldav-Zeilen, sortiert.
+    async fn caldav_uids(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT feed_uid FROM blockers WHERE source = 'caldav' ORDER BY feed_uid",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Ein Tiefe-9-Eintrag (VCALENDAR + 8 X-A-Ebenen): `parse_calendar_checked`
+    /// lehnt ihn ab (SEC-02), seine UID-Zeile bleibt fuer `extract_uid_from_ics`
+    /// lesbar. `uid_line` ist die komplette, ggf. gefaltete UID-Zeile.
+    fn deep_raw_vevent(uid_line: &str, summary: &str) -> String {
+        let nest = format!(
+            "VERSION:2.0\r\n{}{}",
+            "BEGIN:X-A\r\n".repeat(8),
+            "END:X-A\r\n".repeat(8)
+        );
+        raw_vevent(uid_line, summary).replacen("VERSION:2.0\r\n", &nest, 1)
+    }
+
+    /// 9 gueltige Einzeltermine "MM" (UIDs `ev-1`..`ev-9`) als (kennung, ICS).
+    fn nine_valid_entries() -> Vec<(String, String)> {
+        (1..=9)
+            .map(|i| (format!("ev-{i}"), raw_vevent(&format!("UID:ev-{i}"), "MM")))
+            .collect()
+    }
+
+    /// Haengt `extra` an die 9 gueltigen Eintraege und setzt den REPORT des Fakes.
+    fn set_report_with_extra(fake: &FakeCaldav, extra: &[(&str, &str)]) {
+        let normals = nine_valid_entries();
+        let mut entries: Vec<(&str, &str)> = normals
+            .iter()
+            .map(|(id, ics)| (id.as_str(), ics.as_str()))
+            .collect();
+        entries.extend_from_slice(extra);
+        fake.set_report_raw(&entries);
+    }
+
+    /// D-06/D-11 (T-07-18): ein unlesbarer Eintrag (Tiefe 9) haelt seine Zeile K
+    /// ueber den Schutz-Stempel seiner UID, waehrend die verschwundene UID V im
+    /// selben sauberen Lauf geloescht wird. Ueber den echten Pull-Pfad.
+    #[test]
+    fn blocker_pull_e2e_skipped_entry_keeps_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "K-deep").await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            fake.set_ctag(Some("b1"));
+            let deep = deep_raw_vevent("UID:K-deep", "MM");
+            set_report_with_extra(&fake, &[("deep-1", deep.as_str())]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            let uids = caldav_uids(&pool).await;
+            assert!(
+                uids.contains(&"K-deep".to_string()),
+                "Zeile des uebersprungenen Eintrags bleibt: {uids:?}"
+            );
+            assert!(
+                !uids.contains(&"V-gone".to_string()),
+                "verschwundene UID wird im selben Lauf geloescht: {uids:?}"
+            );
+            assert_eq!(uids.len(), 10, "9 neue + K-deep: {uids:?}");
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap();
+            assert!(stored.is_some(), "sauberer Lauf speichert den CTag");
+        });
+    }
+
+    // ----- 07-04 (D-18): Algorithmus-Version im Blocker-Pull-Schluessel -----
+
+    /// D-18 (T-07-20): ein gespeicherter Schluessel im Altformat (`ctag|fingerprint`,
+    /// vor Phase 7) erzwingt genau einen vollen Pull trotz gleichem CTag,
+    /// Kalender und Tag; danach gilt der Skip mit der neuen Version wie bisher.
+    #[test]
+    fn blocker_pull_algo_version_legacy_key_forces_full_pull() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            fake.set_ctag(Some("b1"));
+            fake.set_report(&[("blk-1", "MM")]);
+            let cancel = no_cancel();
+
+            // Lauf 1: voller Pull, CTag gespeichert.
+            let r1 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 1");
+            assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+            assert_eq!(fake.counts(), (1, 1));
+            let stored = load_ctag(&pool, CtagKind::Blockers).await.unwrap().unwrap();
+
+            // Gespeicherten Schluessel auf das Altformat zurueckdrehen; Kalender und
+            // Tag bleiben, damit nur der Schluessel abweicht.
+            let fp = blocker_members_fingerprint(&pool).await.unwrap();
+            let legacy = format!("b1|{fp}");
+            store_ctag(
+                &pool,
+                CtagKind::Blockers,
+                &legacy,
+                &stored.calendar,
+                &stored.day,
+            )
+            .await
+            .unwrap();
+
+            // Lauf 2: voller Pull trotz gleichem CTag, Kalender und Tag.
+            let r2 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 2");
+            assert!(r2.errors.is_empty(), "{:?}", r2.errors);
+            assert_eq!(
+                fake.counts(),
+                (2, 2),
+                "Altschluessel erzwingt den REPORT (D-18)"
+            );
+            let after = load_ctag(&pool, CtagKind::Blockers).await.unwrap().unwrap();
+            assert_eq!(after.ctag, blockers_pull_key("b1", &fp));
+            assert_ne!(after.ctag, legacy, "Schluessel im neuen Format gespeichert");
+
+            // Lauf 3: gleiche Version behaelt den Skip.
+            let r3 = sync_caldav_blockers_inner(&pool, &cancel)
+                .await
+                .expect("run 3");
+            assert!(r3.errors.is_empty() && !r3.cancelled);
+            assert_eq!(fake.counts(), (3, 2), "gleiche Version: kein REPORT");
+        });
+    }
+
+    /// D-18: die Version steht am ENDE des Schluessels, damit Asserts auf das
+    /// Praefix `ctag|` weiter gelten und das Altformat nie gleich dem neuen ist.
+    #[test]
+    fn blocker_pull_algo_version_key_suffix() {
+        let fp = "1:MM,2:AB";
+        let key = blockers_pull_key("b1", fp);
+        assert!(key.starts_with(&format!("b1|{fp}|")), "{key}");
+        assert!(key.ends_with(BLOCKER_PULL_ALGO_VERSION), "{key}");
+        assert_ne!(key, format!("b1|{fp}"), "Altformat != aktueller Schluessel");
+    }
+
+    /// REPORT-Eintrag mit frei waehlbarer (ggf. fehlender) UID fuer die HTTP-freie
+    /// Naht; die UID ist die, die `fetch_calendar_entries` entfaltet liefern wuerde.
+    fn raw_entry(i: usize, ics: &str, uid: Option<&str>) -> crate::caldav::client::RawEntry {
+        crate::caldav::client::RawEntry {
+            href: format!("/block/r{i}.ics"),
+            etag: format!("\"r{i}\""),
+            ics: ics.to_string(),
+            uid: uid.map(str::to_string),
+        }
+    }
+
+    /// 9 gueltige Einzeltermine "MM" im Fenster (UIDs `ev-1`..`ev-9`) als Eintraege.
+    fn nine_window_entries() -> Vec<crate::caldav::client::RawEntry> {
+        (1..=9)
+            .map(|i| {
+                let uid = format!("ev-{i}");
+                let ics = blocker_ics(&[single_event(&uid, Some("MM"), &[])]);
+                raw_entry(i, &ics, Some(&uid))
+            })
+            .collect()
+    }
+
+    /// Ein Lauf der Naht mit fertigen Eintraegen (Mitglied 1 "Max Muster") und
+    /// frei waehlbarem Budget.
+    async fn ingest_raw(
+        pool: &sqlx::SqlitePool,
+        entries: Vec<crate::caldav::client::RawEntry>,
+        budget: &crate::commands::blockers::MappingBudget,
+    ) -> BlockerPullOutcome {
+        let (window_start, window_end) = blocker_window();
+        ingest_blocker_events(
+            pool,
+            entries,
+            &[(1, "Max Muster".to_string())],
+            window_start,
+            window_end,
+            budget,
+            &AtomicBool::new(false),
+        )
+        .await
+        .expect("ingest_blocker_events")
+    }
+
+    /// D-06: eine vom Mapper uebersprungene Serie (nicht unterstuetzte RRULE)
+    /// behaelt alle Instanz-Zeilen; verschwundene Einzeltermine werden geloescht.
+    #[test]
+    fn blocker_pull_series_skipped_series_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+
+            // Lauf 1: Serie S (4 Instanzen im Fenster) + Einzeltermin V.
+            let ics1 = blocker_ics(&[
+                weekly_series("S", "MM", &[]),
+                single_event("V", Some("MM"), &[]),
+            ]);
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics1]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            let s_rows: Vec<(i64, String)> = WINDOW_MONDAYS
+                .iter()
+                .map(|d| (1, series_key("S", d)))
+                .collect();
+            let mut expected1 = s_rows.clone();
+            expected1.push((1, "V".to_string()));
+            expected1.sort();
+            assert_eq!(row_keys(&caldav_rows(&pool).await), expected1);
+
+            // Lauf 2: S mit nicht unterstuetzter Frequenz, V fehlt, E ist neu.
+            let skipped_series = vev(&[
+                "UID:S",
+                "DTSTAMP:20260101T000000Z",
+                "DTSTART;TZID=Europe/Berlin:20270104T180000",
+                "DTEND;TZID=Europe/Berlin:20270104T200000",
+                "RRULE:FREQ=FOO",
+                "SUMMARY:MM",
+            ]);
+            let ics2 = blocker_ics(&[skipped_series, single_event("E", Some("MM"), &[])]);
+            let out = run_ingest(&pool, &[(1, "Max Muster")], &[ics2]).await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "sauberer Lauf: Delete lief trotz Schutz-UID");
+
+            let mut expected2 = s_rows;
+            expected2.push((1, "E".to_string()));
+            expected2.sort();
+            assert_eq!(
+                row_keys(&caldav_rows(&pool).await),
+                expected2,
+                "S#-Zeilen bleiben, V verschwindet, E kommt dazu"
+            );
+        });
+    }
+
+    /// SEC-05 nach dem Umbau (E2E ueber FakeCaldav -> fetch_calendar_entries ->
+    /// extract_uid_from_ics): ein uebersprungener Eintrag mit GEFALTETER UID
+    /// schuetzt die Zeile der vollen UID. Ohne Entfaltung stuende nur das
+    /// Praefix der ersten physischen Zeile zur Verfuegung und die Zeile K fiele
+    /// dem Stempel-Delete zum Opfer.
+    #[test]
+    fn blocker_pull_reconcile_folded_uid_skipped_entry_keeps_rows() {
+        block_on(async {
+            const K: &str =
+                "folded-skip-uid-0123456789-abcdefghij-0123456789-klmnopqrstuvwxyz@example.com";
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, K).await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            fake.set_ctag(Some("b1"));
+            // Erste physische Zeile = echtes Praefix von K (kein `#` danach).
+            let deep = deep_raw_vevent(
+                "UID:folded-skip-uid-0123456789-abcdefghij\r\n -0123456789-klmnopqrstuvwxyz@example.com",
+                "MM",
+            );
+            set_report_with_extra(&fake, &[("deep-1", deep.as_str())]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            let uids = caldav_uids(&pool).await;
+            assert!(
+                uids.contains(&K.to_string()),
+                "Zeile der gefalteten UID bleibt: {uids:?}"
+            );
+            assert!(
+                !uids.contains(&"V-gone".to_string()),
+                "verschwundene UID wird im selben Lauf geloescht: {uids:?}"
+            );
+        });
+    }
+
+    /// F1a: ein uebersprungener Eintrag OHNE gewinnbare UID sperrt den Delete:
+    /// V bleibt, der Lauf ist nicht sauber, ein sichtbarer Hinweis steht in
+    /// `sync_warning`.
+    #[test]
+    fn blocker_pull_reconcile_uidless_skip_blocks_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            let mut entries = nine_window_entries();
+            entries.push(raw_entry(10, "THIS IS NOT ICS", None));
+
+            let out = ingest_raw(
+                &pool,
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(!out.clean, "UID-loser Skip: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            let warning = out.sync_warning.expect("sichtbarer Hinweis");
+            assert!(warning.contains("ohne lesbare UID"), "{warning}");
+            assert!(
+                caldav_uids(&pool).await.contains(&"V-gone".to_string()),
+                "Delete gesperrt, V bleibt"
+            );
+        });
+    }
+
+    /// T-07-08: die Schutz-UID `a%_` wird woertlich verglichen. Mit LIKE wuerde
+    /// `a%_#` die Zeile `abc#...` mitschuetzen. Positivkontrolle: die Zeile der
+    /// woertlichen UID bleibt, und der Lauf loescht trotzdem.
+    #[test]
+    fn blocker_pull_reconcile_protect_wildcard_literal() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "abc#2027-03-01T18:00:00.000Z").await;
+            insert_caldav_row(&pool, 1, "a%_#2027-03-01T18:00:00.000Z").await;
+            let mut entries = nine_window_entries();
+            let deep = deep_raw_vevent("UID:a%_", "MM");
+            entries.push(raw_entry(10, &deep, Some("a%_")));
+
+            let out = ingest_raw(
+                &pool,
+                entries,
+                &crate::commands::blockers::MappingBudget::production(),
+            )
+            .await;
+            assert!(out.errors.is_empty(), "{:?}", out.errors);
+            assert!(out.clean, "Delete lief");
+            let uids = caldav_uids(&pool).await;
+            assert!(
+                uids.contains(&"a%_#2027-03-01T18:00:00.000Z".to_string()),
+                "woertliche UID schuetzt ihre Instanz: {uids:?}"
+            );
+            assert!(
+                !uids.contains(&"abc#2027-03-01T18:00:00.000Z".to_string()),
+                "a%_ ist kein Wildcard-Muster: {uids:?}"
+            );
+        });
+    }
+
+    /// T-07-19: ein Budget-Treffer des Mappers setzt weder Stempel noch Delete,
+    /// auch wenn ein uebersprungener Eintrag eine UID traegt.
+    #[test]
+    fn blocker_pull_reconcile_protect_overflow_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "K-deep").await;
+            insert_caldav_row(&pool, 1, "V-gone").await;
+            let mut entries = nine_window_entries();
+            let deep = deep_raw_vevent("UID:K-deep", "MM");
+            entries.push(raw_entry(10, &deep, Some("K-deep")));
+            let tiny = crate::commands::blockers::MappingBudget {
+                max_feed_occurrences: 1,
+                ..crate::commands::blockers::MappingBudget::production()
+            };
+
+            let out = ingest_raw(&pool, entries, &tiny).await;
+            assert!(!out.clean, "Budget-Treffer: kein sauberer Lauf");
+            assert_eq!(out.deleted, 0);
+            let rows = caldav_rows(&pool).await;
+            for uid in ["K-deep", "V-gone"] {
+                let row = rows
+                    .iter()
+                    .find(|(_, u, _)| u == uid)
+                    .unwrap_or_else(|| panic!("{uid} bleibt: {rows:?}"));
+                assert_eq!(row.2, None, "{uid}: kein Schutz-Stempel bei Budget-Treffer");
+            }
         });
     }
 }
