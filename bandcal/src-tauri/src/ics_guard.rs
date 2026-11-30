@@ -14,7 +14,10 @@
 /// Faktor 12 unter der Schwelle und Faktor 2 ueber realen Daten.
 pub(crate) const MAX_ICS_NESTING_DEPTH: usize = 8;
 
-/// Maximale Groesse eines einzelnen CalDAV-REPORT-Eintrags (ein VCALENDAR).
+/// Maximale Groesse eines einzelnen CalDAV-REPORT-Eintrags (ein VCALENDAR) im
+/// **Blocker**-Pull. Der Event-Pull nutzt stattdessen die REPORT-Kappe
+/// `MAX_HTTP_BODY_BYTES` (Review WR-02: Events mit grossen Anhaengen wurden vor
+/// Phase 7 importiert und duerfen nicht still einfrieren).
 ///
 /// Der RDATE/EXDATE-Deckel liegt bei 10 000 Werten je Property (je ca. 25 Byte,
 /// zusammen etwa 250 KB); 1 MiB ist damit vierfache Reserve. Annahme ohne Korpus

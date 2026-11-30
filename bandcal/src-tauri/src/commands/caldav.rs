@@ -7923,6 +7923,47 @@ mod tests {
         )
     }
 
+    /// Wie [`raw_vevent`], mit einer DESCRIPTION von `pad` Byte (simuliert einen
+    /// grossen Inline-Anhang); der Eintrag ist rund `pad` Byte gross.
+    fn raw_vevent_padded(uid_line: &str, summary: &str, pad: usize) -> String {
+        raw_vevent(uid_line, summary).replacen(
+            "END:VEVENT",
+            &format!("DESCRIPTION:{}\r\nEND:VEVENT", "a".repeat(pad)),
+            1,
+        )
+    }
+
+    /// WR-02: der Event-Pull begrenzt einen Eintrag nur durch die REPORT-Kappe.
+    /// Ein Event knapp ueber 1 MiB (`MAX_ICS_ENTRY_BYTES`, Blocker-Limit) wird
+    /// importiert und aktualisiert, nicht eingefroren wie ein uebersprungener.
+    #[test]
+    fn event_pull_accepts_entry_over_blocker_size_limit() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_ctag(Some("c1"));
+            let pad = crate::ics_guard::MAX_ICS_ENTRY_BYTES + 1024;
+            let big = raw_vevent_padded("UID:big-ev", "Gross", pad);
+            assert!(big.len() > crate::ics_guard::MAX_ICS_ENTRY_BYTES);
+            fake.set_report_raw(&[("big-1", big.as_str())]);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(
+                icloud_uids(&pool).await,
+                vec!["big-ev".to_string()],
+                "Event ueber 1 MiB wird im Event-Pull importiert"
+            );
+            let title: String =
+                sqlx::query_scalar("SELECT title FROM icloud_events WHERE uid = 'big-ev'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(title, "Gross");
+        });
+    }
+
     /// SEC-05/D-12: ein Event mit gefalteter UID bleibt nach dem Lauf in
     /// icloud_events (kein Zombie-Delete mit abgeschnittener raw_uids-UID).
     #[test]
@@ -8730,6 +8771,58 @@ mod tests {
                     .unwrap()
                     .is_some(),
                 "sauberer Lauf speichert den CTag"
+            );
+        });
+    }
+
+    /// WR-02: das 1-MiB-Limit (`MAX_ICS_ENTRY_BYTES`) gilt im Blocker-Pull weiter:
+    /// ein Eintrag knapp darueber wird uebersprungen (alte Zeile unveraendert,
+    /// Warnung), die neun lesbaren Eintraege werden importiert.
+    #[test]
+    fn blocker_pull_entry_over_1mib_skipped() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "K-big").await;
+            sqlx::query("UPDATE blockers SET title = 'MM alt' WHERE feed_uid = 'K-big'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            fake.set_ctag(Some("b1"));
+            let big = raw_vevent_padded(
+                "UID:K-big",
+                "MM",
+                crate::ics_guard::MAX_ICS_ENTRY_BYTES + 1024,
+            );
+            assert!(big.len() > crate::ics_guard::MAX_ICS_ENTRY_BYTES);
+            set_report_with_extra(&fake, &[("big-1", big.as_str())]);
+
+            let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("blocker pull");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            let uids = caldav_uids(&pool).await;
+            assert_eq!(uids.len(), 10, "9 lesbare + K-big (alt): {uids:?}");
+            assert!(uids.contains(&"K-big".to_string()));
+            let title: String =
+                sqlx::query_scalar("SELECT title FROM blockers WHERE feed_uid = 'K-big'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                title, "MM alt",
+                "alte Zeile unveraendert, nicht neu importiert"
+            );
+            assert_eq!(
+                resp.warnings
+                    .iter()
+                    .filter(|w| w.contains("konnten nicht gelesen werden"))
+                    .count(),
+                1,
+                "{:?}",
+                resp.warnings
             );
         });
     }

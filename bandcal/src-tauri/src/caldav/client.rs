@@ -457,8 +457,11 @@ pub async fn fetch_calendar_entries(
 /// Fetches the raw entries via [`fetch_calendar_entries`] and parses the
 /// VCALENDAR/VEVENT data of ALL entries in ONE
 /// `tauri::async_runtime::spawn_blocking` (D-09, no async worker is blocked by
-/// the parse of a large REPORT). Parsing goes through `ics_guard` (depth/size
-/// limits, SEC-02) inside [`parse_ics_event`].
+/// the parse of a large REPORT). Parsing goes through `ics_guard` (depth limit,
+/// SEC-02) inside [`parse_ics_event`]. The size limit here is only the REPORT cap
+/// `MAX_HTTP_BODY_BYTES`; the stricter per-entry `MAX_ICS_ENTRY_BYTES` applies to
+/// the blocker pull only (review WR-02: events with large inline attachments
+/// were imported before phase 7 and must not freeze).
 pub async fn fetch_events(
     client: &reqwest::Client,
     calendar_url: &str,
@@ -535,20 +538,20 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
 
     // SEC-02/D-09/D-11: Tiefen-/Groessen-Vorpruefung vor dem rekursiven Parser;
     // Err zaehlt als uebersprungen (None) und greift in die Loeschsperre.
-    let calendar: Calendar = match crate::ics_guard::parse_calendar_checked(
-        ics_data,
-        crate::ics_guard::MAX_ICS_ENTRY_BYTES,
-    ) {
-        Ok(cal) => cal,
-        Err(e) => {
-            log::warn!(
-                "ICS-Parse fehlgeschlagen: {} -- Daten: {}",
-                e,
-                ics_data.chars().take(300).collect::<String>()
-            );
-            return None;
-        }
-    };
+    // Review WR-02: Groessenlimit ist hier nur die REPORT-Kappe, nicht das
+    // 1-MiB-Blocker-Limit -- Events mit grossen Anhaengen parsen wie vor Phase 7.
+    let calendar: Calendar =
+        match crate::ics_guard::parse_calendar_checked(ics_data, MAX_HTTP_BODY_BYTES) {
+            Ok(cal) => cal,
+            Err(e) => {
+                log::warn!(
+                    "ICS-Parse fehlgeschlagen: {} -- Daten: {}",
+                    e,
+                    ics_data.chars().take(300).collect::<String>()
+                );
+                return None;
+            }
+        };
 
     log::debug!("ICS geparst: {} Komponenten", calendar.components.len());
 
@@ -1193,7 +1196,9 @@ mod tests {
         );
     }
 
-    /// SEC-02: ein Eintrag ueber MAX_ICS_ENTRY_BYTES wird nicht geparst.
+    /// SEC-02/WR-02: im Event-Pull gilt nur die REPORT-Kappe `MAX_HTTP_BODY_BYTES`.
+    /// Ein Eintrag knapp ueber `MAX_ICS_ENTRY_BYTES` (1 MiB, Blocker-Limit) wird
+    /// geparst; erst ein Eintrag ueber der REPORT-Kappe wird uebersprungen.
     #[test]
     fn ics_guard_caldav_oversize_entry_skipped() {
         let big = |n: usize| {
@@ -1204,14 +1209,22 @@ mod tests {
                 "a".repeat(n)
             )
         };
-        let limit = crate::ics_guard::MAX_ICS_ENTRY_BYTES;
         // Positivkontrolle: deutlich unter dem Limit parst.
         assert!(parse_ics_event(&big(1000)).is_some());
-        let over = big(limit);
-        assert!(over.len() > limit);
+        // WR-02: knapp ueber 1 MiB ist im Event-Pull erlaubt.
+        let blocker_limit = crate::ics_guard::MAX_ICS_ENTRY_BYTES;
+        let over_blocker_limit = big(blocker_limit);
+        assert!(over_blocker_limit.len() > blocker_limit);
+        assert!(
+            parse_ics_event(&over_blocker_limit).is_some(),
+            "Event-Eintrag ueber 1 MiB muss geparst werden (nur Blocker-Limit)"
+        );
+        // Ueber der REPORT-Kappe wird uebersprungen.
+        let over = big(MAX_HTTP_BODY_BYTES);
+        assert!(over.len() > MAX_HTTP_BODY_BYTES);
         assert!(
             parse_ics_event(&over).is_none(),
-            "Eintrag ueber MAX_ICS_ENTRY_BYTES muss uebersprungen werden"
+            "Eintrag ueber MAX_HTTP_BODY_BYTES muss uebersprungen werden"
         );
     }
 
