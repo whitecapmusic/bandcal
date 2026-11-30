@@ -2008,12 +2008,14 @@ pub(crate) async fn ingest_blocker_events(
     let raw_count = entries.len();
 
     // Alle Lesezugriffe VOR der Transaktion (Testpool: eine Verbindung).
+    // Review WR-03: ein Lesefehler bricht den Pull ab (kein Upsert, kein Delete,
+    // der Aufrufer speichert keinen CTag). Eine leere Menge statt des Fehlers
+    // wuerde eigene Push-Segmente als Fremdblocker importieren.
     let pushed_uids: std::collections::HashSet<String> = sqlx::query_scalar(
         "SELECT caldav_uid FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
     )
     .fetch_all(db)
-    .await
-    .unwrap_or_default()
+    .await?
     .into_iter()
     .collect();
     log::info!(
@@ -9667,6 +9669,64 @@ mod tests {
                 caldav_uids(&pool).await,
                 vec!["OTHER"],
                 "eigener Push-Blocker (Serie + Override) erzeugt keine Zeile"
+            );
+        });
+    }
+
+    /// WR-03: ein Lesefehler beim Laden der eigenen Push-UIDs bricht den Pull ab,
+    /// statt mit leerer Menge eigene Segmente als Fremdblocker zu importieren.
+    /// Die Naht liefert `Err`, schreibt nichts (alte Zeile bleibt, keine neue) und
+    /// der Produktivpfad `sync_caldav_blockers_inner` speichert keinen CTag.
+    #[test]
+    fn blocker_pull_push_uid_read_error_aborts_without_writes() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            insert_caldav_row(&pool, 1, "OLD-row").await;
+            fake.set_ctag(Some("b1"));
+            fake.set_report(&[("blk-1", "MM")]);
+            // Lesefehler simulieren: die Tabelle existiert nicht mehr.
+            sqlx::query("DROP TABLE caldav_push_log")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            // Naht: Err, kein Upsert, kein Delete.
+            let (window_start, window_end) = blocker_window();
+            let ics = blocker_ics(&[single_event("NEW", Some("MM"), &[])]);
+            let res = ingest_blocker_events(
+                &pool,
+                vec![raw_entry(1, &ics, Some("NEW"))],
+                &[(1, "Max Muster".to_string())],
+                window_start,
+                window_end,
+                &crate::commands::blockers::MappingBudget::production(),
+                &AtomicBool::new(false),
+            )
+            .await;
+            assert!(res.is_err(), "Lesefehler muss den Pull abbrechen");
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["OLD-row"],
+                "weder Upsert noch Delete"
+            );
+
+            // Produktivpfad (full_sync ruft genau diese Funktion): Err, kein CTag.
+            let res = sync_caldav_blockers_inner(&pool, &no_cancel()).await;
+            assert!(res.is_err(), "Fehler wird an den Aufrufer weitergereicht");
+            assert_eq!(
+                caldav_uids(&pool).await,
+                vec!["OLD-row"],
+                "auch ueber den Produktivpfad keine Schreibzugriffe"
+            );
+            assert!(
+                load_ctag(&pool, CtagKind::Blockers)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "kein CTag nach abgebrochenem Pull"
             );
         });
     }
