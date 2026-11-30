@@ -7,6 +7,7 @@ mod db;
 mod error;
 pub mod feed_url;
 pub mod ics;
+mod ics_guard;
 mod logging;
 mod native_dialog;
 mod net_safety;

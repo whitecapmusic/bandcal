@@ -1349,11 +1349,18 @@ pub(crate) async fn ingest_feed_body(
 ) -> std::result::Result<(usize, Vec<String>), String> {
     use icalendar::Calendar;
 
-    // Parse ICS
-    let calendar: Calendar = fetched
-        .body
-        .parse()
-        .map_err(|_| "Ungultiges ICS-Format".to_string())?;
+    // Parse ICS (SEC-02: Tiefen-/Groessen-Vorpruefung, Parse in spawn_blocking).
+    // Ein abgelehnter Body verhaelt sich wie ein Parse-Fehler (D-11): Err, die
+    // bestehenden Blocker dieses Feeds bleiben unveraendert.
+    let calendar: Calendar = crate::ics_guard::parse_calendar_guarded(
+        fetched.body,
+        crate::caldav::client::MAX_HTTP_BODY_BYTES,
+    )
+    .await
+    .map_err(|reason| {
+        log::warn!("Feed {}: ICS abgelehnt: {}", feed.id, reason);
+        "Ungultiges ICS-Format".to_string()
+    })?;
 
     // D-18: ein Panic im Mapping bricht nur DIESEN Feed ab (Err), nicht den Sync-Lauf.
     let mapped = guard_mapping(|| {
@@ -6769,6 +6776,82 @@ SUMMARY:23:59 h",
                     .await
                     .expect("event_count");
             assert_eq!(event_count, count_2 as i64);
+        });
+    }
+
+    /// SEC-02 (07-01, D-09/D-11): ein zu tief verschachtelter Feed-Body wird vor
+    /// dem Parse abgelehnt; `ingest_feed_body` verhaelt sich wie bei einem
+    /// Parse-Fehler (`Err`), bestehende Zeilen des Feeds bleiben unveraendert.
+    /// Testtiefe nie ueber 9 (D-14): ohne Vorpruefung parst der Body, es gibt
+    /// keinen echten Stack-Overflow.
+    #[test]
+    fn ics_guard_feed_ingest_rejects_deep_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            let feed = feed_row_with(None, None);
+            let (window_start, window_end) = wide_window();
+
+            let single = |uid: &str| {
+                format!(
+                    "UID:{uid}\nDTSTART:20270301T100000Z\nDTEND:20270301T110000Z\nSUMMARY:Einzel {uid}"
+                )
+            };
+
+            let ok_ics = ics_with(&[&single("U1")]);
+            let (count_1, _w) = ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: ok_ics,
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &MappingBudget::production(),
+            )
+            .await
+            .expect("ingest 1");
+            assert_eq!(count_1, 1);
+            assert_eq!(feed_uids_of_feed_10(&pool).await, vec!["U1".to_string()]);
+
+            // Gesamttiefe 9: VCALENDAR (1) + 8 verschachtelte X-A. Ein
+            // oberstes VEVENT U2 ist vorhanden, damit der Body ohne Guard
+            // tatsaechlich Zeilen erzeugen wuerde.
+            let mut deep = ics_with(&[&single("U2")]);
+            deep = deep.replace("END:VCALENDAR\r\n", "");
+            for _ in 0..8 {
+                deep.push_str("BEGIN:X-A\r\n");
+            }
+            for _ in 0..8 {
+                deep.push_str("END:X-A\r\n");
+            }
+            deep.push_str("END:VCALENDAR\r\n");
+
+            let result = ingest_feed_body(
+                &pool,
+                &feed,
+                FetchedFeed {
+                    body: deep,
+                    etag: None,
+                    last_modified: None,
+                },
+                window_start,
+                window_end,
+                &MappingBudget::production(),
+            )
+            .await;
+            assert_eq!(
+                result.err().as_deref(),
+                Some("Ungultiges ICS-Format"),
+                "Tiefe-9-Body muss vor dem Parse abgelehnt werden"
+            );
+            assert_eq!(
+                feed_uids_of_feed_10(&pool).await,
+                vec!["U1".to_string()],
+                "bestehende Zeile U1 bleibt, U2 wird nicht importiert"
+            );
         });
     }
 
