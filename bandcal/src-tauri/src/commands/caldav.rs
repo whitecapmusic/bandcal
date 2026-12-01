@@ -1098,6 +1098,17 @@ pub async fn sync_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
 ) -> Result<SyncCaldavResponse> {
+    sync_caldav_inner_at(db, cancel, chrono::Utc::now()).await
+}
+
+/// INT-02 (D-08): Sync-Lauf mit injiziertem `now`. Produktiv ruft nur
+/// [`sync_caldav_inner`] mit `Utc::now()`; Tests setzen einen festen Instant
+/// (Sommer-/Winterzeit-Randtests), ohne die Uhr zu beruehren.
+pub async fn sync_caldav_inner_at(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<SyncCaldavResponse> {
     log::info!("CalDAV Sync gestartet");
 
     // Read CalDAV settings
@@ -1151,7 +1162,6 @@ pub async fn sync_caldav_inner(
     };
 
     // Calculate time range: 7 days ago to 1 year from now
-    let now = chrono::Utc::now();
     let start = now - chrono::Duration::days(7);
     let end = now + chrono::Duration::days(365);
 
@@ -7451,6 +7461,105 @@ mod tests {
             );
             assert_eq!(event_sequence(&pool, 1).await, 0);
             assert_eq!(cancel_mail_candidates(&pool).await, vec![2]);
+        });
+    }
+
+    // ----- INT-02: eine Zeitbasis je Lauf (Berlin-Pseudo-UTC gegen Berlin-Spalten) -----
+
+    /// Fester Instant fuer die INT-02-Tests (RFC 3339, UTC).
+    fn int02_instant(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .expect("rfc3339 instant")
+            .to_utc()
+    }
+
+    /// Randtest-Lauf: drei gepushte Events (Berlin-Pseudo-Lage = gepushte Lage,
+    /// absoluter href, mail-bereit), keines im REPORT. Event 1 (A) endet 30 min
+    /// VOR der Berliner Fenstergrenze, Event 2 (B) 30 min DANACH, Event 3 (C)
+    /// genau AUF der Grenze. Ein Lauf mit festem `now`; Erwartung: A und C
+    /// bleiben CONFIRMED (sequence 0), nur B wird abgesagt.
+    async fn int02_boundary_run(
+        now: &str,
+        a: (&str, &str),
+        b: (&str, &str),
+        c: (&str, &str),
+    ) -> (SyncCaldavResponse, sqlx::SqlitePool) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        for (id, (s, e)) in [(1_i64, a), (2, b), (3, c)] {
+            seed_pushed_event_at(
+                &pool,
+                id,
+                &format!("{}/cal/uid-{}.ics", fake.base_url(), id),
+                s,
+                e,
+                Some(s),
+                Some(e),
+            )
+            .await;
+            seed_mail_ready(&pool, id).await;
+        }
+        fake.set_ctag(Some("c1"));
+        fake.set_report(&[("ev-other", "Anderes")]);
+        let r = sync_caldav_inner_at(&pool, &no_cancel(), int02_instant(now))
+            .await
+            .expect("sync");
+        (r, pool)
+    }
+
+    async fn int02_assert_boundary(pool: &sqlx::SqlitePool) {
+        assert_eq!(
+            event_status(pool, 2).await,
+            "CANCELLED",
+            "Gegenprobe: Event 30 min NACH der Berliner Grenze fehlt im REPORT und wird abgesagt"
+        );
+        assert_eq!(
+            event_status(pool, 1).await,
+            "CONFIRMED",
+            "Event endet 30 min VOR der Berliner Untergrenze (liegt nicht im REPORT-Fenster): darf nicht abgesagt werden"
+        );
+        assert_eq!(event_sequence(pool, 1).await, 0);
+        assert_eq!(
+            event_status(pool, 3).await,
+            "CONFIRMED",
+            "Ende == Fensterstart: Gleichheit sagt nicht ab"
+        );
+        assert_eq!(event_sequence(pool, 3).await, 0);
+        assert_eq!(cancel_mail_candidates(pool).await, vec![2]);
+    }
+
+    /// INT-02 (SC2), tracer, Sommerzeit (Versatz 2 h): Berliner Untergrenze =
+    /// 2027-07-08T14:00 Pseudo-UTC.
+    #[test]
+    fn int02_boundary_summer() {
+        block_on(async {
+            let (r, pool) = int02_boundary_run(
+                "2027-07-15T12:00:00Z",
+                ("2027-07-08T12:30:00.000Z", "2027-07-08T13:30:00.000Z"),
+                ("2027-07-08T13:30:00.000Z", "2027-07-08T14:30:00.000Z"),
+                ("2027-07-08T13:00:00.000Z", "2027-07-08T14:00:00.000Z"),
+            )
+            .await;
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            int02_assert_boundary(&pool).await;
+        });
+    }
+
+    /// INT-02 (SC2), Winterzeit (Versatz 1 h): Berliner Untergrenze =
+    /// 2027-01-08T13:00 Pseudo-UTC.
+    #[test]
+    fn int02_boundary_winter() {
+        block_on(async {
+            let (r, pool) = int02_boundary_run(
+                "2027-01-15T12:00:00Z",
+                ("2027-01-08T11:30:00.000Z", "2027-01-08T12:30:00.000Z"),
+                ("2027-01-08T12:30:00.000Z", "2027-01-08T13:30:00.000Z"),
+                ("2027-01-08T12:00:00.000Z", "2027-01-08T13:00:00.000Z"),
+            )
+            .await;
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            int02_assert_boundary(&pool).await;
         });
     }
 
