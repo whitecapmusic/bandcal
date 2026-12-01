@@ -3995,7 +3995,8 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
     let mut pushed_hashes: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut to_push: Vec<(i64, &caldav::push::Segment)> = Vec::new();
     for seg in segments {
-        let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
+        let seg_hash =
+            caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials, seg.all_day);
         if !force && existing_ids.contains(&seg_hash) {
             pushed_hashes.insert(seg_hash);
         } else {
@@ -5400,7 +5401,7 @@ mod tests {
     }
 
     fn cal04_hash(seg: &caldav::push::Segment) -> i64 {
-        caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials)
+        caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials, seg.all_day)
     }
 
     async fn cal04_seed_old_row(pool: &sqlx::SqlitePool, id: i64) {

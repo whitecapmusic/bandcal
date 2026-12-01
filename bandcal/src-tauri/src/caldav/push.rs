@@ -99,7 +99,15 @@ pub fn detect_initials_collisions(member_names: &[String]) -> Vec<(String, Vec<S
 /// `Hash` trait here: it appends a 0xFF terminator whose exact form is not part
 /// of any stability guarantee. The 63-bit mask keeps the value a non-negative
 /// SQLite INTEGER. The ID is an identifier, not a security hash.
-pub fn compute_segment_hash(start: &str, end: &str, initials: &[String]) -> i64 {
+///
+/// INT-04 / D-17: `all_day` flows into the hash ONLY when true (byte 0x01 plus
+/// `SEP`, appended after the initials). Why only for true: the IDs of timed
+/// segments stay byte-identical to the pre-INT-04 IDs, so no full re-push of the
+/// whole blocker calendar happens. Only all-day segments get a new ID (one-time
+/// re-push, additive); their old rows are removed by the orphan phase of the
+/// next error-free run. Without the flag an all-day and a timed segment with
+/// identical strings and initials collided on one ID.
+pub fn compute_segment_hash(start: &str, end: &str, initials: &[String], all_day: bool) -> i64 {
     const SEP: u8 = 0x1F;
     let mut hasher = FnvHasher::default();
     hasher.write(start.as_bytes());
@@ -109,6 +117,9 @@ pub fn compute_segment_hash(start: &str, end: &str, initials: &[String]) -> i64 
     for ini in initials {
         hasher.write(ini.as_bytes());
         hasher.write(&[SEP]);
+    }
+    if all_day {
+        hasher.write(&[0x01, SEP]);
     }
     (hasher.finish() as i64) & 0x7FFFFFFFFFFFFFFF
 }
@@ -824,19 +835,35 @@ mod tests {
             "2026-03-14T18:00:00Z",
             "2026-03-14T22:00:00Z",
             &["FK".to_string(), "JL".to_string()],
+            false,
         );
         assert_eq!(h, 3171956873123125855);
+        assert!(h >= 0, "63-bit mask keeps the ID non-negative");
+    }
+
+    /// INT-04 / D-17: Ganztags-Variante der Known-Answer-Eingabe. Literal
+    /// unabhaengig per Python-FNV-1a-64 ueber start SEP end SEP "FK" SEP "JL"
+    /// SEP 0x01 SEP gerechnet (63-Bit-Maske), nicht aus dem Programmlauf kopiert.
+    #[test]
+    fn cal04_segment_hash_known_answer_all_day() {
+        let h = compute_segment_hash(
+            "2026-03-14T18:00:00Z",
+            "2026-03-14T22:00:00Z",
+            &["FK".to_string(), "JL".to_string()],
+            true,
+        );
+        assert_eq!(h, 3620528993460825951);
         assert!(h >= 0, "63-bit mask keeps the ID non-negative");
     }
 
     /// CAL-04: field separators prevent boundary collisions.
     #[test]
     fn cal04_segment_hash_field_boundaries() {
-        let a = compute_segment_hash("ab", "c", &[]);
-        let b = compute_segment_hash("a", "bc", &[]);
+        let a = compute_segment_hash("ab", "c", &[], false);
+        let b = compute_segment_hash("a", "bc", &[], false);
         assert_ne!(a, b);
-        let c = compute_segment_hash("s", "e", &["AB".to_string(), "C".to_string()]);
-        let d = compute_segment_hash("s", "e", &["A".to_string(), "BC".to_string()]);
+        let c = compute_segment_hash("s", "e", &["AB".to_string(), "C".to_string()], false);
+        let d = compute_segment_hash("s", "e", &["A".to_string(), "BC".to_string()], false);
         assert_ne!(c, d);
     }
 
