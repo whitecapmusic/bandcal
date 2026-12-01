@@ -3955,6 +3955,36 @@ pub(crate) async fn push_blockers_to_caldav_inner(
     })
 }
 
+/// INT-04 / D-18: must an old segment (orphan) stay on the remote because it
+/// overlaps the range of a segment that could not be built in this run?
+///
+/// `failed` holds the cover ranges of the deterministically broken segments; a
+/// `None` side there means unbounded (unparseable). An orphan whose stored range
+/// is unknown (`None` side, e.g. a pre-migration row) is kept (fail-closed).
+/// Overlap is closed (`ps <= fe && pe >= fs`), so touching ranges also keep the
+/// orphan. Both sides are canonical `.000Z` strings, so string comparison is
+/// chronological.
+///
+/// Soundness (no gap): every point in time that an old segment O covered before
+/// the run and that the failed new segment N should cover after it lies in
+/// O ∩ N, so O and N overlap and O stays. Without a known range of O overlap is
+/// assumed. Orphans that overlap no failed segment contribute nothing to a gap
+/// and are cleaned up as usual.
+pub(crate) fn segment_orphan_must_stay(
+    orphan_start: Option<&str>,
+    orphan_end: Option<&str>,
+    failed: &[(Option<String>, Option<String>)],
+) -> bool {
+    let (Some(ps), Some(pe)) = (orphan_start, orphan_end) else {
+        return true;
+    };
+    failed.iter().any(|(fs, fe)| {
+        let starts_before_end = fe.as_deref().is_none_or(|fe| ps <= fe);
+        let ends_after_start = fs.as_deref().is_none_or(|fs| pe >= fs);
+        starts_before_end && ends_after_start
+    })
+}
+
 /// CAL-04: pushes the merged blocker segments and reconciles the remote.
 ///
 /// * Segment IDs are content-derived (FNV, see `compute_segment_hash`): a segment
@@ -3969,6 +3999,11 @@ pub(crate) async fn push_blockers_to_caldav_inner(
 ///   replacement PUT would leave a gap in the availability shown in iCloud.
 ///   A cancel between PUT and orphan phase leaves old and new segments
 ///   (duplicates, never gaps); the next complete run removes the old ones.
+/// * INT-04 / D-18: a segment whose ICS cannot be built (deterministic, checked
+///   up front) does NOT block the orphan phase for good. Orphans that overlap its
+///   range, or whose stored range is unknown, stay (`segment_orphan_must_stay`);
+///   all others are deleted. The error is still reported. Transient PUT errors
+///   keep the full lock above.
 ///
 /// `pushed` counts real PUTs only, skipped segments are not included.
 pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
@@ -3995,9 +4030,33 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
     let mut pushed_hashes: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut to_push: Vec<(i64, &caldav::push::Segment)> = Vec::new();
     for seg in segments {
-        let seg_hash = caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials);
+        let seg_hash =
+            caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials, seg.all_day);
         if !force && existing_ids.contains(&seg_hash) {
             pushed_hashes.insert(seg_hash);
+            // INT-04: Bestandszeilen (vor der Migration gepusht) haben keinen
+            // Zeitraum. Beim Ueberspringen nachtragen, damit der Bereichsschutz
+            // sie spaeter nicht als "unbekannt" (fail-closed) behalten muss.
+            // Nur wenn noch NULL; ein DB-Fehler laesst NULL stehen (fail-closed).
+            let (cover_start, cover_end) =
+                caldav::push::segment_cover_range(&seg.start, &seg.end, seg.all_day);
+            if let Err(e) = sqlx::query(
+                "UPDATE caldav_push_log SET pushed_start_at = ?, pushed_end_at = ? \
+                 WHERE item_type = 'blocker_segment' AND item_id = ? \
+                 AND pushed_start_at IS NULL",
+            )
+            .bind(cover_start)
+            .bind(cover_end)
+            .bind(seg_hash)
+            .execute(db)
+            .await
+            {
+                log::warn!(
+                    "CalDAV Blocker-Push: Zeitraum von Segment {} nicht nachgetragen: {}",
+                    seg_hash,
+                    e
+                );
+            }
         } else {
             to_push.push((seg_hash, seg));
         }
@@ -4005,6 +4064,8 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
 
     let total_to_push = to_push.len();
     let mut segment_push_failed = false;
+    // INT-04 / D-18: Zeitraeume deterministisch nicht baubarer Segmente.
+    let mut failed_ranges: Vec<(Option<String>, Option<String>)> = Vec::new();
     for (idx, (seg_hash, seg)) in to_push.iter().enumerate() {
         // D-13 (Phase 14): cancel check per segment
         if cancel.load(Ordering::SeqCst) {
@@ -4024,6 +4085,33 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
         }
         let seg_uid = format!("bandcal-segment-{}@bandcal.app", seg_hash);
         let summary = seg.initials.join(" + ");
+
+        // INT-04 / D-18: Vorab-Validierung, gemeinsame Naht fuer HttpPushRemote
+        // (build_segment_ics ist dort Teil des PUT-Pfads) und FakeRemote. Ein ICS,
+        // das nicht baubar ist, scheitert bei jedem Lauf gleich (deterministisch):
+        // kein PUT-Versuch, kein `segment_push_failed`, nur Bereichsschutz.
+        if let Err(e) =
+            caldav::push::build_segment_ics(&seg_uid, &summary, &seg.start, &seg.end, seg.all_day)
+        {
+            failed_ranges.push(caldav::push::segment_cover_range(
+                &seg.start,
+                &seg.end,
+                seg.all_day,
+            ));
+            errors.push(format!(
+                "Segment {} konnte nicht für iCloud erstellt werden: {}",
+                summary, e
+            ));
+            // W1: Fortschritt auch fuer uebersprungene (kaputte) Segmente.
+            crate::commands::sync::emit_progress(
+                app,
+                crate::commands::sync::SyncPhase::Icloud,
+                "Blocker werden gepusht…",
+                Some(idx + 1),
+                Some(total_to_push),
+            );
+            continue;
+        }
 
         match remote
             .put_segment(
@@ -4084,10 +4172,12 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
     }
 
     // Orphan cleanup: remove segments no longer computed
-    let all_segment_logs =
-        sqlx::query("SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'")
-            .fetch_all(db)
-            .await?;
+    let all_segment_logs = sqlx::query(
+        "SELECT item_id, pushed_start_at, pushed_end_at FROM caldav_push_log \
+         WHERE item_type = 'blocker_segment'",
+    )
+    .fetch_all(db)
+    .await?;
 
     for seg_log in &all_segment_logs {
         // D-13 (Phase 14): cancel check per orphan
@@ -4103,6 +4193,25 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
         }
         let item_id: i64 = seg_log.get("item_id");
         if !pushed_hashes.contains(&item_id) {
+            // INT-04 / D-18: Bereichsschutz nur, wenn ein Segment deterministisch
+            // nicht gebaut werden konnte.
+            if !failed_ranges.is_empty() {
+                let orphan_start: Option<String> = seg_log.get("pushed_start_at");
+                let orphan_end: Option<String> = seg_log.get("pushed_end_at");
+                if segment_orphan_must_stay(
+                    orphan_start.as_deref(),
+                    orphan_end.as_deref(),
+                    &failed_ranges,
+                ) {
+                    log::info!(
+                        "Orphan-Cleanup: Segment {} bleibt (Zeitraum {:?}..{:?} ueberlappt ein nicht baubares Segment oder ist unbekannt)",
+                        item_id,
+                        orphan_start,
+                        orphan_end
+                    );
+                    continue;
+                }
+            }
             match remote.delete_item(db, "blocker_segment", item_id).await {
                 Ok(()) => deleted += 1,
                 Err(e) => errors.push(format!("Cleanup Segment {}: {}", item_id, e)),
@@ -5291,9 +5400,9 @@ mod tests {
             seg_hash: i64,
             uid: &str,
             _summary: &str,
-            _start: &str,
-            _end: &str,
-            _all_day: bool,
+            start: &str,
+            end: &str,
+            all_day: bool,
         ) -> std::result::Result<(), String> {
             if self.fail_puts.contains(&seg_hash) {
                 return Err("fake: PUT abgelehnt".to_string());
@@ -5313,6 +5422,9 @@ mod tests {
                 uid,
                 &href,
                 &Some("fake-etag".to_string()),
+                start,
+                end,
+                all_day,
             )
             .await?;
             if let Some((n, flag)) = &self.cancel_after_puts {
@@ -5400,7 +5512,7 @@ mod tests {
     }
 
     fn cal04_hash(seg: &caldav::push::Segment) -> i64 {
-        caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials)
+        caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials, seg.all_day)
     }
 
     async fn cal04_seed_old_row(pool: &sqlx::SqlitePool, id: i64) {
@@ -5427,6 +5539,330 @@ mod tests {
                 .collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// INT-04 / D-17: ein Ganztags- und ein Zeitsegment mit gleichen Strings und
+    /// Kuerzeln muessen verschiedene IDs bekommen und beide gepusht werden.
+    #[test]
+    fn int04_segment_all_day_distinct_ids() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let segs = vec![
+                caldav::push::Segment {
+                    start: "2026-06-01T00:00:00.000Z".to_string(),
+                    end: "2026-06-01T23:59:59.000Z".to_string(),
+                    initials: vec!["MM".to_string()],
+                    all_day: false,
+                },
+                caldav::push::Segment {
+                    start: "2026-06-01T00:00:00.000Z".to_string(),
+                    end: "2026-06-01T23:59:59.000Z".to_string(),
+                    initials: vec!["MM".to_string()],
+                    all_day: true,
+                },
+            ];
+
+            let remote = FakeRemote::new();
+            let r = run_segment_push(&pool, &remote, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            let put_ids: Vec<i64> = remote
+                .calls()
+                .iter()
+                .filter_map(|c| match c {
+                    FakeCall::Put(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(put_ids.len(), 2, "beide Segmente werden gepusht");
+            assert_ne!(put_ids[0], put_ids[1], "all_day trennt die IDs");
+            assert_eq!(r.pushed, 2);
+            assert_eq!(cal04_log_ids(&pool).await.len(), 2, "zwei Log-Zeilen");
+        });
+    }
+
+    /// INT-04 / D-18: Wahrheitstabelle der Ueberlappungspruefung.
+    #[test]
+    fn segment_orphan_must_stay_table() {
+        let s = |x: &str| Some(x.to_string());
+        let failed = vec![(s("2026-06-10T00:00:00.000Z"), s("2026-06-12T23:59:59.999Z"))];
+        // Orphan ohne bekannten Zeitraum: fail-closed.
+        assert!(segment_orphan_must_stay(None, None, &failed));
+        assert!(segment_orphan_must_stay(
+            Some("2026-01-01T00:00:00.000Z"),
+            None,
+            &failed
+        ));
+        // Disjunkt davor / danach.
+        assert!(!segment_orphan_must_stay(
+            Some("2026-05-01T10:00:00.000Z"),
+            Some("2026-05-01T12:00:00.000Z"),
+            &failed
+        ));
+        assert!(!segment_orphan_must_stay(
+            Some("2026-06-13T00:00:00.000Z"),
+            Some("2026-06-13T12:00:00.000Z"),
+            &failed
+        ));
+        // Randberuehrung (pe == fs bzw. ps == fe) haelt den Orphan.
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-09T00:00:00.000Z"),
+            Some("2026-06-10T00:00:00.000Z"),
+            &failed
+        ));
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-12T23:59:59.999Z"),
+            Some("2026-06-14T00:00:00.000Z"),
+            &failed
+        ));
+        // Echte Ueberlappung.
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-11T00:00:00.000Z"),
+            Some("2026-06-11T01:00:00.000Z"),
+            &failed
+        ));
+        // Offenes Ende des kaputten Segments: alles ab fs ueberlappt.
+        let open_end = vec![(s("2026-06-10T00:00:00.000Z"), None)];
+        assert!(segment_orphan_must_stay(
+            Some("2027-01-01T00:00:00.000Z"),
+            Some("2027-01-01T01:00:00.000Z"),
+            &open_end
+        ));
+        assert!(!segment_orphan_must_stay(
+            Some("2026-05-01T10:00:00.000Z"),
+            Some("2026-05-01T12:00:00.000Z"),
+            &open_end
+        ));
+        // Offener Anfang.
+        let open_start = vec![(None, s("2026-06-10T00:00:00.000Z"))];
+        assert!(segment_orphan_must_stay(
+            Some("2020-01-01T00:00:00.000Z"),
+            Some("2020-01-01T01:00:00.000Z"),
+            &open_start
+        ));
+        // Mehrere kaputte Segmente: ein Treffer genuegt.
+        let two = vec![
+            (s("2026-01-01T00:00:00.000Z"), s("2026-01-01T23:59:59.999Z")),
+            (s("2026-06-10T00:00:00.000Z"), s("2026-06-12T23:59:59.999Z")),
+        ];
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-11T00:00:00.000Z"),
+            Some("2026-06-11T01:00:00.000Z"),
+            &two
+        ));
+    }
+
+    /// INT-04 / D-18: Alt-Zeile mit gespeichertem Zeitraum (Berlin-Pseudo-UTC).
+    async fn int04_seed_old_row_range(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        range: Option<(&str, &str)>,
+    ) {
+        cal04_seed_old_row(pool, id).await;
+        if let Some((s, e)) = range {
+            sqlx::query(
+                "UPDATE caldav_push_log SET pushed_start_at = ?, pushed_end_at = ? \
+                 WHERE item_type = 'blocker_segment' AND item_id = ?",
+            )
+            .bind(s)
+            .bind(e)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("seed old row range");
+        }
+    }
+
+    async fn int04_row_range(pool: &sqlx::SqlitePool, id: i64) -> (Option<String>, Option<String>) {
+        let row = sqlx::query(
+            "SELECT pushed_start_at, pushed_end_at FROM caldav_push_log \
+             WHERE item_type = 'blocker_segment' AND item_id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("read row range");
+        (row.get("pushed_start_at"), row.get("pushed_end_at"))
+    }
+
+    /// Gueltiges Zeitsegment V (2026-05-20) und deterministisch kaputtes
+    /// Ganztags-Segment B (unparsebares Enddatum).
+    fn int04_valid_and_broken() -> (caldav::push::Segment, caldav::push::Segment) {
+        (
+            caldav::push::Segment {
+                start: "2026-05-20T10:00:00.000Z".to_string(),
+                end: "2026-05-20T12:00:00.000Z".to_string(),
+                initials: vec!["AA".to_string()],
+                all_day: false,
+            },
+            caldav::push::Segment {
+                start: "2026-06-10T00:00:00.000Z".to_string(),
+                end: "2026-13-99T00:00:00.000Z".to_string(),
+                initials: vec!["BB".to_string()],
+                all_day: true,
+            },
+        )
+    }
+
+    async fn int04_seed_three_old_rows(pool: &sqlx::SqlitePool) {
+        int04_seed_old_row_range(
+            pool,
+            901,
+            Some(("2026-06-12T00:00:00.000Z", "2026-06-12T23:59:59.999Z")),
+        )
+        .await;
+        int04_seed_old_row_range(
+            pool,
+            902,
+            Some(("2026-05-01T10:00:00.000Z", "2026-05-01T12:00:00.000Z")),
+        )
+        .await;
+        int04_seed_old_row_range(pool, 903, None).await;
+    }
+
+    /// INT-04 / D-18, ROADMAP SC4: ein deterministisch kaputtes Segment sperrt
+    /// nur die Orphans, die seine Luecke decken wuerden.
+    #[test]
+    fn int04_segment_broken_does_not_block_cleanup() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (v, b) = int04_valid_and_broken();
+            let segs = vec![v.clone(), b];
+            int04_seed_three_old_rows(&pool).await;
+
+            let remote = FakeRemote::new();
+            let r = run_segment_push(&pool, &remote, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            let calls = remote.calls();
+            let puts: Vec<&FakeCall> = calls
+                .iter()
+                .filter(|c| matches!(c, FakeCall::Put(_)))
+                .collect();
+            assert_eq!(puts, vec![&FakeCall::Put(cal04_hash(&v))], "Put nur fuer V");
+            let deletes: Vec<&FakeCall> = calls
+                .iter()
+                .filter(|c| matches!(c, FakeCall::Delete(..)))
+                .collect();
+            assert_eq!(
+                deletes,
+                vec![&FakeCall::Delete("blocker_segment".to_string(), 902)],
+                "nur der nicht ueberlappende Orphan 902 wird geloescht"
+            );
+            assert_eq!(r.deleted, 1);
+            let mut expected = vec![901, 903, cal04_hash(&v)];
+            expected.sort_unstable();
+            assert_eq!(cal04_log_ids(&pool).await, expected, "901/903 bleiben");
+            assert!(
+                r.errors
+                    .iter()
+                    .any(|e| e.contains("nicht für iCloud erstellt")),
+                "deutsche Fehlermeldung: {:?}",
+                r.errors
+            );
+        });
+    }
+
+    /// T-05-20 bleibt: ein transienter PUT-Fehler sperrt den Cleanup komplett,
+    /// auch gegen einen disjunkten Orphan und trotz kaputtem Segment.
+    #[test]
+    fn int04_segment_transient_failure_still_blocks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (v, b) = int04_valid_and_broken();
+            let segs = vec![v.clone(), b];
+            int04_seed_three_old_rows(&pool).await;
+
+            let mut remote = FakeRemote::new();
+            remote.fail_puts.insert(cal04_hash(&v));
+            let r = run_segment_push(&pool, &remote, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                remote.delete_count(),
+                0,
+                "keine Deletes: {:?}",
+                remote.calls()
+            );
+            assert_eq!(cal04_log_ids(&pool).await, vec![901, 902, 903]);
+            assert_eq!(r.deleted, 0);
+            assert!(!r.errors.is_empty());
+        });
+    }
+
+    /// Edge INT-04 idempotency: ein zweiter Lauf mit demselben kaputten Segment
+    /// liefert dasselbe Ergebnis ohne weitere Remote-Aufrufe.
+    #[test]
+    fn int04_segment_idempotent() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (v, b) = int04_valid_and_broken();
+            let segs = vec![v.clone(), b];
+            int04_seed_three_old_rows(&pool).await;
+
+            let first = FakeRemote::new();
+            let r1 = run_segment_push(&pool, &first, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            let second = FakeRemote::new();
+            let r2 = run_segment_push(&pool, &second, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            assert!(
+                second.calls().is_empty(),
+                "zweiter Lauf ohne Remote-Aufrufe: {:?}",
+                second.calls()
+            );
+            assert_eq!((r2.pushed, r2.deleted), (0, 0));
+            assert_eq!(r1.errors, r2.errors, "gleiche Fehlermeldung");
+            let mut expected = vec![901, 903, cal04_hash(&v)];
+            expected.sort_unstable();
+            assert_eq!(cal04_log_ids(&pool).await, expected);
+        });
+    }
+
+    /// Ein uebersprungenes Bestandssegment ohne Zeitraum bekommt ihn nachgetragen.
+    #[test]
+    fn int04_segment_skip_backfills_range() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (v, _) = int04_valid_and_broken();
+            cal04_seed_old_row(&pool, cal04_hash(&v)).await;
+            assert_eq!(int04_row_range(&pool, cal04_hash(&v)).await, (None, None));
+
+            let remote = FakeRemote::new();
+            let r = run_segment_push(
+                &pool,
+                &remote,
+                std::slice::from_ref(&v),
+                false,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+
+            assert!(remote.calls().is_empty(), "V wird uebersprungen");
+            assert_eq!(r.pushed, 0);
+            assert_eq!(
+                int04_row_range(&pool, cal04_hash(&v)).await,
+                (
+                    Some("2026-05-20T10:00:00.000Z".to_string()),
+                    Some("2026-05-20T12:00:00.000Z".to_string())
+                ),
+                "Zeitraum nachgetragen"
+            );
+        });
     }
 
     /// CAL-04 seam: the second run through run_segment_push (the function
