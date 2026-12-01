@@ -788,8 +788,20 @@ pub(crate) async fn finish_hard_delete(
 }
 
 /// Quell-Kopie eines weitergeleiteten Termins bei "Absagen+Loeschen" (Schritte 5
-/// und 6 von `cancel_and_delete_event`, unveraendert aus dem Command herausgeloest).
-/// Best-effort-DELETE der iCloud-Quelle, danach die Soft-Suppression am Forward.
+/// und 6 von `cancel_and_delete_event`, D-13b).
+///
+/// Der Tombstone in `caldav_source_tombstones` ist der Retry-Traeger fuer den
+/// Quell-DELETE: scheitert dieser, ist die Verbindung weg oder sind die Settings
+/// nicht lesbar (z.B. Passwort nicht entschluesselbar), bleibt er stehen und der
+/// naechste Sync holt den DELETE nach. Der credentialed DELETE selbst laeuft
+/// ausschliesslich in `caldav::retry_source_tombstones` -- ueber `resolve_url` (H02)
+/// mit erzwungenem Host-Abgleich; hier gibt es keinen eigenen DELETE.
+/// Der Re-Import ist doppelt gesperrt: Suppression am Forward (hier) und der
+/// Pull-Filter fuer Tombstone-UIDs.
+///
+/// Reihenfolge (bewusst): Tombstone und Suppression stehen LOKAL fest, bevor
+/// irgendein Remote-Aufruf passiert. Nur DB-Fehler sind ein `Err`; Remote-Fehler
+/// und fehlende Verbindung nie (die lokale Absage darf daran nicht scheitern).
 pub(crate) async fn delete_source_for_cancelled(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     let forward_row =
         sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
@@ -802,30 +814,15 @@ pub(crate) async fn delete_source_for_cancelled(db: &sqlx::SqlitePool, id: i64) 
     };
     let icloud_event_id: i64 = fwd.get("icloud_event_id");
 
-    let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
+    // D-13b: Retry-Traeger anlegen (ohne href der Quelle entsteht keine Zeile).
+    sqlx::query(TOMBSTONE_INSERT_SQL)
         .bind(icloud_event_id)
-        .fetch_optional(db)
+        .execute(db)
         .await?;
 
-    if let Some(ic) = icloud_row {
-        let href: Option<String> = ic.get("href");
-        let etag: Option<String> = ic.get("etag");
-        if let Some(href_val) = href.filter(|h| !h.is_empty()) {
-            match delete_remote_resource(db, &href_val, etag.as_deref()).await {
-                Ok(true) => log::info!("iCloud-Quell-Event geloescht via CalDAV: {}", href_val),
-                Ok(false) => log::info!(
-                    "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer iCloud-Event {}",
-                    icloud_event_id
-                ),
-                Err(e) => log::warn!(
-                    "CalDAV-Loeschung der iCloud-Quelle fehlgeschlagen: {} -- lokale Absage wird fortgesetzt",
-                    e
-                ),
-            }
-        }
-    }
-
-    // Step 6: Soft-suppression (Re-Import-Schutz, tragender Mechanismus).
+    // Step 6: Soft-suppression. Mark the forward link as suppressed so
+    // `auto_import_icloud_events` skips the UID even if iCloud momentarily
+    // re-surfaces it before propagation completes (tragender Re-Import-Schutz).
     sqlx::query(
         "UPDATE icloud_event_forwards SET suppressed_at = datetime('now') \
          WHERE bandcal_event_id = ?",
@@ -842,9 +839,20 @@ pub(crate) async fn delete_source_for_cancelled(db: &sqlx::SqlitePool, id: i64) 
     // Keeping the row preserves a stable id: the next sync's
     // `INSERT ... ON CONFLICT(uid) DO UPDATE` refreshes it in place, the
     // forward link stays valid, and the suppression filter keeps blocking
-    // re-import. If iCloud no longer has the source, the range zombie-cleanup
-    // in sync_caldav_inner removes the row later -- by which point the source
-    // is gone and cannot be re-imported anyway.
+    // re-import. The tombstone (table `caldav_source_tombstones`) carries the
+    // href separately, so it does not depend on this row. If iCloud no longer
+    // has the source, the range zombie-cleanup in sync_caldav_inner removes the
+    // row later -- by which point the source is gone and cannot be re-imported.
+
+    // Erst jetzt der Remote-Versuch; ein Fehler hier ist nur ein DB-Fehler und darf
+    // die bereits lokal feststehende Absage nicht als gescheitert melden.
+    if let Err(e) = super::caldav::retry_source_tombstones(db).await {
+        log::warn!(
+            "Tombstone-Retry nach Absagen+Loeschen von Event {} fehlgeschlagen: {} -- naechster Sync versucht es erneut",
+            id,
+            e
+        );
+    }
     Ok(())
 }
 
@@ -864,10 +872,12 @@ pub(crate) async fn delete_source_for_cancelled(db: &sqlx::SqlitePool, id: i64) 
 ///      the local cancellation). The caldav_push_log row stays until the remote
 ///      DELETE is confirmed (D-11); the orphan phase of `run_event_push` retries
 ///      for the CANCELLED event.
-///   5. CalDAV-DELETE the iCloud source event if this is a forwarded one
-///      (best-effort, warn-and-continue). The actual re-import protection is
-///      NOT the remote DELETE but the local suppression marker in step 6, so a
-///      failed remote DELETE here is logged and skipped — never propagated.
+///   5. Source of a forwarded event (`delete_source_for_cancelled`, D-13b): a
+///      tombstone is written first as the retry carrier, the remote DELETE then
+///      runs best-effort (warn-and-continue); on failure or without a usable
+///      connection the tombstone stays and the next sync retries. The actual
+///      re-import protection is NOT the remote DELETE but the local suppression
+///      marker in step 6 (plus the tombstone filter in the pull).
 ///   6. Mark `icloud_event_forwards.suppressed_at = now()` so that
 ///      `auto_import_icloud_events` will not re-import the deleted UID.
 ///   7. Leave the BandCal event row in place with status = CANCELLED.
