@@ -7105,6 +7105,27 @@ mod tests {
         count_table(pool, "caldav_source_tombstones").await
     }
 
+    /// Tombstones, deren Quell-DELETE noch aussteht (WR-01: `confirmed_at` NULL).
+    async fn int03_unconfirmed_tombstones(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM caldav_source_tombstones WHERE confirmed_at IS NULL",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count unconfirmed tombstones")
+    }
+
+    /// Re-Import-Probe (WR-01): `(Anzahl Events 'Gig', src-1 in icloud_events)`.
+    /// Soll `(0, false)` sein -- die hart geloeschte Quelle darf weder als
+    /// Cache-Zeile noch als Auto-Import-Termin zurueckkommen.
+    async fn int03_reimport_probe(pool: &sqlx::SqlitePool) -> (i64, bool) {
+        let gigs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE title = 'Gig'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        (gigs, icloud_uids(pool).await.contains(&"src-1".to_string()))
+    }
+
     /// D-13 + ROADMAP SC3 (Tracer): Hard-Delete einer Weiterleitung, Quell-DELETE
     /// scheitert -> Tombstone; der Pull importiert die Quelle NICHT erneut (die
     /// Re-Import-Probe steht VOR den DELETE-Asserts); der Sync-Retry laeuft vor dem
@@ -7163,6 +7184,98 @@ mod tests {
             );
             assert_eq!(int03_tombstones(&pool).await, 0, "204: Tombstone entfernt");
             assert!(r2.warnings.is_empty(), "{:?}", r2.warnings);
+        });
+    }
+
+    /// WR-01 (Tracer): Bestaetigt der Sync-Retry den Quell-DELETE (204) und listet
+    /// der REPORT DESSELBEN Laufs die Quelle noch (Propagationsverzoegerung), darf
+    /// sie nicht re-importiert werden. Die Re-Import-Probe steht VOR jedem Assert,
+    /// der `confirmed_at` liest. Danach: bestaetigter Tombstone wird nicht erneut
+    /// geDELETEt (auch nicht im CTag-Kurzschluss) und zaehlt nicht als ausstehend.
+    #[test]
+    fn int03_tombstone_confirmed_204_same_run_no_reimport() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_forwarded(&pool, "src-1", "/cal/src-1.ics").await;
+            fake.set_delete_status(500);
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+            assert_eq!(fake_delete_count(&fake), 1, "Quell-DELETE einmal versucht");
+
+            fake.set_delete_status(204);
+            fake.set_report(&[("src-1", "Gig"), ("ev-a", "A")]);
+            fake.set_ctag(Some("c1"));
+            let r1 = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 1");
+
+            // ERSTES Assert: Re-Import-Probe.
+            assert_eq!(
+                int03_reimport_probe(&pool).await,
+                (0, false),
+                "kein Re-Import/Auto-Import der hart gelöschten Quelle"
+            );
+            assert_eq!(fake_delete_count(&fake), 2, "Retry vor dem REPORT");
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                1,
+                "Sperre bleibt (REPORT listet src-1)"
+            );
+            assert_eq!(
+                int03_unconfirmed_tombstones(&pool).await,
+                0,
+                "204: bestätigt"
+            );
+            assert!(r1.warnings.is_empty(), "{:?}", r1.warnings);
+
+            // Zweiter Lauf, CTag unveraendert -> Kurzschluss: kein erneuter DELETE.
+            let r2 = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 2");
+            assert_eq!(r2.synced, 0, "CTag-Kurzschluss: Pull übersprungen");
+            assert_eq!(
+                fake_delete_count(&fake),
+                2,
+                "bestätigter Tombstone nicht erneut geDELETEt"
+            );
+            assert_eq!(int03_tombstones(&pool).await, 1);
+            assert!(r2.warnings.is_empty(), "{:?}", r2.warnings);
+        });
+    }
+
+    /// WR-01: Hard-Delete mit sofortigem 204 (events.rs, `delete_event_hard_inner`).
+    /// Ein folgender Sync, dessen REPORT die Quelle noch listet, importiert sie
+    /// nicht neu -- der Tombstone bleibt als bestaetigte Sperre.
+    #[test]
+    fn int03_tombstone_confirmed_hard_delete_204_next_sync_no_reimport() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_forwarded(&pool, "src-1", "/cal/src-1.ics").await;
+            fake.set_delete_status(204);
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+
+            fake.set_report(&[("src-1", "Gig"), ("ev-a", "A")]);
+            fake.set_ctag(Some("c1"));
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            // ERSTES Assert: Re-Import-Probe.
+            assert_eq!(
+                int03_reimport_probe(&pool).await,
+                (0, false),
+                "kein Re-Import/Auto-Import der hart gelöschten Quelle"
+            );
+            assert_eq!(int03_tombstones(&pool).await, 1, "bestätigte Zeile bleibt");
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+            assert_eq!(fake_delete_count(&fake), 1, "kein zweiter DELETE");
         });
     }
 
