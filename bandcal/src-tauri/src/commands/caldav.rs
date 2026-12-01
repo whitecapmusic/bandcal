@@ -1134,17 +1134,61 @@ async fn pull_and_reconcile_events(
         }
     }
 
+    // Review WR-01: an empty REPORT skips the deletion detection above (safety
+    // behaviour, unchanged) but must not count as a clean run -- otherwise the
+    // CTag read before a spurious empty 207 would be stored and every further
+    // sync of the UTC day would short-circuit past the missing events.
+    // Derselbe Ausdruck ist Gate fuer das Entfernen bestaetigter Tombstones (unten)
+    // UND Wert des Felds `incomplete`, damit beide Entscheidungen nie auseinanderlaufen.
+    let incomplete = suspend_deletion_detection || cascade_incomplete || fetched_uids.is_empty();
+
+    // WR-01: Bestaetigte Quell-Tombstones (204/404 erhalten, `confirmed_at` gesetzt)
+    // sperren den Import weiter, bis ein VOLLSTAENDIGER REPORT ihre UID nicht mehr
+    // listet -- erst dann ist die Quelle sicher auch serverseitig weg. Entfernt wird
+    // nur bei `!incomplete` (kein Abbruch, keine ausgesetzte Loeschung, kein
+    // cascade_incomplete, REPORT nicht leer; alle Abbruchpfade kehren oben vorher
+    // zurueck). Verglichen wird gegen `raw_uids` (nicht gegen geparste Events): eine
+    // Parse-Skip-UID gilt als noch gelistet. Bewusst NICHT im CTag-Kurzschluss von
+    // `sync_caldav_inner_at`: dort gibt es keinen REPORT, eine leere UID-Menge
+    // raeumte jeden bestaetigten Tombstone ab. `confirmed_at IS NOT NULL` schuetzt
+    // einen parallel neu geschriebenen (unbestaetigten) Tombstone. Ein DB-Fehler ist
+    // nur eine Warnung: ein stehengebliebener bestaetigter Tombstone ist harmlos.
+    if !incomplete {
+        match serde_json::to_string(&fetched_uids) {
+            Ok(listed_json) => {
+                match sqlx::query(
+                    "DELETE FROM caldav_source_tombstones WHERE confirmed_at IS NOT NULL \
+                     AND icloud_uid NOT IN (SELECT value FROM json_each(?))",
+                )
+                .bind(&listed_json)
+                .execute(db)
+                .await
+                {
+                    Ok(r) if r.rows_affected() > 0 => log::info!(
+                        "CalDAV Sync: {} bestaetigte Quell-Tombstone(s) entfernt (UID nicht mehr im REPORT)",
+                        r.rows_affected()
+                    ),
+                    Ok(_) => {}
+                    Err(e) => log::warn!(
+                        "CalDAV Sync: bestaetigte Quell-Tombstones nicht entfernbar: {}",
+                        e
+                    ),
+                }
+            }
+            Err(e) => log::warn!(
+                "CalDAV Sync: UID-Liste nicht serialisierbar, Tombstones bleiben: {}",
+                e
+            ),
+        }
+    }
+
     Ok(EventPullOutcome {
         synced,
         deleted: zombie_deleted,
         errors,
         cancelled: false,
         sync_warning,
-        // Review WR-01: an empty REPORT skips the deletion detection above (safety
-        // behaviour, unchanged) but must not count as a clean run -- otherwise the
-        // CTag read before a spurious empty 207 would be stored and every further
-        // sync of the UTC day would short-circuit past the missing events.
-        incomplete: suspend_deletion_detection || cascade_incomplete || fetched_uids.is_empty(),
+        incomplete,
     })
 }
 

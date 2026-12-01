@@ -537,11 +537,14 @@ fn request_already_sent_error() -> crate::error::AppError {
 /// iCloud-Quelle mit der Zeilen-id `?` an. Gemeinsam genutzt von
 /// `finish_hard_delete` (in der Transaktion) und `delete_source_for_cancelled`.
 /// Ohne href (leer/NULL) entsteht keine Zeile: remote nicht loeschbar.
-/// Wiederholtes Einfuegen derselben UID aktualisiert href/etag (idempotent).
+/// Wiederholtes Einfuegen derselben UID aktualisiert href/etag (idempotent) und
+/// setzt `confirmed_at` zurueck (WR-01): neue href/etag bedeuten einen neuen
+/// ausstehenden DELETE, ein zuvor bestaetigter Tombstone wird wieder geDELETEt.
 const TOMBSTONE_INSERT_SQL: &str = "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
      SELECT uid, href, etag FROM icloud_events \
      WHERE id = ? AND href IS NOT NULL AND href != '' \
-     ON CONFLICT(icloud_uid) DO UPDATE SET href = excluded.href, etag = excluded.etag";
+     ON CONFLICT(icloud_uid) DO UPDATE SET href = excluded.href, etag = excluded.etag, \
+     confirmed_at = NULL";
 
 /// Remote-DELETE einer iCloud-Ressource ueber `resolve_url` (H02, HTTPS-only).
 ///
@@ -650,7 +653,9 @@ pub(crate) async fn try_delete_pushed_event_copy(db: &sqlx::SqlitePool, id: i64)
 /// 3. Erst nach dem Commit: `try_delete_pushed_event_copy` (Zeile bleibt als
 ///    Retry-Traeger, bis der DELETE bestaetigt ist) und
 ///    `caldav::retry_source_tombstones` fuer die iCloud-Quelle (Tombstone bleibt
-///    bis zum bestaetigten DELETE, der Sync wiederholt ihn).
+///    unbestaetigt bis zum bestaetigten DELETE, der Sync wiederholt ihn; danach
+///    bleibt er als bestaetigte Import-Sperre bis zu einem vollstaendigen REPORT
+///    ohne die UID).
 ///
 /// Review Backend-WR-01 (MAIL-04): Der gesamte Ablauf laeuft unter dem
 /// process-weiten `SEND_LOCK` (`acquire_send_lock`, bis nach den Remote-DELETEs
@@ -699,9 +704,10 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
     }
 
     // 3b. iCloud-Quelle: der Tombstone steht seit dem Commit; der Retry sendet den
-    //     DELETE (H02 ueber resolve_url + Host-Abgleich) und entfernt ihn bei
-    //     204/404. Scheitert er, bleibt der Tombstone und der naechste Sync holt es
-    //     nach (D-13). Remote-Fehler sind nie ein Err; ein Fehler hier ist nur ein
+    //     DELETE (H02 ueber resolve_url + Host-Abgleich) und markiert ihn bei
+    //     204/404 als bestaetigt (WR-01: er bleibt als Import-Sperre). Scheitert er,
+    //     bleibt der Tombstone unbestaetigt und der naechste Sync holt es nach
+    //     (D-13). Remote-Fehler sind nie ein Err; ein Fehler hier ist nur ein
     //     DB-Fehler und darf den committeten Delete nicht als gescheitert melden.
     if let Err(e) = super::caldav::retry_source_tombstones(db).await {
         log::warn!(
@@ -738,10 +744,19 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
 /// der Quell-UID, solange der DELETE nicht bestaetigt ist -- sonst kaeme die
 /// Quelle als neuer TENTATIVE-Termin zurueck.
 ///
-/// Verbleibendes Restrisiko (ehrlich): Der Tombstone wird beim ersten 204/404
-/// entfernt. Liefert iCloud die Quelle wegen Propagationsverzoegerung danach noch
-/// in einem REPORT, kann der Auto-Import sie erneut anlegen -- dann gibt es weder
-/// Forward noch Tombstone als Schutz.
+/// WR-01 (Regel): Der Tombstone wird bei 204/404 nicht geloescht, sondern als
+/// bestaetigt markiert (`confirmed_at`). Er sperrt den Pull-Import der UID weiter,
+/// bis ein vollstaendiger REPORT die UID nicht mehr listet; erst dann entfernt ihn
+/// `pull_and_reconcile_events`. So kommt die Quelle auch dann nicht als neuer
+/// TENTATIVE-Termin zurueck, wenn iCloud sie nach dem 204 noch listet.
+/// Keine Karenzzeit, weil das Fehlen der UID in einem vollstaendigen REPORT nach
+/// bestaetigtem DELETE ein direkter Beleg ist (Verzoegerung zeigt sich als "noch
+/// gelistet", nicht als "fehlt"), der CTag-Kurzschluss an den UTC-Tag gebunden ist
+/// (mindestens ein voller REPORT pro Tag) und eine Zeitbedingung in dieser Tabelle
+/// UTC und Berlin-Pseudo-UTC mischen muesste (INT-02).
+/// Restrisiko (ehrlich): Flattern zwischen Server-Replikaten -- ein REPORT ohne die
+/// UID, danach einer, der sie wieder listet -- importierte sie erneut. Am Server
+/// nicht belegt.
 pub(crate) async fn finish_hard_delete(
     db: &sqlx::SqlitePool,
     id: i64,
@@ -793,7 +808,8 @@ pub(crate) async fn finish_hard_delete(
 /// Der Tombstone in `caldav_source_tombstones` ist der Retry-Traeger fuer den
 /// Quell-DELETE: scheitert dieser, ist die Verbindung weg oder sind die Settings
 /// nicht lesbar (z.B. Passwort nicht entschluesselbar), bleibt er stehen und der
-/// naechste Sync holt den DELETE nach. Der credentialed DELETE selbst laeuft
+/// naechste Sync holt den DELETE nach (nach 204/404 bleibt die Zeile als bestaetigte
+/// Import-Sperre, siehe `finish_hard_delete`, WR-01). Der credentialed DELETE selbst laeuft
 /// ausschliesslich in `caldav::retry_source_tombstones` -- ueber `resolve_url` (H02)
 /// mit erzwungenem Host-Abgleich; hier gibt es keinen eigenen DELETE.
 /// Der Re-Import ist doppelt gesperrt: Suppression am Forward (hier) und der
