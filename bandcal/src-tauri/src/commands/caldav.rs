@@ -7553,6 +7553,108 @@ mod tests {
         });
     }
 
+    /// INT-02, Obergrenzen-Pin (Sommer, db_end = 2028-07-14T14:00 Pseudo-UTC):
+    /// ein Event, dessen gepushter Start GENAU auf db_end liegt, gehoert nicht
+    /// mehr ins REPORT-Fenster (RFC 4791) und darf nicht abgesagt werden
+    /// (strikt `<`). Kontrollen direkt darunter und mitten im Fenster fehlen im
+    /// REPORT und werden abgesagt (Erkennung laeuft auch an der Obergrenze).
+    #[test]
+    fn int02_upper_boundary_pin() {
+        block_on(async {
+            let (r, pool) = int02_boundary_run(
+                "2027-07-15T12:00:00Z",
+                ("2028-07-14T14:00:00.000Z", "2028-07-14T15:00:00.000Z"),
+                ("2027-08-01T10:00:00.000Z", "2027-08-01T11:00:00.000Z"),
+                ("2028-07-14T13:00:00.000Z", "2028-07-14T13:30:00.000Z"),
+            )
+            .await;
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Start == Fensterende: Gleichheit sagt nicht ab"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(
+                event_status(&pool, 2).await,
+                "CANCELLED",
+                "Kontrolle Fenstermitte"
+            );
+            assert_eq!(
+                event_status(&pool, 3).await,
+                "CANCELLED",
+                "Kontrolle: Start eine halbe Stunde unter db_end liegt noch im Fenster"
+            );
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![2, 3]);
+        });
+    }
+
+    /// INT-02 Positivkontrolle (Sommer): ein Event knapp UEBER der Berliner
+    /// Untergrenze (15:00-16:00 bei db_start 14:00), das im REPORT fehlt, wird
+    /// abgesagt (sequence 1) -- die Erkennung an der Berliner Grenze lebt.
+    #[test]
+    fn int02_inside_window_positive() {
+        block_on(async {
+            let (r, pool) = int02_boundary_run(
+                "2027-07-15T12:00:00Z",
+                ("2027-07-08T15:00:00.000Z", "2027-07-08T16:00:00.000Z"),
+                ("2027-07-09T10:00:00.000Z", "2027-07-09T11:00:00.000Z"),
+                ("2027-07-10T10:00:00.000Z", "2027-07-10T11:00:00.000Z"),
+            )
+            .await;
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 1);
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![1, 2, 3]);
+        });
+    }
+
+    /// INT-02 Zombie-Kaskade (Sommer, db_start = 2027-07-08T14:00 Pseudo-UTC):
+    /// eine weitergeleitete Quelle S1 mit Start 12:30 liegt im Streifen
+    /// [echte UTC-Grenze 12:00, Berliner Grenze 14:00) -- sie liegt NICHT im
+    /// REPORT-Fenster, ihr Fehlen im REPORT sagt Event 3 nicht ab. Kontrolle:
+    /// S2 im Fenster fehlt -> Event 4 wird abgesagt. Keine push_log-Zeilen, damit
+    /// nur der Kaskadenpfad wirkt.
+    #[test]
+    fn int02_zombie_boundary_summer() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let (s1s, s1e) = ("2027-07-08T12:30:00.000Z", "2027-07-08T13:30:00.000Z");
+            let (s2s, s2e) = ("2027-07-20T10:00:00.000Z", "2027-07-20T12:00:00.000Z");
+            insert_event(&pool, 3, "CONFIRMED", "Gig", s1s, s1e, 0).await;
+            insert_event(&pool, 4, "CONFIRMED", "Gig", s2s, s2e, 0).await;
+            insert_icloud(&pool, 10, "src-s1", "Gig", s1s, s1e, "e1").await;
+            insert_forward(&pool, 10, 3, "Gig", s1s, s1e, "e1", false).await;
+            insert_icloud(&pool, 11, "src-s2", "Gig", s2s, s2e, "e2").await;
+            insert_forward(&pool, 11, 4, "Gig", s2s, s2e, "e2", false).await;
+            seed_mail_ready(&pool, 3).await;
+            seed_mail_ready(&pool, 4).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+
+            let r =
+                sync_caldav_inner_at(&pool, &no_cancel(), int02_instant("2027-07-15T12:00:00Z"))
+                    .await
+                    .expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+            assert_eq!(
+                event_status(&pool, 4).await,
+                "CANCELLED",
+                "Kontrolle: Quelle im Fenster fehlt im REPORT -> Kaskade sagt ab"
+            );
+            assert_eq!(
+                event_status(&pool, 3).await,
+                "CONFIRMED",
+                "Quelle im Streifen [echte UTC-Grenze, Berliner Grenze) darf nicht absagen"
+            );
+            assert_eq!(event_sequence(&pool, 3).await, 0);
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![4]);
+        });
+    }
+
     /// Runs one full sync against a REPORT that contains neither event (only an
     /// unrelated `ev-other`), so every pushed event of the current calendar that
     /// the detection considers is read as deleted.
