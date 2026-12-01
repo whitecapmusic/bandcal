@@ -4414,12 +4414,12 @@ mod tests {
     fn cal02_forward_cleanup_removes_stale_forwards() {
         block_on(async {
             let pool = setup_pool().await;
-            let old = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(40));
+            let old = berlin(chrono::Utc::now() - chrono::Duration::days(40));
             insert_event(&pool, 1, "CONFIRMED", "Alt", &old, &old, 0).await;
             insert_icloud(&pool, 1, "ic-old", "Alt", &old, &old, "etag-1").await;
             insert_forward(&pool, 1, 1, "Alt", &old, &old, "etag-1", false).await;
 
-            let cutoff = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(30));
+            let cutoff = SyncWindow::at(chrono::Utc::now()).db_cutoff_30d;
             let deleted = delete_forwards_older_than(&pool, &cutoff)
                 .await
                 .expect("cleanup");
@@ -4445,8 +4445,7 @@ mod tests {
     fn cal02_apply_changes_skips_out_of_window_forward() {
         block_on(async {
             let pool = setup_pool().await;
-            let out_of_window =
-                format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(400));
+            let out_of_window = berlin(chrono::Utc::now() - chrono::Duration::days(400));
             insert_event(
                 &pool,
                 1,
@@ -4498,7 +4497,7 @@ mod tests {
     fn cal02_apply_changes_cancels_in_window_forward() {
         block_on(async {
             let pool = setup_pool().await;
-            let in_window = format_utc_canonical(chrono::Utc::now());
+            let in_window = berlin(chrono::Utc::now());
             insert_event(&pool, 1, "CONFIRMED", "Alt", &in_window, &in_window, 3).await;
             // Siehe cal02_apply_changes_skips_out_of_window_forward: dangling-forward-Fixture braucht PRAGMA foreign_keys = OFF (FK-Enforcement ist per sqlx-Default AN, der Seed wuerde sonst abgelehnt).
             sqlx::query("PRAGMA foreign_keys = OFF")
@@ -6660,7 +6659,7 @@ mod tests {
             // Lauf 2: gleicher CTag, gleicher Tag -> genau EIN PROPFIND, kein REPORT.
             // Der DB-only-Rest laeuft trotzdem: ein >30 Tage alter Cache-Eintrag
             // wird durch den 30-Tage-Cleanup entfernt.
-            let old = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(40));
+            let old = berlin(chrono::Utc::now() - chrono::Duration::days(40));
             sqlx::query(
                 "INSERT INTO icloud_events (uid, etag, title, start_at, end_at, all_day) \
                  VALUES ('ev-old', 'e', 'Alt', ?, ?, 0)",
@@ -7311,8 +7310,8 @@ mod tests {
             seed_caldav_settings(&pool, &fake).await;
             // Event im Sync-Fenster (30 Tage voraus, wie der Fake-REPORT).
             let s = chrono::Utc::now() + chrono::Duration::days(30);
-            let start = format_utc_canonical(s);
-            let end = format_utc_canonical(s + chrono::Duration::hours(2));
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
             insert_event(&pool, 10, "CONFIRMED", "Gig", &start, &end, 0).await;
             insert_icloud(&pool, 1, "uid-gone", "Gig", &start, &end, "e1").await;
             insert_forward(&pool, 1, 10, "Gig", &start, &end, "e1", false).await;
@@ -8537,8 +8536,8 @@ mod tests {
         seed_caldav_settings(&pool, &fake).await;
         seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
         let s = chrono::Utc::now() + chrono::Duration::days(30);
-        let start = format_utc_canonical(s);
-        let end = format_utc_canonical(s + chrono::Duration::hours(2));
+        let start = berlin(s);
+        let end = berlin(s + chrono::Duration::hours(2));
         insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
         insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
         fake.set_ctag(Some("c1"));
@@ -8772,7 +8771,7 @@ mod tests {
             fake.set_report_raw(&entries);
 
             // Zeile fuer die tiefe UID liegt schon in der DB (von einem frueheren Lauf).
-            let future = format_utc_canonical(chrono::Utc::now() + chrono::Duration::days(30));
+            let future = berlin(chrono::Utc::now() + chrono::Duration::days(30));
             sqlx::query(
                 "INSERT INTO icloud_events (uid, etag, title, start_at, end_at, all_day) \
                  VALUES ('deep-1', 'e', 'Tief alt', ?, ?, 0)",
@@ -8904,9 +8903,7 @@ mod tests {
                 !rows.iter().any(|(uid, _)| uid == "S"),
                 "keine nackte Master-Zeile"
             );
-            let lower = crate::dateutil::format_utc_canonical(
-                chrono::Utc::now() - chrono::Duration::days(8),
-            );
+            let lower = berlin(chrono::Utc::now() - chrono::Duration::days(8));
             assert!(
                 rows.iter()
                     .all(|(_, start)| start.as_str() >= lower.as_str()),
@@ -9347,8 +9344,8 @@ mod tests {
     /// Direkt eingefuegte iCloud-Bestandszeile (`source = 'caldav'`, Start in 30
     /// Tagen, ohne Stempel) fuer Mitglied `member_id`.
     async fn insert_caldav_row(pool: &sqlx::SqlitePool, member_id: i64, feed_uid: &str) {
-        let start = format_utc_canonical(chrono::Utc::now() + chrono::Duration::days(30));
-        let end = format_utc_canonical(chrono::Utc::now() + chrono::Duration::days(30));
+        let start = berlin(chrono::Utc::now() + chrono::Duration::days(30));
+        let end = berlin(chrono::Utc::now() + chrono::Duration::days(30));
         sqlx::query(
             "INSERT INTO blockers (member_id, feed_id, feed_uid, source, start_at, end_at, title) \
              VALUES (?, NULL, ?, 'caldav', ?, ?, 'MM')",
