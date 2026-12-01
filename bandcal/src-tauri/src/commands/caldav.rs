@@ -586,6 +586,26 @@ async fn pull_and_reconcile_events(
         });
     }
 
+    // D-13: UIDs mit ausstehendem Quell-DELETE (Tombstone) einmal je Lauf laden.
+    // Sie werden unten nicht (wieder) in icloud_events upserted -- sonst legte der
+    // Auto-Import die hart geloeschte Quelle als neuen TENTATIVE-Termin an, solange
+    // der Remote-DELETE nicht bestaetigt ist. Die UID bleibt in `raw_uids` und gilt
+    // damit fuer die Zombie-Erkennung weiter als "lebt noch auf iCloud". Ein
+    // Lesefehler faellt auf "keine Sperre" zurueck (vorheriges Verhalten) und
+    // markiert den Lauf als unvollstaendig, damit der CTag nicht gespeichert wird.
+    let tombstone_uids: std::collections::HashSet<String> =
+        match sqlx::query_scalar::<_, String>("SELECT icloud_uid FROM caldav_source_tombstones")
+            .fetch_all(db)
+            .await
+        {
+            Ok(v) => v.into_iter().collect(),
+            Err(e) => {
+                log::warn!("CalDAV Sync: Tombstones nicht lesbar: {}", e);
+                cascade_incomplete = true;
+                std::collections::HashSet::new()
+            }
+        };
+
     // Upsert each event into icloud_events table
     for event in &events {
         // D-13 (Phase 14): cancel check per iteration
@@ -610,6 +630,15 @@ async fn pull_and_reconcile_events(
         // sync (INSERT-then-DELETE churn, "7 BandCal-Duplikate entfernt" pro Sync).
         // Same predicate as caldav.rs:1371 (apply_icloud_changes_inner round-trip-fix).
         if event.uid.ends_with("@bandcal.app") {
+            continue;
+        }
+
+        // D-13: Re-Import-Sperre bis der Remote-DELETE der Quelle bestaetigt ist.
+        if tombstone_uids.contains(&event.uid) {
+            log::info!(
+                "CalDAV Sync: Quelle {} hat einen Tombstone (Loeschung in iCloud steht aus), kein Re-Import",
+                event.uid
+            );
             continue;
         }
 
@@ -1120,6 +1149,19 @@ pub async fn sync_caldav_inner_at(
         return Ok(SyncCaldavResponse::default());
     }
 
+    // D-13/D-13b: ausstehende Quell-DELETEs (Tombstones) nachholen -- ganz vorn und
+    // unabhaengig vom Kurzschluss, sonst liefe der Retry hoechstens einmal je
+    // UTC-Tag oder erst nach einem erneuten Import. Fehler brechen den Sync nie ab
+    // (Tombstones bleiben stehen, naechster Lauf); stehen Tombstones noch, geht eine
+    // nicht-fatale Warnung in JEDE Antwort dieses Laufs (nicht in `errors`: das
+    // wuerde den CTag-Store blockieren und `success` kippen).
+    let mut pending_warnings: Vec<String> = Vec::new();
+    match retry_source_tombstones(db).await {
+        Ok(0) => {}
+        Ok(n) => pending_warnings.push(tombstone_pending_warning(n)),
+        Err(e) => log::warn!("CalDAV Sync: Tombstone-Retry fehlgeschlagen: {}", e),
+    }
+
     let server_url: String = row.get("caldav_server_url");
     let calendar_path: String = row.get("caldav_calendar_path");
     let username: String = row.get("caldav_username");
@@ -1132,7 +1174,7 @@ pub async fn sync_caldav_inner_at(
             errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
             cancelled: false,
             sync_warning: None,
-            warnings: Vec::new(),
+            warnings: pending_warnings,
         });
     }
 
@@ -1152,7 +1194,7 @@ pub async fn sync_caldav_inner_at(
                 ],
                 cancelled: false,
                 sync_warning: None,
-                warnings: Vec::new(),
+                warnings: pending_warnings,
             });
         }
     };
@@ -1233,7 +1275,7 @@ pub async fn sync_caldav_inner_at(
             errors,
             cancelled: true,
             sync_warning,
-            warnings: Vec::new(),
+            warnings: pending_warnings,
         });
     }
 
@@ -1323,7 +1365,7 @@ pub async fn sync_caldav_inner_at(
         errors,
         cancelled: false,
         sync_warning,
-        warnings: Vec::new(),
+        warnings: pending_warnings,
     })
 }
 
@@ -3068,17 +3110,156 @@ pub async fn read_caldav_push_settings(
     Ok(Some((calendar_url, username, password)))
 }
 
-/// RED-Stub (08-05, wird im GREEN-Commit ersetzt): Host-Abgleich Tombstone-Ziel.
-#[allow(dead_code)]
-pub(crate) fn tombstone_host_matches(_calendar_url: &str, _target_url: &str) -> bool {
-    true
+/// Warnungstext, wenn Tombstones nach einem Retry-Lauf noch stehen (D-13).
+fn tombstone_pending_warning(remaining: usize) -> String {
+    format!("Löschung in iCloud steht aus: {} Termin(e)", remaining)
 }
 
-/// RED-Stub (08-05, wird im GREEN-Commit ersetzt): Tombstone-Retry.
-#[allow(dead_code)]
+/// T-08-14: Origin-Abgleich fuer den Tombstone-DELETE. `resolve_url` laesst
+/// absolute https-hrefs unveraendert durch (kein Origin-Vergleich); der href eines
+/// Tombstones stammt aber aus einem REPORT, also aus Server-Daten. Der credentialed
+/// DELETE geht deshalb nur an Host UND Port der konfigurierten Kalender-URL.
+/// Fail-closed: jede nicht parsebare URL gilt als abweichend. Geparst wird mit
+/// `reqwest::Url` (nicht per String-Split), damit Userinfo-Tricks wie
+/// `https://icloud.com@fremd.example/` den echten Host (`fremd.example`) zeigen.
+pub(crate) fn tombstone_host_matches(calendar_url: &str, target_url: &str) -> bool {
+    let (Ok(cal), Ok(target)) = (
+        reqwest::Url::parse(calendar_url),
+        reqwest::Url::parse(target_url),
+    ) else {
+        return false;
+    };
+    match (cal.host_str(), target.host_str()) {
+        (Some(a), Some(b)) => {
+            a.eq_ignore_ascii_case(b)
+                && cal.port_or_known_default() == target.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// D-13/D-13b: wiederholt den DELETE der iCloud-Quell-Kopie fuer jeden Eintrag in
+/// `caldav_source_tombstones` und liefert die Anzahl der danach VERBLEIBENDEN
+/// Tombstones. Gemeinsam genutzt vom Hard-Delete und "Absagen+Loeschen" (direkt nach
+/// dem lokalen Commit) und vom Sync (vor dem CTag-Kurzschluss).
+///
+/// - Nicht verbunden (`Ok(None)`) oder Einstellungen nicht lesbar (z.B. Passwort
+///   nicht entschluesselbar): nichts senden, alle Tombstones bleiben, kein Fehler.
+/// - Credentialed DELETE nur ueber `resolve_url` (H02) PLUS Host-Abgleich
+///   ([`tombstone_host_matches`]): fremder Host -> kein DELETE, Zeile bleibt.
+/// - 204/404 -> Zeile entfernt; jeder andere Ausgang -> Zeile bleibt.
+///
+/// Remote-Fehler sind nie ein `Err`; `Err` gibt es nur fuer DB-Fehler beim Lesen.
 pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usize> {
-    let _ = db;
-    Ok(0)
+    let rows = sqlx::query(
+        "SELECT icloud_uid, href, etag FROM caldav_source_tombstones \
+         ORDER BY created_at, icloud_uid",
+    )
+    .fetch_all(db)
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let (calendar_url, username, password) = match read_caldav_push_settings(db, "event").await {
+        Ok(Some(settings)) => settings,
+        Ok(None) => {
+            log::info!(
+                "Tombstone-Retry: CalDAV nicht verbunden, {} Tombstone(s) bleiben",
+                rows.len()
+            );
+            return Ok(rows.len());
+        }
+        Err(e) => {
+            log::warn!(
+                "Tombstone-Retry: CalDAV-Einstellungen nicht lesbar ({}), {} Tombstone(s) bleiben",
+                e,
+                rows.len()
+            );
+            return Ok(rows.len());
+        }
+    };
+    let client = match caldav::client::build_caldav_client() {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!(
+                "Tombstone-Retry: HTTP-Client nicht erstellbar ({}), {} Tombstone(s) bleiben",
+                e,
+                rows.len()
+            );
+            return Ok(rows.len());
+        }
+    };
+
+    let mut remaining = 0usize;
+    for row in &rows {
+        let uid: String = row.get("icloud_uid");
+        let href: String = row.get("href");
+        let etag: Option<String> = row.get("etag");
+
+        let absolute_url = match caldav::client::resolve_url(&calendar_url, &href) {
+            Ok(u) => u,
+            Err(e) => {
+                log::warn!(
+                    "Tombstone-Retry: href von {} nicht aufloesbar ({}), Tombstone bleibt",
+                    uid,
+                    e
+                );
+                remaining += 1;
+                continue;
+            }
+        };
+        if !tombstone_host_matches(&calendar_url, &absolute_url) {
+            let foreign_host = reqwest::Url::parse(&absolute_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_default();
+            log::warn!(
+                "Tombstone-Retry: href von {} zeigt auf fremden Host '{}', Tombstone bleibt",
+                uid,
+                foreign_host
+            );
+            remaining += 1;
+            continue;
+        }
+
+        match caldav::client::caldav_delete(
+            &client,
+            &absolute_url,
+            &username,
+            &password,
+            etag.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => {
+                if let Err(e) =
+                    sqlx::query("DELETE FROM caldav_source_tombstones WHERE icloud_uid = ?")
+                        .bind(&uid)
+                        .execute(db)
+                        .await
+                {
+                    log::warn!(
+                        "Tombstone-Retry: Tombstone {} nach bestaetigtem DELETE nicht entfernbar: {}",
+                        uid,
+                        e
+                    );
+                    remaining += 1;
+                } else {
+                    log::info!("Tombstone-Retry: iCloud-Quelle geloescht: {}", absolute_url);
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "Tombstone-Retry: DELETE von {} fehlgeschlagen ({}), Tombstone bleibt",
+                    uid,
+                    e
+                );
+                remaining += 1;
+            }
+        }
+    }
+    Ok(remaining)
 }
 
 /// Geteilte SELECT-Konstante fuer beide Blocker-Push-Stellen (Command- und

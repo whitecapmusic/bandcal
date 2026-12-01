@@ -533,6 +533,16 @@ fn request_already_sent_error() -> crate::error::AppError {
     )
 }
 
+/// Legt den Tombstone (Retry-Traeger des Quell-DELETE, D-13/D-13b) fuer die
+/// iCloud-Quelle mit der Zeilen-id `?` an. Gemeinsam genutzt von
+/// `finish_hard_delete` (in der Transaktion) und `delete_source_for_cancelled`.
+/// Ohne href (leer/NULL) entsteht keine Zeile: remote nicht loeschbar.
+/// Wiederholtes Einfuegen derselben UID aktualisiert href/etag (idempotent).
+const TOMBSTONE_INSERT_SQL: &str = "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
+     SELECT uid, href, etag FROM icloud_events \
+     WHERE id = ? AND href IS NOT NULL AND href != '' \
+     ON CONFLICT(icloud_uid) DO UPDATE SET href = excluded.href, etag = excluded.etag";
+
 /// Remote-DELETE einer iCloud-Ressource ueber `resolve_url` (H02, HTTPS-only).
 ///
 /// Gemeinsamer Baustein von `try_delete_pushed_event_copy` und dem Quell-DELETE:
@@ -630,15 +640,17 @@ pub(crate) async fn try_delete_pushed_event_copy(db: &sqlx::SqlitePool, id: i64)
 /// Ablauf (EVT-04, INT-03, INT-04; D-11/D-12 -- lokal zuerst, Remote danach):
 /// 0. Der REQUEST-Guard wird VOR allem geprueft -- eine Ablehnung beruehrt weder
 ///    Server noch lokale Daten.
-/// 1. Quell-Daten (iCloud-href/etag der Weiterleitung) werden nur GELESEN, weil
-///    die lokale Transaktion die `icloud_events`-Zeile entfernt.
+/// 1. Die Quell-id der Weiterleitung wird nur GELESEN; href/etag der Quelle legt
+///    `finish_hard_delete` in der Transaktion als Tombstone ab (D-13), bevor es
+///    die `icloud_events`-Zeile entfernt.
 /// 2. `finish_hard_delete` loescht lokal atomar in EINER Transaktion und prueft
 ///    den Guard als erste Anweisung erneut. Scheitert oder lehnt sie ab, wurde
 ///    noch kein Remote-DELETE gesendet: der Zustand "remote weg, lokal da" ist
 ///    strukturell ausgeschlossen.
 /// 3. Erst nach dem Commit: `try_delete_pushed_event_copy` (Zeile bleibt als
-///    Retry-Traeger, bis der DELETE bestaetigt ist) und der Quell-DELETE
-///    (best-effort; ein Retry-Traeger dafuer folgt in 08-05).
+///    Retry-Traeger, bis der DELETE bestaetigt ist) und
+///    `caldav::retry_source_tombstones` fuer die iCloud-Quelle (Tombstone bleibt
+///    bis zum bestaetigten DELETE, der Sync wiederholt ihn).
 ///
 /// Review Backend-WR-01 (MAIL-04): Der gesamte Ablauf laeuft unter dem
 /// process-weiten `SEND_LOCK` (`acquire_send_lock`, bis nach den Remote-DELETEs
@@ -657,10 +669,9 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
         return Err(request_already_sent_error());
     }
 
-    // 1. Forwarded from an iCloud event? Quelle nur lesen (href/etag), geloescht
-    //    wird erst nach dem lokalen Commit.
+    // 1. Forwarded from an iCloud event? Nur die Quell-id lesen; href/etag der Quelle
+    //    liest `finish_hard_delete` selbst in der Transaktion (Tombstone, D-13).
     let mut source_icloud_event_id: Option<i64> = None;
-    let mut source_resource: Option<(String, Option<String>)> = None;
 
     let forward_row =
         sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
@@ -671,19 +682,6 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
     if let Some(fwd) = forward_row {
         let icloud_event_id: i64 = fwd.get("icloud_event_id");
         source_icloud_event_id = Some(icloud_event_id);
-
-        let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
-            .bind(icloud_event_id)
-            .fetch_optional(db)
-            .await?;
-
-        if let Some(ic) = icloud_row {
-            let href: Option<String> = ic.get("href");
-            let etag: Option<String> = ic.get("etag");
-            if let Some(href_val) = href.filter(|h| !h.is_empty()) {
-                source_resource = Some((href_val, etag));
-            }
-        }
     }
 
     // 2. Lokal zuerst: Fehler oder Ablehnung enden hier, ohne Remote-Aufruf.
@@ -700,19 +698,17 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
         );
     }
 
-    // 3b. iCloud-Quelle (best-effort, warn-and-continue).
-    if let Some((href_val, etag)) = source_resource {
-        match delete_remote_resource(db, &href_val, etag.as_deref()).await {
-            Ok(true) => log::info!("iCloud-Quell-Event geloescht via CalDAV: {}", href_val),
-            Ok(false) => log::info!(
-                "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung der iCloud-Quelle {}",
-                href_val
-            ),
-            Err(e) => log::warn!(
-                "CalDAV DELETE der iCloud-Quelle fehlgeschlagen: {} -- lokales Loeschen ist abgeschlossen",
-                e
-            ),
-        }
+    // 3b. iCloud-Quelle: der Tombstone steht seit dem Commit; der Retry sendet den
+    //     DELETE (H02 ueber resolve_url + Host-Abgleich) und entfernt ihn bei
+    //     204/404. Scheitert er, bleibt der Tombstone und der naechste Sync holt es
+    //     nach (D-13). Remote-Fehler sind nie ein Err; ein Fehler hier ist nur ein
+    //     DB-Fehler und darf den committeten Delete nicht als gescheitert melden.
+    if let Err(e) = super::caldav::retry_source_tombstones(db).await {
+        log::warn!(
+            "Tombstone-Retry nach Hard-Delete von Event {} fehlgeschlagen: {} -- naechster Sync versucht es erneut",
+            id,
+            e
+        );
     }
 
     Ok(())
@@ -736,9 +732,16 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
 /// nie auf einen spaeter angelegten Termin zeigen; die Orphan-Phase von
 /// `run_event_push` loescht die Kopie, sobald sie keinen Termin mehr findet.
 ///
-/// Gemeinsames, unveraendertes Restrisiko mit dem erfolgreichen Hard-Delete: Liefert
-/// iCloud die geloeschte Quelle waehrend der Propagationsverzoegerung noch in einem
-/// REPORT, kann der Auto-Import ein Duplikat anlegen.
+/// D-13: Fuer die iCloud-Quelle (falls sie einen href hat) legt die Transaktion
+/// einen Eintrag in `caldav_source_tombstones` an. Er ist der Retry-Traeger fuer
+/// den Quell-DELETE (`caldav::retry_source_tombstones`) und sperrt den Pull-Import
+/// der Quell-UID, solange der DELETE nicht bestaetigt ist -- sonst kaeme die
+/// Quelle als neuer TENTATIVE-Termin zurueck.
+///
+/// Verbleibendes Restrisiko (ehrlich): Der Tombstone wird beim ersten 204/404
+/// entfernt. Liefert iCloud die Quelle wegen Propagationsverzoegerung danach noch
+/// in einem REPORT, kann der Auto-Import sie erneut anlegen -- dann gibt es weder
+/// Forward noch Tombstone als Schutz.
 pub(crate) async fn finish_hard_delete(
     db: &sqlx::SqlitePool,
     id: i64,
@@ -758,8 +761,15 @@ pub(crate) async fn finish_hard_delete(
         .execute(&mut *tx)
         .await?;
 
-    // Clean up icloud_events cache entry
+    // Clean up icloud_events cache entry. D-13: VOR dem Loeschen den Retry-Traeger
+    // der Quelle anlegen -- in DERSELBEN Transaktion, damit es nie einen Tombstone
+    // ohne lokales Loeschen gibt (Rollback nimmt ihn mit) und nie ein lokales
+    // Loeschen ohne Tombstone. Ohne href ist die Quelle remote nicht loeschbar.
     if let Some(icloud_event_id) = source_icloud_event_id {
+        sqlx::query(TOMBSTONE_INSERT_SQL)
+            .bind(icloud_event_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM icloud_events WHERE id = ?")
             .bind(icloud_event_id)
             .execute(&mut *tx)

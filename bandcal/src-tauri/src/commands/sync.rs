@@ -339,6 +339,11 @@ pub(crate) async fn full_sync_inner(
     };
     result.icloud_synced = sync_result.synced as i64;
     result.icloud_sync_warning = sync_result.sync_warning;
+    // D-13 (INT-03): nicht-fatale Event-Pull-Hinweise ("Loeschung in iCloud steht
+    // aus") nach icloud_warnings durchreichen -- nur diese Liste zeigt das
+    // Frontend. Bewusst NICHT in icloud_errors/sync_errors, sonst kippt success
+    // (Muster und Begruendung wie beim Blocker-Pull, "CAL-08/Gegencheck B8").
+    result.icloud_warnings.extend(sync_result.warnings);
     // B6/M11: nicht-fatale Per-Event-CalDAV-Fehler aus sync_caldav_inner in
     // sync_errors uebernehmen (M11-Seeding-Muster). Ohne dieses Seeding waere
     // ein Lauf mit stillen Per-Event-Fehlern faelschlich "fehlerfrei"
