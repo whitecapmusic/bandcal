@@ -533,24 +533,115 @@ fn request_already_sent_error() -> crate::error::AppError {
     )
 }
 
+/// Remote-DELETE einer iCloud-Ressource ueber `resolve_url` (H02, HTTPS-only).
+///
+/// Gemeinsamer Baustein von `try_delete_pushed_event_copy` und dem Quell-DELETE:
+/// - `Ok(true)`: der Server hat das Loeschen bestaetigt (204) bzw. kennt die
+///   Ressource nicht mehr (404).
+/// - `Ok(false)`: nicht versucht, weil CalDAV nicht verbunden ist.
+/// - `Err(msg)`: Aufloesung, Client oder DELETE sind gescheitert. Bei einem
+///   unsicheren href (z.B. `http://`) gibt es bewusst keinen Fallback auf den
+///   rohen Wert -- sonst umginge er die credentialed DELETE-Stelle (L07/H02).
+async fn delete_remote_resource(
+    db: &sqlx::SqlitePool,
+    href: &str,
+    etag: Option<&str>,
+) -> std::result::Result<bool, String> {
+    let (calendar_url, username, password) =
+        match super::caldav::read_caldav_push_settings(db, "event").await {
+            Ok(Some(settings)) => settings,
+            Ok(None) => return Ok(false),
+            Err(e) => return Err(format!("CalDAV-Einstellungen nicht lesbar: {}", e)),
+        };
+    let absolute_url = caldav::client::resolve_url(&calendar_url, href)
+        .map_err(|e| format!("URL-Aufloesung fehlgeschlagen ({}): {}", href, e))?;
+    let client = caldav::client::build_caldav_client()
+        .map_err(|e| format!("HTTP-Client konnte nicht erstellt werden: {}", e))?;
+    caldav::client::caldav_delete(&client, &absolute_url, &username, &password, etag).await?;
+    Ok(true)
+}
+
+/// Loescht die gepushte iCloud-Kopie eines Termins und raeumt danach -- und nur
+/// danach -- seine `caldav_push_log`-Zeile ab (INT-03, D-11).
+///
+/// Rueckgabe `Ok(true)`: die Zeile ist abgeraeumt (Remote-DELETE bestaetigt oder
+/// kein href vorhanden, also keine Remote-Kopie moeglich). `Ok(false)`: nichts
+/// abgeraeumt -- keine Zeile, CalDAV nicht verbunden oder der DELETE ist
+/// gescheitert; die Zeile bleibt dann als Retry-Traeger, und die Orphan-Phase von
+/// `run_event_push` (Event geloescht oder CANCELLED) loescht die Kopie beim
+/// naechsten Sync. `Err` gibt es nur fuer DB-Fehler, nie fuer Remote-Fehler.
+pub(crate) async fn try_delete_pushed_event_copy(db: &sqlx::SqlitePool, id: i64) -> Result<bool> {
+    let push_row = sqlx::query(
+        "SELECT caldav_href, caldav_etag FROM caldav_push_log \
+         WHERE item_type = 'event' AND item_id = ?",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?;
+    let Some(push) = push_row else {
+        return Ok(false);
+    };
+    let href: Option<String> = push.get("caldav_href");
+    let etag: Option<String> = push.get("caldav_etag");
+
+    let href_val = match href.as_deref() {
+        Some(h) if !h.is_empty() => h,
+        _ => {
+            // Ohne href existiert keine Remote-Kopie, die man loeschen koennte.
+            caldav::push::remove_push_log_entry(db, "event", id)
+                .await
+                .map_err(crate::error::AppError::Other)?;
+            return Ok(true);
+        }
+    };
+
+    match delete_remote_resource(db, href_val, etag.as_deref()).await {
+        Ok(true) => {
+            log::info!("Gepushtes Event von iCloud geloescht: {}", href_val);
+            caldav::push::remove_push_log_entry(db, "event", id)
+                .await
+                .map_err(crate::error::AppError::Other)?;
+            Ok(true)
+        }
+        Ok(false) => {
+            log::info!(
+                "CalDAV nicht verbunden -- Loeschung der gepushten Kopie von Event {} steht aus, \
+                 der naechste Sync versucht es erneut",
+                id
+            );
+            Ok(false)
+        }
+        Err(e) => {
+            log::warn!(
+                "Loeschung in iCloud steht aus, naechster Sync versucht es erneut (Event {}): {}",
+                id,
+                e
+            );
+            Ok(false)
+        }
+    }
+}
+
 /// Hard-delete implementation, callable internally without Tauri State wrapper.
 /// Used by `delete_event`; `cancel_and_delete_event` keeps the events row as
 /// CANCELLED (audit trail + suppression FK), so this is only invoked from the
 /// public `delete_event` path.
 ///
-/// Drei Schritte (EVT-04):
-/// 1. Der REQUEST-Guard wird VOR jedem Remote-Aufruf geprueft -- eine Ablehnung
-///    hier beruehrt weder Server noch lokale Daten.
-/// 2. Die Remote-DELETEs (iCloud-Quelle, gepushte Kopie) bleiben best-effort und
-///    laufen vor der lokalen Transaktion. Sie merken sich nur, ob sie wirklich
-///    gelungen sind.
-/// 3. `finish_hard_delete` loescht lokal atomar in EINER Transaktion und prueft
-///    den Guard als erste Anweisung erneut. Kommt zwischen Pre-Check und
-///    Transaktion doch noch ein REQUEST dazu (Race), bleibt der Termin bestehen
-///    und der bereits geaenderte Remote-Zustand wird dort geheilt.
+/// Ablauf (EVT-04, INT-03, INT-04; D-11/D-12 -- lokal zuerst, Remote danach):
+/// 0. Der REQUEST-Guard wird VOR allem geprueft -- eine Ablehnung beruehrt weder
+///    Server noch lokale Daten.
+/// 1. Quell-Daten (iCloud-href/etag der Weiterleitung) werden nur GELESEN, weil
+///    die lokale Transaktion die `icloud_events`-Zeile entfernt.
+/// 2. `finish_hard_delete` loescht lokal atomar in EINER Transaktion und prueft
+///    den Guard als erste Anweisung erneut. Scheitert oder lehnt sie ab, wurde
+///    noch kein Remote-DELETE gesendet: der Zustand "remote weg, lokal da" ist
+///    strukturell ausgeschlossen.
+/// 3. Erst nach dem Commit: `try_delete_pushed_event_copy` (Zeile bleibt als
+///    Retry-Traeger, bis der DELETE bestaetigt ist) und der Quell-DELETE
+///    (best-effort; ein Retry-Traeger dafuer folgt in 08-05).
 ///
 /// Review Backend-WR-01 (MAIL-04): Der gesamte Ablauf laeuft unter dem
-/// process-weiten `SEND_LOCK` (`acquire_send_lock`, bis nach `finish_hard_delete`
+/// process-weiten `SEND_LOCK` (`acquire_send_lock`, bis nach den Remote-DELETEs
 /// gehalten). Ein laufender Versand (SMTP raus, `insert_send_log` noch nicht
 /// geschrieben) hat den Lock; der Delete wartet, bis dessen REQUEST-Zeile steht,
 /// und der Guard sieht den echten Zustand. Ohne den Lock committete das Loeschen
@@ -561,16 +652,16 @@ fn request_already_sent_error() -> crate::error::AppError {
 pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     let _send_guard = crate::commands::mail::acquire_send_lock().await;
 
-    // 0. Guard vor allen Remote-Aufrufen (Fail-closed, siehe count_sent_requests).
+    // 0. Guard vor allen Aenderungen (Fail-closed, siehe count_sent_requests).
     if count_sent_requests(db, id).await? > 0 {
         return Err(request_already_sent_error());
     }
 
+    // 1. Forwarded from an iCloud event? Quelle nur lesen (href/etag), geloescht
+    //    wird erst nach dem lokalen Commit.
     let mut source_icloud_event_id: Option<i64> = None;
-    let mut source_remote_deleted = false;
-    let mut push_remote_deleted = false;
+    let mut source_resource: Option<(String, Option<String>)> = None;
 
-    // 1. Check if this event was forwarded from an iCloud event
     let forward_row =
         sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
             .bind(id)
@@ -581,7 +672,6 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
         let icloud_event_id: i64 = fwd.get("icloud_event_id");
         source_icloud_event_id = Some(icloud_event_id);
 
-        // 2. Look up the source iCloud event's href and etag
         let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
             .bind(icloud_event_id)
             .fetch_optional(db)
@@ -590,201 +680,61 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
         if let Some(ic) = icloud_row {
             let href: Option<String> = ic.get("href");
             let etag: Option<String> = ic.get("etag");
-
-            if let Some(ref href_val) = href {
-                if !href_val.is_empty() {
-                    // 2c. Read CalDAV credentials
-                    match super::caldav::read_caldav_push_settings(db, "event").await {
-                        Ok(Some((calendar_url, username, password))) => {
-                            // iCloud-Quell-href ist Path-only -- vor reqwest
-                            // zu absoluter URL machen (sonst "builder error").
-                            let resolved = caldav::client::resolve_url(&calendar_url, href_val);
-                            match resolved {
-                                Ok(absolute_url) => match caldav::client::build_caldav_client() {
-                                    Ok(client) => {
-                                        match caldav::client::caldav_delete(
-                                            &client,
-                                            &absolute_url,
-                                            &username,
-                                            &password,
-                                            etag.as_deref(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(()) => {
-                                                source_remote_deleted = true;
-                                                log::info!(
-                                                    "iCloud-Quell-Event geloescht via CalDAV: {}",
-                                                    absolute_url
-                                                );
-                                            }
-                                            Err(e) => {
-                                                log::warn!(
-                                                    "CalDAV DELETE fehlgeschlagen fuer {}: {} -- lokales Loeschen wird fortgesetzt",
-                                                    absolute_url,
-                                                    e
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "CalDAV HTTP-Client konnte nicht erstellt werden: {} -- lokales Loeschen wird fortgesetzt",
-                                            e
-                                        );
-                                    }
-                                },
-                                Err(e) => {
-                                    log::warn!(
-                                        "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- lokales Loeschen wird fortgesetzt",
-                                        href_val,
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            log::info!(
-                                "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer iCloud-Event {}",
-                                icloud_event_id
-                            );
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "CalDAV-Einstellungen konnten nicht gelesen werden: {} -- lokales Loeschen wird fortgesetzt",
-                                e
-                            );
-                        }
-                    }
-                }
+            if let Some(href_val) = href.filter(|h| !h.is_empty()) {
+                source_resource = Some((href_val, etag));
             }
         }
     }
 
-    // 3. If this event was pushed to iCloud, send HTTP DELETE to remove remote copy
-    let push_row = sqlx::query(
-        "SELECT caldav_href, caldav_etag FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
-    )
-    .bind(id)
-    .fetch_optional(db)
-    .await?;
+    // 2. Lokal zuerst: Fehler oder Ablehnung enden hier, ohne Remote-Aufruf.
+    finish_hard_delete(db, id, source_icloud_event_id).await?;
 
-    if let Some(ref push) = push_row {
-        let href: Option<String> = push.get("caldav_href");
-        let etag: Option<String> = push.get("caldav_etag");
-        if let Some(ref href_val) = href {
-            if !href_val.is_empty() {
-                match super::caldav::read_caldav_push_settings(db, "event").await {
-                    Ok(Some((calendar_url, username, password))) => {
-                        // L07/H02: Push-href ist normalerweise schon absolut, aber
-                        // resolve_url ist no-op fuer absolute URLs und schuetzt vor
-                        // zukuenftigen Path-only-Faellen. Bei Err keinen Fallback
-                        // auf den rohen href -- ein in push_log persistierter
-                        // unsafe Href (z.B. http://) wuerde sonst die credentialed
-                        // DELETE-Site umgehen. Remote-DELETE wird skipped, lokales
-                        // Cleanup laeuft unten weiter.
-                        let absolute_url: Option<String> = match caldav::client::resolve_url(
-                            &calendar_url,
-                            href_val,
-                        ) {
-                            Ok(u) => Some(u),
-                            Err(e) => {
-                                log::error!(
-                                    "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- Remote-DELETE uebersprungen (L07/H02), lokales Loeschen wird fortgesetzt",
-                                    href_val,
-                                    e
-                                );
-                                None
-                            }
-                        };
-                        if let Some(absolute_url) = absolute_url {
-                            match caldav::client::build_caldav_client() {
-                                Ok(client) => {
-                                    match caldav::client::caldav_delete(
-                                        &client,
-                                        &absolute_url,
-                                        &username,
-                                        &password,
-                                        etag.as_deref(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(()) => {
-                                            push_remote_deleted = true;
-                                            log::info!(
-                                                "Gepushtes Event von iCloud geloescht: {}",
-                                                absolute_url
-                                            );
-                                        }
-                                        Err(e) => {
-                                            log::warn!(
-                                                "CalDAV DELETE fuer gepushtes Event fehlgeschlagen: {} -- lokales Loeschen wird fortgesetzt",
-                                                e
-                                            );
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "CalDAV HTTP-Client Fehler: {} -- lokales Loeschen wird fortgesetzt",
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        log::info!(
-                            "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer gepushtes Event {}",
-                            id
-                        );
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "CalDAV-Einstellungen Fehler: {} -- lokales Loeschen wird fortgesetzt",
-                            e
-                        );
-                    }
-                }
-            }
+    // 3a. Gepushte Kopie. Die Zeile bleibt bei Misserfolg als Retry-Traeger. Der
+    //     lokale Delete ist schon committet, ein DB-Fehler hier darf ihn nicht
+    //     als gescheitert melden -- die Zeile bleibt dann ebenfalls stehen.
+    if let Err(e) = try_delete_pushed_event_copy(db, id).await {
+        log::warn!(
+            "Push-Kopie von Event {} konnte nicht abgeraeumt werden: {} -- naechster Sync versucht es erneut",
+            id,
+            e
+        );
+    }
+
+    // 3b. iCloud-Quelle (best-effort, warn-and-continue).
+    if let Some((href_val, etag)) = source_resource {
+        match delete_remote_resource(db, &href_val, etag.as_deref()).await {
+            Ok(true) => log::info!("iCloud-Quell-Event geloescht via CalDAV: {}", href_val),
+            Ok(false) => log::info!(
+                "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung der iCloud-Quelle {}",
+                href_val
+            ),
+            Err(e) => log::warn!(
+                "CalDAV DELETE der iCloud-Quelle fehlgeschlagen: {} -- lokales Loeschen ist abgeschlossen",
+                e
+            ),
         }
     }
 
-    finish_hard_delete(
-        db,
-        id,
-        source_icloud_event_id,
-        source_remote_deleted,
-        push_remote_deleted,
-    )
-    .await
+    Ok(())
 }
 
-/// Lokaler Teil des Hard-Deletes in EINER Transaktion (EVT-04).
+/// Lokaler Teil des Hard-Deletes in EINER Transaktion (EVT-04, D-11/D-12).
 ///
 /// Erste Anweisung ist der REQUEST-Guard auf der Transaktion. Der Pre-Check in
-/// `delete_event_hard_inner` verhindert Remote-Aenderungen im Normalfall; dieser
-/// Re-Check schliesst das Fenster, in dem zwischen Pre-Check und Transaktion
-/// doch noch ein REQUEST versendet wurde.
+/// `delete_event_hard_inner` faengt den Normalfall ab; dieser Re-Check schliesst
+/// das Fenster, in dem zwischen Pre-Check und Transaktion doch noch ein REQUEST
+/// versendet wurde. Er lehnt OHNE jede Aenderung ab (Transaktion wird
+/// fallengelassen): weil der Remote-DELETE erst NACH dieser Funktion laeuft, gibt
+/// es auf dem Server nichts zu heilen. Das alte Heilen ("remote weg, lokal da")
+/// ist damit entfallen.
 ///
-/// Lehnt der Re-Check ab, bleibt der Termin bestehen. Was die Remote-DELETEs
-/// davor schon veraendert haben, wird in derselben Transaktion geheilt, damit
-/// der naechste Sync einen konsistenten Zustand vorfindet:
-/// - `push_remote_deleted`: Die gepushte Kopie ist auf dem Server weg. Die
-///   `caldav_push_log`-Zeile des Termins wird geloescht. `run_event_push` (05-13)
-///   ueberspringt einen Termin nur mit vorhandener Zeile (gleicher Hash, ETag,
-///   erwarteter href); ohne Zeile gilt er als nie gepusht und der naechste
-///   `full_sync` legt ihn per PUT unter seiner stabilen `<uid>.ics`-URL neu an.
-/// - `source_remote_deleted`: Die iCloud-Quelle ist auf dem Server weg. Die
-///   `icloud_events`-Zeile wird geloescht, der FK (ON DELETE CASCADE, FKs sind
-///   an) entfernt die Weiterleitung. Der Termin ist damit ein normaler lokaler
-///   BandCal-Termin: der Zombie-Kaskadenpfad (INNER JOIN auf
-///   `icloud_event_forwards`) kann ihn nie mehr automatisch absagen, und der
-///   Push-Select schliesst ihn nicht mehr aus, sodass er beim naechsten
-///   `full_sync` in den Push-Kalender geht. `suppressed_at` wird bewusst nicht
-///   benutzt -- die Zombie-Kaskade filtert nicht darauf.
-/// - Ist ein Flag `false`, bleiben die zugehoerigen Zeilen unberuehrt: das
-///   Remote-Objekt existiert noch, der lokale Zustand ist weiter konsistent.
+/// Geloescht werden Weiterleitung, iCloud-Quell-Cache und der Termin (inkl.
+/// `event_members` per ON DELETE CASCADE). Die `caldav_push_log`-Zeile fasst die
+/// Transaktion bewusst NICHT an: sie bleibt als Retry-Traeger, bis der
+/// Remote-DELETE der Push-Kopie bestaetigt ist (`try_delete_pushed_event_copy`).
+/// Das ist sicher, weil `events.id` AUTOINCREMENT ist -- die behaltene Zeile kann
+/// nie auf einen spaeter angelegten Termin zeigen; die Orphan-Phase von
+/// `run_event_push` loescht die Kopie, sobald sie keinen Termin mehr findet.
 ///
 /// Gemeinsames, unveraendertes Restrisiko mit dem erfolgreichen Hard-Delete: Liefert
 /// iCloud die geloeschte Quelle waehrend der Propagationsverzoegerung noch in einem
@@ -793,37 +743,22 @@ pub(crate) async fn finish_hard_delete(
     db: &sqlx::SqlitePool,
     id: i64,
     source_icloud_event_id: Option<i64>,
-    source_remote_deleted: bool,
-    push_remote_deleted: bool,
 ) -> Result<()> {
     let mut tx = db.begin().await?;
 
     if count_sent_requests(&mut *tx, id).await? > 0 {
-        if push_remote_deleted {
-            sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        if source_remote_deleted {
-            if let Some(icloud_event_id) = source_icloud_event_id {
-                sqlx::query("DELETE FROM icloud_events WHERE id = ?")
-                    .bind(icloud_event_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
-        tx.commit().await?;
+        // Nichts geaendert, nichts zu heilen: Transaktion fallen lassen.
+        drop(tx);
         return Err(request_already_sent_error());
     }
 
-    // 2d. Clean up icloud_event_forwards entry
+    // Clean up icloud_event_forwards entry
     sqlx::query("DELETE FROM icloud_event_forwards WHERE bandcal_event_id = ?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
 
-    // 2e. Clean up icloud_events cache entry
+    // Clean up icloud_events cache entry
     if let Some(icloud_event_id) = source_icloud_event_id {
         sqlx::query("DELETE FROM icloud_events WHERE id = ?")
             .bind(icloud_event_id)
@@ -831,13 +766,7 @@ pub(crate) async fn finish_hard_delete(
             .await?;
     }
 
-    // 3b. Clean up caldav_push_log entry
-    sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-
-    // 4. Delete the BandCal event (ON DELETE CASCADE handles event_members)
+    // Delete the BandCal event (ON DELETE CASCADE handles event_members)
     sqlx::query("DELETE FROM events WHERE id = ?")
         .bind(id)
         .execute(&mut *tx)
@@ -1957,11 +1886,13 @@ mod tests {
             let icloud_id = evt04_seed(&pool, 1).await;
             assert_eq!(evt04_counts(&pool).await, (1, 1, 1, 1));
 
-            finish_hard_delete(&pool, 1, Some(icloud_id), true, true)
+            finish_hard_delete(&pool, 1, Some(icloud_id))
                 .await
                 .expect("hard delete");
 
-            assert_eq!(evt04_counts(&pool).await, (0, 0, 0, 0));
+            // push_log-Zeile bleibt als Retry-Traeger (D-11): nur try_delete_pushed_event_copy
+            // raeumt sie nach bestaetigtem Remote-DELETE ab.
+            assert_eq!(evt04_counts(&pool).await, (0, 0, 0, 1));
             let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_members")
                 .fetch_one(&pool)
                 .await
@@ -1975,13 +1906,18 @@ mod tests {
         block_on(async {
             let pool = setup_pool().await;
             let icloud_id = evt04_seed(&pool, 1).await;
-            // Dritte Anweisung der Transaktion scheitert: Tabelle existiert nicht.
-            sqlx::query("DROP TABLE caldav_push_log")
-                .execute(&pool)
-                .await
-                .expect("drop");
+            // Letzte Anweisung der Transaktion (DELETE FROM events) scheitert und
+            // laeuft damit NACH den Forward-/Quell-DELETEs. Der frueher genutzte
+            // Ausloeser DROP TABLE caldav_push_log greift nicht mehr: die
+            // Transaktion fasst push_log seit D-11 nicht mehr an.
+            sqlx::query(
+                "CREATE TRIGGER t_fail BEFORE DELETE ON events                  BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
 
-            let r = finish_hard_delete(&pool, 1, Some(icloud_id), false, false).await;
+            let r = finish_hard_delete(&pool, 1, Some(icloud_id)).await;
             assert!(r.is_err(), "failing statement must surface as Err");
 
             let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
@@ -2011,7 +1947,7 @@ mod tests {
             let icloud_id = evt04_seed(&pool, 1).await;
             evt04_mark_request_sent(&pool, 1).await;
 
-            let r = finish_hard_delete(&pool, 1, Some(icloud_id), false, false).await;
+            let r = finish_hard_delete(&pool, 1, Some(icloud_id)).await;
             let msg = r.expect_err("sent REQUEST must reject").to_string();
             assert!(msg.contains("absagen"), "guard message expected: {msg}");
             assert_eq!(evt04_counts(&pool).await, (1, 1, 1, 1));
@@ -2077,60 +2013,6 @@ mod tests {
                 .await
                 .expect("count");
             assert_eq!(events, 0);
-        });
-    }
-
-    #[test]
-    fn evt04_reject_after_push_delete_removes_push_log_row() {
-        block_on(async {
-            let pool = setup_pool().await;
-            let icloud_id = evt04_seed(&pool, 1).await;
-            evt04_mark_request_sent(&pool, 1).await;
-
-            let r = finish_hard_delete(&pool, 1, Some(icloud_id), false, true).await;
-            assert!(r.is_err(), "late reject");
-
-            let (events, forwards, sources, push_log) = evt04_counts(&pool).await;
-            assert_eq!(events, 1, "event stays");
-            assert_eq!(
-                (forwards, sources),
-                (1, 1),
-                "source was not deleted remotely: forward and cache stay"
-            );
-            assert_eq!(
-                push_log, 0,
-                "pushed copy is gone remotely: push_log row must be removed so the next sync PUTs again"
-            );
-        });
-    }
-
-    #[test]
-    fn evt04_reject_after_source_delete_detaches_forward() {
-        block_on(async {
-            let pool = setup_pool().await;
-            let icloud_id = evt04_seed(&pool, 1).await;
-            evt04_mark_request_sent(&pool, 1).await;
-            sqlx::query("UPDATE events SET status = 'CONFIRMED' WHERE id = 1")
-                .execute(&pool)
-                .await
-                .expect("status");
-
-            let r = finish_hard_delete(&pool, 1, Some(icloud_id), true, false).await;
-            assert!(r.is_err(), "late reject");
-
-            let (events, forwards, sources, push_log) = evt04_counts(&pool).await;
-            assert_eq!(events, 1, "event stays");
-            assert_eq!(sources, 0, "source cache row removed");
-            assert_eq!(
-                forwards, 0,
-                "forward removed via FK cascade -> zombie cascade can never cancel the event"
-            );
-            assert_eq!(push_log, 1, "pushed copy was not deleted: row stays");
-            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
-                .fetch_one(&pool)
-                .await
-                .expect("status");
-            assert_eq!(status, "CONFIRMED", "status unchanged");
         });
     }
 }

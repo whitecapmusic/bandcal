@@ -6108,68 +6108,6 @@ mod tests {
         .expect("send log");
     }
 
-    /// EVT-04 seam (05-02 push healing): a rejected hard delete (REQUEST already
-    /// sent) whose remote DELETE succeeded drops the push_log row, so the next
-    /// full_sync push re-PUTs the event instead of skipping it by unchanged hash.
-    #[test]
-    fn evt04_healed_push_log_row_is_put() {
-        block_on(async {
-            let pool = setup_pool().await;
-            cal13_seed_events(&pool, 1).await;
-            cal13_push(&pool, &FakeRemote::new(), false).await;
-            // Unchanged event: a normal run would skip it.
-            let control = FakeRemote::new();
-            cal13_push(&pool, &control, false).await;
-            assert!(control.calls().is_empty(), "control: {:?}", control.calls());
-
-            cal13_mark_request_sent(&pool, 1).await;
-            let r = crate::commands::events::finish_hard_delete(&pool, 1, None, false, true).await;
-            assert!(r.is_err(), "hard delete is rejected after a sent REQUEST");
-
-            let healed = FakeRemote::new();
-            cal13_push(&pool, &healed, false).await;
-            assert_eq!(
-                healed.event_put_ids(),
-                vec![1],
-                "healed (row dropped) event must be PUT again"
-            );
-        });
-    }
-
-    /// EVT-04 seam (05-02 source healing): after a rejected hard delete whose
-    /// iCloud source was already deleted remotely, forward + icloud row are gone,
-    /// so the zombie cascade no longer picks the event as a cancellation candidate.
-    #[test]
-    fn evt04_healed_forward_not_zombie_candidate() {
-        block_on(async {
-            let pool = setup_pool().await;
-            cal11_seed_forwarded(&pool, 1, "CONFIRMED", false).await;
-            let (win_start, win_end) = ("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
-
-            // Control: while the forward is intact and the source UID is absent
-            // from the REPORT, the event IS a candidate.
-            let before = zombie_forward_candidates(&pool, win_start, win_end, "[]")
-                .await
-                .unwrap();
-            assert_eq!(before, vec![1]);
-
-            cal13_mark_request_sent(&pool, 1).await;
-            let r =
-                crate::commands::events::finish_hard_delete(&pool, 1, Some(1), true, false).await;
-            assert!(r.is_err(), "hard delete is rejected after a sent REQUEST");
-
-            let after = zombie_forward_candidates(&pool, win_start, win_end, "[]")
-                .await
-                .unwrap();
-            assert!(!after.contains(&1), "healed event must not be a candidate");
-            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(status, "CONFIRMED", "event itself is untouched");
-        });
-    }
-
     // ----- INT-03 / INT-04 (Phase 8): Hard-Delete lokal zuerst, Remote danach -----
 
     /// Anzahl der DELETE-Requests, die der Fake-Server gesehen hat.
