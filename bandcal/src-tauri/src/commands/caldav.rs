@@ -6898,6 +6898,140 @@ mod tests {
         });
     }
 
+    /// Anzahl der Forwards mit gesetztem `suppressed_at` fuer Event 1.
+    async fn int03_suppressed_forwards(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM icloud_event_forwards \
+             WHERE bandcal_event_id = 1 AND suppressed_at IS NOT NULL",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count suppressed")
+    }
+
+    /// D-13b: "Absagen+Loeschen" eines weitergeleiteten Termins. Scheitert das
+    /// Quell-DELETE, steht der Tombstone (Retry-Traeger), die Suppression ist
+    /// gesetzt und die icloud_events-Zeile bleibt (K-2). Der naechste Sync holt
+    /// den DELETE nach -- auch bei unveraendertem CTag -- ohne Re-Import.
+    #[test]
+    fn int03_cancel_source_tombstone_retried() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_forwarded(&pool, "src-1", "/cal/src-1.ics").await;
+            cancel_event_row(&pool, 1).await;
+            fake.set_delete_status(500);
+
+            crate::commands::events::delete_source_for_cancelled(&pool, 1)
+                .await
+                .expect("source delete never aborts");
+            assert_eq!(fake_delete_count(&fake), 1, "Quell-DELETE einmal versucht");
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                1,
+                "gescheitertes DELETE hinterlaesst einen Tombstone"
+            );
+            assert_eq!(
+                int03_suppressed_forwards(&pool).await,
+                1,
+                "Suppression gesetzt"
+            );
+            assert_eq!(
+                icloud_uids(&pool).await,
+                vec!["src-1"],
+                "K-2: icloud_events-Zeile bleibt"
+            );
+
+            fake.set_report(&[("src-1", "Gig"), ("ev-a", "A")]);
+            fake.set_ctag(Some("c1"));
+            let r1 = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 1");
+            let gigs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE title = 'Gig'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                gigs, 1,
+                "kein neuer Termin aus src-1 (nur das abgesagte Event)"
+            );
+            assert_eq!(fake_delete_count(&fake), 2, "Retry vor dem REPORT");
+            assert_eq!(
+                int03_suppressed_forwards(&pool).await,
+                1,
+                "Suppression bleibt"
+            );
+            assert!(
+                r1.warnings
+                    .iter()
+                    .any(|w| w.contains("Löschung in iCloud steht aus")),
+                "{:?}",
+                r1.warnings
+            );
+
+            fake.set_delete_status(204);
+            sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 2");
+            assert_eq!(
+                fake_delete_count(&fake),
+                3,
+                "Retry auch im Kurzschluss-Lauf"
+            );
+            assert_eq!(int03_tombstones(&pool).await, 0);
+        });
+    }
+
+    /// D-13b: nicht nutzbare Verbindung (verbunden, aber das Passwort ist nicht
+    /// entschluesselbar). `delete_source_for_cancelled` bricht nicht ab, sendet
+    /// nichts, der Tombstone bleibt; ein spaeterer Sync mit lesbaren Settings
+    /// loescht die Quelle ueber resolve_url.
+    #[test]
+    fn int03_cancel_source_unreadable_settings_tombstone_stays() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_forwarded(&pool, "src-1", "/cal/src-1.ics").await;
+            cancel_event_row(&pool, 1).await;
+            sqlx::query(
+                "UPDATE settings SET caldav_password = 'enc:v1:nicht-base64!!' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("break password");
+            assert!(
+                read_caldav_push_settings(&pool, "event").await.is_err(),
+                "Vorbedingung: Einstellungen nicht lesbar"
+            );
+
+            crate::commands::events::delete_source_for_cancelled(&pool, 1)
+                .await
+                .expect("kein Abbruch bei unlesbaren Settings");
+            assert_eq!(fake_delete_count(&fake), 0, "nichts gesendet");
+            assert_eq!(int03_tombstones(&pool).await, 1, "Tombstone bleibt");
+            assert_eq!(
+                int03_suppressed_forwards(&pool).await,
+                1,
+                "Suppression gesetzt"
+            );
+
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(204);
+            fake.set_report(&[("src-1", "Gig"), ("ev-a", "A")]);
+            fake.set_ctag(Some("c1"));
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(fake_delete_count(&fake), 1, "Sync loescht die Quelle");
+            assert_eq!(int03_tombstones(&pool).await, 0);
+            let gigs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE title = 'Gig'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(gigs, 1, "kein Re-Import");
+        });
+    }
+
     // ----- CAL-05: CTag-Kurzschluss -----
 
     fn stored_ctag(ctag: &str, calendar: &str, day: &str) -> StoredCtag {

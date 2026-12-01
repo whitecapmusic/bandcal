@@ -787,6 +787,67 @@ pub(crate) async fn finish_hard_delete(
     Ok(())
 }
 
+/// Quell-Kopie eines weitergeleiteten Termins bei "Absagen+Loeschen" (Schritte 5
+/// und 6 von `cancel_and_delete_event`, unveraendert aus dem Command herausgeloest).
+/// Best-effort-DELETE der iCloud-Quelle, danach die Soft-Suppression am Forward.
+pub(crate) async fn delete_source_for_cancelled(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
+    let forward_row =
+        sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+
+    let Some(fwd) = forward_row else {
+        return Ok(());
+    };
+    let icloud_event_id: i64 = fwd.get("icloud_event_id");
+
+    let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
+        .bind(icloud_event_id)
+        .fetch_optional(db)
+        .await?;
+
+    if let Some(ic) = icloud_row {
+        let href: Option<String> = ic.get("href");
+        let etag: Option<String> = ic.get("etag");
+        if let Some(href_val) = href.filter(|h| !h.is_empty()) {
+            match delete_remote_resource(db, &href_val, etag.as_deref()).await {
+                Ok(true) => log::info!("iCloud-Quell-Event geloescht via CalDAV: {}", href_val),
+                Ok(false) => log::info!(
+                    "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer iCloud-Event {}",
+                    icloud_event_id
+                ),
+                Err(e) => log::warn!(
+                    "CalDAV-Loeschung der iCloud-Quelle fehlgeschlagen: {} -- lokale Absage wird fortgesetzt",
+                    e
+                ),
+            }
+        }
+    }
+
+    // Step 6: Soft-suppression (Re-Import-Schutz, tragender Mechanismus).
+    sqlx::query(
+        "UPDATE icloud_event_forwards SET suppressed_at = datetime('now') \
+         WHERE bandcal_event_id = ?",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+
+    // K-2: Do NOT delete the icloud_events row here. `icloud_event_forwards
+    // .icloud_event_id` has ON DELETE CASCADE on `icloud_events(id)`, so
+    // deleting the cached row would cascade away the forward link AND the
+    // `suppressed_at` marker we just set -- defeating the suppression and
+    // letting the next sync re-import the UID as a brand-new TENTATIVE event.
+    // Keeping the row preserves a stable id: the next sync's
+    // `INSERT ... ON CONFLICT(uid) DO UPDATE` refreshes it in place, the
+    // forward link stays valid, and the suppression filter keeps blocking
+    // re-import. If iCloud no longer has the source, the range zombie-cleanup
+    // in sync_caldav_inner removes the row later -- by which point the source
+    // is gone and cannot be re-imported anyway.
+    Ok(())
+}
+
 /// "Termin absagen und löschen": the user-facing replacement for `delete_event`
 /// when REQUEST mails have already been sent.
 ///
@@ -874,119 +935,9 @@ pub async fn cancel_and_delete_event(
         }
     );
 
-    // Step 5: If this event was forwarded from an iCloud event, CalDAV-DELETE
-    // the iCloud source (best-effort, warn-and-continue) and mark the forward
-    // link as suppressed. The suppression marker (step 6) is the real
-    // re-import protection and MUST always be reached, even if the remote
-    // DELETE below fails.
-    let forward_row =
-        sqlx::query("SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?;
-
-    if let Some(fwd) = forward_row {
-        let icloud_event_id: i64 = fwd.get("icloud_event_id");
-
-        let icloud_row = sqlx::query("SELECT href, etag FROM icloud_events WHERE id = ?")
-            .bind(icloud_event_id)
-            .fetch_optional(&state.db)
-            .await?;
-
-        if let Some(ic) = icloud_row {
-            let href: Option<String> = ic.get("href");
-            let etag: Option<String> = ic.get("etag");
-
-            if let Some(ref href_val) = href {
-                if !href_val.is_empty() {
-                    match super::caldav::read_caldav_push_settings(&state.db, "event").await {
-                        Ok(Some((calendar_url, username, password))) => {
-                            // iCloud-Quell-href stammt aus parse_calendar_events
-                            // (CalDAV-REPORT-XML) und ist Path-only. Vor reqwest
-                            // muss er zu absoluter URL gemacht werden, sonst:
-                            // "CalDAV DELETE fehlgeschlagen: builder error".
-                            match caldav::client::resolve_url(&calendar_url, href_val) {
-                                Ok(absolute_url) => match caldav::client::build_caldav_client() {
-                                    Ok(client) => {
-                                        match caldav::client::caldav_delete(
-                                            &client,
-                                            &absolute_url,
-                                            &username,
-                                            &password,
-                                            etag.as_deref(),
-                                        )
-                                        .await
-                                        {
-                                            Ok(()) => {
-                                                log::info!(
-                                                    "iCloud-Quell-Event geloescht via CalDAV: {}",
-                                                    absolute_url
-                                                );
-                                            }
-                                            Err(e) => {
-                                                log::warn!(
-                                                    "CalDAV-Loeschung der iCloud-Quelle fehlgeschlagen: {} -- lokale Absage wird fortgesetzt",
-                                                    e
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        log::warn!(
-                                            "CalDAV HTTP-Client konnte nicht erstellt werden: {} -- lokale Absage wird fortgesetzt",
-                                            e
-                                        );
-                                    }
-                                },
-                                Err(e) => {
-                                    log::warn!(
-                                        "CalDAV-URL-Aufloesung fehlgeschlagen ({}): {} -- lokale Absage wird fortgesetzt",
-                                        href_val,
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            log::info!(
-                                "CalDAV nicht verbunden -- ueberspringe Remote-Loeschung fuer iCloud-Event {}",
-                                icloud_event_id
-                            );
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "CalDAV-Einstellungen konnten nicht gelesen werden: {} -- lokale Absage wird fortgesetzt",
-                                e
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // Step 6: Soft-suppression. Mark the forward link as suppressed so
-        // `auto_import_icloud_events` will skip the UID even if iCloud
-        // momentarily re-surfaces it before propagation completes.
-        sqlx::query(
-            "UPDATE icloud_event_forwards SET suppressed_at = datetime('now') \
-             WHERE bandcal_event_id = ?",
-        )
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-
-        // K-2: Do NOT delete the icloud_events row here. `icloud_event_forwards
-        // .icloud_event_id` has ON DELETE CASCADE on `icloud_events(id)`, so
-        // deleting the cached row would cascade away the forward link AND the
-        // `suppressed_at` marker we just set — defeating the suppression and
-        // letting the next sync re-import the UID as a brand-new TENTATIVE event.
-        // Keeping the row preserves a stable id: the next sync's
-        // `INSERT ... ON CONFLICT(uid) DO UPDATE` refreshes it in place, the
-        // forward link stays valid, and the suppression filter keeps blocking
-        // re-import. If iCloud no longer has the source, the range zombie-cleanup
-        // in sync_caldav_inner removes the row later — by which point the source
-        // is gone and cannot be re-imported anyway.
-    }
+    // Step 5+6 (D-13b): Quell-Kopie der Weiterleitung -- siehe
+    // `delete_source_for_cancelled`.
+    delete_source_for_cancelled(&state.db, id).await?;
 
     // Step 7: Intentionally do NOT hard-delete the events row.
     // The row stays as CANCELLED to preserve the audit trail (event_send_log
