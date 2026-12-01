@@ -2771,6 +2771,16 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 /// Modified iCloud events update the BandCal event fields + increment sequence.
 /// Deleted iCloud events set the BandCal event to CANCELLED + increment sequence.
 /// Returns (modified_count, cancelled_count).
+/// RED-Stub (Plan 08-03 Task 1): ignoriert `now` noch; wird im GREEN-Commit
+/// durch die echte Fensterberechnung ersetzt.
+#[allow(dead_code)]
+pub(crate) async fn apply_icloud_changes_inner_at(
+    db: &sqlx::SqlitePool,
+    _now: chrono::DateTime<chrono::Utc>,
+) -> Result<(usize, usize)> {
+    apply_icloud_changes_inner(db).await
+}
+
 pub(crate) async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
     // D-02 (CAL-02, Defense-in-Depth Teil b) / L-3: dasselbe Sync-Fenster wie
     // sync_caldav_inner (now-7d..now+365d). Ein Forward ohne aktuelle
@@ -4500,6 +4510,63 @@ mod tests {
                 .expect("fetch event");
             assert_eq!(row.get::<String, _>("status"), "CANCELLED");
             assert_eq!(row.get::<i64, _>("sequence"), 4);
+        });
+    }
+
+    /// INT-02 (D-06/D-08), Konsistenztest -- KEIN roter Beleg einer Produktions-
+    /// luecke: Der Cancel-Zweig von `apply_icloud_changes_inner_at` (Forward ohne
+    /// icloud_events-Zeile) ist produktiv nicht erreichbar (FK AN, ON DELETE
+    /// CASCADE); der Test fixiert nur, dass das Apply-Fenster dieselbe Semantik
+    /// hat wie die Zombie-Kaskade: Berlin-Pseudo-UTC aus `SyncWindow::db_*`,
+    /// `>= db_start && < db_end`. Fester `now` 2027-07-15T12:00:00Z (Sommer):
+    /// db_start = 2027-07-08T14:00:00.000Z. Forward 1 (13:00, unter db_start,
+    /// aber ueber der echten UTC-Grenze 12:00) darf nicht absagen, Forward 2
+    /// (2027-07-09 10:00) schon.
+    #[test]
+    fn int02_apply_window_consistency() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let below = "2027-07-08T13:00:00.000Z";
+            let inside = "2027-07-09T10:00:00.000Z";
+            insert_event(&pool, 1, "CONFIRMED", "Unter", below, below, 3).await;
+            insert_event(&pool, 2, "CONFIRMED", "Drin", inside, inside, 3).await;
+            // Dangling-Forward-Fixtures brauchen FK OFF (siehe
+            // cal02_apply_changes_skips_out_of_window_forward).
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&pool)
+                .await
+                .expect("disable fk for orphan fixture");
+            insert_forward(&pool, 998, 1, "Unter", below, below, "etag-1", false).await;
+            insert_forward(&pool, 999, 2, "Drin", inside, inside, "etag-2", false).await;
+
+            let now = chrono::DateTime::parse_from_rfc3339("2027-07-15T12:00:00Z")
+                .expect("rfc3339")
+                .to_utc();
+            let (modified, cancelled) = apply_icloud_changes_inner_at(&pool, now)
+                .await
+                .expect("apply");
+            assert_eq!(modified, 0);
+            assert_eq!(
+                cancelled, 1,
+                "nur der Forward ab db_start (Berliner Grenze) zaehlt als geloescht"
+            );
+
+            let status_of = |id: i64| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, String>("SELECT status FROM events WHERE id = ?")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("status")
+                }
+            };
+            assert_eq!(
+                status_of(1).await,
+                "CONFIRMED",
+                "Start 13:00 liegt unter der Berliner Untergrenze 14:00: keine Absage"
+            );
+            assert_eq!(status_of(2).await, "CANCELLED");
         });
     }
 
