@@ -1095,9 +1095,11 @@ pub async fn sync_caldav_inner(
     sync_caldav_inner_at(db, cancel, chrono::Utc::now()).await
 }
 
-/// INT-02 (D-08): Sync-Lauf mit injiziertem `now`. Produktiv ruft nur
-/// [`sync_caldav_inner`] mit `Utc::now()`; Tests setzen einen festen Instant
-/// (Sommer-/Winterzeit-Randtests), ohne die Uhr zu beruehren.
+/// INT-02 (D-08): Sync-Lauf mit injiziertem `now`. Produktiv bildet
+/// `full_sync_inner` ein `now` je Lauf (auch fuer Apply, D-05) und ruft diese
+/// Variante; die Einzelcommands rufen [`sync_caldav_inner`] mit `Utc::now()`.
+/// Tests setzen einen festen Instant (Sommer-/Winterzeit-Randtests), ohne die
+/// Uhr zu beruehren.
 pub async fn sync_caldav_inner_at(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
