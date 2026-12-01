@@ -1452,6 +1452,7 @@ pub(crate) async fn sync_member_feed_inner(
     // HI-02 A: der gespeicherte Conditional-GET-Zustand wird nach
     // CONDITIONAL_GET_MAX_AGE_DAYS verworfen, sonst friert ein inhaltlich
     // stabiler Feed das rollende Expansionsfenster dauerhaft ein.
+    // Zeitbasis-Ausnahme (D-07): HTTP-Alter des Conditional-GET-Zustands, echtes UTC gewollt, weil es nur gegen `last_full_fetch_at` (SQLite `datetime('now')` = echtes UTC) verglichen wird, nicht gegen Berlin-Spalten.
     let response = crate::net_safety::fetch_feed_pinned(
         &normalized_url,
         conditional_headers_for(feed, Utc::now()),

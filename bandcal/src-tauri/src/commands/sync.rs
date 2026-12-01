@@ -11,8 +11,8 @@
 
 use crate::commands::blockers::{sync_all_feeds_inner, SyncError};
 use crate::commands::caldav::{
-    apply_icloud_changes_inner, push_blockers_to_caldav_inner, push_events_to_caldav_inner,
-    sync_caldav_blockers_inner, sync_caldav_inner, PushCaldavResponse,
+    apply_icloud_changes_inner_at, push_blockers_to_caldav_inner, push_events_to_caldav_inner,
+    sync_caldav_blockers_inner, sync_caldav_inner_at, PushCaldavResponse,
 };
 use crate::commands::mail::{send_cancel_inner, send_invitation_inner};
 use crate::commands::settings::get_settings_inner;
@@ -323,9 +323,13 @@ pub(crate) async fn full_sync_inner(
         None,
     );
 
+    // INT-02 (D-05): EIN `now` je full_sync-Lauf fuer Pull (Fenster, Cleanup)
+    // und Apply -- beide leiten ihre Berlin-Pseudo-UTC-Grenzen daraus ab.
+    let now = chrono::Utc::now();
+
     // Kritischer Zusatzfund #1 (Pitfall 3/D-10): match statt `?` -- ein nackter
     // Err wuerde die bereits gelaufene Feed-Phase kommentarlos verschlucken.
-    let sync_result = match sync_caldav_inner(db, cancel).await {
+    let sync_result = match sync_caldav_inner_at(db, cancel, now).await {
         Err(e) => {
             log::warn!("full_sync: iCloud-Import fehlgeschlagen: {}", e);
             result.fatal_error = Some(format!("iCloud-Import fehlgeschlagen: {}", e));
@@ -352,7 +356,7 @@ pub(crate) async fn full_sync_inner(
     }
 
     // Apply iCloud changes to forwarded BandCal events (non-fatal, D-09).
-    match apply_icloud_changes_inner(db).await {
+    match apply_icloud_changes_inner_at(db, now).await {
         Ok((modified, cancelled_count)) => {
             if modified > 0 || cancelled_count > 0 {
                 log::info!(
