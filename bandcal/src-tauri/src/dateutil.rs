@@ -59,6 +59,48 @@ pub fn now_berlin_canonical() -> String {
     format_berlin_pseudo_utc(chrono::Utc::now().with_timezone(&chrono_tz::Europe::Berlin))
 }
 
+/// INT-02 (D-05, D-08): die EINE Zeitbasis eines Event-Sync-Laufs.
+///
+/// Einzige Quelle aller Fensterstrings des Event-Pulls. Alle Felder beschreiben
+/// denselben Instant (`now`), nur in zwei Darstellungen:
+/// - `report_start`/`report_end`: ECHTES UTC im CalDAV-REPORT-Format
+///   (`%Y%m%dT%H%M%SZ`). Nur fuer den REPORT-Zeitbereich (RFC 4791).
+/// - `db_start`/`db_end`/`db_cutoff_30d`: Berlin-Pseudo-UTC (Wallclock + `.000Z`,
+///   [`format_berlin_pseudo_utc`]) -- das Speicherformat von `events.start_at/
+///   end_at`, `icloud_events.start_at` und `caldav_push_log.pushed_*`.
+///
+/// Echtes UTC darf NIE gegen diese Spalten gebunden werden: der Versatz
+/// (1 h Winter, 2 h Sommer) verschiebt die Fenstergrenze und fuehrt zu
+/// Falschabsagen. Fenster: -7 d, +365 d, Cleanup-Schwelle -30 d.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncWindow {
+    pub now: chrono::DateTime<chrono::Utc>,
+    pub report_start: String,
+    pub report_end: String,
+    pub db_start: String,
+    pub db_end: String,
+    pub db_cutoff_30d: String,
+}
+
+impl SyncWindow {
+    pub fn at(now: chrono::DateTime<chrono::Utc>) -> Self {
+        let start = now - chrono::Duration::days(7);
+        let end = now + chrono::Duration::days(365);
+        let cutoff = now - chrono::Duration::days(30);
+        let berlin = |dt: chrono::DateTime<chrono::Utc>| {
+            format_berlin_pseudo_utc(dt.with_timezone(&chrono_tz::Europe::Berlin))
+        };
+        Self {
+            now,
+            report_start: start.format("%Y%m%dT%H%M%SZ").to_string(),
+            report_end: end.format("%Y%m%dT%H%M%SZ").to_string(),
+            db_start: berlin(start),
+            db_end: berlin(end),
+            db_cutoff_30d: berlin(cutoff),
+        }
+    }
+}
+
 /// Resolve a `TZID` + naive local datetime (as found in an ICS `DTSTART;TZID=...`
 /// value) to an equivalent `chrono_tz::Europe::Berlin` DateTime.
 ///
@@ -285,6 +327,33 @@ mod tests {
     use super::*;
     use chrono::{NaiveDate, TimeZone, Utc};
     use icalendar::{CalendarDateTime, DatePerhapsTime};
+
+    /// INT-02 (D-05): Sommerzeit, Versatz 2 h. Erwartete Literale vom Planer
+    /// von Hand gerechnet, nicht aus `SyncWindow::at` abgeleitet.
+    #[test]
+    fn sync_window_summer() {
+        let now = Utc.with_ymd_and_hms(2027, 7, 15, 12, 0, 0).unwrap();
+        let w = SyncWindow::at(now);
+        assert_eq!(w.now, now);
+        assert_eq!(w.report_start, "20270708T120000Z");
+        assert_eq!(w.db_start, "2027-07-08T14:00:00.000Z");
+        assert_eq!(w.report_end, "20280714T120000Z");
+        assert_eq!(w.db_end, "2028-07-14T14:00:00.000Z");
+        assert_eq!(w.db_cutoff_30d, "2027-06-15T14:00:00.000Z");
+    }
+
+    /// INT-02 (D-05): Winterzeit, Versatz 1 h.
+    #[test]
+    fn sync_window_winter() {
+        let now = Utc.with_ymd_and_hms(2027, 1, 15, 12, 0, 0).unwrap();
+        let w = SyncWindow::at(now);
+        assert_eq!(w.now, now);
+        assert_eq!(w.report_start, "20270108T120000Z");
+        assert_eq!(w.db_start, "2027-01-08T13:00:00.000Z");
+        assert_eq!(w.report_end, "20280115T120000Z");
+        assert_eq!(w.db_end, "2028-01-15T13:00:00.000Z");
+        assert_eq!(w.db_cutoff_30d, "2026-12-16T13:00:00.000Z");
+    }
 
     #[test]
     fn mail05_date_prefix_accepts_canonical() {
