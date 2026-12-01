@@ -5045,6 +5045,8 @@ mod tests {
                 &caldav::push::event_resource_url(CAL13_BASE, &event.uid),
                 &Some("fake-etag".to_string()),
                 content_hash,
+                &event.start_at,
+                &event.end_at,
             )
             .await?;
             if let Some((n, flag)) = &self.cancel_after_puts {
@@ -7321,20 +7323,122 @@ mod tests {
     /// REPORT), already pushed, push_log row with the given resource href.
     async fn seed_pushed_event(pool: &sqlx::SqlitePool, id: i64, href: &str) {
         let s = chrono::Utc::now() + chrono::Duration::days(30);
-        let start = format_utc_canonical(s);
-        let end = format_utc_canonical(s + chrono::Duration::hours(2));
-        insert_event(pool, id, "CONFIRMED", "Gig", &start, &end, 0).await;
+        let start = berlin(s);
+        let end = berlin(s + chrono::Duration::hours(2));
+        seed_pushed_event_at(pool, id, href, &start, &end, Some(&start), Some(&end)).await;
+    }
+
+    /// Berlin pseudo-UTC string of an instant (the storage format of
+    /// `events.start_at/end_at` and `caldav_push_log.pushed_*`).
+    fn berlin(dt: chrono::DateTime<chrono::Utc>) -> String {
+        crate::dateutil::format_berlin_pseudo_utc(dt.with_timezone(&chrono_tz::Europe::Berlin))
+    }
+
+    /// Seed: CONFIRMED event `id` at the LOCAL position `local_start/local_end`
+    /// plus a push_log row whose pushed position is given separately
+    /// (`None` = NULL column, i.e. "reference position unknown").
+    async fn seed_pushed_event_at(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        href: &str,
+        local_start: &str,
+        local_end: &str,
+        pushed_start: Option<&str>,
+        pushed_end: Option<&str>,
+    ) {
+        insert_event(pool, id, "CONFIRMED", "Gig", local_start, local_end, 0).await;
         sqlx::query(
             "INSERT INTO caldav_push_log \
-             (item_type, item_id, caldav_uid, caldav_href, caldav_etag, content_hash) \
-             VALUES ('event', ?, ?, ?, 'old-etag', 'old-hash')",
+             (item_type, item_id, caldav_uid, caldav_href, caldav_etag, content_hash, \
+              pushed_start_at, pushed_end_at) \
+             VALUES ('event', ?, ?, ?, 'old-etag', 'old-hash', ?, ?)",
         )
         .bind(id)
         .bind(format!("uid-{}@bandcal.app", id))
         .bind(href)
+        .bind(pushed_start)
+        .bind(pushed_end)
         .execute(pool)
         .await
         .expect("insert push_log");
+    }
+
+    /// Makes event `id` eligible for the CANCEL mail selection
+    /// (`select_cancelled_mail_event_ids`): member link + sent REQUEST.
+    async fn seed_mail_ready(pool: &sqlx::SqlitePool, id: i64) {
+        cal13_mark_request_sent(pool, id).await;
+        sqlx::query("INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, 7)")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("event member");
+    }
+
+    /// Cancelled-mail candidates exactly as the sync step selects them
+    /// (default event type of `insert_event` is 'Sonstiges').
+    async fn cancel_mail_candidates(pool: &sqlx::SqlitePool) -> Vec<i64> {
+        let mut ids = crate::commands::sync::select_cancelled_mail_event_ids(
+            pool,
+            &["sonstiges".to_string()],
+        )
+        .await
+        .expect("select cancelled mail ids");
+        ids.sort_unstable();
+        ids
+    }
+
+    /// INT-01 seam (SC1), tracer: a local event that was moved into the window
+    /// but is still unpushed lives on iCloud at its OLD position (outside the
+    /// fetch window) and is therefore missing from the REPORT. The remote-deletion
+    /// detection must not read that as a deletion: no CANCELLED, sequence
+    /// unchanged, no CANCEL mail candidate. The control event sits at its pushed
+    /// position and is genuinely gone, so it IS cancelled in the same run (proves
+    /// the detection ran at all).
+    #[test]
+    fn int01_moved_unpushed_event_not_cancelled() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let now = chrono::Utc::now();
+            let local_start = berlin(now + chrono::Duration::days(30));
+            let local_end = berlin(now + chrono::Duration::days(30) + chrono::Duration::hours(2));
+            let old_start = berlin(now + chrono::Duration::days(400));
+            let old_end = berlin(now + chrono::Duration::days(400) + chrono::Duration::hours(2));
+            // Event 1: moved from beyond the window (+400 d) to +30 d, not pushed yet.
+            seed_pushed_event_at(
+                &pool,
+                1,
+                &format!("{}/cal/uid-1.ics", fake.base_url()),
+                &local_start,
+                &local_end,
+                Some(&old_start),
+                Some(&old_end),
+            )
+            .await;
+            // Event 2 (control): pushed at +30 d, deleted on iCloud.
+            seed_pushed_event(&pool, 2, &format!("{}/cal/uid-2.ics", fake.base_url())).await;
+            seed_mail_ready(&pool, 1).await;
+            seed_mail_ready(&pool, 2).await;
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+            assert_eq!(
+                event_status(&pool, 2).await,
+                "CANCELLED",
+                "control: the genuinely deleted event is still cancelled (detection ran)"
+            );
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "moved, unpushed event must not be cancelled by the remote-deletion detection"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![2]);
+        });
     }
 
     async fn event_sequence(pool: &sqlx::SqlitePool, id: i64) -> i64 {

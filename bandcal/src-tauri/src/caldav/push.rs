@@ -684,11 +684,20 @@ pub(crate) async fn push_event_ics(
         &resource_url,
         &new_etag,
         content_hash,
+        &event.start_at,
+        &event.end_at,
     )
     .await
 }
 
 /// Upserts the `caldav_push_log` row of a pushed event (incl. `content_hash`).
+///
+/// `start_at`/`end_at` is the position of the event the pushed ICS was built
+/// from (Berlin pseudo-UTC like `events`). It is stored as
+/// `pushed_start_at`/`pushed_end_at` and is the reference of the remote-deletion
+/// detection: iCloud still holds the event at THIS position, not at a later
+/// local one (INT-01, D-01).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_event_push(
     db: &sqlx::SqlitePool,
     event_id: i64,
@@ -696,20 +705,27 @@ pub(crate) async fn record_event_push(
     href: &str,
     etag: &Option<String>,
     content_hash: &str,
+    start_at: &str,
+    end_at: &str,
 ) -> Result<(), String> {
     sqlx::query(
         "INSERT INTO caldav_push_log \
-         (item_type, item_id, caldav_uid, caldav_href, caldav_etag, content_hash) \
-         VALUES ('event', ?, ?, ?, ?, ?) \
+         (item_type, item_id, caldav_uid, caldav_href, caldav_etag, content_hash, \
+          pushed_start_at, pushed_end_at) \
+         VALUES ('event', ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(item_type, item_id) DO UPDATE SET \
            caldav_etag=excluded.caldav_etag, caldav_href=excluded.caldav_href, \
-           content_hash=excluded.content_hash, updated_at=datetime('now')",
+           content_hash=excluded.content_hash, \
+           pushed_start_at=excluded.pushed_start_at, \
+           pushed_end_at=excluded.pushed_end_at, updated_at=datetime('now')",
     )
     .bind(event_id)
     .bind(uid)
     .bind(href)
     .bind(etag)
     .bind(content_hash)
+    .bind(start_at)
+    .bind(end_at)
     .execute(db)
     .await
     .map_err(|e| format!("DB-Fehler beim Speichern des Push-Logs: {}", e))?;
