@@ -2771,26 +2771,31 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 /// Modified iCloud events update the BandCal event fields + increment sequence.
 /// Deleted iCloud events set the BandCal event to CANCELLED + increment sequence.
 /// Returns (modified_count, cancelled_count).
-/// RED-Stub (Plan 08-03 Task 1): ignoriert `now` noch; wird im GREEN-Commit
-/// durch die echte Fensterberechnung ersetzt.
-#[allow(dead_code)]
-pub(crate) async fn apply_icloud_changes_inner_at(
-    db: &sqlx::SqlitePool,
-    _now: chrono::DateTime<chrono::Utc>,
-) -> Result<(usize, usize)> {
-    apply_icloud_changes_inner(db).await
+///
+/// Wrapper um [`apply_icloud_changes_inner_at`] mit `Utc::now()`. Produktiv ruft
+/// nur `full_sync_inner` die `_at`-Variante; der Wrapper bleibt fuer die
+/// Bestandstests (`cal02_*`, `k3_*`). Bewusst kein `#[cfg(test)]` (der
+/// Region-Gate in 08-03 schneidet beim ersten `#[cfg(test)]` der Datei ab).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
+    apply_icloud_changes_inner_at(db, chrono::Utc::now()).await
 }
 
-pub(crate) async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
+/// [`apply_icloud_changes_inner`] mit explizitem Instant (D-05: `full_sync_inner`
+/// bildet ein `now` je Lauf und reicht es an Pull und Apply; Tests setzen einen
+/// festen Instant).
+pub(crate) async fn apply_icloud_changes_inner_at(
+    db: &sqlx::SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(usize, usize)> {
     // D-02 (CAL-02, Defense-in-Depth Teil b) / L-3: dasselbe Sync-Fenster wie
-    // sync_caldav_inner (now-7d..now+365d). Ein Forward ohne aktuelle
-    // icloud_events-Row wird nur dann als "auf iCloud geloescht" gewertet,
-    // wenn sein Snapshot-Start innerhalb dieses Fensters liegt -- sonst ist
-    // die Row schlicht aus dem Cache gefallen (30-Tage-Cleanup bzw.
-    // ausserhalb des Push-Horizonts), nicht wirklich remote geloescht.
-    let now = chrono::Utc::now();
-    let window_start = format_utc_canonical(now - chrono::Duration::days(7));
-    let window_end = format_utc_canonical(now + chrono::Duration::days(365));
+    // sync_caldav_inner_at. Ein Forward ohne aktuelle icloud_events-Row wird
+    // nur dann als "auf iCloud geloescht" gewertet, wenn sein Snapshot-Start
+    // innerhalb dieses Fensters liegt -- sonst ist die Row schlicht aus dem
+    // Cache gefallen (30-Tage-Cleanup bzw. ausserhalb des Push-Horizonts),
+    // nicht wirklich remote geloescht. INT-02 (D-06): `source_start_at` ist
+    // Berlin-Pseudo-UTC, daher Grenzen aus `SyncWindow::db_*` (nicht echtes UTC).
+    let window = SyncWindow::at(now);
 
     let rows = sqlx::query(
         "SELECT ief.icloud_event_id, ief.bandcal_event_id, \
@@ -2817,9 +2822,10 @@ pub(crate) async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<
         if current_id.is_none() {
             // D-02b / L-3: nur innerhalb des Sync-Fensters als "geloescht"
             // interpretieren -- sonst weder Status noch Sequence anfassen.
+            // Gleiche Semantik wie die Zombie-Kaskade: `>= db_start && < db_end`.
             let source_start: String = row.get("source_start_at");
-            if source_start.as_str() < window_start.as_str()
-                || source_start.as_str() > window_end.as_str()
+            if source_start.as_str() < window.db_start.as_str()
+                || source_start.as_str() >= window.db_end.as_str()
             {
                 continue;
             }
