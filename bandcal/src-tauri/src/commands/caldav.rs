@@ -6765,6 +6765,57 @@ mod tests {
         });
     }
 
+    /// T-08-14 am Seam (Aufrufstelle in `retry_source_tombstones`): derselbe Host,
+    /// aber ein ANDERER Port -- ein lokaler Zaehl-Listener macht den Origin-Abgleich
+    /// beobachtbar (ein fremder, nicht aufloesbarer Host wuerde den DELETE nur
+    /// scheitern lassen). Ohne den Abgleich verbaende sich der Client mit dem
+    /// Listener (Verbindungszahl > 0).
+    #[test]
+    fn int03_tombstone_other_port_not_contacted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(204);
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let other_port = listener.local_addr().unwrap().port();
+            assert_ne!(other_port, fake.port, "Vorbedingung: anderer Port");
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (conns2, stop2) = (connections.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    conns2.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+
+            int03_seed_tombstone(
+                &pool,
+                "src-7",
+                &format!("https://127.0.0.1:{}/cal/src-7.ics", other_port),
+            )
+            .await;
+            let left = retry_source_tombstones(&pool).await.expect("retry");
+
+            stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", other_port));
+
+            assert_eq!(left, 1, "anderer Origin: Tombstone bleibt");
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                0,
+                "kein Verbindungsaufbau zum fremden Port (credentials nie gesendet)"
+            );
+            assert_eq!(fake_delete_count(&fake), 0);
+            assert_eq!(int03_tombstones(&pool).await, 1);
+        });
+    }
+
     /// Seam: die Warnung "Loeschung in iCloud steht aus" erreicht
     /// `FullSyncResult.icloud_warnings` (full_sync_inner reicht die Event-Pull-
     /// warnings durch) -- das Frontend zeigt nur diese Liste.
