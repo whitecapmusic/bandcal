@@ -6108,65 +6108,288 @@ mod tests {
         .expect("send log");
     }
 
-    /// EVT-04 seam (05-02 push healing): a rejected hard delete (REQUEST already
-    /// sent) whose remote DELETE succeeded drops the push_log row, so the next
-    /// full_sync push re-PUTs the event instead of skipping it by unchanged hash.
+    // ----- INT-03 / INT-04 (Phase 8): Hard-Delete lokal zuerst, Remote danach -----
+
+    /// Anzahl der DELETE-Requests, die der Fake-Server gesehen hat.
+    fn fake_delete_count(fake: &FakeCaldav) -> usize {
+        fake.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "DELETE")
+            .count()
+    }
+
+    /// INT-03 (D-11): scheitert der Remote-DELETE der Push-Kopie (500), ist das
+    /// Event lokal weg, die push_log-Zeile bleibt aber als Retry-Traeger; der
+    /// naechste Push-Lauf raeumt sie ueber die Orphan-Phase ab. Der href ist
+    /// RELATIV, sonst lehnt resolve_url ab und es wird nie ein DELETE gesendet
+    /// (Test waere vakuum) -- deshalb wird die DELETE-Anzahl mitgeprueft.
     #[test]
-    fn evt04_healed_push_log_row_is_put() {
+    fn int03_hard_delete_remote_fail_keeps_push_log_row() {
         block_on(async {
             let pool = setup_pool().await;
-            cal13_seed_events(&pool, 1).await;
-            cal13_push(&pool, &FakeRemote::new(), false).await;
-            // Unchanged event: a normal run would skip it.
-            let control = FakeRemote::new();
-            cal13_push(&pool, &control, false).await;
-            assert!(control.calls().is_empty(), "control: {:?}", control.calls());
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(500);
 
-            cal13_mark_request_sent(&pool, 1).await;
-            let r = crate::commands::events::finish_hard_delete(&pool, 1, None, false, true).await;
-            assert!(r.is_err(), "hard delete is rejected after a sent REQUEST");
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
 
-            let healed = FakeRemote::new();
-            cal13_push(&pool, &healed, false).await;
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(events, 0, "event is gone locally");
+            assert_eq!(fake_delete_count(&fake), 1, "exactly one DELETE was sent");
             assert_eq!(
-                healed.event_put_ids(),
-                vec![1],
-                "healed (row dropped) event must be PUT again"
+                event_push_log_rows(&pool).await,
+                1,
+                "failed remote DELETE: push_log row stays as the retry carrier"
+            );
+
+            // Naechster Push: Orphan-Phase loescht die Kopie und die Zeile.
+            let remote = FakeRemote::new();
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(remote.delete_count(), 1, "orphan phase retries the DELETE");
+            assert_eq!(event_push_log_rows(&pool).await, 0);
+        });
+    }
+
+    /// INT-03: erfolgreicher Remote-DELETE (204) entfernt die Zeile sofort.
+    #[test]
+    fn int03_hard_delete_success_removes_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(204);
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+
+            assert_eq!(fake_delete_count(&fake), 1, "exactly one DELETE was sent");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                0,
+                "confirmed: row removed"
             );
         });
     }
 
-    /// EVT-04 seam (05-02 source healing): after a rejected hard delete whose
-    /// iCloud source was already deleted remotely, forward + icloud row are gone,
-    /// so the zombie cascade no longer picks the event as a cancellation candidate.
+    /// Setzt Event `id` auf CANCELLED (der Zustand nach "Absagen+Loeschen").
+    async fn cancel_event_row(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = ?")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("cancel event");
+    }
+
+    /// INT-03 (D-11), Weg "Absagen+Loeschen": scheitert der DELETE der Push-Kopie,
+    /// bleibt die Zeile (Event CANCELLED), und die Orphan-Phase holt sie nach.
     #[test]
-    fn evt04_healed_forward_not_zombie_candidate() {
+    fn int03_cancel_copy_fail_keeps_row() {
         block_on(async {
             let pool = setup_pool().await;
-            cal11_seed_forwarded(&pool, 1, "CONFIRMED", false).await;
-            let (win_start, win_end) = ("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z");
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            cancel_event_row(&pool, 1).await;
+            fake.set_delete_status(500);
 
-            // Control: while the forward is intact and the source UID is absent
-            // from the REPORT, the event IS a candidate.
-            let before = zombie_forward_candidates(&pool, win_start, win_end, "[]")
+            let removed = crate::commands::events::try_delete_pushed_event_copy(&pool, 1)
                 .await
-                .unwrap();
-            assert_eq!(before, vec![1]);
+                .expect("helper");
+            assert!(!removed, "failed DELETE: nothing removed");
+            assert_eq!(fake_delete_count(&fake), 1, "exactly one DELETE was sent");
+            assert_eq!(event_push_log_rows(&pool).await, 1, "row stays");
 
-            cal13_mark_request_sent(&pool, 1).await;
-            let r =
-                crate::commands::events::finish_hard_delete(&pool, 1, Some(1), true, false).await;
-            assert!(r.is_err(), "hard delete is rejected after a sent REQUEST");
+            let remote = FakeRemote::new();
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(remote.delete_count(), 1, "orphan phase retries");
+            assert_eq!(event_push_log_rows(&pool).await, 0);
+        });
+    }
 
-            let after = zombie_forward_candidates(&pool, win_start, win_end, "[]")
+    /// INT-03: bestaetigter DELETE (204) raeumt die Zeile des CANCELLED-Events ab.
+    #[test]
+    fn int03_cancel_copy_success_removes_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            cancel_event_row(&pool, 1).await;
+            fake.set_delete_status(204);
+
+            let removed = crate::commands::events::try_delete_pushed_event_copy(&pool, 1)
                 .await
-                .unwrap();
-            assert!(!after.contains(&1), "healed event must not be a candidate");
-            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+                .expect("helper");
+            assert!(removed);
+            assert_eq!(fake_delete_count(&fake), 1, "exactly one DELETE was sent");
+            assert_eq!(event_push_log_rows(&pool).await, 0);
+        });
+    }
+
+    /// INT-03: ohne CalDAV-Verbindung bleibt die Zeile in beiden Loeschwegen
+    /// (Hard-Delete und CANCELLED-Event) -- keine verwaiste iCloud-Kopie.
+    #[test]
+    fn int03_offline_keeps_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // Bewusst KEIN seed_caldav_settings: nicht verbunden.
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            seed_pushed_event(&pool, 2, "/cal/uid-2.ics").await;
+            cancel_event_row(&pool, 2).await;
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            assert_eq!(status, "CONFIRMED", "event itself is untouched");
+            assert_eq!(events, 0, "event is gone locally");
+            assert_eq!(event_push_log_rows(&pool).await, 2, "both rows stay");
+
+            let removed = crate::commands::events::try_delete_pushed_event_copy(&pool, 2)
+                .await
+                .expect("helper");
+            assert!(!removed, "offline: nothing removed");
+            assert_eq!(event_push_log_rows(&pool).await, 2, "still both rows");
+        });
+    }
+
+    /// INT-03: eine Zeile ohne href hat keine Remote-Kopie -- lokal abgeraeumt,
+    /// kein DELETE (auch nicht bei bestehender Verbindung).
+    #[test]
+    fn int03_no_href_row_removed_locally() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            sqlx::query("UPDATE caldav_push_log SET caldav_href = NULL WHERE item_id = 1")
+                .execute(&pool)
+                .await
+                .expect("null href");
+            cancel_event_row(&pool, 1).await;
+
+            let removed = crate::commands::events::try_delete_pushed_event_copy(&pool, 1)
+                .await
+                .expect("helper");
+            assert!(removed);
+            assert_eq!(fake_delete_count(&fake), 0, "no remote copy, no DELETE");
+            assert_eq!(event_push_log_rows(&pool).await, 0);
+        });
+    }
+
+    /// INT-03 Idempotenz: nach erfolgreichem Orphan-DELETE sendet ein zweiter
+    /// Push-Lauf kein weiteres DELETE.
+    #[test]
+    fn int03_orphan_retry_idempotent() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(500);
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+            assert_eq!(event_push_log_rows(&pool).await, 1);
+
+            let remote = FakeRemote::new();
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(remote.delete_count(), 1, "first run deletes the orphan");
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(
+                remote.delete_count(),
+                1,
+                "second run sends no further DELETE"
+            );
+            assert_eq!(event_push_log_rows(&pool).await, 0);
+        });
+    }
+
+    /// INT-04 / EVT-04-Restfall (D-12): scheitert die lokale Hard-Delete-
+    /// Transaktion, wurde KEIN Remote-DELETE gesendet; Event und push_log-Zeile
+    /// sind unveraendert. Revert-empfindlich gegen die alte Reihenfolge (Remote
+    /// vor Transaktion): dann stuende hier DELETE-Anzahl 1 -- "remote weg, lokal da".
+    #[test]
+    fn int04_evt04_local_tx_fails_sends_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(204);
+            sqlx::query(
+                "CREATE TRIGGER t_fail BEFORE DELETE ON events \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let r = crate::commands::events::delete_event_hard_inner(&pool, 1).await;
+            assert!(r.is_err(), "failing local transaction must surface as Err");
+
+            assert_eq!(
+                fake_delete_count(&fake),
+                0,
+                "no remote DELETE before commit"
+            );
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(events, 1, "event unchanged");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                1,
+                "push_log row unchanged"
+            );
+        });
+    }
+
+    /// INT-04 (D-12): eine Ablehnung durch den REQUEST-Guard beruehrt weder
+    /// lokale Zeilen noch den Server (frueher: Heilungszweig am Remote-Zustand).
+    #[test]
+    fn int04_evt04_reject_touches_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(204);
+            cal13_mark_request_sent(&pool, 1).await;
+
+            let r = crate::commands::events::delete_event_hard_inner(&pool, 1).await;
+            let msg = r.expect_err("sent REQUEST must reject").to_string();
+            assert!(msg.contains("absagen"), "guard message expected: {msg}");
+
+            assert_eq!(fake_delete_count(&fake), 0, "server untouched");
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(events, 1, "event unchanged");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                1,
+                "push_log row unchanged"
+            );
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "status unchanged"
+            );
         });
     }
 
