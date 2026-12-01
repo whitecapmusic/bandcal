@@ -3068,6 +3068,19 @@ pub async fn read_caldav_push_settings(
     Ok(Some((calendar_url, username, password)))
 }
 
+/// RED-Stub (08-05, wird im GREEN-Commit ersetzt): Host-Abgleich Tombstone-Ziel.
+#[allow(dead_code)]
+pub(crate) fn tombstone_host_matches(_calendar_url: &str, _target_url: &str) -> bool {
+    true
+}
+
+/// RED-Stub (08-05, wird im GREEN-Commit ersetzt): Tombstone-Retry.
+#[allow(dead_code)]
+pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usize> {
+    let _ = db;
+    Ok(0)
+}
+
 /// Geteilte SELECT-Konstante fuer beide Blocker-Push-Stellen (Command- und
 /// `_inner`-Variante, Teil 6c + Runde-6-Haertung). Basis-WHERE unveraendert
 /// gegenueber dem Bestandscode, PLUS zwei ECHO-Guards:
@@ -6390,6 +6403,201 @@ mod tests {
                 "CONFIRMED",
                 "status unchanged"
             );
+        });
+    }
+
+    // ----- INT-03 (08-05): Tombstone als Retry-Traeger der iCloud-Quelle (D-13/D-13b) -----
+
+    /// Seed: BandCal-Event 1 (TENTATIVE, +30 d) aus iCloud-Quelle id 5 mit `uid`
+    /// und `href` weitergeleitet. `insert_icloud` setzt keinen href -- ohne ihn
+    /// schriebe der Hard-Delete keinen Tombstone (Test waere vakuum). Der href
+    /// ist RELATIV, sonst lehnt resolve_url ab und es geht nie ein DELETE raus.
+    async fn int03_seed_forwarded(pool: &sqlx::SqlitePool, uid: &str, href: &str) {
+        let s = chrono::Utc::now() + chrono::Duration::days(30);
+        let start = berlin(s);
+        let end = berlin(s + chrono::Duration::hours(2));
+        insert_event(pool, 1, "TENTATIVE", "Gig", &start, &end, 0).await;
+        insert_icloud(pool, 5, uid, "Gig", &start, &end, "e1").await;
+        sqlx::query("UPDATE icloud_events SET href = ? WHERE id = 5")
+            .bind(href)
+            .execute(pool)
+            .await
+            .expect("set source href");
+        insert_forward(pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+    }
+
+    async fn int03_seed_tombstone(pool: &sqlx::SqlitePool, uid: &str, href: &str) {
+        sqlx::query(
+            "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) VALUES (?, ?, 'e1')",
+        )
+        .bind(uid)
+        .bind(href)
+        .execute(pool)
+        .await
+        .expect("seed tombstone");
+    }
+
+    async fn int03_tombstones(pool: &sqlx::SqlitePool) -> i64 {
+        count_table(pool, "caldav_source_tombstones").await
+    }
+
+    /// D-13 + ROADMAP SC3 (Tracer): Hard-Delete einer Weiterleitung, Quell-DELETE
+    /// scheitert -> Tombstone; der Pull importiert die Quelle NICHT erneut (die
+    /// Re-Import-Probe steht VOR den DELETE-Asserts); der Sync-Retry laeuft vor dem
+    /// REPORT (zweiter DELETE schon im ersten Sync) und bei unveraendertem CTag
+    /// (dritter DELETE im Kurzschluss-Lauf); Erfolg entfernt den Tombstone.
+    #[test]
+    fn int03_tombstone_source_not_reimported_and_retried() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_forwarded(&pool, "src-1", "/cal/src-1.ics").await;
+            fake.set_delete_status(500);
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+            assert_eq!(fake_delete_count(&fake), 1, "Quell-DELETE einmal versucht");
+
+            fake.set_report(&[("src-1", "Gig"), ("ev-a", "A")]);
+            fake.set_ctag(Some("c1"));
+            let r1 = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 1");
+
+            // ERSTES Assert: Re-Import-Probe.
+            assert!(
+                !icloud_uids(&pool).await.contains(&"src-1".to_string()),
+                "src-1 darf nicht erneut importiert werden (Tombstone-Sperre)"
+            );
+            let gigs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE title = 'Gig'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(gigs, 0, "kein Auto-Import aus der Quelle");
+            assert_eq!(fake_delete_count(&fake), 2, "Retry vor dem REPORT");
+            assert_eq!(int03_tombstones(&pool).await, 1, "Fehler: Tombstone bleibt");
+            assert!(
+                r1.warnings
+                    .iter()
+                    .any(|w| w.contains("Löschung in iCloud steht aus")),
+                "Warnung erwartet: {:?}",
+                r1.warnings
+            );
+
+            // Zweiter Lauf: CTag unveraendert -> Pull uebersprungen, Retry laeuft trotzdem.
+            fake.set_delete_status(204);
+            let r2 = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 2");
+            assert_eq!(r2.synced, 0, "CTag-Kurzschluss: Pull uebersprungen");
+            assert_eq!(
+                fake_delete_count(&fake),
+                3,
+                "Retry auch im Kurzschluss-Lauf"
+            );
+            assert_eq!(int03_tombstones(&pool).await, 0, "204: Tombstone entfernt");
+            assert!(r2.warnings.is_empty(), "{:?}", r2.warnings);
+        });
+    }
+
+    /// T-08-14: `resolve_url` laesst absolute https-hrefs ungeprueft durch. Die
+    /// Origin-Entscheidung ist deshalb eine reine Funktion mit Wahrheitstabelle
+    /// (revert-empfindlich), weil ein DELETE an einen fremden, nicht aufloesbaren
+    /// Host am Fake nicht zu sehen waere.
+    #[test]
+    fn int03_tombstone_host_matches_truth_table() {
+        let cal = "https://p34-caldav.icloud.com/12345/calendars/ABC/";
+        assert!(tombstone_host_matches(
+            cal,
+            "https://p34-caldav.icloud.com/12345/calendars/ABC/x.ics"
+        ));
+        assert!(
+            tombstone_host_matches(cal, "https://p34-caldav.icloud.com:443/x.ics"),
+            "explizit angegebener Standardport"
+        );
+        assert!(
+            tombstone_host_matches(cal, "https://P34-CALDAV.icloud.com/x.ics"),
+            "Hostnamen sind case-insensitiv"
+        );
+        assert!(
+            !tombstone_host_matches(cal, "https://fremd.example/x.ics"),
+            "anderer Host"
+        );
+        assert!(
+            !tombstone_host_matches(cal, "https://p34-caldav.icloud.com:8443/x.ics"),
+            "anderer Port"
+        );
+        assert!(
+            !tombstone_host_matches(cal, "https://p34-caldav.icloud.com@fremd.example/x.ics"),
+            "Userinfo-Trick: der echte Host ist fremd.example"
+        );
+        assert!(
+            !tombstone_host_matches(cal, "https://p34-caldav.icloud.com.fremd.example/x.ics"),
+            "Praefix-Host ist ein anderer Host"
+        );
+        assert!(!tombstone_host_matches(cal, "kein url"), "nicht parsebar");
+        assert!(
+            !tombstone_host_matches("kein url", cal),
+            "Kalender-URL kaputt"
+        );
+    }
+
+    /// T-08-14 / D-13b (fail-closed) am Seam: ein Tombstone mit fremdem absolutem
+    /// href wird nicht geloescht (Zeile bleibt), ein relativer wird geloescht.
+    /// Hinweis: ohne den Host-Abgleich scheiterte der DELETE hier nur am nicht
+    /// aufloesbaren Host -- den Revert-Beleg liefert die Wahrheitstabelle.
+    #[test]
+    fn int03_tombstone_foreign_host_not_deleted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(204);
+            int03_seed_tombstone(&pool, "src-9", "https://fremd.example/cal/src-9.ics").await;
+
+            let left = retry_source_tombstones(&pool).await.expect("retry");
+            assert_eq!(left, 1, "fremder Host: Tombstone bleibt");
+            assert_eq!(fake_delete_count(&fake), 0, "kein DELETE an den Fake");
+            assert_eq!(int03_tombstones(&pool).await, 1);
+
+            // Gegenprobe: relativer href wird geloescht, der fremde bleibt.
+            int03_seed_tombstone(&pool, "src-8", "/cal/src-8.ics").await;
+            let left = retry_source_tombstones(&pool).await.expect("retry 2");
+            assert_eq!(left, 1);
+            assert_eq!(fake_delete_count(&fake), 1, "genau der relative href");
+            assert_eq!(int03_tombstones(&pool).await, 1);
+        });
+    }
+
+    /// Seam: die Warnung "Loeschung in iCloud steht aus" erreicht
+    /// `FullSyncResult.icloud_warnings` (full_sync_inner reicht die Event-Pull-
+    /// warnings durch) -- das Frontend zeigt nur diese Liste.
+    #[test]
+    fn int03_tombstone_warning_reaches_full_sync() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            fake.set_delete_status(500);
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let result = crate::commands::sync::full_sync_inner(&pool, None, &no_cancel(), false)
+                .await
+                .expect("full_sync_inner");
+
+            assert!(
+                result
+                    .icloud_warnings
+                    .iter()
+                    .any(|w| w.contains("Löschung in iCloud steht aus")),
+                "icloud_warnings: {:?}",
+                result.icloud_warnings
+            );
+            assert_eq!(int03_tombstones(&pool).await, 1);
         });
     }
 
