@@ -7303,6 +7303,106 @@ mod tests {
         });
     }
 
+    /// WR-01: Ein bestaetigter Tombstone verschwindet erst, wenn ein VOLLSTAENDIGER
+    /// REPORT (kein Abbruch, nicht leer, kein Kurzschluss) die UID nicht mehr
+    /// listet. Lauf a (leerer REPORT), b (Abbruch), c (UID noch gelistet) lassen ihn
+    /// stehen, Lauf d (REPORT ohne UID) entfernt ihn. Ueberall kein DELETE, keine
+    /// Warnung (bestaetigt zaehlt nicht als ausstehend).
+    #[test]
+    fn int03_tombstone_confirmed_removed_only_after_complete_report() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            sqlx::query("UPDATE caldav_source_tombstones SET confirmed_at = '2026-12-01 00:00:00'")
+                .execute(&pool)
+                .await
+                .expect("confirm seed");
+
+            // Lauf a: leerer REPORT -> unvollstaendig.
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[]);
+            let ra = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync a");
+            assert_eq!(int03_tombstones(&pool).await, 1, "Lauf a: leerer REPORT");
+            assert!(ra.warnings.is_empty(), "{:?}", ra.warnings);
+
+            // Lauf b: Abbruch-Flag gesetzt.
+            fake.set_ctag(Some("c2"));
+            fake.set_report(&[("ev-a", "A")]);
+            let rb = sync_caldav_inner(&pool, &Arc::new(AtomicBool::new(true)))
+                .await
+                .expect("sync b");
+            assert!(rb.cancelled, "Lauf b: abgebrochen");
+            assert_eq!(int03_tombstones(&pool).await, 1, "Lauf b: Abbruch");
+            assert!(rb.warnings.is_empty(), "{:?}", rb.warnings);
+
+            // Lauf c: vollstaendiger REPORT, UID noch gelistet.
+            fake.set_ctag(Some("c3"));
+            fake.set_report(&[("src-1", "Gig"), ("ev-a", "A")]);
+            let rc = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync c");
+            assert_eq!(int03_tombstones(&pool).await, 1, "Lauf c: UID gelistet");
+            assert!(
+                !icloud_uids(&pool).await.contains(&"src-1".to_string()),
+                "Lauf c: src-1 nicht importiert"
+            );
+            assert!(rc.warnings.is_empty(), "{:?}", rc.warnings);
+
+            // Lauf d: vollstaendiger REPORT ohne UID -> Tombstone entfernt.
+            fake.set_ctag(Some("c4"));
+            fake.set_report(&[("ev-a", "A")]);
+            let rd = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync d");
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                0,
+                "Lauf d: UID fehlt im REPORT"
+            );
+            assert!(rd.warnings.is_empty(), "{:?}", rd.warnings);
+
+            assert_eq!(fake_delete_count(&fake), 0, "nie ein DELETE");
+        });
+    }
+
+    /// WR-01: Wird fuer eine UID mit bestaetigtem Tombstone erneut ein Tombstone
+    /// geschrieben (TOMBSTONE_INSERT_SQL, ON CONFLICT), ist er wieder unbestaetigt
+    /// und wird wieder geDELETEt.
+    #[test]
+    fn int03_tombstone_confirmed_rearmed_by_reinsert() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_forwarded(&pool, "src-1", "/cal/src-1.ics").await;
+            cancel_event_row(&pool, 1).await;
+            fake.set_delete_status(204);
+
+            crate::commands::events::delete_source_for_cancelled(&pool, 1)
+                .await
+                .expect("cancel 1");
+            assert_eq!(int03_tombstones(&pool).await, 1);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0, "bestätigt");
+            assert_eq!(fake_delete_count(&fake), 1);
+
+            // Erneut schreiben (K-2-Zeile + Forward existieren noch): wieder offen.
+            fake.set_delete_status(500);
+            crate::commands::events::delete_source_for_cancelled(&pool, 1)
+                .await
+                .expect("cancel 2");
+            assert_eq!(
+                int03_unconfirmed_tombstones(&pool).await,
+                1,
+                "Re-Arm: wieder unbestätigt"
+            );
+            assert_eq!(fake_delete_count(&fake), 2, "wieder geDELETEt");
+        });
+    }
+
     /// T-08-14: `resolve_url` laesst absolute https-hrefs ungeprueft durch. Die
     /// Origin-Entscheidung ist deshalb eine reine Funktion mit Wahrheitstabelle
     /// (revert-empfindlich), weil ein DELETE an einen fremden, nicht aufloesbaren
