@@ -361,26 +361,32 @@ pub(crate) fn ctag_short_circuit(
         && stored.day == today
 }
 
-// RED-Stub (08-07): wird im GREEN-Commit implementiert und an die Aufrufstellen gelegt.
-#[allow(dead_code)]
+/// INT-04 (D-19): darf der Event-Pull seinen CTag speichern? Nur nach einem
+/// vollstaendigen Pull ohne Fehler und ohne Abbruch. Das Cancel-Flag liest der
+/// Aufrufer am Ende des Laufs neu (nicht den Wert vom Start), damit ein spaeter
+/// gesetzter Abbruch den Store noch verhindert. Ein zu frueh gespeicherter CTag
+/// wuerde Pull und Loesch-Erkennung bis zum naechsten UTC-Tag ueberspringen.
 pub(crate) fn events_ctag_clean(
-    _pull_incomplete: bool,
-    _errors_empty: bool,
-    _cancel_flag: bool,
+    pull_incomplete: bool,
+    errors_empty: bool,
+    cancel_flag: bool,
 ) -> bool {
-    false
+    !pull_incomplete && errors_empty && !cancel_flag
 }
 
-// RED-Stub (08-07): wird im GREEN-Commit implementiert und an die Aufrufstelle gelegt.
-#[allow(dead_code)]
+/// INT-04 (D-19): darf der Blocker-Pull seinen CTag speichern? Nur wenn der
+/// Reconciliation-Cleanup lief, keine Fehler auftraten, das Mapping-Budget nicht
+/// erschoepft war und kein UID-behafteter Eintrag uebersprungen wurde. Der Term
+/// `was_cancelled` ist zu `delete_ran` redundant (wird nur im Zweig gesetzt, in dem
+/// der Cleanup nie laeuft) und bleibt bewusst als Defense-in-Depth erhalten.
 pub(crate) fn blockers_ctag_clean(
-    _delete_ran: bool,
-    _errors_empty: bool,
-    _was_cancelled: bool,
-    _incomplete_budget: bool,
-    _skipped_with_uid: usize,
+    delete_ran: bool,
+    errors_empty: bool,
+    was_cancelled: bool,
+    incomplete_budget: bool,
+    skipped_with_uid: usize,
 ) -> bool {
-    false
+    delete_ran && errors_empty && !was_cancelled && !incomplete_budget && skipped_with_uid == 0
 }
 
 /// UTC-Datum des Laufs -- aus demselben `now` wie das REPORT-Zeitfenster.
@@ -1366,7 +1372,11 @@ pub async fn sync_caldav_inner_at(
     // ausgesetzt, keine weichen Kaskaden-Fehler). Ein uebersprungener Lauf laesst
     // den gespeicherten Zustand unveraendert. Speicherfehler brechen den Sync nie ab.
     if !skip_pull {
-        let clean = !pull_incomplete && errors.is_empty() && !cancel.load(Ordering::SeqCst);
+        let clean = events_ctag_clean(
+            pull_incomplete,
+            errors.is_empty(),
+            cancel.load(Ordering::SeqCst),
+        );
         if let Err(e) = finish_ctag(
             db,
             CtagKind::Events,
@@ -2361,11 +2371,13 @@ pub(crate) async fn ingest_blocker_events(
 
     tx.commit().await?;
 
-    let clean = delete_ran
-        && errors.is_empty()
-        && !was_cancelled
-        && !mapped.incomplete_budget
-        && skipped_with_uid == 0;
+    let clean = blockers_ctag_clean(
+        delete_ran,
+        errors.is_empty(),
+        was_cancelled,
+        mapped.incomplete_budget,
+        skipped_with_uid,
+    );
 
     Ok(BlockerPullOutcome {
         synced,
