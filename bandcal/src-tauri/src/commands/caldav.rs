@@ -1,6 +1,6 @@
 use crate::caldav;
 use crate::commands::events::Event;
-use crate::dateutil::format_utc_canonical;
+use crate::dateutil::{format_utc_canonical, SyncWindow};
 use crate::{
     db::AppState,
     error::{AppError, Result},
@@ -87,9 +87,9 @@ pub struct SyncCaldavResponse {
 
 /// D-01 (CAL-01): pushed events whose `caldav_uid` must be checked against the
 /// current REPORT for remote-deletion detection. Window-bounded on BOTH sides,
-/// symmetric to `find_forwarded_sql`'s `ie.start_at >= ? AND ie.start_at <= ?`
-/// (caldav.rs, Zombie-Forward-Lookup): events ending before `start_rfc` are
-/// already past (existing lower bound); events starting after `end_rfc` (i.e.
+/// symmetric to `find_forwarded_sql`'s `ie.start_at >= ? AND ie.start_at < ?`
+/// (caldav.rs, Zombie-Forward-Lookup): events ending before `db_start` are
+/// already past (existing lower bound); events starting after `db_end` (i.e.
 /// more than the sync window's ~365 days out) are still pushed/visible on
 /// iCloud, but our own REPORT never re-queries that far out, so they must
 /// NEVER be interpreted as "no longer on iCloud" just because they fall
@@ -109,10 +109,17 @@ pub struct SyncCaldavResponse {
 /// local position says nothing about whether our REPORT could contain it. A row
 /// with NULL pushed position (unknown reference) drops out of both comparisons
 /// and is therefore never returned: fail-closed, no cancel.
+///
+/// INT-02 (D-05/D-08): `db_start`/`db_end` MUST be `SyncWindow::db_*`
+/// (Berlin pseudo-UTC, same basis as the pushed columns), never real UTC. Both
+/// comparisons are STRICT (RFC 4791: an event ending exactly at the window start
+/// or starting exactly at the window end is not part of the REPORT, so its
+/// absence there is not a deletion signal -- and the pushed end/start equal to
+/// the bound must not be read as one either).
 async fn find_pushed_events_in_window(
     db: &sqlx::SqlitePool,
-    start_rfc: &str,
-    end_rfc: &str,
+    db_start: &str,
+    db_end: &str,
     current_base: &str,
 ) -> Result<Vec<(i64, String)>> {
     let rows = sqlx::query_as::<_, (i64, String)>(
@@ -122,12 +129,12 @@ async fn find_pushed_events_in_window(
          WHERE cpl.item_type = 'event' \
            AND cpl.caldav_href LIKE ? \
            AND e.status != 'CANCELLED' \
-           AND cpl.pushed_end_at >= ? \
-           AND cpl.pushed_start_at <= ?",
+           AND cpl.pushed_end_at > ? \
+           AND cpl.pushed_start_at < ?",
     )
     .bind(event_href_like_pattern(current_base))
-    .bind(start_rfc)
-    .bind(end_rfc)
+    .bind(db_start)
+    .bind(db_end)
     .fetch_all(db)
     .await?;
     Ok(rows)
@@ -146,19 +153,22 @@ fn event_href_like_pattern(current_base: &str) -> String {
 /// `sync_caldav_inner` unchanged so the EVT-04 healing seam (05-02: a rejected
 /// hard delete removes the forward + source row of an already-deleted source)
 /// can be tested against the real query.
+///
+/// INT-02: `db_start`/`db_end` are `SyncWindow::db_*` (Berlin pseudo-UTC, same
+/// basis as `icloud_events.start_at`); lower bound inclusive, upper exclusive.
 pub(crate) async fn zombie_forward_candidates(
     db: &sqlx::SqlitePool,
-    start_rfc: &str,
-    end_rfc: &str,
+    db_start: &str,
+    db_end: &str,
     uids_json: &str,
 ) -> Result<Vec<i64>> {
     let find_forwarded_sql = "SELECT ief.bandcal_event_id FROM icloud_event_forwards ief \
          INNER JOIN icloud_events ie ON ief.icloud_event_id = ie.id \
-         WHERE ie.start_at >= ? AND ie.start_at <= ? \
+         WHERE ie.start_at >= ? AND ie.start_at < ? \
          AND ie.uid NOT IN (SELECT value FROM json_each(?))";
     let ids = sqlx::query_scalar::<_, i64>(find_forwarded_sql)
-        .bind(start_rfc)
-        .bind(end_rfc)
+        .bind(db_start)
+        .bind(db_end)
         .bind(uids_json)
         .fetch_all(db)
         .await?;
@@ -499,20 +509,16 @@ async fn pull_and_reconcile_events(
     calendar_url: &str,
     username: &str,
     password: &str,
-    start: chrono::DateTime<chrono::Utc>,
-    end: chrono::DateTime<chrono::Utc>,
+    window: &SyncWindow,
 ) -> Result<EventPullOutcome> {
-    let start_utc = start.format("%Y%m%dT%H%M%SZ").to_string();
-    let end_utc = end.format("%Y%m%dT%H%M%SZ").to_string();
-
-    // Fetch events
+    // Fetch events (REPORT-Zeitbereich = echtes UTC, nur hier)
     let fetch_result = match caldav::client::fetch_events(
         client,
         calendar_url,
         username,
         password,
-        &start_utc,
-        &end_utc,
+        &window.report_start,
+        &window.report_end,
     )
     .await
     {
@@ -670,31 +676,13 @@ async fn pull_and_reconcile_events(
         Err(e) => errors.push(format!("Duplikat-Cleanup-Fehler: {}", e)),
     }
 
-    // BE-ERR-04 / D-11/D-12 (Phase 15): Pseudo-UTC consistency audit.
-    //
-    // All cutoff- and start_at/end_at-comparisons in this module use
-    // crate::dateutil::format_utc_canonical (Quick-53). The DB stores
-    // Berlin-wallclock-as-UTC strings ending in ".000Z". to_rfc3339()
-    // would produce a "+00:00" suffix that breaks lexicographic SQL
-    // comparison.
-    //
-    // Audited stellen in caldav.rs:160-:362 (line numbers as of this commit):
-    //   :249 start_rfc      = format_utc_canonical(start)              -> OK
-    //   :250 end_rfc        = format_utc_canonical(end)                -> OK
-    //   :261 .bind(&start_rfc) used against e.end_at >= ?              -> OK (start_rfc canonical)
-    //   :336 .bind(&start_rfc) + :337 .bind(&end_rfc) gegen ie.start_at -> OK
-    //   :410 .bind(&start_rfc) + :411 .bind(&end_rfc) im forwards-DELETE -> OK
-    //   :423 .bind(&start_rfc) + :423 .bind(&end_rfc) im events-DELETE  -> OK
-    //
-    // Audit-Pass: keine to_rfc3339()-Aufrufe und keine manuellen
-    // format("%Y-%m-%dT%H:%M:%SZ")-Strings im Bereich verbleiben.
-    // start_utc/end_utc (Zeilen 102-103) nutzen CalDAV-REPORT-Format
-    // %Y%m%dT%H%M%SZ - das ist korrekt fuer CalDAV-Filter und NICHT mit
-    // DB-start_at-Strings vergleichbar; ausgenommen vom Pseudo-UTC-Audit.
-    //
-    // If any future code adds a cutoff or start_at/end_at format in
-    // this region, it MUST go through format_utc_canonical or carry an
-    // explicit "exempt because ..." comment in this audit list.
+    // INT-02 (Phase 8) ersetzt das BE-ERR-04-Audit: Die DB speichert
+    // Berlin-Wallclock-als-UTC (".000Z"). Jede Grenze gegen start_at/end_at/
+    // pushed_* MUSS aus `SyncWindow::db_*` (Berlin-Pseudo-UTC desselben Instants)
+    // kommen. `format_utc_canonical(echter Instant)` ist hier FALSCH: der Versatz
+    // von 1 h (Winter) bzw. 2 h (Sommer) verschiebt die Fenstergrenze und fuehrte
+    // zu Falschabsagen. Echtes UTC steht nur im REPORT (`window.report_*`,
+    // CalDAV-Pflicht) -- dieses Format ist nicht mit DB-Strings vergleichbar.
 
     // --- Zombie cleanup: remove icloud_events within sync window that were NOT in the REPORT ---
     let mut zombie_deleted = 0usize;
@@ -733,15 +721,18 @@ async fn pull_and_reconcile_events(
     } else if fetched_uids.is_empty() {
         log::warn!("CalDAV Sync: Keine Events im REPORT - ueberspringe Zombie-Cleanup");
     } else {
-        let start_rfc = format_utc_canonical(start);
-        let end_rfc = format_utc_canonical(end);
+        // INT-02: ALLE DB-Grenzen dieses Blocks kommen aus `window.db_*`
+        // (Berlin-Pseudo-UTC, gleiche Basis wie die Spalten). Echtes UTC
+        // steht nur im REPORT (`window.report_*`).
+        let db_start = window.db_start.as_str();
+        let db_end = window.db_end.as_str();
 
         // --- Detect BandCal-pushed events deleted on iCloud ---
         // If a pushed event's caldav_uid is no longer in the REPORT, iCloud deleted it.
         // Cancel locally instead of re-pushing.
         let current_base = caldav::push::normalize_calendar_base(calendar_url);
         let pushed_events_result =
-            find_pushed_events_in_window(db, &start_rfc, &end_rfc, &current_base).await;
+            find_pushed_events_in_window(db, db_start, db_end, &current_base).await;
 
         match pushed_events_result {
             Ok(pushed_rows) => {
@@ -827,7 +818,7 @@ async fn pull_and_reconcile_events(
         //      (oder bei 404 "schon weg") - bei Fehler vorher behalten
         //   5. event_members + event_send_log BLEIBEN -> Mail-Loop braucht sie
         let forwarded_event_ids: Vec<i64> =
-            match zombie_forward_candidates(db, &start_rfc, &end_rfc, &uids_json).await {
+            match zombie_forward_candidates(db, db_start, db_end, &uids_json).await {
                 Ok(ids) => ids,
                 Err(e) => {
                     errors.push(format!("Zombie-Forward-Lookup-Fehler: {}", e));
@@ -1050,22 +1041,22 @@ async fn pull_and_reconcile_events(
 
         // Step A: Delete orphaned icloud_event_forwards for zombie events
         let forwards_sql = "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
-             SELECT id FROM icloud_events WHERE start_at >= ? AND start_at <= ? \
+             SELECT id FROM icloud_events WHERE start_at >= ? AND start_at < ? \
              AND uid NOT IN (SELECT value FROM json_each(?)))";
         let forwards_query = sqlx::query(forwards_sql)
-            .bind(&start_rfc)
-            .bind(&end_rfc)
+            .bind(db_start)
+            .bind(db_end)
             .bind(&uids_json);
         if let Err(e) = forwards_query.execute(db).await {
             errors.push(format!("Zombie-Forwards-Cleanup-Fehler: {}", e));
         }
 
         // Step B: Delete the zombie icloud_events themselves
-        let events_sql = "DELETE FROM icloud_events WHERE start_at >= ? AND start_at <= ? \
+        let events_sql = "DELETE FROM icloud_events WHERE start_at >= ? AND start_at < ? \
              AND uid NOT IN (SELECT value FROM json_each(?))";
         let events_query = sqlx::query(events_sql)
-            .bind(&start_rfc)
-            .bind(&end_rfc)
+            .bind(db_start)
+            .bind(db_end)
             .bind(&uids_json);
         match events_query.execute(db).await {
             Ok(r) => zombie_deleted = r.rows_affected() as usize,
@@ -1161,9 +1152,9 @@ pub async fn sync_caldav_inner_at(
         }
     };
 
-    // Calculate time range: 7 days ago to 1 year from now
-    let start = now - chrono::Duration::days(7);
-    let end = now + chrono::Duration::days(365);
+    // INT-02 (D-05): EINE Zeitbasis je Lauf -- -7 d bis +365 d, REPORT in echtem
+    // UTC, DB-Grenzen in Berlin-Pseudo-UTC desselben Instants.
+    let window = SyncWindow::at(now);
 
     // Resolve calendar_path against server_url origin to avoid path duplication
     let calendar_url =
@@ -1220,8 +1211,7 @@ pub async fn sync_caldav_inner_at(
             &calendar_url,
             &username,
             &password,
-            start,
-            end,
+            &window,
         )
         .await?
     };
