@@ -7728,6 +7728,72 @@ mod tests {
         });
     }
 
+    /// INT-02 (D-06), 30-Tage-Cleanup, Sommer: `now` 2027-07-15T12:00:00Z ->
+    /// `db_cutoff_30d` = 2027-06-15T14:00:00.000Z (Berlin-Pseudo-UTC), die echte
+    /// UTC-Grenze waere 12:00. X (13:30, 30 min UNTER der Berliner Grenze, aber
+    /// ueber der echten) muss samt Forward geloescht werden, Y (14:30) bleibt.
+    /// Beide liegen unter db_start (ausserhalb des REPORT-Fensters) und fehlen im
+    /// REPORT, damit weder Upsert noch Zombie-Kaskade sie anfassen.
+    #[test]
+    fn int02_cutoff_30d_berlin() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let (xs, xe) = ("2027-06-15T13:30:00.000Z", "2027-06-15T14:00:00.000Z");
+            let (ys, ye) = ("2027-06-15T14:30:00.000Z", "2027-06-15T15:00:00.000Z");
+            insert_event(&pool, 1, "CONFIRMED", "X", xs, xe, 0).await;
+            insert_event(&pool, 2, "CONFIRMED", "Y", ys, ye, 0).await;
+            insert_icloud(&pool, 10, "src-x", "X", xs, xe, "ex").await;
+            insert_forward(&pool, 10, 1, "X", xs, xe, "ex", false).await;
+            insert_icloud(&pool, 11, "src-y", "Y", ys, ye, "ey").await;
+            insert_forward(&pool, 11, 2, "Y", ys, ye, "ey", false).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+
+            let r =
+                sync_caldav_inner_at(&pool, &no_cancel(), int02_instant("2027-07-15T12:00:00Z"))
+                    .await
+                    .expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+            let events = |id: i64| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM icloud_events WHERE id = ?")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("count events")
+                }
+            };
+            let forwards = |id: i64| {
+                let pool = pool.clone();
+                async move {
+                    sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM icloud_event_forwards WHERE icloud_event_id = ?",
+                    )
+                    .bind(id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count forwards")
+                }
+            };
+            assert_eq!(
+                events(10).await,
+                0,
+                "X liegt unter db_cutoff_30d (Berlin) und muss geloescht sein"
+            );
+            assert_eq!(forwards(10).await, 0, "Forward von X geht mit der Zeile");
+            assert_eq!(
+                events(11).await,
+                1,
+                "Y liegt ueber db_cutoff_30d und bleibt"
+            );
+            assert_eq!(forwards(11).await, 1);
+        });
+    }
+
     /// Runs one full sync against a REPORT that contains neither event (only an
     /// unrelated `ev-other`), so every pushed event of the current calendar that
     /// the detection considers is read as deleted.
