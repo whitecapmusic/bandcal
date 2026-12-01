@@ -6317,6 +6317,82 @@ mod tests {
         });
     }
 
+    /// INT-04 / EVT-04-Restfall (D-12): scheitert die lokale Hard-Delete-
+    /// Transaktion, wurde KEIN Remote-DELETE gesendet; Event und push_log-Zeile
+    /// sind unveraendert. Revert-empfindlich gegen die alte Reihenfolge (Remote
+    /// vor Transaktion): dann stuende hier DELETE-Anzahl 1 -- "remote weg, lokal da".
+    #[test]
+    fn int04_evt04_local_tx_fails_sends_no_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(204);
+            sqlx::query(
+                "CREATE TRIGGER t_fail BEFORE DELETE ON events \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let r = crate::commands::events::delete_event_hard_inner(&pool, 1).await;
+            assert!(r.is_err(), "failing local transaction must surface as Err");
+
+            assert_eq!(
+                fake_delete_count(&fake),
+                0,
+                "no remote DELETE before commit"
+            );
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(events, 1, "event unchanged");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                1,
+                "push_log row unchanged"
+            );
+        });
+    }
+
+    /// INT-04 (D-12): eine Ablehnung durch den REQUEST-Guard beruehrt weder
+    /// lokale Zeilen noch den Server (frueher: Heilungszweig am Remote-Zustand).
+    #[test]
+    fn int04_evt04_reject_touches_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(204);
+            cal13_mark_request_sent(&pool, 1).await;
+
+            let r = crate::commands::events::delete_event_hard_inner(&pool, 1).await;
+            let msg = r.expect_err("sent REQUEST must reject").to_string();
+            assert!(msg.contains("absagen"), "guard message expected: {msg}");
+
+            assert_eq!(fake_delete_count(&fake), 0, "server untouched");
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(events, 1, "event unchanged");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                1,
+                "push_log row unchanged"
+            );
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "status unchanged"
+            );
+        });
+    }
+
     // ----- CAL-05: CTag-Kurzschluss -----
 
     fn stored_ctag(ctag: &str, calendar: &str, day: &str) -> StoredCtag {
