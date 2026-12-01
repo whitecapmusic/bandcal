@@ -361,6 +361,28 @@ pub(crate) fn ctag_short_circuit(
         && stored.day == today
 }
 
+// RED-Stub (08-07): wird im GREEN-Commit implementiert und an die Aufrufstellen gelegt.
+#[allow(dead_code)]
+pub(crate) fn events_ctag_clean(
+    _pull_incomplete: bool,
+    _errors_empty: bool,
+    _cancel_flag: bool,
+) -> bool {
+    false
+}
+
+// RED-Stub (08-07): wird im GREEN-Commit implementiert und an die Aufrufstelle gelegt.
+#[allow(dead_code)]
+pub(crate) fn blockers_ctag_clean(
+    _delete_ran: bool,
+    _errors_empty: bool,
+    _was_cancelled: bool,
+    _incomplete_budget: bool,
+    _skipped_with_uid: usize,
+) -> bool {
+    false
+}
+
 /// UTC-Datum des Laufs -- aus demselben `now` wie das REPORT-Zeitfenster.
 // Zeitbasis-Ausnahme (D-07): CTag-Tagesschluessel, echtes UTC gewollt, weil er nur gegen den gespeicherten Tag (gleiche Funktion) verglichen wird, nie gegen eine Berlin-Spalte.
 fn ctag_today(now: chrono::DateTime<chrono::Utc>) -> String {
@@ -10001,6 +10023,59 @@ mod tests {
             let ctag = ctag.expect("Positivkontrolle: CTag gespeichert");
             assert!(ctag.starts_with("b1|"), "{ctag}");
         });
+    }
+
+    // ----- 08-07 (INT-04, D-19): CTag-Store-Terme einzeln gepinnt -----
+
+    /// Wahrheitstabelle des Event-Pull-Terms: Basisfall true, jeder Term einzeln
+    /// gekippt false. Kein Integrationstest kann den Cancel-Term einzeln pinnen.
+    #[test]
+    fn int04_ctag_events_truth_table() {
+        // (Name, pull_incomplete, errors_empty, cancel_flag, erwartet)
+        let table: [(&str, bool, bool, bool, bool); 4] = [
+            ("Basisfall", false, true, false, true),
+            ("pull_incomplete gesetzt", true, true, false, false),
+            ("errors nicht leer", false, false, false, false),
+            ("cancel_flag gesetzt", false, true, true, false),
+        ];
+        for (name, incomplete, errors_empty, cancel, expected) in table {
+            assert_eq!(
+                events_ctag_clean(incomplete, errors_empty, cancel),
+                expected,
+                "events_ctag_clean: {name}"
+            );
+        }
+    }
+
+    /// Wahrheitstabelle des Blocker-Pull-Terms. `was_cancelled` ist im Produktiv-
+    /// pfad redundant zu `delete_ran` (Defense-in-Depth) und nur hier einzeln
+    /// pinnbar.
+    #[test]
+    fn int04_ctag_blockers_truth_table() {
+        // (Name, delete_ran, errors_empty, was_cancelled, incomplete_budget, skipped_with_uid, erwartet)
+        let table: [(&str, bool, bool, bool, bool, usize, bool); 6] = [
+            ("Basisfall", true, true, false, false, 0, true),
+            ("delete_ran false", false, true, false, false, 0, false),
+            ("errors nicht leer", true, false, false, false, 0, false),
+            ("was_cancelled gesetzt", true, true, true, false, 0, false),
+            (
+                "incomplete_budget gesetzt",
+                true,
+                true,
+                false,
+                true,
+                0,
+                false,
+            ),
+            ("skipped_with_uid > 0", true, true, false, false, 1, false),
+        ];
+        for (name, ran, errors_empty, cancelled, budget, skipped, expected) in table {
+            assert_eq!(
+                blockers_ctag_clean(ran, errors_empty, cancelled, budget, skipped),
+                expected,
+                "blockers_ctag_clean: {name}"
+            );
+        }
     }
 
     // ----- 07-02 (SEC-05): gefaltete UID ueberlebt den Lauf -----
