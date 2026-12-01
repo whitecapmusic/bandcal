@@ -5429,6 +5429,48 @@ mod tests {
         ids
     }
 
+    /// INT-04 / D-17: ein Ganztags- und ein Zeitsegment mit gleichen Strings und
+    /// Kuerzeln muessen verschiedene IDs bekommen und beide gepusht werden.
+    #[test]
+    fn int04_segment_all_day_distinct_ids() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let segs = vec![
+                caldav::push::Segment {
+                    start: "2026-06-01T00:00:00.000Z".to_string(),
+                    end: "2026-06-01T23:59:59.000Z".to_string(),
+                    initials: vec!["MM".to_string()],
+                    all_day: false,
+                },
+                caldav::push::Segment {
+                    start: "2026-06-01T00:00:00.000Z".to_string(),
+                    end: "2026-06-01T23:59:59.000Z".to_string(),
+                    initials: vec!["MM".to_string()],
+                    all_day: true,
+                },
+            ];
+
+            let remote = FakeRemote::new();
+            let r = run_segment_push(&pool, &remote, &segs, false, &cancel, None)
+                .await
+                .unwrap();
+
+            let put_ids: Vec<i64> = remote
+                .calls()
+                .iter()
+                .filter_map(|c| match c {
+                    FakeCall::Put(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(put_ids.len(), 2, "beide Segmente werden gepusht");
+            assert_ne!(put_ids[0], put_ids[1], "all_day trennt die IDs");
+            assert_eq!(r.pushed, 2);
+            assert_eq!(cal04_log_ids(&pool).await.len(), 2, "zwei Log-Zeilen");
+        });
+    }
+
     /// CAL-04 seam: the second run through run_segment_push (the function
     /// push_blockers_to_caldav_inner calls for full_sync) sends nothing.
     #[test]
