@@ -208,6 +208,7 @@ async fn delete_forwards_older_than(db: &sqlx::SqlitePool, cutoff: &str) -> Resu
 /// aktualisiert die Zeile statt eine zweite anzulegen. Gibt die Zahl der
 /// abgetrennten Forwards zurueck.
 pub(crate) async fn detach_forwards_for_calendar_switch(db: &sqlx::SqlitePool) -> Result<usize> {
+    // Zeitbasis-Ausnahme (D-07): `detached_at` ist ein reiner Protokoll-Zeitstempel (echtes UTC gewollt, weil er nie gegen start_at/end_at/pushed_* verglichen wird).
     let detached_at = format_utc_canonical(chrono::Utc::now());
     let mut tx = db.begin().await?;
 
@@ -361,6 +362,7 @@ pub(crate) fn ctag_short_circuit(
 }
 
 /// UTC-Datum des Laufs -- aus demselben `now` wie das REPORT-Zeitfenster.
+// Zeitbasis-Ausnahme (D-07): CTag-Tagesschluessel, echtes UTC gewollt, weil er nur gegen den gespeicherten Tag (gleiche Funktion) verglichen wird, nie gegen eine Berlin-Spalte.
 fn ctag_today(now: chrono::DateTime<chrono::Utc>) -> String {
     now.format("%Y-%m-%d").to_string()
 }
@@ -511,7 +513,7 @@ async fn pull_and_reconcile_events(
     password: &str,
     window: &SyncWindow,
 ) -> Result<EventPullOutcome> {
-    // Fetch events (REPORT-Zeitbereich = echtes UTC, nur hier)
+    // Zeitbasis-Ausnahme (D-07): REPORT-Zeitbereich (`report_start/report_end`), echtes UTC gewollt, weil RFC 4791 time-range UTC verlangt; nie gegen DB-Spalten vergleichen.
     let fetch_result = match caldav::client::fetch_events(
         client,
         calendar_url,
@@ -676,13 +678,14 @@ async fn pull_and_reconcile_events(
         Err(e) => errors.push(format!("Duplikat-Cleanup-Fehler: {}", e)),
     }
 
-    // INT-02 (Phase 8) ersetzt das BE-ERR-04-Audit: Die DB speichert
-    // Berlin-Wallclock-als-UTC (".000Z"). Jede Grenze gegen start_at/end_at/
-    // pushed_* MUSS aus `SyncWindow::db_*` (Berlin-Pseudo-UTC desselben Instants)
-    // kommen. `format_utc_canonical(echter Instant)` ist hier FALSCH: der Versatz
-    // von 1 h (Winter) bzw. 2 h (Sommer) verschiebt die Fenstergrenze und fuehrte
-    // zu Falschabsagen. Echtes UTC steht nur im REPORT (`window.report_*`,
-    // CalDAV-Pflicht) -- dieses Format ist nicht mit DB-Strings vergleichbar.
+    // Zeitbasis (INT-02, D-09): Die Spalten start_at/end_at/pushed_*/source_start_at
+    // sind Berlin-Wallclock-als-UTC (".000Z", Berlin-Pseudo-UTC). Alle DB-Grenzen
+    // kommen aus `SyncWindow.db_*` (`db_start`, `db_end`, `db_cutoff_30d`).
+    // Echtes UTC steht nur im REPORT (`window.report_*`) und in den kommentierten
+    // Ausnahmen "Zeitbasis-Ausnahme (D-07)". Jeder neue Vergleich gegen eine dieser
+    // Spalten MUSS `SyncWindow` nutzen -- `format_utc_canonical(echter Instant)`
+    // verschiebt die Grenze um 1 h (Winter) bzw. 2 h (Sommer) und fuehrte zu
+    // Falschabsagen.
 
     // --- Zombie cleanup: remove icloud_events within sync window that were NOT in the REPORT ---
     let mut zombie_deleted = 0usize;
@@ -1167,6 +1170,7 @@ pub async fn sync_caldav_inner_at(
     // Kalender, gleicher UTC-Tag) -> REPORT, Upsert und Zombie-Cleanup entfallen.
     // Jeder Fehler/fehlende CTag -> voller Pull; ein PROPFIND-Fehler laesst den
     // Sync nie scheitern.
+    // Zeitbasis-Ausnahme (D-07): `ctag_today` = echter UTC-Tag, nur Schluessel fuer den CTag-Kurzschluss, kein Vergleich mit Berlin-Spalten.
     let today = ctag_today(now);
     let current_ctag: Option<String> =
         match caldav::client::fetch_ctag(&client, &calendar_url, &username, &password).await {
@@ -1231,8 +1235,9 @@ pub async fn sync_caldav_inner_at(
         });
     }
 
-    // Delete cached events whose start_at < 30 days ago (cleanup)
-    let cutoff = format_utc_canonical(now - chrono::Duration::days(30));
+    // Delete cached events whose start_at < 30 days ago (cleanup).
+    // INT-02 (D-06): `start_at` ist Berlin-Pseudo-UTC, der Cutoff muss es auch sein.
+    let cutoff = window.db_cutoff_30d.clone();
 
     // D-02 (CAL-02, Defense-in-Depth Teil a): erst die zugehoerigen Forwards
     // entfernen, BEVOR die icloud_events-Rows selbst geloescht werden -- die
@@ -1555,6 +1560,7 @@ pub async fn test_caldav_connection(
     .await?;
 
     // Update test metadata
+    // Zeitbasis-Ausnahme (D-07): `caldav_last_test_at` ist nur eine Anzeige "zuletzt getestet" (echtes UTC gewollt, weil nie gegen start_at/end_at/pushed_* verglichen).
     let now = format_utc_canonical(chrono::Utc::now());
     sqlx::query(
         "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1",
@@ -2336,6 +2342,7 @@ pub async fn sync_caldav_blockers_inner(
     // Zuordnung ueber Mitglieds-Kuerzel laeuft, und die Algorithmus-Version
     // (D-18): ein gespeicherter Schluessel der Vorversion erzwingt einmalig einen
     // vollen Pull. Jeder Fehler -> voller Pull.
+    // Zeitbasis-Ausnahme (D-07): `ctag_today` = echter UTC-Tag, nur Schluessel fuer den CTag-Kurzschluss, kein Vergleich mit Berlin-Spalten.
     let today = ctag_today(now);
     let current_ctag: Option<String> =
         match caldav::client::fetch_ctag(&client, &calendar_url, &username, &password).await {
@@ -2515,7 +2522,8 @@ pub struct ICloudChangeInfo {
 /// List cached iCloud events with forward status.
 #[tauri::command]
 pub async fn list_icloud_events(state: State<'_, AppState>) -> Result<Vec<ICloudEventRow>> {
-    let cutoff = format_utc_canonical(chrono::Utc::now() - chrono::Duration::days(7));
+    // INT-02 (D-06): `start_at` ist Berlin-Pseudo-UTC -> Untergrenze aus `SyncWindow`.
+    let cutoff = SyncWindow::at(chrono::Utc::now()).db_start;
 
     let rows = sqlx::query(
         "SELECT ie.id, ie.uid, ie.etag, ie.href, ie.title, ie.start_at, ie.end_at, \
@@ -2664,9 +2672,8 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
     // D-02 (CAL-02, Teil c) / L-3: dasselbe Sync-Fenster wie in
     // apply_icloud_changes_inner, damit die schreibgeschuetzte
     // ImportTab-Ansicht konsistent zum Mutations-Pfad bleibt.
-    let now = chrono::Utc::now();
-    let window_start = format_utc_canonical(now - chrono::Duration::days(7));
-    let window_end = format_utc_canonical(now + chrono::Duration::days(365));
+    // INT-02 (D-06): `source_start_at` ist Berlin-Pseudo-UTC -> Grenzen aus `SyncWindow`.
+    let window = SyncWindow::at(chrono::Utc::now());
 
     // Get all forwards with their current iCloud event data (LEFT JOIN to detect deletions)
     let rows = sqlx::query(
@@ -2694,8 +2701,8 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
             // melden -- sonst ist die Row lediglich aus dem 30-Tage-Cache
             // gefallen bzw. liegt ausserhalb des Push-Horizonts.
             let source_start: String = row.get("source_start_at");
-            if source_start.as_str() < window_start.as_str()
-                || source_start.as_str() > window_end.as_str()
+            if source_start.as_str() < window.db_start.as_str()
+                || source_start.as_str() >= window.db_end.as_str()
             {
                 continue;
             }

@@ -237,6 +237,7 @@ pub fn build_segment_ics(
     end_at: &str,
     all_day: bool,
 ) -> Result<String, String> {
+    // Zeitbasis-Ausnahme (D-07): DTSTAMP, echtes UTC gewollt, weil RFC 5545 einen UTC-Erstellzeitpunkt verlangt und er nie gegen DB-Spalten verglichen wird.
     let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
 
     let mut ics = String::new();
@@ -493,6 +494,7 @@ impl PushRemote for HttpPushRemote<'_> {
 /// H-9: returns `Err` on an unparseable all-day end date instead of silently
 /// substituting a placeholder date that would land on iCloud unnoticed.
 pub fn build_event_ics(event: &Event, member_names: &[String]) -> Result<String, String> {
+    // Zeitbasis-Ausnahme (D-07): DTSTAMP, echtes UTC gewollt, weil RFC 5545 einen UTC-Erstellzeitpunkt verlangt und er nie gegen DB-Spalten verglichen wird.
     let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let is_all_day = event.all_day == 1;
 
