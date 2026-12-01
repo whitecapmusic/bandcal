@@ -102,6 +102,13 @@ pub struct SyncCaldavResponse {
 /// purge has not run yet) is absent from the new REPORT by construction and
 /// must never be read as "deleted on iCloud". A row without href is not
 /// attributable to any calendar and is skipped (a cancel is irreversible).
+///
+/// INT-01 (D-01/D-02): the window reference is the LAST PUSHED position
+/// (`cpl.pushed_start_at/pushed_end_at`), not the local one in `events`. A
+/// locally moved, still unpushed event lives on iCloud at its old position; its
+/// local position says nothing about whether our REPORT could contain it. A row
+/// with NULL pushed position (unknown reference) drops out of both comparisons
+/// and is therefore never returned: fail-closed, no cancel.
 async fn find_pushed_events_in_window(
     db: &sqlx::SqlitePool,
     start_rfc: &str,
@@ -115,8 +122,8 @@ async fn find_pushed_events_in_window(
          WHERE cpl.item_type = 'event' \
            AND cpl.caldav_href LIKE ? \
            AND e.status != 'CANCELLED' \
-           AND e.end_at >= ? \
-           AND e.start_at <= ?",
+           AND cpl.pushed_end_at >= ? \
+           AND cpl.pushed_start_at <= ?",
     )
     .bind(event_href_like_pattern(current_base))
     .bind(start_rfc)
@@ -4318,9 +4325,13 @@ mod tests {
                 0,
             )
             .await;
+            // pushed_* = event position (INT-01: the filter reads the pushed
+            // position; without it the test would be green only because of NULL).
             sqlx::query(
-                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
-                 VALUES ('event', 1, 'uid-1', 'https://fake/cal/uid-1.ics')",
+                "INSERT INTO caldav_push_log \
+                 (item_type, item_id, caldav_uid, caldav_href, pushed_start_at, pushed_end_at) \
+                 VALUES ('event', 1, 'uid-1', 'https://fake/cal/uid-1.ics', \
+                         '2027-06-01T10:00:00.000Z', '2027-06-01T11:00:00.000Z')",
             )
             .execute(&pool)
             .await
@@ -4355,8 +4366,10 @@ mod tests {
             )
             .await;
             sqlx::query(
-                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
-                 VALUES ('event', 1, 'uid-1', 'https://fake/cal/uid-1.ics')",
+                "INSERT INTO caldav_push_log \
+                 (item_type, item_id, caldav_uid, caldav_href, pushed_start_at, pushed_end_at) \
+                 VALUES ('event', 1, 'uid-1', 'https://fake/cal/uid-1.ics', \
+                         '2026-07-01T10:00:00.000Z', '2026-07-01T11:00:00.000Z')",
             )
             .execute(&pool)
             .await
