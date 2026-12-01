@@ -1674,6 +1674,13 @@ pub(crate) async fn switch_event_calendar_inner(
             "Kalenderwechsel: {} Event-Push-Log-Zeilen des alten Kalenders entfernt",
             purged
         );
+        // D-13 (INT-03): die Tombstones der Quell-Kopien zeigen auf den ALTEN Kalender;
+        // ihr href ist im neuen nicht erreichbar. Ohne Remote-DELETE verwerfen (wie die
+        // push_log-Zeilen oben, D-15) -- sonst wuerde jeder Sync einen DELETE gegen
+        // einen href des falschen Kalenders versuchen und dauerhaft warnen.
+        sqlx::query("DELETE FROM caldav_source_tombstones")
+            .execute(db)
+            .await?;
     }
     // CAL-05: auch bei erneuter Auswahl desselben Kalenders -- der initiale Sync
     // unten muss immer ein voller Pull sein.
@@ -1783,6 +1790,12 @@ pub(crate) async fn disconnect_caldav_inner(db: &sqlx::SqlitePool) -> Result<()>
         .await?;
     // Clear push log entries
     sqlx::query("DELETE FROM caldav_push_log")
+        .execute(db)
+        .await?;
+    // D-13 (INT-03): Tombstones gehoeren zum getrennten Konto/Kalender; ein Retry
+    // wuerde ohnehin an der geleerten Verbindung scheitern. Ohne Remote-DELETE
+    // verwerfen (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
+    sqlx::query("DELETE FROM caldav_source_tombstones")
         .execute(db)
         .await?;
     // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
@@ -6779,6 +6792,109 @@ mod tests {
                 result.icloud_warnings
             );
             assert_eq!(int03_tombstones(&pool).await, 1);
+        });
+    }
+
+    /// T-08-17: Kalenderwechsel und Trennen leeren die Tombstones (href zeigt auf den
+    /// alten Kalender); erneute Auswahl desselben Kalenders laesst sie stehen.
+    #[test]
+    fn int03_tombstone_cleared_on_switch_and_disconnect() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("same calendar");
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                1,
+                "gleicher Kalender: Tombstone bleibt"
+            );
+
+            switch_event_calendar_inner(&pool, "/other/", "Anderer")
+                .await
+                .expect("switch");
+            assert_eq!(int03_tombstones(&pool).await, 0, "Kalenderwechsel leert");
+
+            int03_seed_tombstone(&pool, "src-2", "/other/src-2.ics").await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            assert_eq!(int03_tombstones(&pool).await, 0, "Trennen leert");
+        });
+    }
+
+    /// Idempotenz: 404 ("schon weg") zaehlt als Erfolg, der Tombstone verschwindet.
+    #[test]
+    fn int03_tombstone_404_counts_as_success() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(404);
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+
+            let left = retry_source_tombstones(&pool).await.expect("retry");
+            assert_eq!(left, 0);
+            assert_eq!(fake_delete_count(&fake), 1, "DELETE wurde gesendet");
+            assert_eq!(int03_tombstones(&pool).await, 0);
+        });
+    }
+
+    /// Nicht verbunden: kein DELETE, der Tombstone bleibt als Retry-Traeger.
+    #[test]
+    fn int03_tombstone_offline_stays() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            // Bewusst KEIN seed_caldav_settings.
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+
+            let left = retry_source_tombstones(&pool).await.expect("retry");
+            assert_eq!(left, 1);
+            assert_eq!(fake_delete_count(&fake), 0, "offline: kein DELETE");
+            assert_eq!(int03_tombstones(&pool).await, 1);
+        });
+    }
+
+    /// D-14 (reiner Pin, ohne Codeaenderung): die gepushte Kopie `*@bandcal.app`
+    /// eines hart geloeschten Events -- ihr DELETE scheitert (push_log-Zeile bleibt)
+    /// -- kommt im REPORT zurueck und wird NICHT als Waise re-importiert (die
+    /// `@bandcal.app`-Ausnahme im Upsert). Kein Tombstone noetig.
+    #[test]
+    fn int03_no_reimport_pushed_copy() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(500);
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                1,
+                "Kopie bleibt auf iCloud"
+            );
+
+            fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+            fake.set_ctag(Some("c1"));
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            assert!(
+                !icloud_uids(&pool)
+                    .await
+                    .contains(&"uid-1@bandcal.app".to_string()),
+                "gepushte Kopie darf nicht in icloud_events landen"
+            );
+            let gigs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE title = 'Gig'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(gigs, 0, "kein Auto-Import der Push-Kopie");
         });
     }
 

@@ -1795,6 +1795,13 @@ mod tests {
         icloud_id
     }
 
+    async fn tombstone_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM caldav_source_tombstones")
+            .fetch_one(pool)
+            .await
+            .expect("count tombstones")
+    }
+
     async fn evt04_mark_request_sent(pool: &sqlx::SqlitePool, id: i64) {
         sqlx::query(
             "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status, error) \
@@ -1836,6 +1843,9 @@ mod tests {
             // push_log-Zeile bleibt als Retry-Traeger (D-11): nur try_delete_pushed_event_copy
             // raeumt sie nach bestaetigtem Remote-DELETE ab.
             assert_eq!(evt04_counts(&pool).await, (0, 0, 0, 1));
+            // D-13: evt04_seed legt die Quelle OHNE href an -- remote nicht loeschbar,
+            // also kein Tombstone. (Mit href: siehe int03_tombstone_* in caldav.rs.)
+            assert_eq!(tombstone_count(&pool).await, 0);
             let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_members")
                 .fetch_one(&pool)
                 .await
@@ -1849,6 +1859,13 @@ mod tests {
         block_on(async {
             let pool = setup_pool().await;
             let icloud_id = evt04_seed(&pool, 1).await;
+            // Quelle MIT href: die Tx legt den Tombstone an, bevor die letzte Anweisung
+            // scheitert -- erst damit prueft der Tombstone-Assert unten den Rollback.
+            sqlx::query("UPDATE icloud_events SET href = '/cal/src.ics' WHERE id = ?")
+                .bind(icloud_id)
+                .execute(&pool)
+                .await
+                .expect("set source href");
             // Letzte Anweisung der Transaktion (DELETE FROM events) scheitert und
             // laeuft damit NACH den Forward-/Quell-DELETEs. Der frueher genutzte
             // Ausloeser DROP TABLE caldav_push_log greift nicht mehr: die
@@ -1880,6 +1897,8 @@ mod tests {
                 (1, 1, 1),
                 "earlier DELETEs (forward, icloud_events) must be rolled back"
             );
+            // Rollback nimmt auch den Tombstone mit (er entsteht in derselben Tx).
+            assert_eq!(tombstone_count(&pool).await, 0);
         });
     }
 
