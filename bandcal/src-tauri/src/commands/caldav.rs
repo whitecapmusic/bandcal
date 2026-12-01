@@ -3955,6 +3955,36 @@ pub(crate) async fn push_blockers_to_caldav_inner(
     })
 }
 
+/// INT-04 / D-18: must an old segment (orphan) stay on the remote because it
+/// overlaps the range of a segment that could not be built in this run?
+///
+/// `failed` holds the cover ranges of the deterministically broken segments; a
+/// `None` side there means unbounded (unparseable). An orphan whose stored range
+/// is unknown (`None` side, e.g. a pre-migration row) is kept (fail-closed).
+/// Overlap is closed (`ps <= fe && pe >= fs`), so touching ranges also keep the
+/// orphan. Both sides are canonical `.000Z` strings, so string comparison is
+/// chronological.
+///
+/// Soundness (no gap): every point in time that an old segment O covered before
+/// the run and that the failed new segment N should cover after it lies in
+/// O ∩ N, so O and N overlap and O stays. Without a known range of O overlap is
+/// assumed. Orphans that overlap no failed segment contribute nothing to a gap
+/// and are cleaned up as usual.
+pub(crate) fn segment_orphan_must_stay(
+    orphan_start: Option<&str>,
+    orphan_end: Option<&str>,
+    failed: &[(Option<String>, Option<String>)],
+) -> bool {
+    let (Some(ps), Some(pe)) = (orphan_start, orphan_end) else {
+        return true;
+    };
+    failed.iter().any(|(fs, fe)| {
+        let starts_before_end = fe.as_deref().is_none_or(|fe| ps <= fe);
+        let ends_after_start = fs.as_deref().is_none_or(|fs| pe >= fs);
+        starts_before_end && ends_after_start
+    })
+}
+
 /// CAL-04: pushes the merged blocker segments and reconciles the remote.
 ///
 /// * Segment IDs are content-derived (FNV, see `compute_segment_hash`): a segment
@@ -3969,6 +3999,11 @@ pub(crate) async fn push_blockers_to_caldav_inner(
 ///   replacement PUT would leave a gap in the availability shown in iCloud.
 ///   A cancel between PUT and orphan phase leaves old and new segments
 ///   (duplicates, never gaps); the next complete run removes the old ones.
+/// * INT-04 / D-18: a segment whose ICS cannot be built (deterministic, checked
+///   up front) does NOT block the orphan phase for good. Orphans that overlap its
+///   range, or whose stored range is unknown, stay (`segment_orphan_must_stay`);
+///   all others are deleted. The error is still reported. Transient PUT errors
+///   keep the full lock above.
 ///
 /// `pushed` counts real PUTs only, skipped segments are not included.
 pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
@@ -3999,6 +4034,29 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
             caldav::push::compute_segment_hash(&seg.start, &seg.end, &seg.initials, seg.all_day);
         if !force && existing_ids.contains(&seg_hash) {
             pushed_hashes.insert(seg_hash);
+            // INT-04: Bestandszeilen (vor der Migration gepusht) haben keinen
+            // Zeitraum. Beim Ueberspringen nachtragen, damit der Bereichsschutz
+            // sie spaeter nicht als "unbekannt" (fail-closed) behalten muss.
+            // Nur wenn noch NULL; ein DB-Fehler laesst NULL stehen (fail-closed).
+            let (cover_start, cover_end) =
+                caldav::push::segment_cover_range(&seg.start, &seg.end, seg.all_day);
+            if let Err(e) = sqlx::query(
+                "UPDATE caldav_push_log SET pushed_start_at = ?, pushed_end_at = ? \
+                 WHERE item_type = 'blocker_segment' AND item_id = ? \
+                 AND pushed_start_at IS NULL",
+            )
+            .bind(cover_start)
+            .bind(cover_end)
+            .bind(seg_hash)
+            .execute(db)
+            .await
+            {
+                log::warn!(
+                    "CalDAV Blocker-Push: Zeitraum von Segment {} nicht nachgetragen: {}",
+                    seg_hash,
+                    e
+                );
+            }
         } else {
             to_push.push((seg_hash, seg));
         }
@@ -4006,6 +4064,8 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
 
     let total_to_push = to_push.len();
     let mut segment_push_failed = false;
+    // INT-04 / D-18: Zeitraeume deterministisch nicht baubarer Segmente.
+    let mut failed_ranges: Vec<(Option<String>, Option<String>)> = Vec::new();
     for (idx, (seg_hash, seg)) in to_push.iter().enumerate() {
         // D-13 (Phase 14): cancel check per segment
         if cancel.load(Ordering::SeqCst) {
@@ -4025,6 +4085,33 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
         }
         let seg_uid = format!("bandcal-segment-{}@bandcal.app", seg_hash);
         let summary = seg.initials.join(" + ");
+
+        // INT-04 / D-18: Vorab-Validierung, gemeinsame Naht fuer HttpPushRemote
+        // (build_segment_ics ist dort Teil des PUT-Pfads) und FakeRemote. Ein ICS,
+        // das nicht baubar ist, scheitert bei jedem Lauf gleich (deterministisch):
+        // kein PUT-Versuch, kein `segment_push_failed`, nur Bereichsschutz.
+        if let Err(e) =
+            caldav::push::build_segment_ics(&seg_uid, &summary, &seg.start, &seg.end, seg.all_day)
+        {
+            failed_ranges.push(caldav::push::segment_cover_range(
+                &seg.start,
+                &seg.end,
+                seg.all_day,
+            ));
+            errors.push(format!(
+                "Segment {} konnte nicht für iCloud erstellt werden: {}",
+                summary, e
+            ));
+            // W1: Fortschritt auch fuer uebersprungene (kaputte) Segmente.
+            crate::commands::sync::emit_progress(
+                app,
+                crate::commands::sync::SyncPhase::Icloud,
+                "Blocker werden gepusht…",
+                Some(idx + 1),
+                Some(total_to_push),
+            );
+            continue;
+        }
 
         match remote
             .put_segment(
@@ -4085,10 +4172,12 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
     }
 
     // Orphan cleanup: remove segments no longer computed
-    let all_segment_logs =
-        sqlx::query("SELECT item_id FROM caldav_push_log WHERE item_type = 'blocker_segment'")
-            .fetch_all(db)
-            .await?;
+    let all_segment_logs = sqlx::query(
+        "SELECT item_id, pushed_start_at, pushed_end_at FROM caldav_push_log \
+         WHERE item_type = 'blocker_segment'",
+    )
+    .fetch_all(db)
+    .await?;
 
     for seg_log in &all_segment_logs {
         // D-13 (Phase 14): cancel check per orphan
@@ -4104,6 +4193,25 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
         }
         let item_id: i64 = seg_log.get("item_id");
         if !pushed_hashes.contains(&item_id) {
+            // INT-04 / D-18: Bereichsschutz nur, wenn ein Segment deterministisch
+            // nicht gebaut werden konnte.
+            if !failed_ranges.is_empty() {
+                let orphan_start: Option<String> = seg_log.get("pushed_start_at");
+                let orphan_end: Option<String> = seg_log.get("pushed_end_at");
+                if segment_orphan_must_stay(
+                    orphan_start.as_deref(),
+                    orphan_end.as_deref(),
+                    &failed_ranges,
+                ) {
+                    log::info!(
+                        "Orphan-Cleanup: Segment {} bleibt (Zeitraum {:?}..{:?} ueberlappt ein nicht baubares Segment oder ist unbekannt)",
+                        item_id,
+                        orphan_start,
+                        orphan_end
+                    );
+                    continue;
+                }
+            }
             match remote.delete_item(db, "blocker_segment", item_id).await {
                 Ok(()) => deleted += 1,
                 Err(e) => errors.push(format!("Cleanup Segment {}: {}", item_id, e)),
@@ -5292,9 +5400,9 @@ mod tests {
             seg_hash: i64,
             uid: &str,
             _summary: &str,
-            _start: &str,
-            _end: &str,
-            _all_day: bool,
+            start: &str,
+            end: &str,
+            all_day: bool,
         ) -> std::result::Result<(), String> {
             if self.fail_puts.contains(&seg_hash) {
                 return Err("fake: PUT abgelehnt".to_string());
@@ -5314,6 +5422,9 @@ mod tests {
                 uid,
                 &href,
                 &Some("fake-etag".to_string()),
+                start,
+                end,
+                all_day,
             )
             .await?;
             if let Some((n, flag)) = &self.cancel_after_puts {
@@ -5470,6 +5581,77 @@ mod tests {
             assert_eq!(r.pushed, 2);
             assert_eq!(cal04_log_ids(&pool).await.len(), 2, "zwei Log-Zeilen");
         });
+    }
+
+    /// INT-04 / D-18: Wahrheitstabelle der Ueberlappungspruefung.
+    #[test]
+    fn segment_orphan_must_stay_table() {
+        let s = |x: &str| Some(x.to_string());
+        let failed = vec![(s("2026-06-10T00:00:00.000Z"), s("2026-06-12T23:59:59.999Z"))];
+        // Orphan ohne bekannten Zeitraum: fail-closed.
+        assert!(segment_orphan_must_stay(None, None, &failed));
+        assert!(segment_orphan_must_stay(
+            Some("2026-01-01T00:00:00.000Z"),
+            None,
+            &failed
+        ));
+        // Disjunkt davor / danach.
+        assert!(!segment_orphan_must_stay(
+            Some("2026-05-01T10:00:00.000Z"),
+            Some("2026-05-01T12:00:00.000Z"),
+            &failed
+        ));
+        assert!(!segment_orphan_must_stay(
+            Some("2026-06-13T00:00:00.000Z"),
+            Some("2026-06-13T12:00:00.000Z"),
+            &failed
+        ));
+        // Randberuehrung (pe == fs bzw. ps == fe) haelt den Orphan.
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-09T00:00:00.000Z"),
+            Some("2026-06-10T00:00:00.000Z"),
+            &failed
+        ));
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-12T23:59:59.999Z"),
+            Some("2026-06-14T00:00:00.000Z"),
+            &failed
+        ));
+        // Echte Ueberlappung.
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-11T00:00:00.000Z"),
+            Some("2026-06-11T01:00:00.000Z"),
+            &failed
+        ));
+        // Offenes Ende des kaputten Segments: alles ab fs ueberlappt.
+        let open_end = vec![(s("2026-06-10T00:00:00.000Z"), None)];
+        assert!(segment_orphan_must_stay(
+            Some("2027-01-01T00:00:00.000Z"),
+            Some("2027-01-01T01:00:00.000Z"),
+            &open_end
+        ));
+        assert!(!segment_orphan_must_stay(
+            Some("2026-05-01T10:00:00.000Z"),
+            Some("2026-05-01T12:00:00.000Z"),
+            &open_end
+        ));
+        // Offener Anfang.
+        let open_start = vec![(None, s("2026-06-10T00:00:00.000Z"))];
+        assert!(segment_orphan_must_stay(
+            Some("2020-01-01T00:00:00.000Z"),
+            Some("2020-01-01T01:00:00.000Z"),
+            &open_start
+        ));
+        // Mehrere kaputte Segmente: ein Treffer genuegt.
+        let two = vec![
+            (s("2026-01-01T00:00:00.000Z"), s("2026-01-01T23:59:59.999Z")),
+            (s("2026-06-10T00:00:00.000Z"), s("2026-06-12T23:59:59.999Z")),
+        ];
+        assert!(segment_orphan_must_stay(
+            Some("2026-06-11T00:00:00.000Z"),
+            Some("2026-06-11T01:00:00.000Z"),
+            &two
+        ));
     }
 
     /// INT-04 / D-18: Alt-Zeile mit gespeichertem Zeitraum (Berlin-Pseudo-UTC).
@@ -5659,9 +5841,16 @@ mod tests {
             assert_eq!(int04_row_range(&pool, cal04_hash(&v)).await, (None, None));
 
             let remote = FakeRemote::new();
-            let r = run_segment_push(&pool, &remote, &[v.clone()], false, &cancel, None)
-                .await
-                .unwrap();
+            let r = run_segment_push(
+                &pool,
+                &remote,
+                std::slice::from_ref(&v),
+                false,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
 
             assert!(remote.calls().is_empty(), "V wird uebersprungen");
             assert_eq!(r.pushed, 0);

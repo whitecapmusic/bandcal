@@ -359,27 +359,80 @@ pub async fn push_single_segment(
 
     log::info!("Segment {} gepusht, ETag={:?}", segment_hash, new_etag);
 
-    record_segment_push(db, segment_hash, segment_uid, &resource_url, &new_etag).await
+    record_segment_push(
+        db,
+        segment_hash,
+        segment_uid,
+        &resource_url,
+        &new_etag,
+        start_at,
+        end_at,
+        all_day,
+    )
+    .await
 }
 
-/// Upserts the `caldav_push_log` row of a pushed blocker segment.
+/// INT-04 / D-18: the time range a segment covers, as stored in
+/// `caldav_push_log.pushed_start_at/pushed_end_at` (Berlin pseudo-UTC, canonical
+/// `.000Z`).
+///
+/// All-day segments are normalized to day boundaries (`T00:00:00.000Z` of the
+/// start day, `T23:59:59.999Z` of the end day, mirroring the DTEND+1 day the ICS
+/// carries); timed segments are normalized to the canonical form. A side that
+/// cannot be parsed is `None` (= unbounded for the overlap guard, fail-closed).
+pub(crate) fn segment_cover_range(
+    start: &str,
+    end: &str,
+    all_day: bool,
+) -> (Option<String>, Option<String>) {
+    if all_day {
+        let start_at = crate::dateutil::date_prefix(start)
+            .ok()
+            .map(|d| format!("{}T00:00:00.000Z", d));
+        let end_at = crate::dateutil::date_prefix(end)
+            .ok()
+            .filter(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+            .map(|d| format!("{}T23:59:59.999Z", d));
+        (start_at, end_at)
+    } else {
+        let canon = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|_| crate::dateutil::normalize_datetime_to_canonical(s))
+        };
+        (canon(start), canon(end))
+    }
+}
+
+/// Upserts the `caldav_push_log` row of a pushed blocker segment, including the
+/// range it covers (INT-04, `segment_cover_range`) for the orphan range guard.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_segment_push(
     db: &sqlx::SqlitePool,
     seg_hash: i64,
     uid: &str,
     href: &str,
     etag: &Option<String>,
+    start_at: &str,
+    end_at: &str,
+    all_day: bool,
 ) -> Result<(), String> {
+    let (pushed_start, pushed_end) = segment_cover_range(start_at, end_at, all_day);
     sqlx::query(
-        "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
-         VALUES ('blocker_segment', ?, ?, ?, ?) \
+        "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag, \
+           pushed_start_at, pushed_end_at) \
+         VALUES ('blocker_segment', ?, ?, ?, ?, ?, ?) \
          ON CONFLICT(item_type, item_id) DO UPDATE SET \
-           caldav_etag=excluded.caldav_etag, caldav_href=excluded.caldav_href, updated_at=datetime('now')",
+           caldav_etag=excluded.caldav_etag, caldav_href=excluded.caldav_href, \
+           pushed_start_at=excluded.pushed_start_at, pushed_end_at=excluded.pushed_end_at, \
+           updated_at=datetime('now')",
     )
     .bind(seg_hash)
     .bind(uid)
     .bind(href)
     .bind(etag)
+    .bind(pushed_start)
+    .bind(pushed_end)
     .execute(db)
     .await
     .map_err(|e| format!("DB-Fehler beim Speichern des Push-Logs: {}", e))?;
@@ -865,6 +918,37 @@ mod tests {
         let c = compute_segment_hash("s", "e", &["AB".to_string(), "C".to_string()], false);
         let d = compute_segment_hash("s", "e", &["A".to_string(), "BC".to_string()], false);
         assert_ne!(c, d);
+    }
+
+    /// INT-04 / D-18: covered range as stored for the orphan range guard.
+    #[test]
+    fn segment_cover_range_cases() {
+        // All-day: day boundaries, single day.
+        assert_eq!(
+            segment_cover_range("2026-06-12T00:00:00.000Z", "2026-06-12T00:00:00.000Z", true),
+            (
+                Some("2026-06-12T00:00:00.000Z".to_string()),
+                Some("2026-06-12T23:59:59.999Z".to_string())
+            )
+        );
+        // Timed: canonical form (fixture without milliseconds).
+        assert_eq!(
+            segment_cover_range("2026-03-14T10:00:00Z", "2026-03-14T12:00:00Z", false),
+            (
+                Some("2026-03-14T10:00:00.000Z".to_string()),
+                Some("2026-03-14T12:00:00.000Z".to_string())
+            )
+        );
+        // Unparseable all-day end: start known, end unbounded.
+        assert_eq!(
+            segment_cover_range("2026-06-10T00:00:00.000Z", "2026-13-99T00:00:00.000Z", true),
+            (Some("2026-06-10T00:00:00.000Z".to_string()), None)
+        );
+        // Unparseable timed start: unbounded.
+        assert_eq!(
+            segment_cover_range("kaputt", "2026-03-14T12:00:00Z", false),
+            (None, Some("2026-03-14T12:00:00.000Z".to_string()))
+        );
     }
 
     fn all_day_event(start_at: &str, end_at: &str) -> Event {
