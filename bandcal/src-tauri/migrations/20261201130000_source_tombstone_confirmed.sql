@@ -1,0 +1,16 @@
+-- WR-01 (08-REVIEW): Quell-Tombstone bis zur REPORT-Bestaetigung halten.
+--
+-- Bisher wurde der Tombstone beim ersten 204/404 des Quell-DELETE geloescht. Listete
+-- der REPORT desselben Laufs die Quelle wegen Propagationsverzoegerung noch, kam sie
+-- als neuer TENTATIVE-Termin zurueck (Geistertermin).
+--
+-- confirmed_at:
+--   NULL  = Quell-DELETE steht noch aus (Retry sendet ihn, Warnung zaehlt die Zeile).
+--   gesetzt = 204/404 bestaetigt. Die Zeile wird nicht erneut geDELETEt und zaehlt
+--             nicht als ausstehend, sperrt aber weiter den Pull-Import der UID, bis
+--             ein vollstaendiger REPORT die UID nicht mehr listet (dann entfernt
+--             pull_and_reconcile_events sie).
+--
+-- Reiner Marker, wird nie mit einer Zeit verglichen. Kein Backfill noetig:
+-- vorhandene Zeilen bleiben unbestaetigt (DELETE steht aus).
+ALTER TABLE caldav_source_tombstones ADD COLUMN confirmed_at TEXT;

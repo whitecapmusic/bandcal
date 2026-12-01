@@ -614,10 +614,13 @@ async fn pull_and_reconcile_events(
         });
     }
 
-    // D-13: UIDs mit ausstehendem Quell-DELETE (Tombstone) einmal je Lauf laden.
-    // Sie werden unten nicht (wieder) in icloud_events upserted -- sonst legte der
-    // Auto-Import die hart geloeschte Quelle als neuen TENTATIVE-Termin an, solange
-    // der Remote-DELETE nicht bestaetigt ist. Die UID bleibt in `raw_uids` und gilt
+    // D-13 / WR-01: UIDs mit Quell-Tombstone (bestaetigt UND unbestaetigt, bewusst
+    // ungefiltert) einmal je Lauf laden. Sie werden unten nicht (wieder) in
+    // icloud_events upserted -- sonst legte der Auto-Import die hart geloeschte
+    // Quelle als neuen TENTATIVE-Termin an. Die Sperre gilt bis ein vollstaendiger
+    // REPORT die UID nicht mehr listet (Entfernen am Ende dieser Funktion), nicht nur
+    // bis zum bestaetigten DELETE: iCloud kann die Quelle nach 204 noch listen.
+    // Die UID bleibt in `raw_uids` und gilt
     // damit fuer die Zombie-Erkennung weiter als "lebt noch auf iCloud". Ein
     // Lesefehler faellt auf "keine Sperre" zurueck (vorheriges Verhalten) und
     // markiert den Lauf als unvollstaendig, damit der CTag nicht gespeichert wird.
@@ -3186,20 +3189,27 @@ pub(crate) fn tombstone_host_matches(calendar_url: &str, target_url: &str) -> bo
 }
 
 /// D-13/D-13b: wiederholt den DELETE der iCloud-Quell-Kopie fuer jeden Eintrag in
-/// `caldav_source_tombstones` und liefert die Anzahl der danach VERBLEIBENDEN
-/// Tombstones. Gemeinsam genutzt vom Hard-Delete und "Absagen+Loeschen" (direkt nach
-/// dem lokalen Commit) und vom Sync (vor dem CTag-Kurzschluss).
+/// `caldav_source_tombstones` mit ausstehendem DELETE (`confirmed_at IS NULL`) und
+/// liefert die Anzahl der danach noch UNBESTAETIGTEN Tombstones. Gemeinsam genutzt
+/// vom Hard-Delete und "Absagen+Loeschen" (direkt nach dem lokalen Commit) und vom
+/// Sync (vor dem CTag-Kurzschluss).
 ///
 /// - Nicht verbunden (`Ok(None)`) oder Einstellungen nicht lesbar (z.B. Passwort
-///   nicht entschluesselbar): nichts senden, alle Tombstones bleiben, kein Fehler.
+///   nicht entschluesselbar): nichts senden, alle unbestaetigten Tombstones bleiben,
+///   kein Fehler.
 /// - Credentialed DELETE nur ueber `resolve_url` (H02) PLUS Host-Abgleich
 ///   ([`tombstone_host_matches`]): fremder Host -> kein DELETE, Zeile bleibt.
-/// - 204/404 -> Zeile entfernt; jeder andere Ausgang -> Zeile bleibt.
+/// - 204/404 -> Zeile als bestaetigt markiert (`confirmed_at`), NICHT geloescht
+///   (WR-01): sie sperrt weiter den Pull-Import der UID, bis ein vollstaendiger
+///   REPORT die UID nicht mehr listet. Bestaetigte Zeilen werden nie erneut
+///   geDELETEt und zaehlen nicht in der Rueckgabe. Jeder andere Ausgang -> Zeile
+///   bleibt unbestaetigt.
 ///
 /// Remote-Fehler sind nie ein `Err`; `Err` gibt es nur fuer DB-Fehler beim Lesen.
 pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usize> {
     let rows = sqlx::query(
         "SELECT icloud_uid, href, etag FROM caldav_source_tombstones \
+         WHERE confirmed_at IS NULL \
          ORDER BY created_at, icloud_uid",
     )
     .fetch_all(db)
@@ -3280,14 +3290,19 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
         .await
         {
             Ok(()) => {
-                if let Err(e) =
-                    sqlx::query("DELETE FROM caldav_source_tombstones WHERE icloud_uid = ?")
-                        .bind(&uid)
-                        .execute(db)
-                        .await
+                // WR-01: nicht loeschen, sondern als bestaetigt markieren. Die Zeile
+                // sperrt weiter den Pull-Import, bis ein vollstaendiger REPORT die
+                // UID nicht mehr listet (siehe `pull_and_reconcile_events`).
+                if let Err(e) = sqlx::query(
+                    "UPDATE caldav_source_tombstones SET confirmed_at = datetime('now') \
+                     WHERE icloud_uid = ?",
+                )
+                .bind(&uid)
+                .execute(db)
+                .await
                 {
                     log::warn!(
-                        "Tombstone-Retry: Tombstone {} nach bestaetigtem DELETE nicht entfernbar: {}",
+                        "Tombstone-Retry: Tombstone {} nach bestaetigtem DELETE nicht als bestaetigt markierbar: {}",
                         uid,
                         e
                     );
@@ -7182,7 +7197,16 @@ mod tests {
                 3,
                 "Retry auch im Kurzschluss-Lauf"
             );
-            assert_eq!(int03_tombstones(&pool).await, 0, "204: Tombstone entfernt");
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                1,
+                "204: Zeile bleibt als Sperre bis vollständiger REPORT ohne UID"
+            );
+            assert_eq!(
+                int03_unconfirmed_tombstones(&pool).await,
+                0,
+                "204: bestätigt, Sperre bleibt bis vollständiger REPORT ohne UID"
+            );
             assert!(r2.warnings.is_empty(), "{:?}", r2.warnings);
         });
     }
@@ -7344,7 +7368,9 @@ mod tests {
             let left = retry_source_tombstones(&pool).await.expect("retry 2");
             assert_eq!(left, 1);
             assert_eq!(fake_delete_count(&fake), 1, "genau der relative href");
-            assert_eq!(int03_tombstones(&pool).await, 1);
+            // WR-01: src-8 ist bestaetigt (Zeile bleibt als Sperre), src-9 unbestaetigt.
+            assert_eq!(int03_tombstones(&pool).await, 2);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 1);
         });
     }
 
@@ -7472,7 +7498,16 @@ mod tests {
             let left = retry_source_tombstones(&pool).await.expect("retry");
             assert_eq!(left, 0);
             assert_eq!(fake_delete_count(&fake), 1, "DELETE wurde gesendet");
-            assert_eq!(int03_tombstones(&pool).await, 0);
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                1,
+                "404: Zeile bleibt als Sperre"
+            );
+            assert_eq!(
+                int03_unconfirmed_tombstones(&pool).await,
+                0,
+                "404: bestätigt"
+            );
         });
     }
 
@@ -7613,7 +7648,8 @@ mod tests {
                 3,
                 "Retry auch im Kurzschluss-Lauf"
             );
-            assert_eq!(int03_tombstones(&pool).await, 0);
+            assert_eq!(int03_tombstones(&pool).await, 1, "bestätigt, Zeile bleibt");
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0, "bestätigt");
         });
     }
 
@@ -7657,7 +7693,9 @@ mod tests {
             fake.set_ctag(Some("c1"));
             sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
             assert_eq!(fake_delete_count(&fake), 1, "Sync loescht die Quelle");
-            assert_eq!(int03_tombstones(&pool).await, 0);
+            // REPORT listet src-1 noch: bestaetigt, Sperre bleibt.
+            assert_eq!(int03_tombstones(&pool).await, 1);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
             let gigs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE title = 'Gig'")
                 .fetch_one(&pool)
                 .await
