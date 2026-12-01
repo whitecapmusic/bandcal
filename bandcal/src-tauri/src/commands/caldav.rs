@@ -7454,6 +7454,295 @@ mod tests {
         });
     }
 
+    /// Runs one full sync against a REPORT that contains neither event (only an
+    /// unrelated `ev-other`), so every pushed event of the current calendar that
+    /// the detection considers is read as deleted.
+    async fn int01_sync_with_empty_looking_report(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        fake.set_ctag(Some("c1"));
+        fake.set_report(&[("ev-other", "Anderes")]);
+        let r = sync_caldav_inner(pool, &no_cancel()).await.expect("sync");
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+    }
+
+    /// INT-01 fail-closed (D-02): a push_log row without a pushed position
+    /// (unknown reference) is never cancelled, even though the event sits inside
+    /// the window and is missing from the REPORT. The control event with a known
+    /// pushed position is cancelled in the same run.
+    #[test]
+    fn int01_null_pushed_window_never_cancels() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
+            seed_pushed_event_at(
+                &pool,
+                1,
+                &format!("{}/cal/uid-1.ics", fake.base_url()),
+                &start,
+                &end,
+                None,
+                None,
+            )
+            .await;
+            seed_pushed_event(&pool, 2, &format!("{}/cal/uid-2.ics", fake.base_url())).await;
+            seed_mail_ready(&pool, 1).await;
+            seed_mail_ready(&pool, 2).await;
+
+            int01_sync_with_empty_looking_report(&pool, &fake).await;
+
+            assert_eq!(event_status(&pool, 2).await, "CANCELLED", "control");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "NULL pushed position must never lead to a cancel"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![2]);
+        });
+    }
+
+    /// INT-01 trigger B (make-up date): the event was pushed in the past
+    /// (before the window's 7-day lower bound, so never part of the REPORT any
+    /// more) and was moved into the window locally. Not cancelled; the control
+    /// event at its pushed position is.
+    #[test]
+    fn int01_moved_from_past_not_cancelled() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let now = chrono::Utc::now();
+            let local_start = berlin(now + chrono::Duration::days(30));
+            let local_end = berlin(now + chrono::Duration::days(30) + chrono::Duration::hours(2));
+            let past_start = berlin(now - chrono::Duration::days(20));
+            let past_end = berlin(now - chrono::Duration::days(20) + chrono::Duration::hours(2));
+            seed_pushed_event_at(
+                &pool,
+                1,
+                &format!("{}/cal/uid-1.ics", fake.base_url()),
+                &local_start,
+                &local_end,
+                Some(&past_start),
+                Some(&past_end),
+            )
+            .await;
+            seed_pushed_event(&pool, 2, &format!("{}/cal/uid-2.ics", fake.base_url())).await;
+            seed_mail_ready(&pool, 1).await;
+            seed_mail_ready(&pool, 2).await;
+
+            int01_sync_with_empty_looking_report(&pool, &fake).await;
+
+            assert_eq!(event_status(&pool, 2).await, "CANCELLED", "control");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "event pushed in the past and moved into the window must not be cancelled"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![2]);
+        });
+    }
+
+    async fn int01_pushed_window(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+    ) -> (Option<String>, Option<String>) {
+        sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "SELECT pushed_start_at, pushed_end_at FROM caldav_push_log \
+             WHERE item_type = 'event' AND item_id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("push_log row")
+    }
+
+    /// INT-01 write path (D-01), through the real event push (run_event_push +
+    /// FakeRemote::put_event, same record_event_push call as push_event_ics): the
+    /// push_log row carries the position of the pushed event and follows a local
+    /// move with the next push.
+    #[test]
+    fn int01_push_records_pushed_window() {
+        block_on(async {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 1).await;
+
+            let first = FakeRemote::new();
+            cal13_push(&pool, &first, false).await;
+            assert!(!first.calls().is_empty(), "first push must PUT the event");
+            assert_eq!(
+                int01_pushed_window(&pool, 1).await,
+                (Some(CAL13_START.to_string()), Some(CAL13_END.to_string())),
+                "pushed position == event position at push time"
+            );
+
+            // Local move (no push yet): the pushed position stays at the old one.
+            let new_start = "2099-07-15T18:00:00Z";
+            let new_end = "2099-07-15T22:00:00Z";
+            sqlx::query("UPDATE events SET start_at = ?, end_at = ? WHERE id = 1")
+                .bind(new_start)
+                .bind(new_end)
+                .execute(&pool)
+                .await
+                .expect("move event");
+            assert_eq!(
+                int01_pushed_window(&pool, 1).await.0.as_deref(),
+                Some(CAL13_START),
+                "a local move alone does not touch the pushed position"
+            );
+
+            let second = FakeRemote::new();
+            cal13_push(&pool, &second, false).await;
+            assert!(!second.calls().is_empty(), "moved event must be re-PUT");
+            assert_eq!(
+                int01_pushed_window(&pool, 1).await,
+                (Some(new_start.to_string()), Some(new_end.to_string())),
+                "after the next push the pushed position follows the new position"
+            );
+        });
+    }
+
+    const INT01_MIGRATION_VERSION: i64 = 20261201120000;
+
+    /// Pool migrated only up to the version BEFORE the INT-01 migration, i.e. an
+    /// installed v0.4/v0.5-dev user DB.
+    async fn int01_pool_before_migration() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        let mut migrator = sqlx::migrate!("./migrations");
+        let older: Vec<_> = migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version < INT01_MIGRATION_VERSION)
+            .cloned()
+            .collect();
+        assert!(
+            older.len() < migrator.migrations.len(),
+            "the INT-01 migration must exist in ./migrations"
+        );
+        migrator.migrations = std::borrow::Cow::Owned(older);
+        migrator.run(&pool).await.expect("old migrations");
+        pool
+    }
+
+    async fn int01_seed_old_push_log(pool: &sqlx::SqlitePool, ty: &str, id: i64) {
+        sqlx::query(
+            "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
+             VALUES (?, ?, ?, ?, 'etag')",
+        )
+        .bind(ty)
+        .bind(id)
+        .bind(format!("uid-{}-{}", ty, id))
+        .bind(format!("https://fake/{}-{}.ics", ty, id))
+        .execute(pool)
+        .await
+        .expect("seed push_log");
+    }
+
+    async fn int01_seed_blocker(pool: &sqlx::SqlitePool, all_day: i64) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO members (id, name, email, active) \
+             VALUES (7, 'M7', 'm7@test.local', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("member");
+        sqlx::query(
+            "INSERT INTO blockers (member_id, start_at, end_at, title, all_day) \
+             VALUES (7, '2027-01-01T00:00:00.000Z', '2027-01-02T00:00:00.000Z', 'B', ?)",
+        )
+        .bind(all_day)
+        .execute(pool)
+        .await
+        .expect("blocker");
+    }
+
+    /// INT-01 migration (D-03/D-17): event rows are backfilled from the event
+    /// position, orphans and segment rows stay NULL (fail-closed), the tombstone
+    /// table exists, and repush_pending is set only if segment rows AND all-day
+    /// blockers exist. Built with the real migrator on a pre-migration DB, not by
+    /// copying the backfill SQL.
+    #[test]
+    fn int01_migration_backfill() {
+        block_on(async {
+            // Case 1: event row + orphan + segment row + all-day blocker.
+            let pool = int01_pool_before_migration().await;
+            insert_event(
+                &pool,
+                1,
+                "CONFIRMED",
+                "Gig",
+                "2027-03-01T18:00:00.000Z",
+                "2027-03-01T22:00:00.000Z",
+                0,
+            )
+            .await;
+            int01_seed_old_push_log(&pool, "event", 1).await;
+            int01_seed_old_push_log(&pool, "event", 99).await; // orphan: no events row
+            int01_seed_old_push_log(&pool, "blocker_segment", 111).await;
+            int01_seed_blocker(&pool, 1).await;
+            assert_eq!(d06_flag(&pool).await, 0, "precondition: flag not set yet");
+
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("INT-01 migration on existing data");
+
+            assert_eq!(
+                int01_pushed_window(&pool, 1).await,
+                (
+                    Some("2027-03-01T18:00:00.000Z".to_string()),
+                    Some("2027-03-01T22:00:00.000Z".to_string())
+                ),
+                "event row backfilled from events.start_at/end_at"
+            );
+            assert_eq!(
+                int01_pushed_window(&pool, 99).await,
+                (None, None),
+                "orphan stays NULL (fail-closed)"
+            );
+            let seg: (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT pushed_start_at, pushed_end_at FROM caldav_push_log \
+                 WHERE item_type = 'blocker_segment' AND item_id = 111",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("segment row");
+            assert_eq!(seg, (None, None), "segment rows stay NULL (fail-closed)");
+            assert_eq!(count_table(&pool, "caldav_source_tombstones").await, 0);
+            assert_eq!(d06_flag(&pool).await, 1, "segments + all-day blocker");
+
+            // Case 2: segment rows but only timed blockers -> no re-push hint.
+            let pool2 = int01_pool_before_migration().await;
+            int01_seed_old_push_log(&pool2, "blocker_segment", 111).await;
+            int01_seed_blocker(&pool2, 0).await;
+            sqlx::migrate!("./migrations")
+                .run(&pool2)
+                .await
+                .expect("migrate");
+            assert_eq!(
+                d06_flag(&pool2).await,
+                0,
+                "no all-day blocker -> flag stays 0"
+            );
+
+            // Case 3: all-day blocker but no segment rows -> no re-push hint.
+            let pool3 = int01_pool_before_migration().await;
+            int01_seed_blocker(&pool3, 1).await;
+            sqlx::migrate!("./migrations")
+                .run(&pool3)
+                .await
+                .expect("migrate");
+            assert_eq!(d06_flag(&pool3).await, 0, "no segment rows -> flag stays 0");
+        });
+    }
+
     async fn event_sequence(pool: &sqlx::SqlitePool, id: i64) -> i64 {
         sqlx::query_scalar("SELECT sequence FROM events WHERE id = ?")
             .bind(id)
