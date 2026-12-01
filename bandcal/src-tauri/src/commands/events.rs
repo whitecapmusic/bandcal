@@ -558,7 +558,7 @@ fn request_already_sent_error() -> crate::error::AppError {
 /// behielt eine Einladung ohne Absage. Deadlock-frei: `send_*_inner` und der
 /// `full_sync`-Mailpfad rufen nie in den Hard-Delete, und `finish_hard_delete`
 /// nimmt den Lock selbst nicht (tokio-Mutex ist nicht reentrant).
-async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
+pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     let _send_guard = crate::commands::mail::acquire_send_lock().await;
 
     // 0. Guard vor allen Remote-Aufrufen (Fail-closed, siehe count_sent_requests).

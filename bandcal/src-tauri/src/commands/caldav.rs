@@ -6170,6 +6170,79 @@ mod tests {
         });
     }
 
+    // ----- INT-03 / INT-04 (Phase 8): Hard-Delete lokal zuerst, Remote danach -----
+
+    /// Anzahl der DELETE-Requests, die der Fake-Server gesehen hat.
+    fn fake_delete_count(fake: &FakeCaldav) -> usize {
+        fake.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "DELETE")
+            .count()
+    }
+
+    /// INT-03 (D-11): scheitert der Remote-DELETE der Push-Kopie (500), ist das
+    /// Event lokal weg, die push_log-Zeile bleibt aber als Retry-Traeger; der
+    /// naechste Push-Lauf raeumt sie ueber die Orphan-Phase ab. Der href ist
+    /// RELATIV, sonst lehnt resolve_url ab und es wird nie ein DELETE gesendet
+    /// (Test waere vakuum) -- deshalb wird die DELETE-Anzahl mitgeprueft.
+    #[test]
+    fn int03_hard_delete_remote_fail_keeps_push_log_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(500);
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(events, 0, "event is gone locally");
+            assert_eq!(fake_delete_count(&fake), 1, "exactly one DELETE was sent");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                1,
+                "failed remote DELETE: push_log row stays as the retry carrier"
+            );
+
+            // Naechster Push: Orphan-Phase loescht die Kopie und die Zeile.
+            let remote = FakeRemote::new();
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(remote.delete_count(), 1, "orphan phase retries the DELETE");
+            assert_eq!(event_push_log_rows(&pool).await, 0);
+        });
+    }
+
+    /// INT-03: erfolgreicher Remote-DELETE (204) entfernt die Zeile sofort.
+    #[test]
+    fn int03_hard_delete_success_removes_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            fake.set_delete_status(204);
+
+            crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect("hard delete");
+
+            assert_eq!(fake_delete_count(&fake), 1, "exactly one DELETE was sent");
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                0,
+                "confirmed: row removed"
+            );
+        });
+    }
+
     // ----- CAL-05: CTag-Kurzschluss -----
 
     fn stored_ctag(ctag: &str, calendar: &str, day: &str) -> StoredCtag {
