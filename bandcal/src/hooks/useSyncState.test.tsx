@@ -267,6 +267,34 @@ describe('useSyncState (full_sync)', () => {
     expect(localStorage.getItem(LS_KEY)).toBeNull();
   });
 
+  it('Test 4c (G-08-3): fatalError mit icloudWarnings zeigt die Tombstone-Warnung im Fehler-Toast', async () => {
+    const { result } = await renderSyncState();
+    localStorage.removeItem(LS_KEY);
+    mockFullSync.mockResolvedValueOnce(
+      makeFullSyncResult({
+        success: false,
+        cancelled: false,
+        fatalError: 'iCloud-Import fehlgeschlagen: CalDAV-Anfrage fehlgeschlagen',
+        icloudWarnings: ['Löschung in iCloud steht aus: 1 Termin(e)'],
+      }),
+    );
+
+    mockToast.error.mockClear();
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.error).toHaveBeenCalled();
+    const [title, options] = mockToast.error.mock.calls[0] as [string, { description: string }];
+    expect(title).toBe('Sync unvollständig');
+    expect(options.description).toContain('iCloud-Import fehlgeschlagen');
+    expect(options.description).toContain(
+      'iCloud-Warnungen: Löschung in iCloud steht aus: 1 Termin(e)',
+    );
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+  });
+
   it('Test 5 (D-08/B3): caldavSyncError wird aus icloudErrors abgeleitet und bei Erfolg wieder geleert', async () => {
     const { result } = await renderSyncState();
     mockFullSync.mockResolvedValueOnce(
