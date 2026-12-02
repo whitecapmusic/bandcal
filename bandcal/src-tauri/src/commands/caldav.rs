@@ -7599,6 +7599,87 @@ mod tests {
         });
     }
 
+    /// G-08-3: Endet der iCloud-Import nach dem Tombstone-Retry mit Err (REPORT
+    /// 500), darf die Warnung "Loeschung in iCloud steht aus" nicht verloren gehen:
+    /// `FullSyncResult` traegt `fatal_error` UND genau eine Warnung. Reihenfolge
+    /// D-13: Retry-DELETE vor dem REPORT.
+    #[test]
+    fn g083_tombstone_warning_survives_icloud_fatal_error() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            fake.set_delete_status(500);
+            fake.set_ctag(Some("c1"));
+            fake.set_report_status(500);
+
+            let result = crate::commands::sync::full_sync_inner(&pool, None, &no_cancel(), false)
+                .await
+                .expect("full_sync_inner");
+
+            let fatal = result.fatal_error.clone().unwrap_or_default();
+            assert!(
+                fatal.contains("iCloud-Import fehlgeschlagen"),
+                "fatal_error: {:?}",
+                result.fatal_error
+            );
+            assert!(
+                fake.counts().1 >= 1,
+                "REPORT muss den Fehler ausgeloest haben"
+            );
+            {
+                let reqs = fake.requests.lock().unwrap();
+                let del = reqs.iter().position(|m| m == "DELETE");
+                let rep = reqs.iter().position(|m| m == "REPORT");
+                assert!(
+                    del.is_some() && rep.is_some() && del < rep,
+                    "D-13: DELETE vor REPORT, requests: {:?}",
+                    *reqs
+                );
+            }
+            let n = result
+                .icloud_warnings
+                .iter()
+                .filter(|w| w.contains("Löschung in iCloud steht aus"))
+                .count();
+            assert_eq!(n, 1, "icloud_warnings: {:?}", result.icloud_warnings);
+            assert_eq!(int03_tombstones(&pool).await, 1);
+        });
+    }
+
+    /// G-08-3 Positivkontrolle: Im Ok-Pfad (REPORT 207) erscheint die Warnung
+    /// weiterhin genau einmal, nicht doppelt.
+    #[test]
+    fn g083_tombstone_warning_exactly_once_on_ok_path() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            fake.set_delete_status(500);
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let result = crate::commands::sync::full_sync_inner(&pool, None, &no_cancel(), false)
+                .await
+                .expect("full_sync_inner");
+
+            assert!(
+                result.fatal_error.is_none(),
+                "fatal_error: {:?}",
+                result.fatal_error
+            );
+            let n = result
+                .icloud_warnings
+                .iter()
+                .filter(|w| w.contains("Löschung in iCloud steht aus"))
+                .count();
+            assert_eq!(n, 1, "icloud_warnings: {:?}", result.icloud_warnings);
+            assert_eq!(int03_tombstones(&pool).await, 1);
+        });
+    }
+
     /// T-08-17: Kalenderwechsel und Trennen leeren die Tombstones (href zeigt auf den
     /// alten Kalender); erneute Auswahl desselben Kalenders laesst sie stehen.
     #[test]
@@ -8087,6 +8168,9 @@ mod tests {
         /// Antwort) -- simuliert ein Abbruch-Flag, das erst NACH dem Pull-Kopf
         /// gesetzt wird. Default `None`.
         cancel_on_delete: Option<Arc<AtomicBool>>,
+        /// G-08-3: Status fuer REPORT-Requests. Default 207 (Erfolg); jeder andere
+        /// Status liefert den Body "boom" und macht `caldav_request` zu Err.
+        report_status: u16,
     }
 
     /// Minimaler HTTP/1.1-Server (nur std, keine neue Abhaengigkeit): PROPFIND ->
@@ -8111,6 +8195,7 @@ mod tests {
                 report_body: Self::report(&[]),
                 delete_status: 405,
                 cancel_on_delete: None,
+                report_status: 207,
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let (req2, state2, stop2) = (requests.clone(), state.clone(), stop.clone());
@@ -8174,7 +8259,10 @@ mod tests {
                                     )
                                 }
                                 "PROPFIND" => (st.propfind_status, "boom".to_string()),
-                                "REPORT" => (207u16, st.report_body.clone()),
+                                "REPORT" if st.report_status == 207 => {
+                                    (207u16, st.report_body.clone())
+                                }
+                                "REPORT" => (st.report_status, "boom".to_string()),
                                 "DELETE" => {
                                     if let Some(flag) = &st.cancel_on_delete {
                                         flag.store(true, Ordering::SeqCst);
@@ -8233,6 +8321,10 @@ mod tests {
 
         fn set_delete_status(&self, status: u16) {
             self.state.lock().unwrap().delete_status = status;
+        }
+
+        fn set_report_status(&self, status: u16) {
+            self.state.lock().unwrap().report_status = status;
         }
 
         fn set_report(&self, entries: &[(&str, &str)]) {
