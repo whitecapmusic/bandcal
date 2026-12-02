@@ -12,7 +12,7 @@
 use crate::commands::blockers::{sync_all_feeds_inner, SyncError};
 use crate::commands::caldav::{
     apply_icloud_changes_inner_at, push_blockers_to_caldav_inner, push_events_to_caldav_inner,
-    sync_caldav_blockers_inner, sync_caldav_inner_at, PushCaldavResponse,
+    sync_caldav_blockers_inner, sync_caldav_run_at, PushCaldavResponse,
 };
 use crate::commands::mail::{send_cancel_inner, send_invitation_inner};
 use crate::commands::settings::get_settings_inner;
@@ -329,7 +329,13 @@ pub(crate) async fn full_sync_inner(
 
     // Kritischer Zusatzfund #1 (Pitfall 3/D-10): match statt `?` -- ein nackter
     // Err wuerde die bereits gelaufene Feed-Phase kommentarlos verschlucken.
-    let sync_result = match sync_caldav_inner_at(db, cancel, now).await {
+    let mut tombstone_warnings: Vec<String> = Vec::new();
+    let run = sync_caldav_run_at(db, cancel, now, &mut tombstone_warnings).await;
+    // G-08-3: nach einem Err verwarf dieser Pfad sonst die Tombstone-Warnung
+    // ("Loeschung in iCloud steht aus"). Bei Ok ist der Vektor leer (mem::take),
+    // die Warnung kommt dann ueber `sync_result.warnings`.
+    result.icloud_warnings.append(&mut tombstone_warnings);
+    let sync_result = match run {
         Err(e) => {
             log::warn!("full_sync: iCloud-Import fehlgeschlagen: {}", e);
             result.fatal_error = Some(format!("iCloud-Import fehlgeschlagen: {}", e));

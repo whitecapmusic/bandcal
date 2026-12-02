@@ -283,12 +283,17 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       if (result.fatalError) {
         // D-10: sichtbarer Teil-Lauf-Hinweis -- benennt, was lief (Zaehler)
         // und was nicht (fatalError-Text). D-08: am Auto-Start unterdrueckt.
+        // G-08-3/D-06: die Warnungen (z. B. "Löschung in iCloud steht aus") stehen
+        // auch im Offline-/Fehlerfall im Toast -- nie stiller Drop.
         if (!silent) {
           toast.error('Sync unvollständig', {
             id: 'sync',
-            description: [result.fatalError, formatFullSyncPartialSummary(result)]
-              .filter((s): s is string => !!s)
-              .join(' — '),
+            description: [
+              [result.fatalError, formatFullSyncPartialSummary(result)]
+                .filter((s): s is string => !!s)
+                .join(' — '),
+              ...collectFullSyncWarnings(result),
+            ].join('\n'),
             duration: Infinity,
           });
         } else {
