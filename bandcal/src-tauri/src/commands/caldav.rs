@@ -7668,6 +7668,11 @@ mod tests {
             assert_eq!(left, 1);
             assert_eq!(fake_delete_count(&fake), 0, "offline: kein DELETE");
             assert_eq!(int03_tombstones(&pool).await, 1);
+            assert_eq!(
+                int03_unconfirmed_tombstones(&pool).await,
+                1,
+                "offline: Tombstone bleibt unbestätigt (kein stilles Bestätigen)"
+            );
         });
     }
 
