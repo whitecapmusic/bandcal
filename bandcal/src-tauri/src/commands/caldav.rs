@@ -10292,6 +10292,110 @@ mod tests {
         });
     }
 
+    /// G2 (INT-03/WR-01): Gate fuer das Entfernen bestaetigter Tombstones ist
+    /// `!incomplete`, nicht nur `!fetched_uids.is_empty()`. Hier ein NICHT-leerer
+    /// REPORT ohne die Tombstone-UID, aber mit `cascade_incomplete` (Remote-DELETE
+    /// des Mirrors scheitert mit 405) -> der bestaetigte Tombstone MUSS stehen
+    /// bleiben. Positivkontrolle: identisches Setup mit DELETE 204 -> entfernt.
+    #[test]
+    fn g2_confirmed_tombstone_stays_when_cascade_incomplete() {
+        async fn run(delete_status: u16) -> (i64, Option<String>) {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
+            insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            int03_seed_tombstone(&pool, "tomb-1", "/cal/tomb-1.ics").await;
+            sqlx::query("UPDATE caldav_source_tombstones SET confirmed_at = '2026-12-01 00:00:00'")
+                .execute(&pool)
+                .await
+                .expect("confirm seed");
+            fake.set_ctag(Some("c1"));
+            fake.set_delete_status(delete_status);
+            fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(
+                fake_delete_count(&fake),
+                1,
+                "Kaskade muss den Mirror-DELETE versucht haben (sonst vakuum)"
+            );
+            let ctag = load_ctag(&pool, CtagKind::Events)
+                .await
+                .unwrap()
+                .map(|c| c.ctag);
+            (int03_tombstones(&pool).await, ctag)
+        }
+        block_on(async {
+            let (tombs, ctag) = run(405).await;
+            assert_eq!(ctag, None, "cascade_incomplete: Lauf unvollstaendig");
+            assert_eq!(
+                tombs, 1,
+                "cascade_incomplete: bestaetigter Tombstone darf nicht entfernt werden"
+            );
+
+            let (tombs, ctag) = run(204).await;
+            assert_eq!(
+                ctag.as_deref(),
+                Some("c1"),
+                "Positivkontrolle: sauberer Lauf"
+            );
+            assert_eq!(
+                tombs, 0,
+                "Positivkontrolle: vollstaendiger REPORT ohne UID entfernt den Tombstone"
+            );
+        });
+    }
+
+    /// G2 (INT-03/WR-01): Zweiter Teil des `!incomplete`-Gates. REPORT nicht leer,
+    /// aber 1 von 2 Eintraegen unparsebar (50 % > 10 %) -> Loesch-Erkennung
+    /// ausgesetzt (`suspend_deletion_detection`); der bestaetigte Tombstone ohne
+    /// UID im REPORT MUSS stehen bleiben. Positivkontrolle: gleicher Tombstone,
+    /// sauberer REPORT -> entfernt.
+    #[test]
+    fn g2_confirmed_tombstone_stays_when_deletion_detection_suspended() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_tombstone(&pool, "tomb-1", "/cal/tomb-1.ics").await;
+            sqlx::query("UPDATE caldav_source_tombstones SET confirmed_at = '2026-12-01 00:00:00'")
+                .execute(&pool)
+                .await
+                .expect("confirm seed");
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A"), ("garbage", "x")]);
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(
+                resp.sync_warning.is_some(),
+                "Loesch-Erkennung muss ausgesetzt sein (sonst vakuum)"
+            );
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                1,
+                "suspend_deletion_detection: bestaetigter Tombstone darf nicht entfernt werden"
+            );
+
+            fake.set_ctag(Some("c2"));
+            fake.set_report(&[("ev-a", "A")]);
+            let resp = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 2");
+            assert!(resp.sync_warning.is_none(), "{:?}", resp.sync_warning);
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                0,
+                "Positivkontrolle: sauberer REPORT entfernt den Tombstone"
+            );
+        });
+    }
+
     /// Ein Blocker-Pull mit nicht-leerem REPORT (Mitglied "Max Muster" -> Kuerzel
     /// MM). Liefert (cancelled, synced, gespeicherter CTag).
     async fn q1hw_blocker_pull_run(cancelled: bool) -> (bool, usize, Option<String>) {
