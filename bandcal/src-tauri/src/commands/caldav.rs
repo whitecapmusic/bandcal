@@ -8083,6 +8083,10 @@ mod tests {
         /// `_`-Arm, Bestandstests unberuehrt); 204/404 zaehlt `caldav_delete` als
         /// Erfolg, alles andere als gescheiterte Remote-Loeschung.
         delete_status: u16,
+        /// G4: wird beim Eingang eines DELETE-Requests auf `true` gesetzt (vor der
+        /// Antwort) -- simuliert ein Abbruch-Flag, das erst NACH dem Pull-Kopf
+        /// gesetzt wird. Default `None`.
+        cancel_on_delete: Option<Arc<AtomicBool>>,
     }
 
     /// Minimaler HTTP/1.1-Server (nur std, keine neue Abhaengigkeit): PROPFIND ->
@@ -8106,6 +8110,7 @@ mod tests {
                 propfind_status: 207,
                 report_body: Self::report(&[]),
                 delete_status: 405,
+                cancel_on_delete: None,
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let (req2, state2, stop2) = (requests.clone(), state.clone(), stop.clone());
@@ -8170,7 +8175,12 @@ mod tests {
                                 }
                                 "PROPFIND" => (st.propfind_status, "boom".to_string()),
                                 "REPORT" => (207u16, st.report_body.clone()),
-                                "DELETE" => (st.delete_status, String::new()),
+                                "DELETE" => {
+                                    if let Some(flag) = &st.cancel_on_delete {
+                                        flag.store(true, Ordering::SeqCst);
+                                    }
+                                    (st.delete_status, String::new())
+                                }
                                 _ => (405u16, String::new()),
                             }
                         };
@@ -10289,6 +10299,102 @@ mod tests {
                 Some("c1"),
                 "Positivkontrolle: CTag gespeichert"
             );
+        });
+    }
+
+    /// G4 (INT-04, Event-Aufrufstelle): Cancel-Term. Der Mirror-DELETE der
+    /// Zombie-Kaskade (204 -> Pull sonst sauber, `pull_incomplete == false`)
+    /// setzt am Fake das Abbruch-Flag, NACH den Cancel-Checks des Pulls. Nur der
+    /// am Ende des Syncs neu gelesene `cancel`-Wert verhindert den CTag-Store.
+    /// Positivkontrolle: gleicher Lauf ohne Flag speichert den CTag.
+    #[test]
+    fn g4_events_late_cancel_flag_withholds_ctag() {
+        async fn run(late_cancel: bool) -> (bool, Option<String>) {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
+            insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_delete_status(204);
+            fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+            let cancel = Arc::new(AtomicBool::new(false));
+            if late_cancel {
+                fake.state.lock().unwrap().cancel_on_delete = Some(cancel.clone());
+            }
+
+            let resp = sync_caldav_inner(&pool, &cancel).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(fake_delete_count(&fake), 1, "Kaskaden-DELETE muss laufen");
+            assert_eq!(
+                cancel.load(Ordering::SeqCst),
+                late_cancel,
+                "Flag-Zustand am Ende"
+            );
+            let ctag = load_ctag(&pool, CtagKind::Events)
+                .await
+                .unwrap()
+                .map(|c| c.ctag);
+            (resp.cancelled, ctag)
+        }
+        block_on(async {
+            let (cancelled, ctag) = run(true).await;
+            assert!(!cancelled, "Pull selbst lief vollstaendig durch");
+            assert_eq!(ctag, None, "spaet gesetztes Abbruch-Flag: kein CTag-Store");
+
+            let (_, ctag) = run(false).await;
+            assert_eq!(ctag.as_deref(), Some("c1"), "Positivkontrolle");
+        });
+    }
+
+    /// G4 (INT-04, Event-Aufrufstelle): Fehler-Term. Der Pull ist vollstaendig
+    /// (`pull_incomplete == false`, nicht-leerer REPORT, kein Abbruch), aber das
+    /// 30-Tage-Cleanup scheitert (Trigger bricht DELETE auf icloud_events ab) und
+    /// landet in `errors`. Nur der `errors.is_empty()`-Term verhindert den
+    /// CTag-Store. Positivkontrolle: ohne Trigger wird der CTag gespeichert.
+    #[test]
+    fn g4_events_cleanup_error_withholds_ctag() {
+        async fn run(with_trigger: bool) -> (Vec<String>, Option<String>) {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let old = chrono::Utc::now() - chrono::Duration::days(90);
+            let start = berlin(old);
+            let end = berlin(old + chrono::Duration::hours(2));
+            insert_icloud(&pool, 9, "old-1", "Alt", &start, &end, "e1").await;
+            if with_trigger {
+                sqlx::query(
+                    "CREATE TRIGGER g4_block_delete BEFORE DELETE ON icloud_events                      BEGIN SELECT RAISE(ABORT, 'g4 blockiert'); END",
+                )
+                .execute(&pool)
+                .await
+                .expect("trigger");
+            }
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            let ctag = load_ctag(&pool, CtagKind::Events)
+                .await
+                .unwrap()
+                .map(|c| c.ctag);
+            (resp.errors, ctag)
+        }
+        block_on(async {
+            let (errors, ctag) = run(true).await;
+            assert!(
+                errors.iter().any(|e| e.contains("Cleanup-Fehler")),
+                "Cleanup-Fehler erwartet (sonst vakuum): {errors:?}"
+            );
+            assert_eq!(ctag, None, "errors nicht leer: kein CTag-Store");
+
+            let (errors, ctag) = run(false).await;
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(ctag.as_deref(), Some("c1"), "Positivkontrolle");
         });
     }
 
