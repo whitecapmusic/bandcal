@@ -1209,6 +1209,23 @@ pub async fn sync_caldav_inner_at(
     cancel: &Arc<AtomicBool>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<SyncCaldavResponse> {
+    // Bei Err geht die Tombstone-Warnung hier bewusst verloren (Einzelcommands,
+    // bekannte 08-05-Luecke); `full_sync_inner` ruft den Kern mit eigenem Vektor.
+    let mut pending_warnings: Vec<String> = Vec::new();
+    sync_caldav_run_at(db, cancel, now, &mut pending_warnings).await
+}
+
+/// Kern von [`sync_caldav_inner_at`] (G-08-3). Der Out-Parameter
+/// `pending_warnings` traegt die Tombstone-Warnung auch dann zum Aufrufer, wenn
+/// ein spaeterer Schritt (resolve_url, Client-Aufbau, REPORT) mit Err endet. Jede
+/// Ok-Antwort uebernimmt die Warnungen per `std::mem::take`, der Vektor ist danach
+/// leer -- die Warnung erscheint also nie doppelt.
+pub(crate) async fn sync_caldav_run_at(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+    now: chrono::DateTime<chrono::Utc>,
+    pending_warnings: &mut Vec<String>,
+) -> Result<SyncCaldavResponse> {
     log::info!("CalDAV Sync gestartet");
 
     // Read CalDAV settings
@@ -1228,9 +1245,10 @@ pub async fn sync_caldav_inner_at(
     // unabhaengig vom Kurzschluss, sonst liefe der Retry hoechstens einmal je
     // UTC-Tag oder erst nach einem erneuten Import. Fehler brechen den Sync nie ab
     // (Tombstones bleiben stehen, naechster Lauf); stehen Tombstones noch, geht eine
-    // nicht-fatale Warnung in JEDE Antwort dieses Laufs (nicht in `errors`: das
-    // wuerde den CTag-Store blockieren und `success` kippen).
-    let mut pending_warnings: Vec<String> = Vec::new();
+    // nicht-fatale Warnung ueber `pending_warnings` in jede Ok-Antwort dieses Laufs
+    // (nicht in `errors`: das wuerde den CTag-Store blockieren und `success`
+    // kippen); bei Err bleibt sie im Vektor des Aufrufers (full_sync_inner reicht
+    // sie weiter, G-08-3).
     match retry_source_tombstones(db).await {
         Ok(0) => {}
         Ok(n) => pending_warnings.push(tombstone_pending_warning(n)),
@@ -1249,7 +1267,7 @@ pub async fn sync_caldav_inner_at(
             errors: vec!["Keine Kalender-URL konfiguriert".to_string()],
             cancelled: false,
             sync_warning: None,
-            warnings: pending_warnings,
+            warnings: std::mem::take(pending_warnings),
         });
     }
 
@@ -1269,7 +1287,7 @@ pub async fn sync_caldav_inner_at(
                 ],
                 cancelled: false,
                 sync_warning: None,
-                warnings: pending_warnings,
+                warnings: std::mem::take(pending_warnings),
             });
         }
     };
@@ -1350,7 +1368,7 @@ pub async fn sync_caldav_inner_at(
             errors,
             cancelled: true,
             sync_warning,
-            warnings: pending_warnings,
+            warnings: std::mem::take(pending_warnings),
         });
     }
 
@@ -1444,7 +1462,7 @@ pub async fn sync_caldav_inner_at(
         errors,
         cancelled: false,
         sync_warning,
-        warnings: pending_warnings,
+        warnings: std::mem::take(pending_warnings),
     })
 }
 
@@ -7677,6 +7695,41 @@ mod tests {
                 .count();
             assert_eq!(n, 1, "icloud_warnings: {:?}", result.icloud_warnings);
             assert_eq!(int03_tombstones(&pool).await, 1);
+        });
+    }
+
+    /// G-08-3 Charakterisierung: Bricht der Benutzer waehrend der iCloud-Phase ab
+    /// (Flag wird beim Retry-DELETE gesetzt), traegt `FullSyncResult` die
+    /// Tombstone-Warnung weiterhin (Ok-Antwort mit `cancelled`, Warnungen per
+    /// `sync_result.warnings` in `full_sync_inner`).
+    #[test]
+    fn g083_tombstone_warning_survives_cancel_in_icloud_phase() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            fake.state.lock().unwrap().cancel_on_delete = Some(cancel.clone());
+            fake.set_delete_status(500);
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let result = crate::commands::sync::full_sync_inner(&pool, None, &cancel, false)
+                .await
+                .expect("full_sync_inner");
+
+            assert!(
+                fake_delete_count(&fake) >= 1,
+                "Retry-DELETE muss das Abbruch-Flag gesetzt haben"
+            );
+            assert!(result.cancelled, "result.cancelled muss gesetzt sein");
+            let n = result
+                .icloud_warnings
+                .iter()
+                .filter(|w| w.contains("Löschung in iCloud steht aus"))
+                .count();
+            assert_eq!(n, 1, "icloud_warnings: {:?}", result.icloud_warnings);
         });
     }
 
