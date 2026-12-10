@@ -925,11 +925,21 @@ async fn pull_and_reconcile_events(
         //   4. caldav_push_log nur loeschen NACH erfolgreichem CalDAV-DELETE
         //      (oder bei 404 "schon weg") - bei Fehler vorher behalten
         //   5. event_members + event_send_log BLEIBEN -> Mail-Loop braucht sie
+        // Gegencheck-Nachbesserung (quick 261210-ihi): scheitert der Lookup, kennen
+        // wir die Kandidaten nicht. Dann duerfen Step A/B weder Forwards noch
+        // Quellen loeschen (sonst ginge die Absage dauerhaft verloren, der naechste
+        // Lauf fand keinen Kandidaten mehr), und der CTag wird nicht gespeichert.
+        let mut lookup_failed = false;
         let forwarded_event_ids: Vec<i64> =
             match zombie_forward_candidates(db, db_start, db_end, &uids_json).await {
                 Ok(ids) => ids,
                 Err(e) => {
-                    errors.push(format!("Zombie-Forward-Lookup-Fehler: {}", e));
+                    errors.push(format!(
+                        "Zombie-Forward-Lookup-Fehler (neuer Versuch beim nächsten Sync): {}",
+                        e
+                    ));
+                    lookup_failed = true;
+                    cascade_incomplete = true;
                     vec![]
                 }
             };
@@ -1120,8 +1130,11 @@ async fn pull_and_reconcile_events(
                         e
                     );
                     // WR-01: Meldung und Rueckstellung. Der Mirror kann zu
-                    // diesem Zeitpunkt schon geloescht sein; push_log bleibt,
-                    // der naechste Lauf bekommt ein 404, das als Erfolg zaehlt.
+                    // diesem Zeitpunkt schon geloescht sein; push_log bleibt.
+                    // Im naechsten Lauf fehlt die Mirror-UID im REPORT, die
+                    // Remote-Loeschungs-Erkennung (weiter oben in dieser
+                    // Funktion) sagt den Termin ab und entfernt den
+                    // push_log-Eintrag; ein DELETE ist dafuer nicht noetig.
                     errors.push(format!(
                             "Termin {} konnte nicht abgesagt werden (iCloud-Quelle entfernt), neuer Versuch beim nächsten Sync: {}",
                             ev_id, e
@@ -1204,34 +1217,39 @@ async fn pull_and_reconcile_events(
         // ihi_zombie_preflight_db_error_defers.
         let deferred_json =
             serde_json::to_string(&deferred_event_ids).unwrap_or_else(|_| "[]".to_string());
-        // Step A: Delete orphaned icloud_event_forwards for zombie events
-        let forwards_sql = "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
-             SELECT id FROM icloud_events WHERE start_at >= ? AND start_at < ? \
-             AND uid NOT IN (SELECT value FROM json_each(?))) \
-             AND bandcal_event_id NOT IN (SELECT value FROM json_each(?))";
-        let forwards_query = sqlx::query(forwards_sql)
-            .bind(db_start)
-            .bind(db_end)
-            .bind(&uids_json)
-            .bind(&deferred_json);
-        if let Err(e) = forwards_query.execute(db).await {
-            errors.push(format!("Zombie-Forwards-Cleanup-Fehler: {}", e));
-        }
+        // Gegencheck-Nachbesserung: bei gescheitertem Lookup (`lookup_failed`)
+        // kennen wir die Kandidaten nicht, Step A UND Step B entfallen komplett.
+        // Test: ihi_zombie_lookup_error_skips_cleanup.
+        if !lookup_failed {
+            // Step A: Delete orphaned icloud_event_forwards for zombie events
+            let forwards_sql = "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
+                 SELECT id FROM icloud_events WHERE start_at >= ? AND start_at < ? \
+                 AND uid NOT IN (SELECT value FROM json_each(?))) \
+                 AND bandcal_event_id NOT IN (SELECT value FROM json_each(?))";
+            let forwards_query = sqlx::query(forwards_sql)
+                .bind(db_start)
+                .bind(db_end)
+                .bind(&uids_json)
+                .bind(&deferred_json);
+            if let Err(e) = forwards_query.execute(db).await {
+                errors.push(format!("Zombie-Forwards-Cleanup-Fehler: {}", e));
+            }
 
-        // Step B: Delete the zombie icloud_events themselves
-        // Step B laeuft nach Step A und sieht deshalb genau die verschonten Forwards.
-        let events_sql = "DELETE FROM icloud_events WHERE start_at >= ? AND start_at < ? \
-             AND uid NOT IN (SELECT value FROM json_each(?)) \
-             AND id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards \
-                 WHERE bandcal_event_id IN (SELECT value FROM json_each(?)))";
-        let events_query = sqlx::query(events_sql)
-            .bind(db_start)
-            .bind(db_end)
-            .bind(&uids_json)
-            .bind(&deferred_json);
-        match events_query.execute(db).await {
-            Ok(r) => zombie_deleted = r.rows_affected() as usize,
-            Err(e) => errors.push(format!("Zombie-Cleanup-Fehler: {}", e)),
+            // Step B: Delete the zombie icloud_events themselves
+            // Step B laeuft nach Step A und sieht deshalb genau die verschonten Forwards.
+            let events_sql = "DELETE FROM icloud_events WHERE start_at >= ? AND start_at < ? \
+                 AND uid NOT IN (SELECT value FROM json_each(?)) \
+                 AND id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards \
+                     WHERE bandcal_event_id IN (SELECT value FROM json_each(?)))";
+            let events_query = sqlx::query(events_sql)
+                .bind(db_start)
+                .bind(db_end)
+                .bind(&uids_json)
+                .bind(&deferred_json);
+            match events_query.execute(db).await {
+                Ok(r) => zombie_deleted = r.rows_affected() as usize,
+                Err(e) => errors.push(format!("Zombie-Cleanup-Fehler: {}", e)),
+            }
         }
 
         if zombie_deleted > 0 {
@@ -10946,6 +10964,52 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(sources, 1, "Quelle bleibt");
+            assert_eq!(int09_stored_ctag(&pool).await, None, "kein CTag");
+            assert_eq!(fake_delete_count(&fake), 0, "kein Remote-DELETE");
+        });
+    }
+
+    /// Quick 261210-ihi (Gegencheck): scheitert `zombie_forward_candidates`
+    /// selbst, kennt der Lauf die Kandidaten nicht. Step A/B duerfen dann weder
+    /// Forward noch Quelle loeschen (sonst waere die Absage dauerhaft verloren),
+    /// die Meldung steht in `errors`, der CTag wird nicht gespeichert. Der
+    /// Lookup-Fehler wird ueber eine Zeile mit TEXT in `bandcal_event_id` (FK OFF)
+    /// erzwungen: das Dekodieren als i64 scheitert, Step A/B (reines SQL) haetten
+    /// die Zeile ohne die Sperre geloescht.
+    #[test]
+    fn ihi_zombie_lookup_error_skips_cleanup() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE icloud_event_forwards SET bandcal_event_id = 'bogus'")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(
+                resp.errors
+                    .iter()
+                    .any(|e| e.contains("Zombie-Forward-Lookup-Fehler")),
+                "Lookup-Fehler muss gemeldet werden: {:?}",
+                resp.errors
+            );
+            let forwards: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 'bogus'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(forwards, 1, "Step A darf den Forward nicht loeschen");
+            let sources: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM icloud_events WHERE uid = 'src-x'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sources, 1, "Step B darf die Quelle nicht loeschen");
             assert_eq!(int09_stored_ctag(&pool).await, None, "kein CTag");
             assert_eq!(fake_delete_count(&fake), 0, "kein Remote-DELETE");
         });
