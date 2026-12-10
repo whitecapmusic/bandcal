@@ -142,9 +142,27 @@ pub fn escape_text(text: &str) -> String {
 /// quoted-string param values, so we strip rather than escape.
 ///
 /// Scope is strictly `\r` and `\n` only (per phase-16 D-08). Other
-/// CN-problematic characters (e.g. `"`) are out of scope here.
+/// CN-problematic characters (e.g. `"`) are handled by [`cn_param_value`],
+/// which the CN parameters of ORGANIZER and ATTENDEE use instead.
 pub(crate) fn strip_crlf(s: &str) -> String {
     s.replace(['\r', '\n'], "")
+}
+
+/// Sanitize a display name for use inside a quoted `CN="…"` param-value.
+///
+/// RFC 5545 §3.1 has no escape mechanism inside a quoted-string param-value,
+/// so a `"` in the name cannot be escaped and would close the quote early
+/// (parameter injection, e.g. `x";ROLE=CHAIR;CN="y`). Therefore: CR/LF are
+/// stripped (see [`strip_crlf`]), every `"` is replaced by `'` (replaced, not
+/// removed, so the name stays readable — INT-06 / D-16), and remaining control
+/// characters are removed. Comma, colon and semicolon are legal inside the
+/// quotes and stay untouched.
+fn cn_param_value(s: &str) -> String {
+    strip_crlf(s)
+        .replace('"', "'")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// Assert that the ICS string has no bare LF — every \n must be preceded by \r.
@@ -283,7 +301,7 @@ pub fn build_ics(
     // ORGANIZER — CN quoted per RFC 5545, folded if > 75 octets
     let organizer_line = format!(
         "ORGANIZER;CN=\"{}\":mailto:{}",
-        strip_crlf(organizer_name),
+        cn_param_value(organizer_name),
         strip_crlf(organizer_email)
     );
     ics.push_str(&fold_line(&organizer_line));
@@ -301,7 +319,7 @@ pub fn build_ics(
         let attendee_line = format!(
             "ATTENDEE;ROLE={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"{}\":mailto:{}",
             ics_role,
-            strip_crlf(&att.name),
+            cn_param_value(&att.name),
             strip_crlf(&att.email)
         );
         ics.push_str(&fold_line(&attendee_line));
