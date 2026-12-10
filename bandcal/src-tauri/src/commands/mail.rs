@@ -3442,6 +3442,102 @@ mod tests {
         });
     }
 
+    /// Cancelled all-day event 1 (seq 3); Anna and Bert got a REQUEST at seq 2.
+    async fn cancel_fixture(pool: &sqlx::SqlitePool) {
+        insert_all_day_event(pool, 1, "CANCELLED", 3, "2026-08-01", "2026-08-01").await;
+        for (id, name, email) in [(1, "Anna", "anna@band.de"), (2, "Bert", "bert@band.de")] {
+            insert_member(pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(pool, 1, id).await;
+            insert_log_row(pool, 1, id, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+        }
+    }
+
+    #[test]
+    fn int09_core_cancel_records_cancel_method() {
+        block_on(async {
+            let pool = mem_pool().await;
+            cancel_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("cancel core runs without AppHandle");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (2, 0, 0));
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 2);
+            assert!(sent.iter().all(|m| m.method == "CANCEL"));
+            let cancel_rows: Vec<_> = send_log_rows(&pool, 1)
+                .await
+                .into_iter()
+                .filter(|r| r.1 == "CANCEL")
+                .collect();
+            assert_eq!(
+                cancel_rows,
+                vec![
+                    (1, "CANCEL".to_string(), "sent".to_string(), 3),
+                    (2, "CANCEL".to_string(), "sent".to_string(), 3),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn int09_core_cancel_failed_recipient_is_logged_failed() {
+        block_on(async {
+            let pool = mem_pool().await;
+            cancel_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::failing(&["bert@band.de"]);
+            let emit = |_: &SendProgress| {};
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("per-recipient failures are Ok(SendResult)");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (1, 1, 0));
+            assert_eq!(rec.sent().len(), 1);
+            let cancel_rows: Vec<_> = send_log_rows(&pool, 1)
+                .await
+                .into_iter()
+                .filter(|r| r.1 == "CANCEL")
+                .collect();
+            assert_eq!(
+                cancel_rows,
+                vec![
+                    (1, "CANCEL".to_string(), "sent".to_string(), 3),
+                    (2, "CANCEL".to_string(), "failed".to_string(), 3),
+                ]
+            );
+        });
+    }
+
+    /// T-09-02: the recording fake lives in `mod tests` only. The needles are
+    /// assembled with `concat!` so this test never matches its own source.
+    #[test]
+    fn int09_no_test_items_in_production_part() {
+        let src = include_str!("mail.rs").replace("\r\n", "\n");
+        let first_marker = src
+            .find(concat!("#[cfg(", "test)]"))
+            .expect("test module marker");
+        let module_marker = src
+            .find(concat!("#[cfg(", "test)]\nmod ", "tests"))
+            .expect("tests module marker");
+        assert_eq!(
+            first_marker, module_marker,
+            "no cfg-gated item may precede the tests module"
+        );
+        let prod = &src[..first_marker];
+        assert!(
+            prod.contains(concat!("pub(crate) trait ", "MailSender")),
+            "production half must hold the trait (test would be vacuous otherwise)"
+        );
+        assert!(!prod.contains(concat!("Recording", "Sender")));
+        assert!(!prod.contains(concat!("struct ", "Recorded")));
+    }
+
     // ----- MAIL-06 on the production cancel path (skipped + total + progress) -----
 
     #[test]
