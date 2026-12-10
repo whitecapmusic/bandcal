@@ -735,8 +735,35 @@ fn type_placeholders(enabled_types: &[String]) -> String {
         .join(",")
 }
 
-/// NEUE Events: aktivierter Typ, zugeordnete Mitglieder, NICHT CANCELLED, noch
-/// kein erfolgreicher REQUEST-Versand. Berlin-kanonisches "jetzt" (IN-01): die
+/// INT-08 / D-09 "ausstehend" (P): das Event hat mindestens ein Mitglied, das der
+/// Versandkern anschreiben wuerde (zugeordnet, kein Manager, aktiv; Filter wie in
+/// `send_invitation_core`) und fuer das KEINE gesendete REQUEST-Zeile mit
+/// `sequence_sent >= events.sequence` existiert. Korreliert auf `e.id` /
+/// `e.sequence` der aeusseren Abfrage.
+const PENDING_MEMBER_SQL: &str = "\
+EXISTS ( \
+  SELECT 1 FROM event_members em \
+  INNER JOIN members m ON m.id = em.member_id \
+  WHERE em.event_id = e.id AND m.role != 'Manager' AND m.active = 1 \
+  AND NOT EXISTS ( \
+    SELECT 1 FROM event_send_log esl \
+    WHERE esl.event_id = e.id AND esl.member_id = m.id \
+    AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+    AND esl.sequence_sent >= e.sequence \
+  ) \
+)";
+
+/// INT-08 "schon eingeladen" (R): fuer das Event existiert irgendeine gesendete
+/// REQUEST-Zeile. Trennt NEW (noch keine) von UPDATED (mindestens eine).
+const ALREADY_INVITED_SQL: &str = "\
+EXISTS ( \
+  SELECT 1 FROM event_send_log esr \
+  WHERE esr.event_id = e.id AND esr.method = 'REQUEST' AND esr.status = 'sent' \
+)";
+
+/// NEUE Events: aktivierter Typ, NICHT CANCELLED, noch kein erfolgreicher
+/// REQUEST-Versand im Event und mindestens ein ausstehendes Mitglied (D-09, pro
+/// Mitglied statt eventweit). Berlin-kanonisches "jetzt" (IN-01): die
 /// SQLite-Uhrzeitfunktion lieferte UTC mit Leerzeichen und sortierte am selben
 /// Tag falsch gegen `end_at`.
 pub(crate) async fn select_new_mail_event_ids(
@@ -748,24 +775,26 @@ pub(crate) async fn select_new_mail_event_ids(
 
 /// Kern von [`select_new_mail_event_ids`] mit injizierbarem "jetzt".
 /// Bind-Reihenfolge: erst alle Typ-Platzhalter (stehen vorne im SQL), dann now.
+/// D-10: eine dauerhaft kaputte Adresse haelt das Event in der Auswahl (je Sync
+/// ein Versuch, kein Retry-Deckel).
 pub(crate) async fn select_new_mail_event_ids_at(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
     now_canonical: &str,
 ) -> sqlx::Result<Vec<i64>> {
     let sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-          INNER JOIN event_members em ON em.event_id = e.id \
-          WHERE LOWER(e.event_type) IN ({}) \
+        "SELECT e.id FROM events e \
+          WHERE LOWER(e.event_type) IN ({types}) \
           AND e.status != 'CANCELLED' \
           AND e.end_at >= ? \
-          AND NOT EXISTS ( \
-            SELECT 1 FROM event_send_log esl \
-            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-          )",
-        type_placeholders(enabled_types)
+          AND {pending} \
+          AND NOT {invited}",
+        types = type_placeholders(enabled_types),
+        pending = PENDING_MEMBER_SQL,
+        invited = ALREADY_INVITED_SQL,
     );
-    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, die uebrigen
+    // Fragmente sind Konstanten ohne Nutzereingabe; die Typen werden gebunden.
     let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
@@ -773,8 +802,10 @@ pub(crate) async fn select_new_mail_event_ids_at(
     q.bind(now_canonical).fetch_all(db).await
 }
 
-/// AKTUALISIERTE Events: aktivierter Typ, zugeordnete Mitglieder, NICHT
-/// CANCELLED, sequence > max sequence_sent. Berlin-kanonisches "jetzt".
+/// AKTUALISIERTE Events: aktivierter Typ, NICHT CANCELLED, bereits ein
+/// erfolgreicher REQUEST im Event und mindestens ein ausstehendes Mitglied
+/// (D-09: auch nachtraeglich Zugeordnete und frueher gescheiterte Empfaenger).
+/// Berlin-kanonisches "jetzt".
 pub(crate) async fn select_updated_mail_event_ids(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
@@ -784,28 +815,25 @@ pub(crate) async fn select_updated_mail_event_ids(
 }
 
 /// Kern von [`select_updated_mail_event_ids`] mit injizierbarem "jetzt".
+/// Bind-Reihenfolge wie beim New-Selektor; D-10 gilt ebenso.
 pub(crate) async fn select_updated_mail_event_ids_at(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
     now_canonical: &str,
 ) -> sqlx::Result<Vec<i64>> {
     let sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-          INNER JOIN event_members em ON em.event_id = e.id \
-          WHERE LOWER(e.event_type) IN ({}) \
+        "SELECT e.id FROM events e \
+          WHERE LOWER(e.event_type) IN ({types}) \
           AND e.status != 'CANCELLED' \
           AND e.end_at >= ? \
-          AND EXISTS ( \
-            SELECT 1 FROM event_send_log esl \
-            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-          ) \
-          AND e.sequence > ( \
-            SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
-            WHERE esl2.event_id = e.id AND esl2.method = 'REQUEST' AND esl2.status = 'sent' \
-          )",
-        type_placeholders(enabled_types)
+          AND {invited} \
+          AND {pending}",
+        types = type_placeholders(enabled_types),
+        pending = PENDING_MEMBER_SQL,
+        invited = ALREADY_INVITED_SQL,
     );
-    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, die uebrigen
+    // Fragmente sind Konstanten ohne Nutzereingabe; die Typen werden gebunden.
     let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
