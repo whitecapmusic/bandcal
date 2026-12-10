@@ -140,6 +140,26 @@ async fn find_pushed_events_in_window(
     Ok(rows)
 }
 
+/// INT-09 (D-09/D-13): preflight for a remote-triggered cancellation. Returns
+/// `Ok(Some(text))` when the CANCEL ICS of the event could not be built (corrupt
+/// all-day dates), so the caller must NOT flip the event; `Ok(None)` when the
+/// flip may proceed or there is nothing to flip (already CANCELLED). A DB error
+/// is `Err`.
+async fn cancel_preflight_error(db: &sqlx::SqlitePool, event_id: i64) -> Result<Option<String>> {
+    let (status, start_at, end_at, all_day): (String, String, String, i64) =
+        sqlx::query_as("SELECT status, start_at, end_at, all_day FROM events WHERE id = ?")
+            .bind(event_id)
+            .fetch_one(db)
+            .await?;
+    if status == "CANCELLED" {
+        return Ok(None);
+    }
+    match crate::commands::mail::validate_cancel_ics_inputs(&start_at, &end_at, all_day == 1) {
+        Ok(()) => Ok(None),
+        Err(e) => Ok(Some(e.to_string())),
+    }
+}
+
 /// LIKE pattern for "this `caldav_push_log.caldav_href` belongs to the event
 /// calendar with base URL `current_base`". Single definition shared by the
 /// remote-deletion detection and `purge_stale_event_push_log`.
@@ -816,15 +836,35 @@ async fn pull_and_reconcile_events(
                         });
                     }
                     if !fetched_uid_set.contains(caldav_uid.as_str()) {
-                        // Event was pushed but no longer on iCloud -> cancel locally
-                        if let Err(e) = sqlx::query(
-                            "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, updated_at = datetime('now') WHERE id = ?"
-                        )
-                        .bind(item_id)
-                        .execute(db)
-                        .await
+                        // Event was pushed but no longer on iCloud -> cancel locally.
+                        // INT-09 (D-13): preflight first; an event whose CANCEL ICS
+                        // cannot be built is NOT flipped. The error blocks the CTag
+                        // and the push_log row stays, so every run reports it again
+                        // until the data is fixed.
+                        match cancel_preflight_error(db, *item_id).await {
+                            Ok(Some(text)) => {
+                                errors.push(format!(
+                                    "Termin {} wurde auf iCloud gelöscht, aber lokal nicht abgesagt: {}",
+                                    item_id, text
+                                ));
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                errors.push(format!(
+                                    "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                    item_id, e
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Err(e) =
+                            crate::commands::mail::validate_and_flip_cancel(db, *item_id).await
                         {
-                            errors.push(format!("Remote-Loeschung UPDATE-Fehler fuer Event {}: {}", item_id, e));
+                            errors.push(format!(
+                                "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                item_id, e
+                            ));
                             continue;
                         }
                         if let Err(e) = sqlx::query(
@@ -920,6 +960,33 @@ async fn pull_and_reconcile_events(
 
         let mut cancelled_count = 0usize;
         for ev_id in &forwarded_event_ids {
+            // 0) INT-09 (D-13): Preflight VOR dem Remote-DELETE. Laesst sich das
+            //    Absage-ICS nicht bauen (kaputte Ganztagsdaten), bleibt der Termin
+            //    aktiv: kein Remote-DELETE der Kopie, kein Flip, kein
+            //    suppressed_at. Der Fehler in `errors` und `cascade_incomplete`
+            //    verhindern den CTag. Einen erneuten Versuch gibt es nicht (D-22,
+            //    siehe Step A/B unten).
+            match cancel_preflight_error(db, *ev_id).await {
+                Ok(Some(text)) => {
+                    errors.push(format!(
+                        "Termin {} wurde nicht abgesagt (iCloud-Quelle entfernt): {}",
+                        ev_id, text
+                    ));
+                    cascade_incomplete = true;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!(
+                        "Zombie cascade: Preflight fuer Event {} fehlgeschlagen: {}",
+                        ev_id,
+                        e
+                    );
+                    cascade_incomplete = true;
+                    continue;
+                }
+            }
+
             // 1) Y@bandcal-Mirror auf iCloud loeschen, sofern wir je gepusht
             //    haben. caldav_push_log traegt ausschliesslich erfolgreiche
             //    PUTs (Schema: 20260301000008_caldav_push_tracking.sql) -
@@ -1018,31 +1085,25 @@ async fn pull_and_reconcile_events(
             // 2) Status auf CANCELLED + sequence++ -> Mail-Loop (:2191)
             //    picked das automatisch auf und sendet CANCEL an alle
             //    Mitglieder mit prior REQUEST (Join auf event_send_log).
-            //    H-1: `AND status != 'CANCELLED'` guard. Ohne ihn wird ein bereits
-            //    abgesagtes Event bei JEDEM Sync erneut gebumpt (die iCloud-Quelle
-            //    bleibt ja dauerhaft weg, also wird es jedes Mal re-selektiert) ->
-            //    der Mail-Loop erkennt die hoehere Sequenz und verschickt endlos
-            //    erneut CANCEL-Mails. Mit dem Guard ist die Re-Selektion ein No-op.
-            let cancel_result = match sqlx::query(
-                "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'CANCELLED'",
-            )
-            .bind(ev_id)
-            .execute(db)
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    log::warn!(
+            //    H-1: Idempotenz-Guard. Ohne ihn wird ein bereits abgesagtes Event
+            //    bei JEDEM Sync erneut gebumpt (die iCloud-Quelle bleibt ja
+            //    dauerhaft weg, also wird es jedes Mal re-selektiert) -> der
+            //    Mail-Loop erkennt die hoehere Sequenz und verschickt endlos
+            //    erneut CANCEL-Mails. Der Guard lebt jetzt im Flip-Helfer
+            //    `validate_and_flip_cancel` (bereits abgesagt -> Ok(false), No-op).
+            let newly_cancelled =
+                match crate::commands::mail::validate_and_flip_cancel(db, *ev_id).await {
+                    Ok(flipped) => flipped,
+                    Err(e) => {
+                        log::warn!(
                         "Zombie cascade: UPDATE events CANCELLED fuer Event {} fehlgeschlagen: {}",
                         ev_id,
                         e
                     );
-                    cascade_incomplete = true;
-                    continue;
-                }
-            };
-            let newly_cancelled = cancel_result.rows_affected() > 0;
+                        cascade_incomplete = true;
+                        continue;
+                    }
+                };
 
             // 3) Re-Import-Schutz: Auto-Import-Filter (:544-548) skippt
             //    suppressed Forwards. Tragender Mechanismus.
@@ -1102,6 +1163,10 @@ async fn pull_and_reconcile_events(
             );
         }
 
+        // INT-09 / D-22: ein per Preflight abgelehnter Termin (kaputte Ganztagsdaten)
+        // verliert hier seinen Forward und die Quelle. Es gibt keinen erneuten
+        // Versuch; der Termin bleibt aktiv, die Meldung in `errors` erscheint
+        // einmalig. Siehe Test int09_zombie_flip_second_run_has_no_candidate.
         // Step A: Delete orphaned icloud_event_forwards for zombie events
         let forwards_sql = "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
              SELECT id FROM icloud_events WHERE start_at >= ? AND start_at < ? \
@@ -10046,6 +10111,108 @@ mod tests {
         });
     }
 
+    /// Corrupts the all-day dates of event `id` so the CANCEL-ICS preflight
+    /// (`validate_cancel_ics_inputs`) rejects it (INT-09).
+    async fn int09_corrupt_all_day_dates(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query("UPDATE events SET all_day = 1, start_at = 'kaputt' WHERE id = ?")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("corrupt dates");
+    }
+
+    /// INT-09 (Pflichtszenario g, Site 1, D-13): a pushed event that is gone
+    /// from the REPORT but has corrupt all-day dates is NOT cancelled: no flip,
+    /// no sequence bump, a German error naming "nicht abgesagt", no CTag, and
+    /// the push_log row stays so the next run sees the case again.
+    #[test]
+    fn int09_remote_flip_corrupt_dates_no_flip_no_ctag() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            seed_mail_ready(&pool, 1).await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Termin mit kaputten Daten darf nicht abgesagt werden"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0, "Sequenz unveraendert");
+            assert!(
+                r.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Fehler mit 'nicht abgesagt' erwartet: {:?}",
+                r.errors
+            );
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events).await.unwrap(),
+                None,
+                "CTag darf nach abgelehnter Absage nicht gespeichert werden"
+            );
+            assert_eq!(event_push_log_rows(&pool).await, 1, "push_log bleibt");
+            assert!(cancel_mail_candidates(&pool).await.is_empty());
+        });
+    }
+
+    /// INT-09 Site 1: the refusal repeats on every run until the data is fixed;
+    /// afterwards the event is cancelled regularly (status, sequence + 1, CTag,
+    /// CANCEL mail candidate).
+    #[test]
+    fn int09_remote_flip_error_repeats_until_fixed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            seed_mail_ready(&pool, 1).await;
+            let (orig_start, orig_end): (String, String) =
+                sqlx::query_as("SELECT start_at, end_at FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            for run in 1..=2 {
+                let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+                assert!(
+                    r.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                    "Lauf {run}: Fehler erwartet: {:?}",
+                    r.errors
+                );
+                assert_eq!(event_status(&pool, 1).await, "CONFIRMED", "Lauf {run}");
+                assert_eq!(event_push_log_rows(&pool).await, 1, "Lauf {run}");
+            }
+
+            // Fix the data (valid all-day values), third run cancels regularly.
+            sqlx::query("UPDATE events SET all_day = 1, start_at = ?, end_at = ? WHERE id = 1")
+                .bind(&orig_start)
+                .bind(&orig_end)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 1);
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events)
+                    .await
+                    .unwrap()
+                    .map(|c| c.ctag)
+                    .as_deref(),
+                Some("c1")
+            );
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![1]);
+        });
+    }
+
     /// Re-selecting the SAME calendar is no switch: push_log stays.
     #[test]
     fn cr01_reselecting_same_calendar_keeps_push_log() {
@@ -10444,6 +10611,160 @@ mod tests {
                 Some("c1"),
                 "Positivkontrolle: CTag gespeichert"
             );
+        });
+    }
+
+    /// INT-09 fixture: same scenario as `q1hw_cascade_run` (event 1 pushed with a
+    /// relative href, forwarded from the vanished source `src-x`, its mirror UID
+    /// still in the REPORT, DELETE answers 204), but the caller gets pool + fake
+    /// to tweak event 1 before the run.
+    async fn int09_zombie_setup() -> (sqlx::SqlitePool, FakeCaldav) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+        let s = chrono::Utc::now() + chrono::Duration::days(30);
+        let start = berlin(s);
+        let end = berlin(s + chrono::Duration::hours(2));
+        insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+        insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+        fake.set_ctag(Some("c1"));
+        fake.set_delete_status(204);
+        fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+        (pool, fake)
+    }
+
+    async fn int09_stored_ctag(pool: &sqlx::SqlitePool) -> Option<String> {
+        load_ctag(pool, CtagKind::Events)
+            .await
+            .unwrap()
+            .map(|c| c.ctag)
+    }
+
+    /// INT-09 (Pflichtszenario g, Site 2, D-13): zombie cascade with corrupt
+    /// all-day dates: no flip, NO remote DELETE of the pushed copy, a German
+    /// error naming "nicht abgesagt", no CTag, push_log row stays.
+    #[test]
+    fn int09_zombie_flip_corrupt_dates_first_run() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Status unveraendert"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0, "Sequenz unveraendert");
+            assert!(
+                resp.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Fehler mit 'nicht abgesagt' erwartet: {:?}",
+                resp.errors
+            );
+            assert_eq!(int09_stored_ctag(&pool).await, None, "kein CTag");
+            assert_eq!(
+                fake_delete_count(&fake),
+                0,
+                "die gepushte Kopie darf nicht geloescht werden"
+            );
+            assert_eq!(event_push_log_rows(&pool).await, 1, "push_log bleibt");
+        });
+    }
+
+    /// INT-09 / D-22 (User-Entscheidung, kein echter Retry): after the refused
+    /// cascade Step A/B have removed forward and source, so the second run has
+    /// no candidate. The event stays active, the run is clean and stores the
+    /// CTag. The one-time warning of the first run is all there is.
+    #[test]
+    fn int09_zombie_flip_second_run_has_no_candidate() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            let first = sync_caldav_inner(&pool, &no_cancel()).await.expect("run 1");
+            assert!(
+                first.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Lauf 1: {:?}",
+                first.errors
+            );
+            let forwards: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(forwards, 0, "Step A hat den Forward von Termin 1 entfernt");
+            let sources: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM icloud_events WHERE uid = 'src-x'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sources, 0, "Step B hat die Quelle entfernt");
+
+            let second = sync_caldav_inner(&pool, &no_cancel()).await.expect("run 2");
+            assert!(
+                !second.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Lauf 2 ohne Kandidat, keine Meldung: {:?}",
+                second.errors
+            );
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Termin bleibt aktiv"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(
+                int09_stored_ctag(&pool).await.as_deref(),
+                Some("c1"),
+                "zweiter Lauf sauber: CTag gespeichert"
+            );
+            assert_eq!(fake_delete_count(&fake), 0);
+        });
+    }
+
+    /// INT-09 baseline pin (green at HEAD and after the rebuild): an already
+    /// CANCELLED event with corrupt all-day dates in the zombie cascade stays a
+    /// no-op: no error, `cascade_incomplete` not set (CTag stored), sequence
+    /// unchanged.
+    #[test]
+    fn int09_zombie_flip_already_cancelled_corrupt_dates_is_noop() {
+        block_on(async {
+            let (pool, _fake) = int09_zombie_setup().await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED', sequence = 3 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(
+                !resp.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "{:?}",
+                resp.errors
+            );
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 3, "Sequenz unveraendert");
+            assert_eq!(
+                int09_stored_ctag(&pool).await.as_deref(),
+                Some("c1"),
+                "cascade_incomplete darf nicht gesetzt sein"
+            );
+        });
+    }
+
+    /// INT-09 control: valid dates behave as before (cancelled, sequence + 1,
+    /// exactly one remote DELETE).
+    #[test]
+    fn int09_zombie_flip_valid_dates_unchanged_behaviour() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 1);
+            assert_eq!(fake_delete_count(&fake), 1);
         });
     }
 
