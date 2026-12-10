@@ -3709,6 +3709,36 @@ mod tests {
         });
     }
 
+    /// A member whose CANCEL is already delivered is neither a recipient nor
+    /// counted as skipped by the invitation core (the selection drops them).
+    #[test]
+    fn int05_done_cancel_is_not_a_recipient() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 3).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            // Anna: invited at seq 1, cancelled at seq 2, no longer assigned.
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            insert_log_row(&pool, 1, 1, 2, "CANCEL", "sent", "2026-11-26 11:00:00").await;
+
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("invitation core runs");
+
+            assert_eq!(
+                (r.succeeded, r.failed, r.skipped),
+                (0, 0, 0),
+                "a done CANCEL is not selected, so it is not even skipped"
+            );
+            assert!(rec.sent().is_empty());
+            assert!(emitted.lock().unwrap().is_empty());
+        });
+    }
+
     /// D-05: the last sent row is picked by highest `id`, not by `sent_at`;
     /// failed rows are invisible.
     #[test]
