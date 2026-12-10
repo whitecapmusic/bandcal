@@ -679,7 +679,8 @@ async fn pull_and_reconcile_events(
         // Skip BandCal-pushed events at INSERT-time. Without this filter the
         // post-loop cleanup (Step A/B below) would delete the same N rows every
         // sync (INSERT-then-DELETE churn, "7 BandCal-Duplikate entfernt" pro Sync).
-        // Same predicate as caldav.rs:1371 (apply_icloud_changes_inner round-trip-fix).
+        // Same predicate as `is_bandcal_owned` in `apply_icloud_changes_inner_at`
+        // (round-trip fix).
         if event.uid.ends_with("@bandcal.app") {
             continue;
         }
@@ -718,7 +719,7 @@ async fn pull_and_reconcile_events(
 
         match result {
             Ok(_) => synced += 1,
-            Err(e) => errors.push(format!("DB-Fehler fuer {}: {}", event.uid, e)),
+            Err(e) => errors.push(format!("DB-Fehler für {}: {}", event.uid, e)),
         }
     }
 
@@ -2481,7 +2482,7 @@ pub(crate) async fn ingest_blocker_events(
             match result {
                 Ok(_) => synced += 1,
                 Err(e) => errors.push(format!(
-                    "DB-Fehler fuer Blocker {} / Mitglied {}: {}",
+                    "DB-Fehler für Blocker {} / Mitglied {}: {}",
                     occ.feed_uid, member_id, e
                 )),
             }
@@ -2514,7 +2515,7 @@ pub(crate) async fn ingest_blocker_events(
                 .execute(&mut *tx)
                 .await
             {
-                errors.push(format!("Schutz-Stempel-Fehler fuer UID {}: {}", uid, e));
+                errors.push(format!("Schutz-Stempel-Fehler für UID {}: {}", uid, e));
                 break;
             }
         }
@@ -2880,7 +2881,8 @@ async fn forward_icloud_event_inner(
 
     // Defense-in-depth: BandCal-eigene Events (UID *@bandcal.app) duerfen nie
     // forwarded werden — sie sind interne Roundtrip-Duplikate, keine echten
-    // iCloud-Quellevents. Heute durch Upstream-Filter (caldav.rs:181) unerreichbar,
+    // iCloud-Quellevents. Heute durch den `@bandcal.app`-Filter beim INSERT in der
+    // Import-Schleife von `pull_and_reconcile_events` unerreichbar,
     // diese Pruefung haertet den Vertrag fuer Legacy-Daten und kuenftige Regressionen.
     let uid: String = row.get("uid");
     if uid.ends_with("@bandcal.app") {
