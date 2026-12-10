@@ -109,8 +109,8 @@ pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: b
     Ok(())
 }
 
-/// Hard-deletes a member after rejecting the call if open REQUEST mails exist
-/// (CANCEL must be sent via the event-edit-modal removal path first).
+/// Hard-deletes a member after rejecting the call if a send-log obligation is
+/// still open (see `delete_member_inner`). The delete path never sends mail.
 /// Uses manual deletion in a transaction: deterministische Loesch-Reihenfolge, die nicht vom FK-Enforcement-Status der Verbindung abhaengt (sqlx-sqlite schaltet PRAGMA foreign_keys per Default EIN).
 #[tauri::command]
 pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
@@ -119,12 +119,19 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 
 /// Inner implementation for `delete_member` — testable via in-memory SQLite.
 ///
-/// Per BEH01/BEH02 (.planning/todos/pending/59 + 60):
-/// - **BEH01 Guard:** Refuses the delete when the member still has rows in
-///   `event_send_log` with `method='REQUEST' AND status='sent'`. This preserves
-///   the audit trail required by `mail.rs` CANCEL-detection JOIN — the user must
-///   first remove the member from the affected events (which sends CANCEL mails
-///   automatically) before hard-deleting.
+/// Per BEH01/BEH02 (.planning/todos/pending/59 + 60), guard reworked by
+/// INT-07 / D-08 / D-20:
+/// - **Guard (BEH01, INT-07):** Refuses the delete while the member has an open
+///   obligation in any event, i.e. for some event the LAST sent row of the pair
+///   (event, member) is a `REQUEST` (`LAST_SENT_IS_REQUEST_SQL`, D-05, variant 2:
+///   no membership clause, no time filter). This contains the old BEH01 case
+///   (still enrolled, REQUEST sent) and the case the old guard missed: a member
+///   already removed from the event whose CANCEL is still owed — the DELETE
+///   below would cascade the REQUEST rows away and the CANCEL could never be
+///   sent. A delivered CANCEL ends the obligation, so a member in a cancelled
+///   event is deletable (D-08, resolves the former deadlock). No time filter
+///   (D-20): obligations on past events block too. The delete path sends no mail
+///   and takes no send lock (D-08, OQ6).
 /// - **BEH02 SEQUENCE bump:** Increments `events.sequence` (and refreshes
 ///   `events.updated_at`) for every event the member is attached to, BEFORE the
 ///   `event_members` rows are deleted. This satisfies RFC 5545 §3.8.7.4 — any
@@ -136,22 +143,30 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     let mut tx = db.begin().await?;
 
-    // (a) Guard (BEH01): refuse if any open REQUEST send-log rows exist.
-    let open_requests: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM event_members em \
-         JOIN event_send_log esl \
-           ON esl.event_id = em.event_id AND esl.member_id = em.member_id \
-         WHERE em.member_id = ? AND esl.method = 'REQUEST' AND esl.status = 'sent'",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if open_requests > 0 {
+    // (a) Guard (BEH01 / INT-07): count the distinct events with an open duty.
+    // AssertSqlSafe: the only interpolated part is the constant
+    // `LAST_SENT_IS_REQUEST_SQL` (no user input); `member_id` is bound. Runs on
+    // the transaction, never on the pool.
+    let sql_open = format!(
+        "SELECT COUNT(DISTINCT l.event_id) FROM event_send_log l \
+         WHERE l.member_id = ? AND {}",
+        crate::commands::mail::LAST_SENT_IS_REQUEST_SQL
+    );
+    let open_events: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql_open))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if open_events > 0 {
         // Early-return drops `tx` and rolls back implicitly (matches the
         // convention used in `update_event_status_inner` in events.rs).
-        return Err(AppError::Other(
-            "Mitglied hat offene Einladungen. Bitte zuerst aus betroffenen Events entfernen (CANCEL-Mail wird automatisch verschickt) und dann loeschen.".to_string(),
-        ));
+        let termine = if open_events == 1 {
+            "1 Termin".to_string()
+        } else {
+            format!("{open_events} Terminen")
+        };
+        return Err(AppError::Other(format!(
+            "Mitglied hat offene Einladungen oder Absagen in {termine}. Bitte zuerst die ausstehende Einladung bzw. Absage für diese Termine senden (beim nächsten Sync oder manuell über „Einladung senden“ am Termin) und das Mitglied aus noch laufenden Terminen austragen, danach löschen."
+        )));
     }
 
     // (b) SEQUENCE bump (BEH02): MUST run BEFORE the `event_members` DELETE
