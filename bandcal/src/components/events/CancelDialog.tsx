@@ -78,12 +78,12 @@ export function CancelDialog({
     if (eventMemberIds !== undefined && eventMemberIds.length === 0) return 'no';
     return settings === null || eventMemberIds === undefined ? 'unknown' : 'yes';
   })();
-  // [EVT-06 / T-05-33] Der Sync holt eine Absage nur nach, wenn eine Einladung
-  // versendet wurde UND für die aktuelle Sequenz noch keine Absage ging
-  // (sync.rs: REQUEST gesendet AND sequence > MAX(CANCEL gesendet)). Das Absagen
-  // erhöht die Sequenz, eine gesendete Absage trägt sie. has_pending_update
-  // (neueste Sequenz > höchste gesendete) bildet das zweite ab: „Absage bereits
-  // gesendet“ ergibt false. Unbekannt (kein Sendestatus) sagt nichts zu.
+  // [EVT-06 / T-05-33] Der Sync holt eine Absage nach, solange bei mindestens
+  // einem Nicht-Manager-Mitglied die letzte gesendete Zeile ein REQUEST ist
+  // (mail.rs `cancelled_event_owes_cancel_sql`, D-19), ohne Sequenzvergleich.
+  // has_pending_update nutzt für abgesagte Termine dieselbe Definition (D-21).
+  // Daraus folgt: „Absage an alle gesendet“ ergibt false. Ohne Sendestatus gibt
+  // es keine Zusage („unbekannt“). has_sent_request bleibt als Vorbedingung.
   const catchUpPending: Tri =
     sendStatus === undefined
       ? 'unknown'

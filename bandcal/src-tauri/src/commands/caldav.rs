@@ -852,7 +852,7 @@ async fn pull_and_reconcile_events(
                             Ok(None) => {}
                             Err(e) => {
                                 errors.push(format!(
-                                    "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                    "Remote-Löschung: Absage-Prüfung für Termin {} fehlgeschlagen: {}",
                                     item_id, e
                                 ));
                                 continue;
@@ -862,7 +862,7 @@ async fn pull_and_reconcile_events(
                             crate::commands::mail::validate_and_flip_cancel(db, *item_id).await
                         {
                             errors.push(format!(
-                                "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                "Remote-Löschung: Absage für Termin {} fehlgeschlagen: {}",
                                 item_id, e
                             ));
                             continue;
@@ -875,7 +875,7 @@ async fn pull_and_reconcile_events(
                         .await
                         {
                             errors.push(format!(
-                                "Remote-Loeschung push_log DELETE-Fehler fuer Event {}: {}",
+                                "Remote-Löschung: push_log-Eintrag für Termin {} konnte nicht entfernt werden: {}",
                                 item_id, e
                             ));
                         }
@@ -890,7 +890,7 @@ async fn pull_and_reconcile_events(
                     );
                 }
             }
-            Err(e) => errors.push(format!("Remote-Loeschung-Erkennung-Fehler: {}", e)),
+            Err(e) => errors.push(format!("Remote-Löschung: Erkennung fehlgeschlagen: {}", e)),
         }
 
         // Pass live UIDs as a single JSON-array bind and use SQLite's json_each()
@@ -903,18 +903,23 @@ async fn pull_and_reconcile_events(
         // Wenn eine icloud_events-Row aus dem REPORT verschwindet, hatte das
         // bisher einen 4-Tabellen-hard-DELETE der weitergeleiteten BandCal-
         // Events zur Folge. Das hat den UPDATE...CANCELLED-Pfad und den
-        // CANCEL-Mail-Loop (siehe :2191) komplett ueberholt -> Termin
+        // CANCEL-Mail-Loop (`full_sync` in sync.rs, Selektor
+        // `select_cancelled_mail_event_ids`) komplett ueberholt -> Termin
         // verschwand silent, keine CANCEL-Mail, Y@bandcal.app blieb auf
         // iCloud als Geister-Termin bei Mitgliedern.
         //
-        // Soll-Verhalten (symmetrisch zu cancel_and_delete_event in
-        // events.rs:579):
+        // Soll-Verhalten (symmetrisch zu `cancel_and_delete_event` in events.rs):
+        //   0. Preflight `cancel_preflight_error` (INT-09, D-13). Ok(Some) =
+        //      Absage-ICS nicht baubar: kein Flip und kein Retry (D-22), Meldung
+        //      in `errors`. Err = DB-Fehler: Meldung, Termin zurueckgestellt, Retry
+        //      im naechsten Lauf (WR-01, `deferred_event_ids`).
         //   1. CalDAV-DELETE der Y@bandcal.app-Mirror-Kopie auf iCloud
         //      (nur wenn caldav_push_log eine PUT-Row haelt - das traegt
         //      Beweis fuer Mirror-Existenz; bei Fehler: log::warn +
         //      weiter, KEIN Sync-Abbruch)
-        //   2. UPDATE events SET status='CANCELLED', sequence=sequence+1
-        //      -> Mail-Loop bei :2191 picked das automatisch auf
+        //   2. `validate_and_flip_cancel`: status='CANCELLED', sequence+1
+        //      -> der Mail-Loop in `full_sync` picked das automatisch auf
+        //      (Err beim Flip: wie Schritt 0, WR-01)
         //   3. UPDATE icloud_event_forwards SET suppressed_at=...
         //      -> Re-Import-Schutz (tragender Mechanismus, nicht der DELETE)
         //   4. caldav_push_log nur loeschen NACH erfolgreichem CalDAV-DELETE
@@ -959,13 +964,20 @@ async fn pull_and_reconcile_events(
         });
 
         let mut cancelled_count = 0usize;
+        // WR-01 (quick 261210-ihi): Termine, deren Preflight oder Flip an einem
+        // DB-Fehler scheiterte. Ihr Forward und ihre iCloud-Quelle werden in
+        // Step A/B verschont, damit `zombie_forward_candidates` sie im naechsten
+        // Lauf wiederfindet.
+        let mut deferred_event_ids: Vec<i64> = Vec::new();
         for ev_id in &forwarded_event_ids {
-            // 0) INT-09 (D-13): Preflight VOR dem Remote-DELETE. Laesst sich das
-            //    Absage-ICS nicht bauen (kaputte Ganztagsdaten), bleibt der Termin
-            //    aktiv: kein Remote-DELETE der Kopie, kein Flip, kein
-            //    suppressed_at. Der Fehler in `errors` und `cascade_incomplete`
-            //    verhindern den CTag. Einen erneuten Versuch gibt es nicht (D-22,
-            //    siehe Step A/B unten).
+            // 0) INT-09 (D-13): Preflight VOR dem Remote-DELETE. Zwei Faelle:
+            //    - Ok(Some): Das Absage-ICS laesst sich nicht bauen (kaputte
+            //      Ganztagsdaten). Der Termin bleibt aktiv: kein Remote-DELETE der
+            //      Kopie, kein Flip, kein suppressed_at. Meldung in `errors` plus
+            //      `cascade_incomplete` verhindern den CTag. Einen erneuten Versuch
+            //      gibt es nicht (D-22): Step A/B entfernen Forward und Quelle.
+            //    - Err: DB-Fehler (z. B. SQLITE_BUSY). Meldung, Termin
+            //      zurueckgestellt (`deferred_event_ids`), Retry im naechsten Lauf.
             match cancel_preflight_error(db, *ev_id).await {
                 Ok(Some(text)) => {
                     errors.push(format!(
@@ -982,6 +994,11 @@ async fn pull_and_reconcile_events(
                         ev_id,
                         e
                     );
+                    errors.push(format!(
+                        "Termin {} konnte nicht auf Absage geprüft werden (iCloud-Quelle entfernt), neuer Versuch beim nächsten Sync: {}",
+                        ev_id, e
+                    ));
+                    deferred_event_ids.push(*ev_id);
                     cascade_incomplete = true;
                     continue;
                 }
@@ -1082,30 +1099,40 @@ async fn pull_and_reconcile_events(
                 }
             }
 
-            // 2) Status auf CANCELLED + sequence++ -> Mail-Loop (:2191)
-            //    picked das automatisch auf und sendet CANCEL an alle
-            //    Mitglieder mit prior REQUEST (Join auf event_send_log).
+            // 2) Status auf CANCELLED + sequence++ -> der Mail-Loop in `full_sync`
+            //    (sync.rs) picked das automatisch auf und sendet CANCEL an alle
+            //    Nicht-Manager-Mitglieder, deren letzte gesendete Zeile ein REQUEST
+            //    ist (`cancelled_event_owes_cancel_sql`, D-19).
             //    H-1: Idempotenz-Guard. Ohne ihn wird ein bereits abgesagtes Event
             //    bei JEDEM Sync erneut gebumpt (die iCloud-Quelle bleibt ja
             //    dauerhaft weg, also wird es jedes Mal re-selektiert) -> der
             //    Mail-Loop erkennt die hoehere Sequenz und verschickt endlos
             //    erneut CANCEL-Mails. Der Guard lebt jetzt im Flip-Helfer
             //    `validate_and_flip_cancel` (bereits abgesagt -> Ok(false), No-op).
-            let newly_cancelled =
-                match crate::commands::mail::validate_and_flip_cancel(db, *ev_id).await {
-                    Ok(flipped) => flipped,
-                    Err(e) => {
-                        log::warn!(
+            let newly_cancelled = match crate::commands::mail::validate_and_flip_cancel(db, *ev_id)
+                .await
+            {
+                Ok(flipped) => flipped,
+                Err(e) => {
+                    log::warn!(
                         "Zombie cascade: UPDATE events CANCELLED fuer Event {} fehlgeschlagen: {}",
                         ev_id,
                         e
                     );
-                        cascade_incomplete = true;
-                        continue;
-                    }
-                };
+                    // WR-01: Meldung und Rueckstellung. Der Mirror kann zu
+                    // diesem Zeitpunkt schon geloescht sein; push_log bleibt,
+                    // der naechste Lauf bekommt ein 404, das als Erfolg zaehlt.
+                    errors.push(format!(
+                            "Termin {} konnte nicht abgesagt werden (iCloud-Quelle entfernt), neuer Versuch beim nächsten Sync: {}",
+                            ev_id, e
+                        ));
+                    deferred_event_ids.push(*ev_id);
+                    cascade_incomplete = true;
+                    continue;
+                }
+            };
 
-            // 3) Re-Import-Schutz: Auto-Import-Filter (:544-548) skippt
+            // 3) Re-Import-Schutz: Auto-Import-Filter (Auto-Import-Schritt dieser Datei) skippt
             //    suppressed Forwards. Tragender Mechanismus.
             if let Err(e) = sqlx::query(
                 "UPDATE icloud_event_forwards SET suppressed_at = CURRENT_TIMESTAMP \
@@ -1163,29 +1190,45 @@ async fn pull_and_reconcile_events(
             );
         }
 
-        // INT-09 / D-22: ein per Preflight abgelehnter Termin (kaputte Ganztagsdaten)
-        // verliert hier seinen Forward und die Quelle. Es gibt keinen erneuten
-        // Versuch; der Termin bleibt aktiv, die Meldung in `errors` erscheint
-        // einmalig. Siehe Test int09_zombie_flip_second_run_has_no_candidate.
+        // INT-09 / D-22: ein per Preflight abgelehnter Termin (Ok(Some), kaputte
+        // Ganztagsdaten) verliert hier seinen Forward und die Quelle. Es gibt
+        // keinen erneuten Versuch; der Termin bleibt aktiv, die Meldung in
+        // `errors` erscheint einmalig. Siehe Test
+        // int09_zombie_flip_second_run_has_no_candidate.
+        // WR-01: Anders bei einem DB-Fehler im Preflight oder Flip (Err). Diese
+        // Termine stehen in `deferred_event_ids`; ihr Forward und ihre Quelle
+        // bleiben, damit der naechste Lauf sie wiederfindet. Der Ausschluss muss in
+        // Step A UND Step B stehen: Der Forward hat `ON DELETE CASCADE` auf die
+        // Quelle (FK ist AN), Step B wuerde ihn sonst doch mitnehmen. Tests:
+        // ihi_zombie_flip_db_error_defers_and_retries und
+        // ihi_zombie_preflight_db_error_defers.
+        let deferred_json =
+            serde_json::to_string(&deferred_event_ids).unwrap_or_else(|_| "[]".to_string());
         // Step A: Delete orphaned icloud_event_forwards for zombie events
         let forwards_sql = "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
              SELECT id FROM icloud_events WHERE start_at >= ? AND start_at < ? \
-             AND uid NOT IN (SELECT value FROM json_each(?)))";
+             AND uid NOT IN (SELECT value FROM json_each(?))) \
+             AND bandcal_event_id NOT IN (SELECT value FROM json_each(?))";
         let forwards_query = sqlx::query(forwards_sql)
             .bind(db_start)
             .bind(db_end)
-            .bind(&uids_json);
+            .bind(&uids_json)
+            .bind(&deferred_json);
         if let Err(e) = forwards_query.execute(db).await {
             errors.push(format!("Zombie-Forwards-Cleanup-Fehler: {}", e));
         }
 
         // Step B: Delete the zombie icloud_events themselves
+        // Step B laeuft nach Step A und sieht deshalb genau die verschonten Forwards.
         let events_sql = "DELETE FROM icloud_events WHERE start_at >= ? AND start_at < ? \
-             AND uid NOT IN (SELECT value FROM json_each(?))";
+             AND uid NOT IN (SELECT value FROM json_each(?)) \
+             AND id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards \
+                 WHERE bandcal_event_id IN (SELECT value FROM json_each(?)))";
         let events_query = sqlx::query(events_sql)
             .bind(db_start)
             .bind(db_end)
-            .bind(&uids_json);
+            .bind(&uids_json)
+            .bind(&deferred_json);
         match events_query.execute(db).await {
             Ok(r) => zombie_deleted = r.rows_affected() as usize,
             Err(e) => errors.push(format!("Zombie-Cleanup-Fehler: {}", e)),
@@ -10689,10 +10732,12 @@ mod tests {
         });
     }
 
-    /// INT-09 / D-22 (User-Entscheidung, kein echter Retry): after the refused
-    /// cascade Step A/B have removed forward and source, so the second run has
-    /// no candidate. The event stays active, the run is clean and stores the
-    /// CTag. The one-time warning of the first run is all there is.
+    /// INT-09 / D-22 (User-Entscheidung, kein echter Retry bei kaputten Daten,
+    /// d. h. beim Preflight-Ergebnis Ok(Some)): after the refused cascade Step A/B
+    /// have removed forward and source, so the second run has no candidate. The
+    /// event stays active, the run is clean and stores the CTag. The one-time
+    /// warning of the first run is all there is. Einen Retry gibt es nur bei einem
+    /// DB-Fehler (Err), siehe `ihi_zombie_flip_db_error_defers_and_retries`.
     #[test]
     fn int09_zombie_flip_second_run_has_no_candidate() {
         block_on(async {
@@ -10782,6 +10827,127 @@ mod tests {
             assert_eq!(event_status(&pool, 1).await, "CANCELLED");
             assert_eq!(event_sequence(&pool, 1).await, 1);
             assert_eq!(fake_delete_count(&fake), 1);
+        });
+    }
+
+    /// Quick 261210-ihi (WR-01): scheitert der Flip der Zombie-Kaskade mit einem
+    /// DB-Fehler (Trigger `RAISE(ABORT)` auf `events.status`), steht eine deutsche
+    /// Meldung in `errors`, und Forward plus Quelle bleiben erhalten (Step A/B
+    /// verschonen den zurueckgestellten Termin). Der naechste Lauf findet den
+    /// Kandidaten wieder, sagt den Termin ab und speichert den CTag. Im
+    /// Unterschied zum D-22-Fall (kaputte Daten, kein Retry) ist das ein echter
+    /// Retry.
+    #[test]
+    fn ihi_zombie_flip_db_error_defers_and_retries() {
+        block_on(async {
+            let (pool, _fake) = int09_zombie_setup().await;
+            sqlx::query(
+                "CREATE TRIGGER ihi_block_flip BEFORE UPDATE OF status ON events \
+                 WHEN NEW.id = 1 BEGIN SELECT RAISE(ABORT, 'ihi injected'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let first = sync_caldav_inner(&pool, &no_cancel()).await.expect("run 1");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Flip scheiterte: Status unveraendert"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0, "Sequenz unveraendert");
+            assert!(
+                first
+                    .errors
+                    .iter()
+                    .any(|e| e.contains("konnte nicht abgesagt werden") && e.contains("Termin 1")),
+                "Meldung zum gescheiterten Flip erwartet: {:?}",
+                first.errors
+            );
+            let forwards: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(forwards, 1, "Forward des zurueckgestellten Termins bleibt");
+            let sources: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM icloud_events WHERE uid = 'src-x'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sources, 1, "Quelle des zurueckgestellten Termins bleibt");
+            assert_eq!(int09_stored_ctag(&pool).await, None, "kein CTag in Lauf 1");
+
+            sqlx::query("DROP TRIGGER ihi_block_flip")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let second = sync_caldav_inner(&pool, &no_cancel()).await.expect("run 2");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CANCELLED",
+                "Lauf 2 sagt den Termin ab"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 1, "Sequenz + 1");
+            assert!(second.errors.is_empty(), "{:?}", second.errors);
+            assert_eq!(
+                int09_stored_ctag(&pool).await.as_deref(),
+                Some("c1"),
+                "Lauf 2 sauber: CTag gespeichert"
+            );
+            let forwards_after: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(forwards_after, 0, "normale Bereinigung nach der Absage");
+        });
+    }
+
+    /// Quick 261210-ihi (WR-01): scheitert schon der Preflight mit einem DB-Fehler
+    /// (hier: Event-Row fehlt bei FK OFF, `fetch_one` liefert RowNotFound; in
+    /// Produktion steht dieser Zweig fuer SQLITE_BUSY/IO), wird der Termin
+    /// zurueckgestellt und gemeldet. Es gibt keinen Remote-DELETE, Forward und
+    /// Quelle bleiben, kein CTag.
+    #[test]
+    fn ihi_zombie_preflight_db_error_defers() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM events WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(
+                resp.errors
+                    .iter()
+                    .any(|e| e.contains("auf Absage geprüft") && e.contains("Termin 1")),
+                "Meldung zur gescheiterten Prüfung erwartet: {:?}",
+                resp.errors
+            );
+            let forwards: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(forwards, 1, "Forward bleibt");
+            let sources: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM icloud_events WHERE uid = 'src-x'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sources, 1, "Quelle bleibt");
+            assert_eq!(int09_stored_ctag(&pool).await, None, "kein CTag");
+            assert_eq!(fake_delete_count(&fake), 0, "kein Remote-DELETE");
         });
     }
 

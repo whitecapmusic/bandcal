@@ -165,7 +165,7 @@ async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
             format!("{open_events} Terminen")
         };
         return Err(AppError::Other(format!(
-            "Mitglied hat offene Einladungen oder Absagen in {termine}. Bitte zuerst die ausstehende Einladung bzw. Absage für diese Termine senden (beim nächsten Sync oder manuell über „Einladung senden“ am Termin) und das Mitglied aus noch laufenden Terminen austragen, danach löschen."
+            "Mitglied hat offene Einladungen oder Absagen in {termine}. Bei laufenden Terminen das Mitglied im Termin austragen und danach „Update senden“ wählen (oder bei automatischem Mailversand den nächsten Sync abwarten), damit es die Absage erhält. Bei abgesagten Terminen am Termin „Absage senden“ wählen. Danach löschen."
         )));
     }
 
@@ -410,10 +410,15 @@ mod tests {
                 msg.contains("in 2 Terminen"),
                 "two events must be counted as 2, got: {msg}"
             );
-            assert!(
-                msg.contains("Einladung senden"),
-                "way out via manual send expected, got: {msg}"
-            );
+            // WR-02: Die Meldung nennt den echten Ausweg (EventModal: „Update senden“
+            // bei laufenden, „Absage senden“ bei abgesagten Terminen; erst Austragen
+            // erzeugt das CANCEL).
+            for needle in ["Update senden", "Absage senden", "austragen"] {
+                assert!(
+                    msg.contains(needle),
+                    "way out ({needle}) expected, got: {msg}"
+                );
+            }
             assert!(
                 msg.contains("offene Einladungen oder Absagen"),
                 "german guard message expected, got: {msg}"
