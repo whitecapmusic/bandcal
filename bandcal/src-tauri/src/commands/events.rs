@@ -298,6 +298,10 @@ async fn update_event_inner(
 
     // EVT-05: Eingabepruefung VOR db.begin() -- eine abgelehnte Anfrage
     // laesst events und event_members unveraendert.
+    // INT-09 / D-17: Darum ist hier kein Absage-Preflight noetig -- ein Wechsel
+    // nach CANCELLED schreibt immer diese geprueften Datumswerte (Test
+    // `int09_update_event_rejects_corrupt_dates`). Bewusst nicht ueber den
+    // Flip-Helfer: der erhoeht die Sequenz selbst, dieses UPDATE ebenfalls.
     let end_at = validate_event_input(&title, &start_at, &end_at, all_day)?;
 
     // Doppelte Empfaenger-IDs zusammenfuehren (sonst UNIQUE-Verletzung und
@@ -409,6 +413,10 @@ pub async fn update_event_status(
 /// M-8: read + validate + write in one transaction so the status transition is
 /// checked against the same snapshot it overwrites, and assert the UPDATE
 /// actually hit a row (`rows_affected`) instead of silently succeeding on none.
+///
+/// D-12: the change to CANCELLED runs the D-09 preflight (cancel ICS buildable
+/// from the stored dates) in the same transaction; a corrupt all-day event is
+/// refused and keeps status and sequence.
 async fn update_event_status_inner(db: &sqlx::SqlitePool, id: i64, status: String) -> Result<()> {
     log::info!("Event-Status geaendert: {} -> {}", id, status);
 
@@ -422,19 +430,28 @@ async fn update_event_status_inner(db: &sqlx::SqlitePool, id: i64, status: Strin
     let event_type: String = row.get("event_type");
     validate_event_status(&status, &event_type, Some(&current_status))?;
 
-    let result = sqlx::query(
-        "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
-         WHERE id = ?",
-    )
-    .bind(&status)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
+    if status == "CANCELLED" {
+        // INT-09 / D-12: the change to CANCELLED (final) goes through the shared
+        // flip helper on THIS transaction, so the D-09 preflight (can the cancel
+        // ICS be built from the stored dates?) and the flip (sequence + 1) see
+        // the same snapshot. `false` = already cancelled: no error, no bump.
+        // Never use the pool variant here: it would take a second connection.
+        crate::commands::mail::validate_and_flip_cancel_conn(&mut tx, id).await?;
+    } else {
+        let result = sqlx::query(
+            "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
+             WHERE id = ?",
+        )
+        .bind(&status)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
 
-    if result.rows_affected() == 0 {
-        return Err(crate::error::AppError::Other(
-            "Termin nicht gefunden".to_string(),
-        ));
+        if result.rows_affected() == 0 {
+            return Err(crate::error::AppError::Other(
+                "Termin nicht gefunden".to_string(),
+            ));
+        }
     }
 
     tx.commit().await?;
@@ -1277,6 +1294,84 @@ mod tests {
         .expect("insert event");
     }
 
+    /// INT-09 helper: all-day event with free-form date strings (so corrupt
+    /// stored values can be seeded) and an explicit sequence.
+    async fn insert_all_day_event_raw(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        status: &str,
+        seq: i64,
+        start_at: &str,
+        end_at: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, all_day, event_type, status, sequence) \
+             VALUES (?, ?, 'Ganztag', ?, ?, 1, 'Gig', ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .bind(start_at)
+        .bind(end_at)
+        .bind(status)
+        .bind(seq)
+        .execute(pool)
+        .await
+        .expect("insert all-day event");
+    }
+
+    async fn int09_status_and_seq(pool: &sqlx::SqlitePool, id: i64) -> (String, i64) {
+        sqlx::query_as("SELECT status, sequence FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("reload event")
+    }
+
+    /// INT-09 / D-12 (Pflichtszenario f): cancelling an all-day event whose
+    /// stored dates cannot be turned into a cancel ICS is refused; status and
+    /// sequence stay untouched (CANCELLED is final).
+    #[test]
+    fn int09_status_preflight_rejects_corrupt_all_day() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_all_day_event_raw(&pool, 1, "CONFIRMED", 4, "kaputt", "2026-08-01").await;
+            insert_all_day_event_raw(&pool, 2, "CONFIRMED", 4, "2026-08-01", "x").await;
+
+            for id in [1, 2] {
+                let r = update_event_status_inner(&pool, id, "CANCELLED".to_string()).await;
+                let err = r.expect_err("corrupt all-day dates must block the cancel");
+                assert!(
+                    err.to_string().contains("ungültiges"),
+                    "German date message expected, got {err}"
+                );
+                assert_eq!(
+                    int09_status_and_seq(&pool, id).await,
+                    ("CONFIRMED".to_string(), 4),
+                    "event {id} must stay untouched"
+                );
+            }
+        });
+    }
+
+    /// INT-09 / D-12: a valid all-day event still cancels; the flip helper bumps
+    /// the sequence exactly once (no double bump from the generic UPDATE).
+    #[test]
+    fn int09_status_preflight_valid_all_day_flips_once() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_all_day_event_raw(&pool, 1, "CONFIRMED", 4, "2026-08-01", "2026-08-03").await;
+
+            update_event_status_inner(&pool, 1, "CANCELLED".to_string())
+                .await
+                .expect("valid all-day event must cancel");
+
+            assert_eq!(
+                int09_status_and_seq(&pool, 1).await,
+                ("CANCELLED".to_string(), 5)
+            );
+        });
+    }
+
     /// M-8: the happy path commits the new status and bumps SEQUENCE by exactly 1.
     #[test]
     fn update_event_status_inner_commits_and_bumps_sequence() {
@@ -1331,6 +1426,159 @@ mod tests {
             let pool = setup_pool().await;
             let result = update_event_status_inner(&pool, 12345, "CONFIRMED".to_string()).await;
             assert!(result.is_err(), "missing event id must error");
+        });
+    }
+
+    /// INT-09 / D-12: only the change TO CANCELLED runs the preflight; every
+    /// other transition on an event with corrupt all-day dates behaves as before.
+    #[test]
+    fn int09_status_other_transitions_ignore_preflight() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_all_day_event_raw(&pool, 1, "TENTATIVE", 2, "kaputt", "x").await;
+
+            update_event_status_inner(&pool, 1, "CONFIRMED".to_string())
+                .await
+                .expect("non-cancel transition must not run the preflight");
+
+            assert_eq!(
+                int09_status_and_seq(&pool, 1).await,
+                ("CONFIRMED".to_string(), 3)
+            );
+        });
+    }
+
+    /// INT-09 / D-12: timed events have no date precondition for the cancel ICS.
+    #[test]
+    fn int09_status_timed_event_cancels_without_date_check() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event_full(&pool, 1, "Gig", "CONFIRMED").await;
+
+            update_event_status_inner(&pool, 1, "CANCELLED".to_string())
+                .await
+                .expect("timed event must cancel");
+
+            assert_eq!(
+                int09_status_and_seq(&pool, 1).await,
+                ("CANCELLED".to_string(), 1)
+            );
+        });
+    }
+
+    /// INT-09 / D-12: cancelling an already cancelled event bumps nothing. The
+    /// observed outcome (pinned) is an error from `validate_event_status`
+    /// ("CANCELLED is final"), raised before the flip helper is reached.
+    #[test]
+    fn int09_status_cancelled_again_does_not_bump() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event_full(&pool, 1, "Gig", "CANCELLED").await;
+
+            let r = update_event_status_inner(&pool, 1, "CANCELLED".to_string()).await;
+
+            assert!(r.is_err(), "CANCELLED -> CANCELLED is rejected, got {r:?}");
+            assert_eq!(
+                int09_status_and_seq(&pool, 1).await,
+                ("CANCELLED".to_string(), 0)
+            );
+        });
+    }
+
+    /// INT-09 / D-17 (refutes finding L6a): `update_event_inner` cannot reach the
+    /// CANCELLED write with corrupt dates, because `validate_event_input` rejects
+    /// them before any mutation. Status, sequence and recipients stay untouched.
+    #[test]
+    fn int09_update_event_rejects_corrupt_dates() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event_full(&pool, 1, "Gig", "CONFIRMED").await;
+            sqlx::query("INSERT INTO members (id, name, email, active) VALUES (3, 'M3', 'm3@test.local', 1)")
+                .execute(&pool)
+                .await
+                .expect("insert member");
+            sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (1, 3)")
+                .execute(&pool)
+                .await
+                .expect("insert event member");
+
+            for (start, end) in [
+                ("kaputt", "2026-08-01T00:00:00.000Z"),
+                ("2026-08-01T00:00:00.000Z", "x"),
+            ] {
+                let r = update_event_inner(
+                    &pool,
+                    1,
+                    "Gig".to_string(),
+                    start.to_string(),
+                    end.to_string(),
+                    None,
+                    None,
+                    None,
+                    true,
+                    "Gig".to_string(),
+                    "CANCELLED".to_string(),
+                    vec![],
+                )
+                .await;
+                let err = r.expect_err("corrupt dates must be rejected before any write");
+                assert!(
+                    err.to_string().contains("Ungültiges Datum"),
+                    "German date message expected, got {err}"
+                );
+            }
+
+            assert_eq!(
+                int09_status_and_seq(&pool, 1).await,
+                ("CONFIRMED".to_string(), 0)
+            );
+            let members: Vec<i64> =
+                sqlx::query_scalar("SELECT member_id FROM event_members WHERE event_id = 1")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("members");
+            assert_eq!(members, vec![3], "event_members must stay unchanged");
+        });
+    }
+
+    /// INT-09 / D-17: a cancel through `update_event_inner` overwrites the stored
+    /// dates with validated values in the same UPDATE, so the flip never happens
+    /// on corrupt stored data (no preflight needed on this path).
+    #[test]
+    fn int09_update_event_cancel_overwrites_stored_corrupt_dates() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_all_day_event_raw(&pool, 1, "CONFIRMED", 4, "kaputt", "x").await;
+
+            update_event_inner(
+                &pool,
+                1,
+                "Ganztag".to_string(),
+                "2026-08-01T00:00:00.000Z".to_string(),
+                "2026-08-02T00:00:00.000Z".to_string(),
+                None,
+                None,
+                None,
+                true,
+                "Gig".to_string(),
+                "CANCELLED".to_string(),
+                vec![],
+            )
+            .await
+            .expect("valid values must overwrite the corrupt ones");
+
+            let (start_at, end_at, all_day): (String, String, i64) =
+                sqlx::query_as("SELECT start_at, end_at, all_day FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("reload");
+            assert_eq!(start_at, "2026-08-01T00:00:00.000Z");
+            assert_eq!(
+                int09_status_and_seq(&pool, 1).await,
+                ("CANCELLED".to_string(), 5)
+            );
+            crate::commands::mail::validate_cancel_ics_inputs(&start_at, &end_at, all_day == 1)
+                .expect("stored values are buildable after the cancel");
         });
     }
 
