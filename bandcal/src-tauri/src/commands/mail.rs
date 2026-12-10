@@ -1145,6 +1145,31 @@ pub(crate) async fn build_mailer_from_db(
     build_mailer(&settings)
 }
 
+/// Transport seam of the send cores (INT-09 / D-03): production sends through
+/// the SMTP transport, tests observe the messages through a recording fake.
+/// Deliberately narrow (one method, string error) so a fake can fail single
+/// recipients; the user-facing error texts stay the formatted lettre errors.
+pub(crate) trait MailSender: Send + Sync {
+    fn send<'a>(
+        &'a self,
+        msg: lettre::Message,
+    ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>>;
+}
+
+impl MailSender for lettre::AsyncSmtpTransport<lettre::Tokio1Executor> {
+    fn send<'a>(
+        &'a self,
+        msg: lettre::Message,
+    ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            lettre::AsyncTransport::send(self, msg)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
 /// Send event invitations (METHOD:REQUEST) to all non-Manager active members.
 ///
 /// For each recipient:
@@ -1166,6 +1191,10 @@ pub async fn send_event_invitation(
 
 /// Inner implementation of send_event_invitation, callable without Tauri State wrapper.
 /// Used by both the Tauri command and `full_sync`.
+///
+/// Thin AppHandle wrapper: the whole logic (incl. the send lock) lives in
+/// `send_invitation_core`, which tests drive without an AppHandle. The closure
+/// only forwards progress to the webview.
 pub(crate) async fn send_invitation_inner(
     db: &sqlx::SqlitePool,
     app: &tauri::AppHandle,
@@ -1173,11 +1202,35 @@ pub(crate) async fn send_invitation_inner(
     shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
+    use tauri::Emitter;
+
+    let emit = |p: &SendProgress| {
+        let _ = app.emit("send_progress", p.clone());
+    };
+    send_invitation_core(
+        db,
+        &emit,
+        event_id,
+        shared_mailer.map(|m| m as &dyn MailSender),
+        shared_settings,
+    )
+    .await
+}
+
+/// Body of `send_invitation_inner`, decoupled from `tauri::AppHandle` via `emit`
+/// and from the concrete SMTP transport via `MailSender` (INT-09 / D-01, D-03).
+/// The send lock is the FIRST statement (MAIL-04) — keep it that way, the test
+/// `mail04_entry_points_take_lock_before_guard_and_send` enforces the order.
+pub(crate) async fn send_invitation_core(
+    db: &sqlx::SqlitePool,
+    emit: &(dyn Fn(&SendProgress) + Send + Sync),
+    event_id: i64,
+    shared_mailer: Option<&dyn MailSender>,
+    shared_settings: Option<&crate::commands::settings::Settings>,
+) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::{build_ics, AttendeeInfo};
-    use lettre::AsyncTransport;
     use sqlx::Row;
-    use tauri::Emitter;
 
     // MAIL-04: serialize guard check + SMTP send + send-log insert process-wide.
     let _send_guard = acquire_send_lock().await;
@@ -1298,7 +1351,7 @@ pub(crate) async fn send_invitation_inner(
     // `owned_mailer` MUST be declared before the match so it outlives the borrow
     // returned in the `None` arm.
     let owned_mailer;
-    let mailer: &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = match shared_mailer {
+    let mailer: &dyn MailSender = match shared_mailer {
         Some(m) => m,
         None => {
             owned_mailer = build_mailer(settings)?;
@@ -1354,10 +1407,13 @@ pub(crate) async fn send_invitation_inner(
         failed += 1;
         errors.push(format!("{}: {}", member.name, msg));
         done += 1;
-        let _ = app.emit(
-            "send_progress",
-            SendProgress::new(event_id, done, total, &member.name, false),
-        );
+        emit(&SendProgress::new(
+            event_id,
+            done,
+            total,
+            &member.name,
+            false,
+        ));
     }
     // D-04: Both CANCEL and REQUEST bundles aggregate into the same
     // succeeded/failed/errors counters. Final SendResult is the union.
@@ -1465,11 +1521,7 @@ pub(crate) async fn send_invitation_inner(
             &ics,
             "CANCEL",
         ) {
-            Ok(email) => mailer
-                .send(email)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
+            Ok(email) => mailer.send(email).await,
             Err(e) => Err(e.to_string()),
         };
 
@@ -1523,10 +1575,13 @@ pub(crate) async fn send_invitation_inner(
         }
 
         done += 1;
-        let _ = app.emit(
-            "send_progress",
-            SendProgress::new(event_id, done, total, &member_name, log_status == "sent"),
-        );
+        emit(&SendProgress::new(
+            event_id,
+            done,
+            total,
+            &member_name,
+            log_status == "sent",
+        ));
     }
 
     for member in request_to_send.iter() {
@@ -1566,10 +1621,13 @@ pub(crate) async fn send_invitation_inner(
                 failed += 1;
                 errors.push(format!("{}: {}", member_name, msg));
                 done += 1;
-                let _ = app.emit(
-                    "send_progress",
-                    SendProgress::new(event_id, done, total, &member_name, false),
-                );
+                emit(&SendProgress::new(
+                    event_id,
+                    done,
+                    total,
+                    &member_name,
+                    false,
+                ));
                 continue;
             }
         };
@@ -1615,11 +1673,7 @@ pub(crate) async fn send_invitation_inner(
             &ics,
             "REQUEST",
         ) {
-            Ok(email) => mailer
-                .send(email)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
+            Ok(email) => mailer.send(email).await,
             Err(e) => Err(e.to_string()),
         };
 
@@ -1674,10 +1728,13 @@ pub(crate) async fn send_invitation_inner(
 
         // Emit progress event
         done += 1;
-        let _ = app.emit(
-            "send_progress",
-            SendProgress::new(event_id, done, total, &member_name, log_status == "sent"),
-        );
+        emit(&SendProgress::new(
+            event_id,
+            done,
+            total,
+            &member_name,
+            log_status == "sent",
+        ));
     }
 
     log::info!(
@@ -1897,7 +1954,7 @@ pub(crate) async fn send_cancel_inner(
         event_id,
         cancel_reason,
         mutate_status_and_seq,
-        shared_mailer,
+        shared_mailer.map(|m| m as &dyn MailSender),
         shared_settings,
     )
     .await
@@ -1913,12 +1970,11 @@ pub(crate) async fn send_cancel_core(
     event_id: i64,
     cancel_reason: Option<String>,
     mutate_status_and_seq: bool,
-    shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+    shared_mailer: Option<&dyn MailSender>,
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
     use crate::commands::settings::get_settings_inner;
     use crate::ics::build_ics;
-    use lettre::AsyncTransport;
     use sqlx::Row;
 
     // MAIL-04: serialize guard check + SMTP send + send-log insert process-wide.
@@ -1990,7 +2046,7 @@ pub(crate) async fn send_cancel_core(
     // Build SMTP transport (or reuse the shared one from full_sync) — M12.
     // `owned_mailer` MUST be declared before the match so it outlives the borrow.
     let owned_mailer;
-    let mailer: &lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = match shared_mailer {
+    let mailer: &dyn MailSender = match shared_mailer {
         Some(m) => m,
         None => {
             owned_mailer = build_mailer(settings)?;
@@ -2111,11 +2167,7 @@ pub(crate) async fn send_cancel_core(
             &ics,
             "CANCEL",
         ) {
-            Ok(email) => mailer
-                .send(email)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
+            Ok(email) => mailer.send(email).await,
             Err(e) => Err(e.to_string()),
         };
 
@@ -2951,9 +3003,10 @@ mod tests {
         // CRLF, and the "\n}\n" function-end search below would never match.
         let src = include_str!("mail.rs").replace("\r\n", "\n");
         for entry in [
-            "pub(crate) async fn send_invitation_inner(",
-            // D-09: `send_cancel_inner` is a thin AppHandle wrapper; the real
-            // entry logic (lock, preflight, guard, send) lives in the core.
+            // D-09 / INT-09: `send_invitation_inner` and `send_cancel_inner` are
+            // thin AppHandle wrappers; the real entry logic (lock, preflight,
+            // guard, send) lives in the two cores.
+            "pub(crate) async fn send_invitation_core(",
             "pub(crate) async fn send_cancel_core(",
         ] {
             let start = src.find(entry).expect("entry point present");
@@ -2990,21 +3043,30 @@ mod tests {
             );
         }
 
-        // The AppHandle wrapper must only delegate: no own guard/send logic that
+        // The AppHandle wrappers must only delegate: no own guard/send logic that
         // would bypass the lock in the core.
-        let start = src
-            .find("pub(crate) async fn send_cancel_inner(")
-            .expect("wrapper present");
-        let wrapper = &src[start..];
-        let wrapper = &wrapper[..wrapper.find("\n}\n").expect("end of wrapper")];
-        assert!(
-            wrapper.contains("send_cancel_core("),
-            "wrapper must delegate"
-        );
-        assert!(
-            !wrapper.contains(".send(email)") && !wrapper.contains("partition_recipients("),
-            "wrapper must not send or guard on its own"
-        );
+        for (wrapper_fn, core_call) in [
+            (
+                "pub(crate) async fn send_invitation_inner(",
+                "send_invitation_core(",
+            ),
+            (
+                "pub(crate) async fn send_cancel_inner(",
+                "send_cancel_core(",
+            ),
+        ] {
+            let start = src.find(wrapper_fn).expect("wrapper present");
+            let wrapper = &src[start..];
+            let wrapper = &wrapper[..wrapper.find("\n}\n").expect("end of wrapper")];
+            assert!(
+                wrapper.contains(core_call),
+                "{wrapper_fn} must delegate to {core_call}"
+            );
+            assert!(
+                !wrapper.contains(".send(email)") && !wrapper.contains("partition_recipients("),
+                "{wrapper_fn} must not send or guard on its own"
+            );
+        }
     }
 
     // ----- D-09 preflight + the real cancel path (send_cancel_core) -----
@@ -3169,6 +3231,312 @@ mod tests {
             assert_eq!(status_and_seq(&pool, 1).await, ("CONFIRMED".into(), 4));
             assert!(emitted.lock().unwrap().is_empty(), "no mail, no progress");
         });
+    }
+
+    // ----- INT-09: send cores over the MailSender seam (no AppHandle, no SMTP) -----
+
+    /// One message as the recording fake saw it.
+    #[derive(Clone, Debug)]
+    struct Recorded {
+        /// SMTP envelope recipients.
+        to: Vec<String>,
+        /// `REQUEST` or `CANCEL`, read from the unencoded `method=` parameter of
+        /// the text/calendar part (the ICS body itself may be transfer-encoded).
+        method: String,
+        /// The whole message as it would go over the wire.
+        wire: String,
+        /// Typed `To:` header: (display name, address).
+        to_mailbox: Option<(Option<String>, String)>,
+        /// Typed `From:` header: (display name, address).
+        from_mailbox: Option<(Option<String>, String)>,
+    }
+
+    /// Recording transport: stores every accepted message, refuses recipients
+    /// listed in `fail_for` (nothing recorded for them).
+    struct RecordingSender {
+        sent: std::sync::Mutex<Vec<Recorded>>,
+        fail_for: Vec<String>,
+    }
+
+    impl RecordingSender {
+        fn new() -> Self {
+            Self::failing(&[])
+        }
+
+        fn failing(addrs: &[&str]) -> Self {
+            Self {
+                sent: std::sync::Mutex::new(Vec::new()),
+                fail_for: addrs.iter().map(|a| a.to_string()).collect(),
+            }
+        }
+
+        fn sent(&self) -> Vec<Recorded> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl MailSender for RecordingSender {
+        fn send<'a>(
+            &'a self,
+            msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                let to: Vec<String> = msg.envelope().to().iter().map(|a| a.to_string()).collect();
+                if to.iter().any(|a| self.fail_for.contains(a)) {
+                    return Err("injected".to_string());
+                }
+                let wire = String::from_utf8_lossy(&msg.formatted()).into_owned();
+                let method = if wire.contains("method=CANCEL") {
+                    "CANCEL"
+                } else {
+                    "REQUEST"
+                };
+                let first = |m: lettre::message::Mailboxes| {
+                    m.iter()
+                        .next()
+                        .map(|b| (b.name.clone(), b.email.to_string()))
+                };
+                let to_mailbox = msg
+                    .headers()
+                    .get::<lettre::message::header::To>()
+                    .and_then(|h| first(h.into()));
+                let from_mailbox = msg
+                    .headers()
+                    .get::<lettre::message::header::From>()
+                    .and_then(|h| first(h.into()));
+                self.sent.lock().unwrap().push(Recorded {
+                    to,
+                    method: method.to_string(),
+                    wire,
+                    to_mailbox,
+                    from_mailbox,
+                });
+                Ok(())
+            })
+        }
+    }
+
+    /// (member_id, method, status, sequence_sent) of every send-log row of an event.
+    async fn send_log_rows(
+        pool: &sqlx::SqlitePool,
+        event_id: i64,
+    ) -> Vec<(i64, String, String, i64)> {
+        sqlx::query_as::<_, (i64, String, String, i64)>(
+            "SELECT member_id, method, status, sequence_sent FROM event_send_log \
+             WHERE event_id = ? ORDER BY member_id, method, id",
+        )
+        .bind(event_id)
+        .fetch_all(pool)
+        .await
+        .expect("send log rows")
+    }
+
+    /// Event 1 (CONFIRMED, seq 1) with Anna/Bert (Musiker), Max (Manager) and
+    /// Ina (Musiker, inactive) — all assigned to the event.
+    async fn invitation_fixture(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 1, "CONFIRMED", 1).await;
+        for (id, name, email, role, active) in [
+            (1, "Anna", "anna@band.de", "Musiker", 1),
+            (2, "Bert", "bert@band.de", "Musiker", 1),
+            (3, "Max", "max@band.de", "Manager", 1),
+            (4, "Ina", "ina@band.de", "Musiker", 0),
+        ] {
+            insert_member(pool, id, name, email, role, active).await;
+            insert_event_member(pool, 1, id).await;
+        }
+    }
+
+    #[test]
+    fn int09_core_sends_request_without_apphandle() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs without AppHandle");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (2, 0, 0));
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 2, "Manager and inactive member get no mail");
+            assert!(sent.iter().all(|m| m.method == "REQUEST"));
+            assert_eq!(sent[0].to, vec!["anna@band.de".to_string()]);
+            assert_eq!(sent[1].to, vec!["bert@band.de".to_string()]);
+            assert_eq!(
+                sent[0].to_mailbox,
+                Some((Some("Anna".to_string()), "anna@band.de".to_string()))
+            );
+            assert_eq!(
+                sent[0].from_mailbox.as_ref().map(|(_, a)| a.as_str()),
+                Some("band@example.com")
+            );
+            assert!(sent[0].wire.contains("method=REQUEST"));
+            let rows = send_log_rows(&pool, 1).await;
+            let ev = emitted.lock().unwrap();
+            assert_eq!(ev.len(), 2);
+            assert!(ev.iter().all(|p| p.event_id == 1 && p.total == 2));
+            assert_eq!(
+                rows,
+                vec![
+                    (1, "REQUEST".to_string(), "sent".to_string(), 1),
+                    (2, "REQUEST".to_string(), "sent".to_string(), 1),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn int09_core_sends_cancel_to_removed_member() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            // Cora got a REQUEST at seq 1 but is no longer assigned to the event.
+            insert_member(&pool, 5, "Cora", "cora@band.de", "Musiker", 1).await;
+            insert_log_row(&pool, 1, 5, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (3, 0, 0));
+            let cancels: Vec<Recorded> = rec
+                .sent()
+                .into_iter()
+                .filter(|m| m.method == "CANCEL")
+                .collect();
+            assert_eq!(cancels.len(), 1);
+            assert_eq!(cancels[0].to, vec!["cora@band.de".to_string()]);
+        });
+    }
+
+    #[test]
+    fn int09_core_failed_recipient_is_logged_failed() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::failing(&["bert@band.de"]);
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("per-recipient failures are Ok(SendResult)");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (1, 1, 0));
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].to, vec!["anna@band.de".to_string()]);
+            assert_eq!(
+                send_log_rows(&pool, 1).await,
+                vec![
+                    (1, "REQUEST".to_string(), "sent".to_string(), 1),
+                    (2, "REQUEST".to_string(), "failed".to_string(), 1),
+                ]
+            );
+        });
+    }
+
+    /// Cancelled all-day event 1 (seq 3); Anna and Bert got a REQUEST at seq 2.
+    async fn cancel_fixture(pool: &sqlx::SqlitePool) {
+        insert_all_day_event(pool, 1, "CANCELLED", 3, "2026-08-01", "2026-08-01").await;
+        for (id, name, email) in [(1, "Anna", "anna@band.de"), (2, "Bert", "bert@band.de")] {
+            insert_member(pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(pool, 1, id).await;
+            insert_log_row(pool, 1, id, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+        }
+    }
+
+    #[test]
+    fn int09_core_cancel_records_cancel_method() {
+        block_on(async {
+            let pool = mem_pool().await;
+            cancel_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("cancel core runs without AppHandle");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (2, 0, 0));
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 2);
+            assert!(sent.iter().all(|m| m.method == "CANCEL"));
+            let cancel_rows: Vec<_> = send_log_rows(&pool, 1)
+                .await
+                .into_iter()
+                .filter(|r| r.1 == "CANCEL")
+                .collect();
+            assert_eq!(
+                cancel_rows,
+                vec![
+                    (1, "CANCEL".to_string(), "sent".to_string(), 3),
+                    (2, "CANCEL".to_string(), "sent".to_string(), 3),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn int09_core_cancel_failed_recipient_is_logged_failed() {
+        block_on(async {
+            let pool = mem_pool().await;
+            cancel_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::failing(&["bert@band.de"]);
+            let emit = |_: &SendProgress| {};
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("per-recipient failures are Ok(SendResult)");
+
+            assert_eq!((r.succeeded, r.failed, r.skipped), (1, 1, 0));
+            assert_eq!(rec.sent().len(), 1);
+            let cancel_rows: Vec<_> = send_log_rows(&pool, 1)
+                .await
+                .into_iter()
+                .filter(|r| r.1 == "CANCEL")
+                .collect();
+            assert_eq!(
+                cancel_rows,
+                vec![
+                    (1, "CANCEL".to_string(), "sent".to_string(), 3),
+                    (2, "CANCEL".to_string(), "failed".to_string(), 3),
+                ]
+            );
+        });
+    }
+
+    /// T-09-02: the recording fake lives in `mod tests` only. The needles are
+    /// assembled with `concat!` so this test never matches its own source.
+    #[test]
+    fn int09_no_test_items_in_production_part() {
+        let src = include_str!("mail.rs").replace("\r\n", "\n");
+        let first_marker = src
+            .find(concat!("#[cfg(", "test)]"))
+            .expect("test module marker");
+        let module_marker = src
+            .find(concat!("#[cfg(", "test)]\nmod ", "tests"))
+            .expect("tests module marker");
+        assert_eq!(
+            first_marker, module_marker,
+            "no cfg-gated item may precede the tests module"
+        );
+        let prod = &src[..first_marker];
+        assert!(
+            prod.contains(concat!("pub(crate) trait ", "MailSender")),
+            "production half must hold the trait (test would be vacuous otherwise)"
+        );
+        assert!(!prod.contains(concat!("Recording", "Sender")));
+        assert!(!prod.contains(concat!("struct ", "Recorded")));
     }
 
     // ----- MAIL-06 on the production cancel path (skipped + total + progress) -----
