@@ -10946,6 +10946,108 @@ mod tests {
         });
     }
 
+    /// INT-09 (D-12, T-09-28): every way to CANCELLED runs through the cancel
+    /// preflight. Scan over the production parts of the six command files:
+    /// exactly ONE fixed `SET status = 'CANCELLED'` statement exists, in
+    /// `apply_cancel_status_flip` (mail.rs); the callers go through
+    /// `validate_and_flip_cancel(_conn)`.
+    ///
+    /// The one guided exception is `update_event_inner` (events.rs): the status is
+    /// a bound parameter there, the sequence already rises on its own and corrupt
+    /// all-day dates are excluded by `validate_event_input` before the
+    /// transaction starts (test `int09_update_event_rejects_corrupt_dates`, 09-08).
+    ///
+    /// Limit: only fixed CANCELLED literals in UPDATE statements are detected; a
+    /// future path that sets CANCELLED through a bound parameter is covered in
+    /// events.rs only via the two named functions.
+    ///
+    /// Assert lines never match themselves: the scan cuts each file at the start of
+    /// its `tests` module (this test lives in caldav.rs's `tests` module).
+    #[test]
+    fn int09_cancelled_flip_only_via_preflight() {
+        fn production(src: &str) -> String {
+            let src = src.replace("\r\n", "\n");
+            match src.find("#[cfg(test)]\nmod tests") {
+                Some(i) => src[..i].to_string(),
+                None => src,
+            }
+        }
+        fn code_lines(src: &str) -> Vec<&str> {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect()
+        }
+        fn body<'a>(src: &'a str, start_marker: &str) -> &'a str {
+            let start = src
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("{start_marker} present"));
+            let rest = &src[start..];
+            &rest[..rest.find("\n}\n").expect("end of function")]
+        }
+
+        let files = [
+            ("mail.rs", production(include_str!("mail.rs")), 1usize),
+            ("events.rs", production(include_str!("events.rs")), 0),
+            ("caldav.rs", production(include_str!("caldav.rs")), 0),
+            ("sync.rs", production(include_str!("sync.rs")), 0),
+            ("members.rs", production(include_str!("members.rs")), 0),
+            ("conflicts.rs", production(include_str!("conflicts.rs")), 0),
+        ];
+        for (name, prod, expected) in &files {
+            assert!(
+                prod.len() > 1000,
+                "{name}: production part suspiciously short"
+            );
+            let hits = code_lines(prod)
+                .iter()
+                .filter(|l| l.contains("SET status = 'CANCELLED'"))
+                .count();
+            assert_eq!(
+                hits, *expected,
+                "{name}: Zahl der festen UPDATE ... SET status = 'CANCELLED' im Produktionsteil"
+            );
+        }
+
+        let mail = &files[0].1;
+        let flip_fn = "async fn apply_cancel_status_flip(";
+        assert!(mail.contains(flip_fn), "apply_cancel_status_flip present");
+        assert!(
+            body(mail, flip_fn).contains("SET status = 'CANCELLED'"),
+            "the one CANCELLED UPDATE lives in apply_cancel_status_flip"
+        );
+
+        let events = &files[1].1;
+        assert!(
+            body(events, "async fn update_event_status_inner(")
+                .contains("validate_and_flip_cancel_conn("),
+            "update_event_status_inner must flip via validate_and_flip_cancel_conn"
+        );
+        let update_body = body(events, "async fn update_event_inner(");
+        let update_code = code_lines(update_body).join("\n");
+        let validate_at = update_code
+            .find("validate_event_input(")
+            .expect("update_event_inner validates the input");
+        let begin_at = update_code
+            .find("db.begin()")
+            .expect("update_event_inner opens a transaction");
+        assert!(
+            validate_at < begin_at,
+            "update_event_inner: validate_event_input must run before db.begin()"
+        );
+
+        let caldav_code = code_lines(&files[2].1).join("\n");
+        let flips = caldav_code.matches("validate_and_flip_cancel(").count();
+        let preflights = caldav_code.matches("cancel_preflight_error(").count();
+        assert!(
+            flips >= 3,
+            "caldav.rs: three remote flips use validate_and_flip_cancel, found {flips}"
+        );
+        assert!(
+            preflights >= 4,
+            "caldav.rs: definition + three preflight calls expected, found {preflights}"
+        );
+    }
+
     /// G4 (INT-04, Event-Aufrufstelle): Cancel-Term. Der Mirror-DELETE der
     /// Zombie-Kaskade (204 -> Pull sonst sauber, `pull_incomplete == false`)
     /// setzt am Fake das Abbruch-Flag, NACH den Cancel-Checks des Pulls. Nur der
