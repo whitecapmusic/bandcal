@@ -843,6 +843,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn int06_ics_cn_control_chars_removed() {
+        assert_eq!(cn_param_value("A\u{0007}n\tna\u{007f}"), "Anna");
+    }
+
+    #[test]
+    fn int06_ics_cn_keeps_comma_colon_semicolon() {
+        let input = "Müller, Hans: a;b (Bass) @x";
+        assert_eq!(cn_param_value(input), input);
+    }
+
+    #[test]
+    fn int06_ics_cn_crlf_and_quote_combined() {
+        assert_eq!(cn_param_value("Mal\r\n\"lory"), "Mal'lory");
+    }
+
+    #[test]
+    fn int06_ics_cn_plain_name_is_identity() {
+        assert_eq!(cn_param_value("Max Mustermann"), "Max Mustermann");
+    }
+
     // --- strip_crlf unit tests (phase 16 SEC-02) ---
 
     #[test]
