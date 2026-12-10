@@ -387,6 +387,161 @@ mod tests {
         });
     }
 
+    /// INT-07 / D-20: the message names the number of affected events and the
+    /// way out (manual send). Two open rows of the same pair count as ONE event.
+    #[test]
+    fn int07_error_names_event_count_and_way_out() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_event(&pool, 2).await;
+            // Event 1: two REQUEST rows for the same pair (re-send after an edit).
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 1).await;
+            // Event 2: one REQUEST row.
+            insert_log(&pool, 2, 1, "REQUEST", "sent", 0).await;
+
+            let err = delete_member_inner(&pool, 1)
+                .await
+                .expect_err("open duties must block");
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("in 2 Terminen"),
+                "two events must be counted as 2, got: {msg}"
+            );
+            assert!(
+                msg.contains("Einladung senden"),
+                "way out via manual send expected, got: {msg}"
+            );
+            assert!(
+                msg.contains("offene Einladungen oder Absagen"),
+                "german guard message expected, got: {msg}"
+            );
+        });
+
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+
+            let err = delete_member_inner(&pool, 1)
+                .await
+                .expect_err("open duty must block");
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("in 1 Termin."),
+                "singular form expected, got: {msg}"
+            );
+        });
+    }
+
+    /// INT-07 / D-20: no time filter — an obligation on an event that ended in
+    /// the past still blocks the delete.
+    #[test]
+    fn int07_past_event_obligation_blocks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            sqlx::query(
+                "UPDATE events SET start_at = '2020-01-01T00:00:00.000Z', \
+                 end_at = '2020-01-01T01:00:00.000Z' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("move event into the past");
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("obligation on a past event must still block (D-20)");
+        });
+    }
+
+    /// INT-07 control (old BEH01 case): still enrolled with a sent REQUEST
+    /// stays blocked — contained in the new predicate.
+    #[test]
+    fn int07_still_linked_with_sent_request_blocks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("enrolled member with sent REQUEST must stay blocked");
+        });
+    }
+
+    /// INT-07 control: removed from the event, REQUEST then CANCEL delivered —
+    /// the duty is done, delete succeeds.
+    #[test]
+    fn int07_deletable_after_cancel_sent_unlinked() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "sent", 1).await;
+            unlink(&pool, 1, 1).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect("delivered CANCEL ends the duty");
+        });
+    }
+
+    /// INT-07 control: failed rows are invisible to the predicate. A lone
+    /// failed REQUEST is no duty; a failed CANCEL after a sent REQUEST does
+    /// not end the duty.
+    #[test]
+    fn int07_failed_rows_do_not_block() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "failed", 0).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect("a failed REQUEST creates no CANCEL duty");
+        });
+
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "failed", 1).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("a failed CANCEL must not end the duty");
+        });
+    }
+
+    /// INT-07 control: re-entry after a delivered CANCEL opens a new duty.
+    #[test]
+    fn int07_reentry_blocks_again() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "sent", 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 2).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("re-entry (REQUEST after CANCEL) must block again");
+        });
+    }
+
     /// Happy path: no send-log rows → delete succeeds, sequence bumped once,
     /// member row is gone afterwards.
     #[test]
