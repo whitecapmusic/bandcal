@@ -141,7 +141,12 @@ export default function Members() {
       }
       await loadMembers();
     } catch (err) {
-      showApiError(err, 'Mitglied konnte nicht gelöscht werden');
+      // WR-02: Die Löschsperre nennt den Ausweg (Austragen, Update/Absage senden)
+      // und muss ohne „Details anzeigen“ lesbar sein, deshalb direkt in den Toast.
+      toast.error('Mitglied konnte nicht gelöscht werden', {
+        description: typeof err === 'string' ? err : String(err),
+        duration: 15000,
+      });
     }
   }
 
