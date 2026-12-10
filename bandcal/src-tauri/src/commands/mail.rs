@@ -1975,15 +1975,21 @@ async fn expanded_cancel_recipients_and_attendees(
 /// Extracted as a standalone helper so this guard can be regression-tested
 /// directly, without a live SMTP connection — see
 /// `mail03_retry_on_cancelled_event_does_not_rebump_sequence`.
-async fn apply_cancel_status_flip(db: &sqlx::SqlitePool, event_id: i64) -> Result<()> {
-    sqlx::query(
+///
+/// Runs on the given connection (so a caller can keep it inside an open
+/// transaction) and reports whether a row was actually changed.
+async fn apply_cancel_status_flip(
+    conn: &mut sqlx::SqliteConnection,
+    event_id: i64,
+) -> Result<bool> {
+    let result = sqlx::query(
         "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
          updated_at = datetime('now') WHERE id = ? AND status != 'CANCELLED'",
     )
     .bind(event_id)
-    .execute(db)
+    .execute(conn)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 /// D-09: mirror of every input check `build_ics` can reject, so a cancel that
@@ -1992,7 +1998,11 @@ async fn apply_cancel_status_flip(db: &sqlx::SqlitePool, event_id: i64) -> Resul
 /// the end-date `NaiveDate` parse after it re-parses the very same, already
 /// validated prefix); timed events go through the infallible `to_berlin_local`.
 /// Parity with `build_ics` is pinned by `d09_preflight_matches_build_ics`.
-fn validate_cancel_ics_inputs(start_at: &str, end_at: &str, all_day: bool) -> Result<()> {
+pub(crate) fn validate_cancel_ics_inputs(
+    start_at: &str,
+    end_at: &str,
+    all_day: bool,
+) -> Result<()> {
     if !all_day {
         return Ok(());
     }
@@ -2009,14 +2019,30 @@ fn validate_cancel_ics_inputs(start_at: &str, end_at: &str, all_day: bool) -> Re
 /// abgesagt." stays true for build_ics-class failures. CANCELLED is final, so
 /// the status must never flip for a cancel that cannot proceed. Post-flip
 /// per-recipient SMTP failures are unchanged (event stays CANCELLED).
-pub(crate) async fn validate_and_flip_cancel(db: &sqlx::SqlitePool, event_id: i64) -> Result<()> {
+///
+/// Connection variant: runs on the caller's connection so that
+/// `update_event_status_inner` can keep preflight and flip inside its open
+/// transaction (D-12). Returns `Ok(true)` if the event was flipped now.
+pub(crate) async fn validate_and_flip_cancel_conn(
+    conn: &mut sqlx::SqliteConnection,
+    event_id: i64,
+) -> Result<bool> {
     let (start_at, end_at, all_day): (String, String, i64) =
         sqlx::query_as("SELECT start_at, end_at, all_day FROM events WHERE id = ?")
             .bind(event_id)
-            .fetch_one(db)
+            .fetch_one(&mut *conn)
             .await?;
     validate_cancel_ics_inputs(&start_at, &end_at, all_day == 1)?;
-    apply_cancel_status_flip(db, event_id).await
+    apply_cancel_status_flip(conn, event_id).await
+}
+
+/// Pool variant of [`validate_and_flip_cancel_conn`]: acquires one connection
+/// and delegates. NEVER call this while a transaction is open on the same pool
+/// (it would wait for a second connection — a hang with a one-connection pool,
+/// and outside the transaction in production); use the `_conn` variant there.
+pub(crate) async fn validate_and_flip_cancel(db: &sqlx::SqlitePool, event_id: i64) -> Result<bool> {
+    let mut conn = db.acquire().await?;
+    validate_and_flip_cancel_conn(&mut conn, event_id).await
 }
 
 /// Send cancellation emails (METHOD:CANCEL) to all non-Manager active event members.
@@ -2776,9 +2802,13 @@ mod tests {
             let pool = mem_pool().await;
             insert_event(&pool, 1, "CANCELLED", 5).await;
 
-            apply_cancel_status_flip(&pool, 1)
-                .await
-                .expect("status flip must not error on an already-CANCELLED event");
+            {
+                let mut conn = pool.acquire().await.expect("connection");
+                let flipped = apply_cancel_status_flip(&mut conn, 1)
+                    .await
+                    .expect("status flip must not error on an already-CANCELLED event");
+                assert!(!flipped, "nothing to flip on an already-CANCELLED event");
+            }
 
             let (status, seq): (String, i64) =
                 sqlx::query_as("SELECT status, sequence FROM events WHERE id = ?")
@@ -2804,9 +2834,13 @@ mod tests {
             let pool = mem_pool().await;
             insert_event(&pool, 1, "TENTATIVE", 2).await;
 
-            apply_cancel_status_flip(&pool, 1)
-                .await
-                .expect("status flip on a non-CANCELLED event must succeed");
+            {
+                let mut conn = pool.acquire().await.expect("connection");
+                let flipped = apply_cancel_status_flip(&mut conn, 1)
+                    .await
+                    .expect("status flip on a non-CANCELLED event must succeed");
+                assert!(flipped, "a first cancel changes one row");
+            }
 
             let (status, seq): (String, i64) =
                 sqlx::query_as("SELECT status, sequence FROM events WHERE id = ?")
@@ -3264,6 +3298,23 @@ mod tests {
 
             assert_eq!(status_and_seq(&pool, 1).await, ("CANCELLED".into(), 3));
             assert_eq!(status_and_seq(&pool, 2).await, ("CANCELLED".into(), 6));
+        });
+    }
+
+    /// INT-09 / D-12: the flip helper reports whether it actually flipped, and
+    /// the sequence moves only once.
+    #[test]
+    fn int09_flip_conn_reports_whether_it_flipped() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CONFIRMED", 4, "2026-08-01", "2026-08-02").await;
+
+            let first = validate_and_flip_cancel(&pool, 1).await.expect("first");
+            let second = validate_and_flip_cancel(&pool, 1).await.expect("second");
+
+            assert!(first, "first call flips");
+            assert!(!second, "second call finds it already cancelled");
+            assert_eq!(status_and_seq(&pool, 1).await, ("CANCELLED".into(), 5));
         });
     }
 

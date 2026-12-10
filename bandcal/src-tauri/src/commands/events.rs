@@ -409,6 +409,10 @@ pub async fn update_event_status(
 /// M-8: read + validate + write in one transaction so the status transition is
 /// checked against the same snapshot it overwrites, and assert the UPDATE
 /// actually hit a row (`rows_affected`) instead of silently succeeding on none.
+///
+/// D-12: the change to CANCELLED runs the D-09 preflight (cancel ICS buildable
+/// from the stored dates) in the same transaction; a corrupt all-day event is
+/// refused and keeps status and sequence.
 async fn update_event_status_inner(db: &sqlx::SqlitePool, id: i64, status: String) -> Result<()> {
     log::info!("Event-Status geaendert: {} -> {}", id, status);
 
@@ -422,19 +426,28 @@ async fn update_event_status_inner(db: &sqlx::SqlitePool, id: i64, status: Strin
     let event_type: String = row.get("event_type");
     validate_event_status(&status, &event_type, Some(&current_status))?;
 
-    let result = sqlx::query(
-        "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
-         WHERE id = ?",
-    )
-    .bind(&status)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
+    if status == "CANCELLED" {
+        // INT-09 / D-12: the change to CANCELLED (final) goes through the shared
+        // flip helper on THIS transaction, so the D-09 preflight (can the cancel
+        // ICS be built from the stored dates?) and the flip (sequence + 1) see
+        // the same snapshot. `false` = already cancelled: no error, no bump.
+        // Never use the pool variant here: it would take a second connection.
+        crate::commands::mail::validate_and_flip_cancel_conn(&mut tx, id).await?;
+    } else {
+        let result = sqlx::query(
+            "UPDATE events SET status = ?, sequence = sequence + 1, updated_at = datetime('now') \
+             WHERE id = ?",
+        )
+        .bind(&status)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
 
-    if result.rows_affected() == 0 {
-        return Err(crate::error::AppError::Other(
-            "Termin nicht gefunden".to_string(),
-        ));
+        if result.rows_affected() == 0 {
+            return Err(crate::error::AppError::Other(
+                "Termin nicht gefunden".to_string(),
+            ));
+        }
     }
 
     tx.commit().await?;
@@ -1333,6 +1346,25 @@ mod tests {
                     "event {id} must stay untouched"
                 );
             }
+        });
+    }
+
+    /// INT-09 / D-12: a valid all-day event still cancels; the flip helper bumps
+    /// the sequence exactly once (no double bump from the generic UPDATE).
+    #[test]
+    fn int09_status_preflight_valid_all_day_flips_once() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_all_day_event_raw(&pool, 1, "CONFIRMED", 4, "2026-08-01", "2026-08-03").await;
+
+            update_event_status_inner(&pool, 1, "CANCELLED".to_string())
+                .await
+                .expect("valid all-day event must cancel");
+
+            assert_eq!(
+                int09_status_and_seq(&pool, 1).await,
+                ("CANCELLED".to_string(), 5)
+            );
         });
     }
 
