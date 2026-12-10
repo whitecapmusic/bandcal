@@ -1807,4 +1807,103 @@ mod tests {
             }
         });
     }
+
+    // ----- INT-08 / D-19: Cancelled-Selektor pro Mitglied -----
+
+    /// Legt einen CANCELLED-Termin (Seq 3, Typ `event_type`) und ein Mitglied mit
+    /// `role` an, dessen letzte gesendete Zeile ein REQUEST ist. Kein
+    /// `event_members`-Eintrag; den setzt der Aufrufer bei Bedarf.
+    async fn int08_seed_cancelled(
+        pool: &sqlx::SqlitePool,
+        event_id: i64,
+        event_type: &str,
+        member_id: i64,
+        role: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
+              VALUES (?, ?, 'E', '2099-01-01T10:00:00.000Z', '2099-01-01T12:00:00.000Z', ?, 'CANCELLED', 3)",
+        )
+        .bind(event_id)
+        .bind(format!("uid-{}", event_id))
+        .bind(event_type)
+        .execute(pool)
+        .await
+        .expect("event");
+        sqlx::query("INSERT INTO members (id, name, email, role, active) VALUES (?, 'M', ?, ?, 1)")
+            .bind(member_id)
+            .bind(format!("m{}@test.local", member_id))
+            .bind(role)
+            .execute(pool)
+            .await
+            .expect("member");
+        sqlx::query(
+            "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status) \
+              VALUES (?, ?, 2, 'REQUEST', 'sent')",
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .execute(pool)
+        .await
+        .expect("send log");
+    }
+
+    /// Der Selektor spiegelt den Empfaengerfilter von `send_cancel_core`: ein
+    /// inzwischen zum Manager gewordenes Mitglied mit offenem REQUEST macht den
+    /// Termin nicht waehlbar. Kontrolle: derselbe Aufbau mit Rolle Musiker wird
+    /// gewaehlt (sonst waere der Test leer).
+    #[test]
+    fn int08_cancelled_selector_ignores_manager_only() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed_cancelled(&pool, 1, "Gig", 1, "Manager").await;
+            int08_seed_cancelled(&pool, 2, "Gig", 2, "Musiker").await;
+
+            let ids = select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                .await
+                .expect("select");
+            assert!(!ids.contains(&1), "Manager-only darf nicht gewaehlt werden");
+            assert!(ids.contains(&2), "Kontrolle: Musiker wird gewaehlt");
+        });
+    }
+
+    /// Ein ausgetragenes Mitglied (keine `event_members`-Zeile) mit offenem
+    /// REQUEST schuldet weiter ein CANCEL: kein JOIN auf `event_members`.
+    #[test]
+    fn int08_cancelled_selector_without_event_members() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed_cancelled(&pool, 1, "Gig", 1, "Musiker").await;
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_members")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(rows, 0, "Fixture: keine event_members-Zeilen");
+
+            let ids = select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                .await
+                .expect("select");
+            assert!(ids.contains(&1), "ohne event_members trotzdem gewaehlt");
+        });
+    }
+
+    /// Typfilter: ein Termin eines nicht aktivierten Typs wird nicht gewaehlt,
+    /// derselbe Termin mit aktiviertem Typ schon.
+    #[test]
+    fn int08_cancelled_selector_respects_type_filter() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed_cancelled(&pool, 1, "Gig", 1, "Musiker").await;
+
+            let other = select_cancelled_mail_event_ids(&pool, &["probe".to_string()])
+                .await
+                .expect("select other type");
+            assert!(!other.contains(&1), "Typ nicht in der Liste");
+
+            let enabled = select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                .await
+                .expect("select enabled type");
+            assert!(enabled.contains(&1), "Kontrolle: aktivierter Typ");
+        });
+    }
 }

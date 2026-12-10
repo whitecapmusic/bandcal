@@ -3710,6 +3710,39 @@ mod tests {
         });
     }
 
+    /// D-18/D-19: all recipients hold a sent CANCEL; the sequence is bumped
+    /// again afterwards (e.g. a later edit). The event is not selected again and
+    /// the core sends nothing, everyone counts as skipped.
+    #[test]
+    fn int08_done_cancel_rebump_sends_nothing() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int08_cancel_fixture(&pool).await;
+            for id in [1, 2, 3] {
+                insert_log_row(&pool, 1, id, 3, "CANCEL", "sent", "2026-11-26 11:00:00").await;
+            }
+            sqlx::query("UPDATE events SET sequence = 4 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("re-bump");
+
+            let ids =
+                crate::commands::sync::select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                    .await
+                    .expect("select");
+            assert!(!ids.contains(&1), "done CANCELs must not be selected again");
+
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs");
+            assert!(rec.sent().is_empty(), "no second CANCEL");
+            assert_eq!((r.succeeded, r.failed, r.skipped), (0, 0, 3));
+        });
+    }
+
     // ----- INT-05: exactly one CANCEL per removal (D-05, D-06, D-18) -----
 
     /// Event 1 (CONFIRMED, seq 1) with Anna (1) and Bert (2), both assigned and
