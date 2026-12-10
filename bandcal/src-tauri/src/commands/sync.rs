@@ -735,8 +735,35 @@ fn type_placeholders(enabled_types: &[String]) -> String {
         .join(",")
 }
 
-/// NEUE Events: aktivierter Typ, zugeordnete Mitglieder, NICHT CANCELLED, noch
-/// kein erfolgreicher REQUEST-Versand. Berlin-kanonisches "jetzt" (IN-01): die
+/// INT-08 / D-09 "ausstehend" (P): das Event hat mindestens ein Mitglied, das der
+/// Versandkern anschreiben wuerde (zugeordnet, kein Manager, aktiv; Filter wie in
+/// `send_invitation_core`) und fuer das KEINE gesendete REQUEST-Zeile mit
+/// `sequence_sent >= events.sequence` existiert. Korreliert auf `e.id` /
+/// `e.sequence` der aeusseren Abfrage.
+const PENDING_MEMBER_SQL: &str = "\
+EXISTS ( \
+  SELECT 1 FROM event_members em \
+  INNER JOIN members m ON m.id = em.member_id \
+  WHERE em.event_id = e.id AND m.role != 'Manager' AND m.active = 1 \
+  AND NOT EXISTS ( \
+    SELECT 1 FROM event_send_log esl \
+    WHERE esl.event_id = e.id AND esl.member_id = m.id \
+    AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+    AND esl.sequence_sent >= e.sequence \
+  ) \
+)";
+
+/// INT-08 "schon eingeladen" (R): fuer das Event existiert irgendeine gesendete
+/// REQUEST-Zeile. Trennt NEW (noch keine) von UPDATED (mindestens eine).
+const ALREADY_INVITED_SQL: &str = "\
+EXISTS ( \
+  SELECT 1 FROM event_send_log esr \
+  WHERE esr.event_id = e.id AND esr.method = 'REQUEST' AND esr.status = 'sent' \
+)";
+
+/// NEUE Events: aktivierter Typ, NICHT CANCELLED, noch kein erfolgreicher
+/// REQUEST-Versand im Event und mindestens ein ausstehendes Mitglied (D-09, pro
+/// Mitglied statt eventweit). Berlin-kanonisches "jetzt" (IN-01): die
 /// SQLite-Uhrzeitfunktion lieferte UTC mit Leerzeichen und sortierte am selben
 /// Tag falsch gegen `end_at`.
 pub(crate) async fn select_new_mail_event_ids(
@@ -748,24 +775,26 @@ pub(crate) async fn select_new_mail_event_ids(
 
 /// Kern von [`select_new_mail_event_ids`] mit injizierbarem "jetzt".
 /// Bind-Reihenfolge: erst alle Typ-Platzhalter (stehen vorne im SQL), dann now.
+/// D-10: eine dauerhaft kaputte Adresse haelt das Event in der Auswahl (je Sync
+/// ein Versuch, kein Retry-Deckel).
 pub(crate) async fn select_new_mail_event_ids_at(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
     now_canonical: &str,
 ) -> sqlx::Result<Vec<i64>> {
     let sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-          INNER JOIN event_members em ON em.event_id = e.id \
-          WHERE LOWER(e.event_type) IN ({}) \
+        "SELECT e.id FROM events e \
+          WHERE LOWER(e.event_type) IN ({types}) \
           AND e.status != 'CANCELLED' \
           AND e.end_at >= ? \
-          AND NOT EXISTS ( \
-            SELECT 1 FROM event_send_log esl \
-            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-          )",
-        type_placeholders(enabled_types)
+          AND {pending} \
+          AND NOT {invited}",
+        types = type_placeholders(enabled_types),
+        pending = PENDING_MEMBER_SQL,
+        invited = ALREADY_INVITED_SQL,
     );
-    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, die uebrigen
+    // Fragmente sind Konstanten ohne Nutzereingabe; die Typen werden gebunden.
     let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
@@ -773,8 +802,14 @@ pub(crate) async fn select_new_mail_event_ids_at(
     q.bind(now_canonical).fetch_all(db).await
 }
 
-/// AKTUALISIERTE Events: aktivierter Typ, zugeordnete Mitglieder, NICHT
-/// CANCELLED, sequence > max sequence_sent. Berlin-kanonisches "jetzt".
+/// AKTUALISIERTE Events: aktivierter Typ, NICHT CANCELLED, bereits ein
+/// erfolgreicher REQUEST im Event und mindestens ein ausstehendes Mitglied
+/// (D-09: auch nachtraeglich Zugeordnete und frueher gescheiterte Empfaenger)
+/// ODER eine offene CANCEL-Pflicht (D-07, D-05: die letzte gesendete Zeile eines
+/// Mitglieds ist ein REQUEST und das Mitglied ist nicht mehr zugeordnet; so wird
+/// auch das Austragen des letzten Mitglieds ausgeloest). Kein Rollen-/Aktiv-Filter
+/// auf der Pflicht, der Versandkern filtert Ausgetragene ebenfalls nicht.
+/// Berlin-kanonisches "jetzt".
 pub(crate) async fn select_updated_mail_event_ids(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
@@ -784,28 +819,33 @@ pub(crate) async fn select_updated_mail_event_ids(
 }
 
 /// Kern von [`select_updated_mail_event_ids`] mit injizierbarem "jetzt".
+/// Bind-Reihenfolge wie beim New-Selektor; D-10 gilt ebenso.
 pub(crate) async fn select_updated_mail_event_ids_at(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
     now_canonical: &str,
 ) -> sqlx::Result<Vec<i64>> {
     let sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-          INNER JOIN event_members em ON em.event_id = e.id \
-          WHERE LOWER(e.event_type) IN ({}) \
+        "SELECT e.id FROM events e \
+          WHERE LOWER(e.event_type) IN ({types}) \
           AND e.status != 'CANCELLED' \
           AND e.end_at >= ? \
-          AND EXISTS ( \
-            SELECT 1 FROM event_send_log esl \
-            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-          ) \
-          AND e.sequence > ( \
-            SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
-            WHERE esl2.event_id = e.id AND esl2.method = 'REQUEST' AND esl2.status = 'sent' \
-          )",
-        type_placeholders(enabled_types)
+          AND {invited} \
+          AND ({pending} OR EXISTS ( \
+            SELECT 1 FROM event_send_log l \
+            WHERE l.event_id = e.id AND {last_sent_is_request} \
+            AND NOT EXISTS ( \
+              SELECT 1 FROM event_members emd \
+              WHERE emd.event_id = l.event_id AND emd.member_id = l.member_id \
+            ) \
+          ))",
+        types = type_placeholders(enabled_types),
+        pending = PENDING_MEMBER_SQL,
+        invited = ALREADY_INVITED_SQL,
+        last_sent_is_request = crate::commands::mail::LAST_SENT_IS_REQUEST_SQL,
     );
-    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, die uebrigen
+    // Fragmente sind Konstanten ohne Nutzereingabe; die Typen werden gebunden.
     let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
@@ -1313,6 +1353,247 @@ mod tests {
 
     fn q1hw_gig_types() -> Vec<String> {
         vec!["gig".to_string()]
+    }
+
+    // ----- INT-08: New-/Updated-Selektor pro Mitglied (D-09, D-07) -----
+
+    /// Injiziertes "jetzt" fuer die int08-Tests: alle Fixture-Events enden danach.
+    const INT08_NOW: &str = "2099-06-01T12:00:00.000Z";
+
+    /// Legt Mitglied `id` an (idempotent); E-Mail leitet sich aus der ID ab.
+    async fn int08_member(pool: &sqlx::SqlitePool, id: i64, role: &str, active: i64) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO members (id, name, email, role, active) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("M{id}"))
+        .bind(format!("m{id}@test.local"))
+        .bind(role)
+        .bind(active)
+        .execute(pool)
+        .await
+        .expect("member");
+    }
+
+    /// Seedet ein Gig-Event (CONFIRMED, Ende nach `INT08_NOW`) mit Sequenz
+    /// `seq`. `members`: (Mitglied-ID, Rolle, aktiv), alle dem Event zugeordnet.
+    /// `log`: (Mitglied-ID, Methode, Status, sequence_sent) in Einfuegereihenfolge;
+    /// Mitglieder, die nur im Log stehen, werden als aktive Musiker angelegt,
+    /// aber nicht zugeordnet (= ausgetragen).
+    async fn int08_seed(
+        pool: &sqlx::SqlitePool,
+        event_id: i64,
+        seq: i64,
+        members: &[(i64, &str, i64)],
+        log: &[(i64, &str, &str, i64)],
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
+              VALUES (?, ?, 'E', '2099-07-01T10:00:00.000Z', '2099-07-01T12:00:00.000Z', \
+              'Gig', 'CONFIRMED', ?)",
+        )
+        .bind(event_id)
+        .bind(format!("uid-{event_id}"))
+        .bind(seq)
+        .execute(pool)
+        .await
+        .expect("event");
+        for (id, role, active) in members {
+            int08_member(pool, *id, role, *active).await;
+            sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
+                .bind(event_id)
+                .bind(*id)
+                .execute(pool)
+                .await
+                .expect("event_member");
+        }
+        for (member_id, method, status, seq_sent) in log {
+            int08_member(pool, *member_id, "Musiker", 1).await;
+            sqlx::query(
+                "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status) \
+                  VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(event_id)
+            .bind(*member_id)
+            .bind(*seq_sent)
+            .bind(*method)
+            .bind(*status)
+            .execute(pool)
+            .await
+            .expect("send log");
+        }
+    }
+
+    /// (NEW-IDs, UPDATED-IDs) zum injizierten "jetzt".
+    async fn int08_selected(pool: &sqlx::SqlitePool) -> (Vec<i64>, Vec<i64>) {
+        let new = select_new_mail_event_ids_at(pool, &q1hw_gig_types(), INT08_NOW)
+            .await
+            .expect("new selector");
+        let updated = select_updated_mail_event_ids_at(pool, &q1hw_gig_types(), INT08_NOW)
+            .await
+            .expect("updated selector");
+        (new, updated)
+    }
+
+    /// Nur Manager und ein inaktiver Musiker verbleiben, das ausgetragene
+    /// Mitglied hat sein CANCEL schon erhalten: niemand ist ausstehend, keine
+    /// CANCEL-Pflicht offen -> kein Dauer-Feuern (D-07-Pruefauftrag).
+    #[test]
+    fn int08_no_pending_only_manager_or_inactive() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed(
+                &pool,
+                1,
+                2,
+                &[(1, "Manager", 1), (2, "Musiker", 0)],
+                &[(3, "REQUEST", "sent", 1), (3, "CANCEL", "sent", 2)],
+            )
+            .await;
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(
+                !new.contains(&1),
+                "Manager/inaktiv sind keine Empfaenger, NEW darf nicht feuern: {new:?}"
+            );
+            assert!(
+                !updated.contains(&1),
+                "Manager/inaktiv sind keine Empfaenger, UPDATED darf nicht feuern: {updated:?}"
+            );
+        });
+    }
+
+    /// Mitglied 1 hat die aktuelle Sequenz, Mitglied 2 wurde nachtraeglich
+    /// zugeordnet und hat nichts erhalten -> UPDATED waehlt das Event.
+    #[test]
+    fn int08_late_added_member_selected() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed(
+                &pool,
+                1,
+                1,
+                &[(1, "Musiker", 1), (2, "Musiker", 1)],
+                &[(1, "REQUEST", "sent", 1)],
+            )
+            .await;
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(
+                updated.contains(&1),
+                "nachtraeglich zugeordnetes Mitglied muss UPDATED ausloesen: {updated:?}"
+            );
+            assert!(!new.contains(&1), "bereits eingeladen, nicht NEW: {new:?}");
+        });
+    }
+
+    /// NEW und UPDATED sind disjunkt; die Zuordnung ist NEW, UPDATED, keine,
+    /// UPDATED (Event 4 haengt nur an der offenen CANCEL-Pflicht des
+    /// ausgetragenen Mitglieds 3, D-07).
+    #[test]
+    fn int08_new_and_updated_are_disjoint() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // 1: ausstehend, kein Log -> NEW
+            int08_seed(&pool, 1, 1, &[(1, "Musiker", 1)], &[]).await;
+            // 2: frueherer REQUEST bei seq 1, Event jetzt seq 2 -> UPDATED
+            int08_seed(
+                &pool,
+                2,
+                2,
+                &[(1, "Musiker", 1)],
+                &[(1, "REQUEST", "sent", 1)],
+            )
+            .await;
+            // 3: alle aktuell -> keine
+            int08_seed(
+                &pool,
+                3,
+                1,
+                &[(1, "Musiker", 1)],
+                &[(1, "REQUEST", "sent", 1)],
+            )
+            .await;
+            // 4: nur Manager verbleibt, Mitglied 3 hat REQUEST und wurde ausgetragen
+            int08_seed(
+                &pool,
+                4,
+                1,
+                &[(2, "Manager", 1)],
+                &[(3, "REQUEST", "sent", 1)],
+            )
+            .await;
+
+            let (mut new, mut updated) = int08_selected(&pool).await;
+            new.sort();
+            updated.sort();
+            assert!(
+                new.iter().all(|id| !updated.contains(id)),
+                "NEW und UPDATED muessen disjunkt sein: new={new:?} updated={updated:?}"
+            );
+            assert_eq!(new, vec![1], "NEW");
+            assert_eq!(updated, vec![2, 4], "UPDATED");
+        });
+    }
+
+    /// Die offene CANCEL-Pflicht umgeht die Filter aus D-11 nicht: abgesagte,
+    /// beendete und typ-deaktivierte Events bleiben draussen (diese Pflichten
+    /// loest der Sync nicht ab, vgl. D-20 in 09-05); Kontrolle: Event 4 wird
+    /// gewaehlt.
+    #[test]
+    fn int08_open_cancel_duty_respects_filters() {
+        block_on(async {
+            let pool = setup_pool().await;
+            for id in 1..=4 {
+                int08_seed(
+                    &pool,
+                    id,
+                    1,
+                    &[(2, "Manager", 1)],
+                    &[(3, "REQUEST", "sent", 1)],
+                )
+                .await;
+            }
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("cancel");
+            sqlx::query("UPDATE events SET end_at = '2099-01-01T00:00:00.000Z' WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("past");
+            sqlx::query("UPDATE events SET event_type = 'Sonstiges' WHERE id = 3")
+                .execute(&pool)
+                .await
+                .expect("type");
+            let (_, updated) = int08_selected(&pool).await;
+            assert_eq!(
+                updated,
+                vec![4],
+                "nur das ungefilterte Event 4 traegt die Pflicht in die Auswahl"
+            );
+        });
+    }
+
+    /// Ein fehlgeschlagener REQUEST zaehlt nicht als "eingeladen": das Event
+    /// bleibt NEW, nicht UPDATED.
+    #[test]
+    fn int08_failed_request_only_is_new() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed(
+                &pool,
+                1,
+                1,
+                &[(1, "Musiker", 1)],
+                &[(1, "REQUEST", "failed", 1)],
+            )
+            .await;
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(new.contains(&1), "nur REQUEST/failed -> NEW: {new:?}");
+            assert!(
+                !updated.contains(&1),
+                "nur REQUEST/failed -> nicht UPDATED: {updated:?}"
+            );
+        });
     }
 
     /// IN-01: mit injiziertem "jetzt" (2099) zaehlt Ende == jetzt und Ende
