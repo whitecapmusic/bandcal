@@ -273,6 +273,50 @@ pub(crate) async fn recipient_already_sent(
     Ok(count > 0)
 }
 
+/// INT-05 / D-05: the ONE definition of "the last sent row of the pair
+/// (event, member) is a REQUEST", i.e. the member holds an invitation that no
+/// later CANCEL has revoked — an open CANCEL obligation.
+///
+/// Written against the fixed alias `l` (table `event_send_log`); the inner
+/// subquery uses `l2`. Row `l` must be a `REQUEST`/`sent` row AND carry the
+/// highest `id` among all `sent` rows of the same (event_id, member_id) pair.
+/// The tie-break is `id`, never `sent_at` (second resolution, see MAIL-07).
+/// `failed`/`pending` rows are invisible to it: a failed CANCEL does not end
+/// the obligation.
+///
+/// Usage variants (follow-up plans stick to them):
+/// 1. with a "no `event_members` row" clause — removed-member selection of
+///    the invitation core (here) and the `OR EXISTS` of the updated selector;
+/// 2. without membership clause, without time filter — delete guard;
+/// 3. without membership clause, with `m.role != 'Manager'` — cancelled selector.
+///
+/// The guard in `partition_recipients` is the inverse (`last_sent_method`
+/// is `CANCEL` -> done).
+#[allow(dead_code)] // wired into the removed-member query in the next commit
+pub(crate) const LAST_SENT_IS_REQUEST_SQL: &str = "\
+l.method = 'REQUEST' AND l.status = 'sent' AND l.id = (\
+SELECT MAX(l2.id) FROM event_send_log l2 \
+WHERE l2.event_id = l.event_id AND l2.member_id = l.member_id AND l2.status = 'sent')";
+
+/// INT-05 / D-05: method (`REQUEST` or `CANCEL`) of the last *sent* row of the
+/// pair (event, member), picked by highest `id`; `None` without any sent row.
+/// The `Result` is NOT collapsed (fail-closed, like `recipient_already_sent`).
+pub(crate) async fn last_sent_method(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+    member_id: i64,
+) -> std::result::Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT method FROM event_send_log \
+         WHERE event_id = ? AND member_id = ? AND status = 'sent' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(event_id)
+    .bind(member_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// MAIL-08: did this member ever receive a *sent* REQUEST for this event?
 /// Drives the per-recipient `[AKTUALISIERT]` subject prefix. No sequence
 /// condition: any earlier successful REQUEST makes a re-send an update, and
@@ -339,7 +383,11 @@ fn event_recipients(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<EventRecipient> {
 /// progress `total` equals recipients minus skipped and the bar reaches 100 %.
 /// Returns `(to_send, skipped, guard_failed)`:
 /// - `to_send`: guard said Send,
-/// - `skipped`: count already sent at `>= min_seq` (reported, not in `total`),
+/// - `skipped`: count already up to date (reported, not in `total`). For
+///   `REQUEST` that means sent at `>= min_seq`; for `CANCEL` (INT-05 / D-05)
+///   the last sent row of the pair is already a `CANCEL` — independent of the
+///   sequence, so a later sequence bump never repeats a delivered CANCEL
+///   (`min_seq` is not evaluated for `CANCEL`),
 /// - `guard_failed`: the guard query errored — fail-closed (MAIL-04), the caller
 ///   counts them as failed (never sent, never skipped) with the German message.
 ///
@@ -357,16 +405,30 @@ pub(crate) async fn partition_recipients<T: Clone>(
     let mut guard_failed = Vec::new();
     for r in recipients {
         let member_id = member_id_of(r);
-        match guard_decision(recipient_already_sent(db, event_id, member_id, min_seq, method).await)
-        {
+        let already_done = if method == "CANCEL" {
+            last_sent_method(db, event_id, member_id)
+                .await
+                .map(|m| m.as_deref() == Some("CANCEL"))
+        } else {
+            recipient_already_sent(db, event_id, member_id, min_seq, method).await
+        };
+        match guard_decision(already_done) {
             GuardDecision::Skip => {
-                log::debug!(
-                    "Ueberspringe {} fuer member_id={}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                    method,
-                    member_id,
-                    min_seq,
-                    event_id
-                );
+                if method == "CANCEL" {
+                    log::debug!(
+                        "Ueberspringe CANCEL fuer member_id={}: letzte gesendete Nachricht ist bereits eine Absage (Event {})",
+                        member_id,
+                        event_id
+                    );
+                } else {
+                    log::debug!(
+                        "Ueberspringe {} fuer member_id={}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                        method,
+                        member_id,
+                        min_seq,
+                        event_id
+                    );
+                }
                 skipped += 1;
             }
             GuardDecision::Send => to_send.push(r.clone()),
@@ -1852,8 +1914,9 @@ async fn expanded_cancel_recipients_and_attendees(
 /// event a no-op UPDATE (0 rows affected), so `sequence` is not bumped a
 /// second time. This guard is NOT meant to stop legitimate resend attempts
 /// to members whose CANCEL previously failed — that is the per-member
-/// duplicate guard in `send_cancel_inner` (`sequence_sent >= event_seq`),
-/// which is untouched by this function.
+/// duplicate guard in `send_cancel_inner` (INT-05: the last sent row of the
+/// member is already a CANCEL; failed CANCELs stay owed), which is untouched
+/// by this function.
 ///
 /// Extracted as a standalone helper so this guard can be regression-tested
 /// directly, without a live SMTP connection — see
@@ -2065,8 +2128,9 @@ pub(crate) async fn send_cancel_core(
         // MAIL-03 / L-2: idempotent against retries (extracted, see
         // `apply_cancel_status_flip`). NOT meant to stop legitimate resend
         // attempts to members whose CANCEL previously failed — that is the
-        // per-member duplicate guard below (`sequence_sent >= event_seq`),
-        // which is untouched.
+        // per-member duplicate guard below (INT-05 / D-18: last sent row of
+        // the member is already a CANCEL -> skipped, a removed member who
+        // already got theirs is not told twice), which is untouched.
         // D-09: validate everything build_ics needs BEFORE the irreversible
         // flip, so a corrupt event stays unchanged ("nicht abgesagt").
         validate_and_flip_cancel(db, event_id).await?;
@@ -3642,6 +3706,37 @@ mod tests {
                 .await
                 .expect("event status");
             assert_eq!(status, "CANCELLED");
+        });
+    }
+
+    /// D-05: the last sent row is picked by highest `id`, not by `sent_at`;
+    /// failed rows are invisible.
+    #[test]
+    fn int05_last_sent_method_picks_highest_id() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            insert_member(&pool, 2, "Bert", "bert@band.de", "Musiker", 1).await;
+            let ts = "2026-11-26 10:00:00";
+            // Anna: REQUEST then CANCEL within the same second -> CANCEL (id wins).
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", ts).await;
+            insert_log_row(&pool, 1, 1, 2, "CANCEL", "sent", ts).await;
+            // Bert: only failed rows -> None.
+            insert_log_row(&pool, 1, 2, 1, "REQUEST", "failed", ts).await;
+            insert_log_row(&pool, 1, 2, 1, "CANCEL", "failed", ts).await;
+
+            assert_eq!(
+                last_sent_method(&pool, 1, 1).await.unwrap().as_deref(),
+                Some("CANCEL")
+            );
+            assert_eq!(last_sent_method(&pool, 1, 2).await.unwrap(), None);
+            // A later sent REQUEST with an EARLIER sent_at still wins by id.
+            insert_log_row(&pool, 1, 1, 3, "REQUEST", "sent", "2026-11-26 09:00:00").await;
+            assert_eq!(
+                last_sent_method(&pool, 1, 1).await.unwrap().as_deref(),
+                Some("REQUEST")
+            );
         });
     }
 
