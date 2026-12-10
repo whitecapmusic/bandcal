@@ -960,6 +960,33 @@ async fn pull_and_reconcile_events(
 
         let mut cancelled_count = 0usize;
         for ev_id in &forwarded_event_ids {
+            // 0) INT-09 (D-13): Preflight VOR dem Remote-DELETE. Laesst sich das
+            //    Absage-ICS nicht bauen (kaputte Ganztagsdaten), bleibt der Termin
+            //    aktiv: kein Remote-DELETE der Kopie, kein Flip, kein
+            //    suppressed_at. Der Fehler in `errors` und `cascade_incomplete`
+            //    verhindern den CTag. Einen erneuten Versuch gibt es nicht (D-22,
+            //    siehe Step A/B unten).
+            match cancel_preflight_error(db, *ev_id).await {
+                Ok(Some(text)) => {
+                    errors.push(format!(
+                        "Termin {} wurde nicht abgesagt (iCloud-Quelle entfernt): {}",
+                        ev_id, text
+                    ));
+                    cascade_incomplete = true;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!(
+                        "Zombie cascade: Preflight fuer Event {} fehlgeschlagen: {}",
+                        ev_id,
+                        e
+                    );
+                    cascade_incomplete = true;
+                    continue;
+                }
+            }
+
             // 1) Y@bandcal-Mirror auf iCloud loeschen, sofern wir je gepusht
             //    haben. caldav_push_log traegt ausschliesslich erfolgreiche
             //    PUTs (Schema: 20260301000008_caldav_push_tracking.sql) -
@@ -1058,31 +1085,25 @@ async fn pull_and_reconcile_events(
             // 2) Status auf CANCELLED + sequence++ -> Mail-Loop (:2191)
             //    picked das automatisch auf und sendet CANCEL an alle
             //    Mitglieder mit prior REQUEST (Join auf event_send_log).
-            //    H-1: `AND status != 'CANCELLED'` guard. Ohne ihn wird ein bereits
-            //    abgesagtes Event bei JEDEM Sync erneut gebumpt (die iCloud-Quelle
-            //    bleibt ja dauerhaft weg, also wird es jedes Mal re-selektiert) ->
-            //    der Mail-Loop erkennt die hoehere Sequenz und verschickt endlos
-            //    erneut CANCEL-Mails. Mit dem Guard ist die Re-Selektion ein No-op.
-            let cancel_result = match sqlx::query(
-                "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-                 updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status != 'CANCELLED'",
-            )
-            .bind(ev_id)
-            .execute(db)
-            .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    log::warn!(
+            //    H-1: Idempotenz-Guard. Ohne ihn wird ein bereits abgesagtes Event
+            //    bei JEDEM Sync erneut gebumpt (die iCloud-Quelle bleibt ja
+            //    dauerhaft weg, also wird es jedes Mal re-selektiert) -> der
+            //    Mail-Loop erkennt die hoehere Sequenz und verschickt endlos
+            //    erneut CANCEL-Mails. Der Guard lebt jetzt im Flip-Helfer
+            //    `validate_and_flip_cancel` (bereits abgesagt -> Ok(false), No-op).
+            let newly_cancelled =
+                match crate::commands::mail::validate_and_flip_cancel(db, *ev_id).await {
+                    Ok(flipped) => flipped,
+                    Err(e) => {
+                        log::warn!(
                         "Zombie cascade: UPDATE events CANCELLED fuer Event {} fehlgeschlagen: {}",
                         ev_id,
                         e
                     );
-                    cascade_incomplete = true;
-                    continue;
-                }
-            };
-            let newly_cancelled = cancel_result.rows_affected() > 0;
+                        cascade_incomplete = true;
+                        continue;
+                    }
+                };
 
             // 3) Re-Import-Schutz: Auto-Import-Filter (:544-548) skippt
             //    suppressed Forwards. Tragender Mechanismus.
@@ -1142,6 +1163,10 @@ async fn pull_and_reconcile_events(
             );
         }
 
+        // INT-09 / D-22: ein per Preflight abgelehnter Termin (kaputte Ganztagsdaten)
+        // verliert hier seinen Forward und die Quelle. Es gibt keinen erneuten
+        // Versuch; der Termin bleibt aktiv, die Meldung in `errors` erscheint
+        // einmalig. Siehe Test int09_zombie_flip_second_run_has_no_candidate.
         // Step A: Delete orphaned icloud_event_forwards for zombie events
         let forwards_sql = "DELETE FROM icloud_event_forwards WHERE icloud_event_id IN (\
              SELECT id FROM icloud_events WHERE start_at >= ? AND start_at < ? \
@@ -10663,11 +10688,19 @@ mod tests {
                 "Lauf 1: {:?}",
                 first.errors
             );
-            let forwards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM icloud_event_forwards")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-            assert_eq!(forwards, 0, "Step A hat den Forward entfernt");
+            let forwards: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(forwards, 0, "Step A hat den Forward von Termin 1 entfernt");
+            let sources: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM icloud_events WHERE uid = 'src-x'")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(sources, 0, "Step B hat die Quelle entfernt");
 
             let second = sync_caldav_inner(&pool, &no_cancel()).await.expect("run 2");
             assert!(
