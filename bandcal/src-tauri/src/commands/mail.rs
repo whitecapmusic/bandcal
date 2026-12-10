@@ -273,6 +273,49 @@ pub(crate) async fn recipient_already_sent(
     Ok(count > 0)
 }
 
+/// INT-05 / D-05: the ONE definition of "the last sent row of the pair
+/// (event, member) is a REQUEST", i.e. the member holds an invitation that no
+/// later CANCEL has revoked — an open CANCEL obligation.
+///
+/// Written against the fixed alias `l` (table `event_send_log`); the inner
+/// subquery uses `l2`. Row `l` must be a `REQUEST`/`sent` row AND carry the
+/// highest `id` among all `sent` rows of the same (event_id, member_id) pair.
+/// The tie-break is `id`, never `sent_at` (second resolution, see MAIL-07).
+/// `failed`/`pending` rows are invisible to it: a failed CANCEL does not end
+/// the obligation.
+///
+/// Usage variants (follow-up plans stick to them):
+/// 1. with a "no `event_members` row" clause — removed-member selection of
+///    the invitation core (here) and the `OR EXISTS` of the updated selector;
+/// 2. without membership clause, without time filter — delete guard;
+/// 3. without membership clause, with `m.role != 'Manager'` — cancelled selector.
+///
+/// The guard in `partition_recipients` is the inverse (`last_sent_method`
+/// is `CANCEL` -> done).
+pub(crate) const LAST_SENT_IS_REQUEST_SQL: &str = "\
+l.method = 'REQUEST' AND l.status = 'sent' AND l.id = (\
+SELECT MAX(l2.id) FROM event_send_log l2 \
+WHERE l2.event_id = l.event_id AND l2.member_id = l.member_id AND l2.status = 'sent')";
+
+/// INT-05 / D-05: method (`REQUEST` or `CANCEL`) of the last *sent* row of the
+/// pair (event, member), picked by highest `id`; `None` without any sent row.
+/// The `Result` is NOT collapsed (fail-closed, like `recipient_already_sent`).
+pub(crate) async fn last_sent_method(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+    member_id: i64,
+) -> std::result::Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT method FROM event_send_log \
+         WHERE event_id = ? AND member_id = ? AND status = 'sent' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(event_id)
+    .bind(member_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// MAIL-08: did this member ever receive a *sent* REQUEST for this event?
 /// Drives the per-recipient `[AKTUALISIERT]` subject prefix. No sequence
 /// condition: any earlier successful REQUEST makes a re-send an update, and
@@ -339,7 +382,11 @@ fn event_recipients(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<EventRecipient> {
 /// progress `total` equals recipients minus skipped and the bar reaches 100 %.
 /// Returns `(to_send, skipped, guard_failed)`:
 /// - `to_send`: guard said Send,
-/// - `skipped`: count already sent at `>= min_seq` (reported, not in `total`),
+/// - `skipped`: count already up to date (reported, not in `total`). For
+///   `REQUEST` that means sent at `>= min_seq`; for `CANCEL` (INT-05 / D-05)
+///   the last sent row of the pair is already a `CANCEL` — independent of the
+///   sequence, so a later sequence bump never repeats a delivered CANCEL
+///   (`min_seq` is not evaluated for `CANCEL`),
 /// - `guard_failed`: the guard query errored — fail-closed (MAIL-04), the caller
 ///   counts them as failed (never sent, never skipped) with the German message.
 ///
@@ -357,16 +404,30 @@ pub(crate) async fn partition_recipients<T: Clone>(
     let mut guard_failed = Vec::new();
     for r in recipients {
         let member_id = member_id_of(r);
-        match guard_decision(recipient_already_sent(db, event_id, member_id, min_seq, method).await)
-        {
+        let already_done = if method == "CANCEL" {
+            last_sent_method(db, event_id, member_id)
+                .await
+                .map(|m| m.as_deref() == Some("CANCEL"))
+        } else {
+            recipient_already_sent(db, event_id, member_id, min_seq, method).await
+        };
+        match guard_decision(already_done) {
             GuardDecision::Skip => {
-                log::debug!(
-                    "Ueberspringe {} fuer member_id={}: bereits gesendet bei Sequenz >= {} fuer Event {}",
-                    method,
-                    member_id,
-                    min_seq,
-                    event_id
-                );
+                if method == "CANCEL" {
+                    log::debug!(
+                        "Ueberspringe CANCEL fuer member_id={}: letzte gesendete Nachricht ist bereits eine Absage (Event {})",
+                        member_id,
+                        event_id
+                    );
+                } else {
+                    log::debug!(
+                        "Ueberspringe {} fuer member_id={}: bereits gesendet bei Sequenz >= {} fuer Event {}",
+                        method,
+                        member_id,
+                        min_seq,
+                        event_id
+                    );
+                }
                 skipped += 1;
             }
             GuardDecision::Send => to_send.push(r.clone()),
@@ -1309,24 +1370,29 @@ pub(crate) async fn send_invitation_core(
     .fetch_all(db)
     .await?;
 
-    // BE-ERR-02 / D-01: removed-member CANCEL diff.
-    // Members who got a successful REQUEST mail in the past but are no longer
-    // in event_members. They must receive a METHOD:CANCEL ICS so their calendar
-    // clients drop the event. NOTE: deliberately NO `m.active = 1` filter — an
-    // inactive ex-member still deserves the cancellation (D-01).
-    let removed_members = sqlx::query(
+    // BE-ERR-02 / D-01 + INT-05 / D-05, D-06: removed-member CANCEL diff.
+    // Members whose LAST sent row is a REQUEST (an open CANCEL obligation, see
+    // `LAST_SENT_IS_REQUEST_SQL`) and who are no longer in event_members. They
+    // must receive a METHOD:CANCEL ICS so their calendar clients drop the
+    // event; a member whose CANCEL was already delivered is not selected
+    // again. NOTE: deliberately NO `m.active = 1` filter — an inactive
+    // ex-member still deserves the cancellation (D-01).
+    // AssertSqlSafe: the only interpolated part is the constant
+    // `LAST_SENT_IS_REQUEST_SQL` (no user input); `event_id` is bound.
+    let sql_removed = format!(
         "SELECT DISTINCT m.id, m.name, m.email, m.role \
-         FROM members m \
-         JOIN event_send_log esl ON esl.member_id = m.id \
-         WHERE esl.event_id = ? \
-           AND esl.method = 'REQUEST' \
-           AND esl.status = 'sent' \
-           AND m.id NOT IN (SELECT member_id FROM event_members WHERE event_id = ?)",
-    )
-    .bind(event_id)
-    .bind(event_id)
-    .fetch_all(db)
-    .await?;
+         FROM event_send_log l \
+         JOIN members m ON m.id = l.member_id \
+         WHERE l.event_id = ? \
+           AND {LAST_SENT_IS_REQUEST_SQL} \
+           AND NOT EXISTS (SELECT 1 FROM event_members em \
+                           WHERE em.event_id = l.event_id AND em.member_id = l.member_id) \
+         ORDER BY m.id"
+    );
+    let removed_members = sqlx::query(sqlx::AssertSqlSafe(sql_removed))
+        .bind(event_id)
+        .fetch_all(db)
+        .await?;
 
     // `SqliteRow` is not `Clone`; `partition_recipients` needs an owned,
     // cloneable recipient (MAIL-06).
@@ -1852,8 +1918,9 @@ async fn expanded_cancel_recipients_and_attendees(
 /// event a no-op UPDATE (0 rows affected), so `sequence` is not bumped a
 /// second time. This guard is NOT meant to stop legitimate resend attempts
 /// to members whose CANCEL previously failed — that is the per-member
-/// duplicate guard in `send_cancel_inner` (`sequence_sent >= event_seq`),
-/// which is untouched by this function.
+/// duplicate guard in `send_cancel_inner` (INT-05: the last sent row of the
+/// member is already a CANCEL; failed CANCELs stay owed), which is untouched
+/// by this function.
 ///
 /// Extracted as a standalone helper so this guard can be regression-tested
 /// directly, without a live SMTP connection — see
@@ -2065,8 +2132,9 @@ pub(crate) async fn send_cancel_core(
         // MAIL-03 / L-2: idempotent against retries (extracted, see
         // `apply_cancel_status_flip`). NOT meant to stop legitimate resend
         // attempts to members whose CANCEL previously failed — that is the
-        // per-member duplicate guard below (`sequence_sent >= event_seq`),
-        // which is untouched.
+        // per-member duplicate guard below (INT-05 / D-18: last sent row of
+        // the member is already a CANCEL -> skipped, a removed member who
+        // already got theirs is not told twice), which is untouched.
         // D-09: validate everything build_ics needs BEFORE the irreversible
         // flip, so a corrupt event stays unchanged ("nicht abgesagt").
         validate_and_flip_cancel(db, event_id).await?;
@@ -3511,6 +3579,305 @@ mod tests {
                     (1, "CANCEL".to_string(), "sent".to_string(), 3),
                     (2, "CANCEL".to_string(), "failed".to_string(), 3),
                 ]
+            );
+        });
+    }
+
+    // ----- INT-05: exactly one CANCEL per removal (D-05, D-06, D-18) -----
+
+    /// Event 1 (CONFIRMED, seq 1) with Anna (1) and Bert (2), both assigned and
+    /// both already holding a sent REQUEST at seq 1.
+    async fn int05_fixture(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 1, "CONFIRMED", 1).await;
+        for (id, name, email) in [(1, "Anna", "anna@band.de"), (2, "Bert", "bert@band.de")] {
+            insert_member(pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(pool, 1, id).await;
+            insert_log_row(pool, 1, id, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+        }
+    }
+
+    /// Remove `member_id` from the event (what the UI does on "austragen").
+    async fn int05_unassign(pool: &sqlx::SqlitePool, member_id: i64) {
+        sqlx::query("DELETE FROM event_members WHERE event_id = 1 AND member_id = ?")
+            .bind(member_id)
+            .execute(pool)
+            .await
+            .expect("unassign member");
+    }
+
+    async fn int05_set_sequence(pool: &sqlx::SqlitePool, seq: i64) {
+        sqlx::query("UPDATE events SET sequence = ? WHERE id = 1")
+            .bind(seq)
+            .execute(pool)
+            .await
+            .expect("set sequence");
+    }
+
+    /// One invitation-core run against `settings`; returns the result and the
+    /// messages the fake transport accepted.
+    async fn int05_run_invitation(
+        pool: &sqlx::SqlitePool,
+        sender: &RecordingSender,
+    ) -> (SendResult, Vec<Recorded>) {
+        let settings = unreachable_smtp_settings();
+        let emit = |_: &SendProgress| {};
+        let r = send_invitation_core(pool, &emit, 1, Some(sender), Some(&settings))
+            .await
+            .expect("invitation core runs");
+        (r, sender.sent())
+    }
+
+    fn int05_count(sent: &[Recorded], method: &str, addr: &str) -> usize {
+        sent.iter()
+            .filter(|m| m.method == method && m.to == vec![addr.to_string()])
+            .count()
+    }
+
+    async fn int05_cancel_rows_for(pool: &sqlx::SqlitePool, member_id: i64, status: &str) -> usize {
+        send_log_rows(pool, 1)
+            .await
+            .into_iter()
+            .filter(|r| r.0 == member_id && r.1 == "CANCEL" && r.2 == status)
+            .count()
+    }
+
+    /// Scenario (a) / ROADMAP SC1: a delivered CANCEL stays delivered across
+    /// later sequence bumps.
+    #[test]
+    fn int05_no_second_cancel_after_sequence_bump() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+
+            let rec1 = RecordingSender::new();
+            let (_, sent1) = int05_run_invitation(&pool, &rec1).await;
+            assert_eq!(
+                int05_count(&sent1, "CANCEL", "anna@band.de"),
+                1,
+                "run 1 sends exactly one CANCEL to the removed member"
+            );
+
+            int05_set_sequence(&pool, 3).await;
+            let rec2 = RecordingSender::new();
+            let (_, sent2) = int05_run_invitation(&pool, &rec2).await;
+            assert_eq!(
+                int05_count(&sent2, "CANCEL", "anna@band.de"),
+                0,
+                "run 2 (after a sequence bump) must not repeat the CANCEL"
+            );
+            assert_eq!(
+                int05_count(&sent2, "REQUEST", "bert@band.de"),
+                1,
+                "Bert still gets his REQUEST update"
+            );
+            assert_eq!(int05_cancel_rows_for(&pool, 1, "sent").await, 1);
+        });
+    }
+
+    /// D-18: cancelling the event later does not send the removed member a
+    /// second CANCEL; the remaining member gets theirs.
+    #[test]
+    fn int05_cancel_after_removal() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+            let rec1 = RecordingSender::new();
+            int05_run_invitation(&pool, &rec1).await;
+
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+            let r = send_cancel_core(&pool, &emit, 1, None, true, Some(&rec), Some(&settings))
+                .await
+                .expect("cancel core runs");
+
+            let sent = rec.sent();
+            assert_eq!(
+                sent.len(),
+                1,
+                "only Bert gets a CANCEL, got messages to {:?}",
+                sent.iter().map(|m| m.to.clone()).collect::<Vec<_>>()
+            );
+            assert_eq!(sent[0].method, "CANCEL");
+            assert_eq!(sent[0].to, vec!["bert@band.de".to_string()]);
+            assert_eq!((r.succeeded, r.skipped), (1, 1));
+            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("event status");
+            assert_eq!(status, "CANCELLED");
+        });
+    }
+
+    /// A member whose CANCEL is already delivered is neither a recipient nor
+    /// counted as skipped by the invitation core (the selection drops them).
+    #[test]
+    fn int05_done_cancel_is_not_a_recipient() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 3).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            // Anna: invited at seq 1, cancelled at seq 2, no longer assigned.
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            insert_log_row(&pool, 1, 1, 2, "CANCEL", "sent", "2026-11-26 11:00:00").await;
+
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("invitation core runs");
+
+            assert_eq!(
+                (r.succeeded, r.failed, r.skipped),
+                (0, 0, 0),
+                "a done CANCEL is not selected, so it is not even skipped"
+            );
+            assert!(rec.sent().is_empty());
+            assert!(emitted.lock().unwrap().is_empty());
+        });
+    }
+
+    /// Scenario (b): removed -> CANCEL, re-invited -> REQUEST, removed again ->
+    /// exactly one more CANCEL, and no further one afterwards.
+    #[test]
+    fn int05_reentry_gets_exactly_one_more_cancel() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+            let (_, sent) = int05_run_invitation(&pool, &RecordingSender::new()).await;
+            assert_eq!(int05_count(&sent, "CANCEL", "anna@band.de"), 1);
+
+            // Re-assigned: she gets a REQUEST again.
+            insert_event_member(&pool, 1, 1).await;
+            int05_set_sequence(&pool, 3).await;
+            let (_, sent) = int05_run_invitation(&pool, &RecordingSender::new()).await;
+            assert_eq!(int05_count(&sent, "REQUEST", "anna@band.de"), 1);
+            assert_eq!(int05_count(&sent, "CANCEL", "anna@band.de"), 0);
+
+            // Removed again: exactly one more CANCEL.
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 4).await;
+            let (_, sent) = int05_run_invitation(&pool, &RecordingSender::new()).await;
+            assert_eq!(
+                int05_count(&sent, "CANCEL", "anna@band.de"),
+                1,
+                "the second removal is owed one CANCEL"
+            );
+
+            int05_set_sequence(&pool, 5).await;
+            let (_, sent) = int05_run_invitation(&pool, &RecordingSender::new()).await;
+            assert_eq!(int05_count(&sent, "CANCEL", "anna@band.de"), 0);
+            assert_eq!(int05_cancel_rows_for(&pool, 1, "sent").await, 2);
+        });
+    }
+
+    /// Re-assigned and removed again BEFORE the next send: she never got the
+    /// new REQUEST, so no second CANCEL is owed.
+    #[test]
+    fn int05_reentry_removed_before_send_gets_no_cancel() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+            int05_run_invitation(&pool, &RecordingSender::new()).await;
+
+            insert_event_member(&pool, 1, 1).await;
+            int05_set_sequence(&pool, 3).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 4).await;
+
+            let (_, sent) = int05_run_invitation(&pool, &RecordingSender::new()).await;
+            assert_eq!(
+                sent.iter()
+                    .filter(|m| m.to == vec!["anna@band.de".to_string()])
+                    .count(),
+                0,
+                "no message to Anna at all"
+            );
+            assert_eq!(int05_cancel_rows_for(&pool, 1, "sent").await, 1);
+        });
+    }
+
+    /// A failed CANCEL does not end the obligation; the next run retries.
+    #[test]
+    fn int05_failed_cancel_keeps_obligation() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+
+            let failing = RecordingSender::failing(&["anna@band.de"]);
+            let (r, sent) = int05_run_invitation(&pool, &failing).await;
+            assert_eq!(int05_count(&sent, "CANCEL", "anna@band.de"), 0);
+            assert!(r.failed >= 1);
+            assert_eq!(int05_cancel_rows_for(&pool, 1, "failed").await, 1);
+            assert_eq!(int05_cancel_rows_for(&pool, 1, "sent").await, 0);
+
+            let (_, sent) = int05_run_invitation(&pool, &RecordingSender::new()).await;
+            assert_eq!(
+                int05_count(&sent, "CANCEL", "anna@band.de"),
+                1,
+                "the retry delivers the CANCEL"
+            );
+            assert_eq!(int05_cancel_rows_for(&pool, 1, "sent").await, 1);
+        });
+    }
+
+    /// D-01 (old phase) stays: an inactive removed member still gets the CANCEL.
+    #[test]
+    fn int05_inactive_removed_member_still_gets_cancel() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            sqlx::query("UPDATE members SET active = 0 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("deactivate member");
+            int05_set_sequence(&pool, 2).await;
+
+            let (_, sent) = int05_run_invitation(&pool, &RecordingSender::new()).await;
+            assert_eq!(int05_count(&sent, "CANCEL", "anna@band.de"), 1);
+        });
+    }
+
+    /// D-05: the last sent row is picked by highest `id`, not by `sent_at`;
+    /// failed rows are invisible.
+    #[test]
+    fn int05_last_sent_method_picks_highest_id() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            insert_member(&pool, 2, "Bert", "bert@band.de", "Musiker", 1).await;
+            let ts = "2026-11-26 10:00:00";
+            // Anna: REQUEST then CANCEL within the same second -> CANCEL (id wins).
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", ts).await;
+            insert_log_row(&pool, 1, 1, 2, "CANCEL", "sent", ts).await;
+            // Bert: only failed rows -> None.
+            insert_log_row(&pool, 1, 2, 1, "REQUEST", "failed", ts).await;
+            insert_log_row(&pool, 1, 2, 1, "CANCEL", "failed", ts).await;
+
+            assert_eq!(
+                last_sent_method(&pool, 1, 1).await.unwrap().as_deref(),
+                Some("CANCEL")
+            );
+            assert_eq!(last_sent_method(&pool, 1, 2).await.unwrap(), None);
+            // A later sent REQUEST with an EARLIER sent_at still wins by id.
+            insert_log_row(&pool, 1, 1, 3, "REQUEST", "sent", "2026-11-26 09:00:00").await;
+            assert_eq!(
+                last_sent_method(&pool, 1, 1).await.unwrap().as_deref(),
+                Some("REQUEST")
             );
         });
     }
