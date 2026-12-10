@@ -3050,7 +3050,7 @@ pub(crate) async fn apply_icloud_changes_inner_at(
 
     let mut modified_count: usize = 0;
     let mut cancelled_count: usize = 0;
-    let warnings: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
 
     for row in &rows {
         let icloud_event_id: i64 = row.get("icloud_event_id");
@@ -3068,16 +3068,23 @@ pub(crate) async fn apply_icloud_changes_inner_at(
                 continue;
             }
 
-            // iCloud event deleted -> cancel BandCal event (guard: only if not already cancelled)
-            let result = sqlx::query(
-                "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-                 updated_at = datetime('now') WHERE id = ? AND status != 'CANCELLED'",
-            )
-            .bind(bandcal_event_id)
-            .execute(db)
-            .await?;
-
-            if result.rows_affected() > 0 {
+            // iCloud event deleted -> cancel BandCal event. INT-09 (D-12/D-13):
+            // zuerst der Preflight (CANCEL-ICS baubar?), dann der Flip nur ueber
+            // den gemeinsamen Helfer. Ein bereits abgesagter Termin liefert
+            // `None` bzw. `Ok(false)`: kein Zaehler, keine Warnung.
+            if let Some(text) = cancel_preflight_error(db, bandcal_event_id).await? {
+                log::warn!(
+                    "iCloud-Event geloescht, BandCal Event {} nicht abgesagt: {}",
+                    bandcal_event_id,
+                    text
+                );
+                warnings.push(format!(
+                    "Termin {} wurde nicht abgesagt (iCloud-Termin gelöscht): {}",
+                    bandcal_event_id, text
+                ));
+                continue;
+            }
+            if crate::commands::mail::validate_and_flip_cancel(db, bandcal_event_id).await? {
                 log::info!(
                     "iCloud-Event geloescht -> BandCal Event {} auf CANCELLED gesetzt",
                     bandcal_event_id
