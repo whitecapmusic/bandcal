@@ -719,6 +719,26 @@ fn nl2br(s: &str) -> String {
     s.replace('\n', "<br>")
 }
 
+/// Build a header mailbox from a display name and an address (D-14).
+///
+/// Never parses free text: the address is parsed on its own and the name is
+/// attached with `Mailbox::new`, so commas, `@`, brackets, quotes, colons and
+/// semicolons in a name are encoded by lettre instead of breaking the parse or
+/// being dropped. CR and LF are removed from the name (SMTP header-injection
+/// guard, K-4); the name is trimmed, and an empty result yields a mailbox
+/// without display name (never an empty one in the header).
+pub(crate) fn build_mailbox(name: &str, email: &str) -> Result<lettre::message::Mailbox> {
+    let address: lettre::Address = email.trim().parse()?;
+    let name = crate::ics::strip_crlf(name);
+    let name = name.trim();
+    let display = if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    };
+    Ok(lettre::message::Mailbox::new(display, address))
+}
+
 /// Build a lettre::Message with the correct MIME structure for cross-client
 /// calendar Accept/Decline buttons.
 ///
@@ -745,23 +765,10 @@ fn build_mime_email(
 ) -> std::result::Result<lettre::Message, AppError> {
     use lettre::message::{header::ContentType, Attachment, Message, MultiPart, SinglePart};
 
-    // Strip CR/LF from user-controlled display names to prevent SMTP header
-    // injection via event titles / member names (K-4). The Mailbox parser also
-    // rejects CRLF, but sanitizing first avoids a spurious parse error.
-    let from_name = crate::ics::strip_crlf(from_name);
-    let to_name = crate::ics::strip_crlf(to_name);
-
-    let from_mailbox: lettre::message::Mailbox = if from_name.trim().is_empty() {
-        from.parse()?
-    } else {
-        format!("{} <{}>", from_name.trim(), from.trim()).parse()?
-    };
-
-    let to_mailbox: lettre::message::Mailbox = if to_name.trim().is_empty() {
-        to_email.parse()?
-    } else {
-        format!("{} <{}>", to_name.trim(), to_email.trim()).parse()?
-    };
+    // From and To are built structurally (D-14). The CR/LF protection against
+    // SMTP header injection (K-4) lives in `build_mailbox`.
+    let from_mailbox = build_mailbox(from_name, from)?;
+    let to_mailbox = build_mailbox(to_name, to_email)?;
 
     // text/calendar content type with method parameter
     let cal_ct = ContentType::parse(&format!("text/calendar; charset=utf-8; method={}", method))
@@ -2469,10 +2476,9 @@ mod tests {
 
     #[test]
     fn test_build_mime_email_strips_display_name_crlf() {
-        // A CRLF without a colon still parses after stripping; this proves
-        // strip_crlf runs on the display name. (A colon-bearing payload is
-        // rejected by the Mailbox parser outright, which is also safe —
-        // fail-closed, no email is built.)
+        // A CRLF in the display name is stripped before it reaches the header.
+        // (A colon-bearing name is no longer rejected: build_mailbox attaches
+        // the name with Mailbox::new and lettre encodes it, see INT-06.)
         let email = build_mime_email(
             "organizer@example.com",
             "Anna\r\nReally",
@@ -3832,6 +3838,29 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// An empty or whitespace-only name yields no display name at all (an empty
+    /// one would render as `""` in the header); the address is trimmed.
+    #[test]
+    fn int06_build_mailbox_empty_name_has_no_display_name() {
+        for name in ["", "   ", "\r\n"] {
+            let m = build_mailbox(name, "a@b.de").expect("valid address");
+            assert_eq!(m.name, None, "name {name:?} must give no display name");
+            assert_eq!(m.email.to_string(), "a@b.de");
+        }
+        let m = build_mailbox("Anna", " a@b.de ").expect("address is trimmed");
+        assert_eq!(m.name.as_deref(), Some("Anna"));
+        assert_eq!(m.email.to_string(), "a@b.de");
+    }
+
+    #[test]
+    fn int06_build_mailbox_invalid_address_is_address_error() {
+        let r = build_mailbox("Anna", "kein-at");
+        assert!(
+            matches!(r, Err(AppError::Address(_))),
+            "an invalid address must stay an AppError::Address, got {r:?}"
+        );
     }
 
     // ----- INT-05: exactly one CANCEL per removal (D-05, D-06, D-18) -----
