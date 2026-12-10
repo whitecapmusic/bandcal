@@ -3359,6 +3359,44 @@ mod tests {
         });
     }
 
+    /// INT-09 / D-12 consequence for `send_cancel_core` (mutate = true): an
+    /// already cancelled event with corrupt all-day dates no longer fails at the
+    /// preflight (the status check comes first), it fails when the ICS of the
+    /// first open recipient is built. Nothing is sent, the sequence stands, no
+    /// CANCEL row is logged.
+    #[test]
+    fn int09_cancel_core_already_cancelled_corrupt_dates_sends_nothing() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CANCELLED", 5, "kaputt", "x").await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_log_row(&pool, 1, 1, 4, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+            let r =
+                send_cancel_core(&pool, &emit, 1, None, true, Some(&rec), Some(&settings)).await;
+
+            // Pinned observation: the ICS build of the first open recipient fails.
+            let err = r.expect_err("corrupt dates fail at the ICS build, not at the preflight");
+            assert!(
+                err.to_string().contains("Datum"),
+                "date error from the ICS build expected, got {err}"
+            );
+            assert!(rec.sent().is_empty(), "nothing may be sent");
+            assert_eq!(status_and_seq(&pool, 1).await, ("CANCELLED".into(), 5));
+            let cancel_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM event_send_log WHERE event_id = 1 AND method = 'CANCEL'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count cancel rows");
+            assert_eq!(cancel_rows, 0, "no CANCEL row logged");
+        });
+    }
+
     #[test]
     fn d09_preflight_idempotent_on_cancelled() {
         block_on(async {
