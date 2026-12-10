@@ -165,7 +165,7 @@ async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
             format!("{open_events} Terminen")
         };
         return Err(AppError::Other(format!(
-            "Mitglied hat offene Einladungen oder Absagen in {termine}. Bei laufenden Terminen das Mitglied im Termin austragen und danach „Update senden“ wählen (oder bei automatischem Mailversand den nächsten Sync abwarten), damit es die Absage erhält. Bei abgesagten Terminen am Termin „Absage senden“ wählen. Danach löschen."
+            "Mitglied hat offene Einladungen oder Absagen in {termine}. Bei laufenden Terminen das Mitglied im Termin austragen und danach „Update senden“ wählen. Bei abgesagten Terminen am Termin „Absage senden“ wählen. Danach löschen."
         )));
     }
 
@@ -422,6 +422,12 @@ mod tests {
             assert!(
                 msg.contains("offene Einladungen oder Absagen"),
                 "german guard message expected, got: {msg}"
+            );
+            // Wortlaut identisch zur Fixture in bandcal/src/__tests__/routes/Members.test.tsx;
+            // beide Stellen muessen zusammen geaendert werden.
+            assert!(
+                msg.contains("Mitglied hat offene Einladungen oder Absagen in 2 Terminen. Bei laufenden Terminen das Mitglied im Termin austragen und danach „Update senden“ wählen. Bei abgesagten Terminen am Termin „Absage senden“ wählen. Danach löschen."),
+                "exact guard text expected, got: {msg}"
             );
         });
 
