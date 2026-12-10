@@ -3318,6 +3318,38 @@ mod tests {
         });
     }
 
+    /// INT-09 / D-12: the preflight protects only the change TO CANCELLED. An
+    /// already cancelled event is a no-op whatever its dates look like (keeps
+    /// the remote sites idempotent for cancelled events), via pool and conn.
+    #[test]
+    fn int09_flip_conn_already_cancelled_corrupt_dates_is_noop() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CANCELLED", 5, "kaputt", "2026-08-01").await;
+            insert_all_day_event(&pool, 2, "CANCELLED", 5, "2026-08-01", "x").await;
+
+            for id in [1, 2] {
+                let r = validate_and_flip_cancel(&pool, id).await;
+                assert_eq!(
+                    r.as_ref().ok(),
+                    Some(&false),
+                    "pool variant, event {id}: already cancelled must be Ok(false), got {r:?}"
+                );
+                {
+                    let mut conn = pool.acquire().await.expect("connection");
+                    let r = validate_and_flip_cancel_conn(&mut conn, id).await;
+                    assert_eq!(
+                        r.as_ref().ok(),
+                        Some(&false),
+                        "conn variant, event {id}: already cancelled must be Ok(false), got {r:?}"
+                    );
+                }
+            }
+            assert_eq!(status_and_seq(&pool, 1).await, ("CANCELLED".into(), 5));
+            assert_eq!(status_and_seq(&pool, 2).await, ("CANCELLED".into(), 5));
+        });
+    }
+
     #[test]
     fn d09_preflight_idempotent_on_cancelled() {
         block_on(async {
