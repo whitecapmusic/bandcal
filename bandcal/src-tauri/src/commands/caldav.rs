@@ -140,6 +140,26 @@ async fn find_pushed_events_in_window(
     Ok(rows)
 }
 
+/// INT-09 (D-09/D-13): preflight for a remote-triggered cancellation. Returns
+/// `Ok(Some(text))` when the CANCEL ICS of the event could not be built (corrupt
+/// all-day dates), so the caller must NOT flip the event; `Ok(None)` when the
+/// flip may proceed or there is nothing to flip (already CANCELLED). A DB error
+/// is `Err`.
+async fn cancel_preflight_error(db: &sqlx::SqlitePool, event_id: i64) -> Result<Option<String>> {
+    let (status, start_at, end_at, all_day): (String, String, String, i64) =
+        sqlx::query_as("SELECT status, start_at, end_at, all_day FROM events WHERE id = ?")
+            .bind(event_id)
+            .fetch_one(db)
+            .await?;
+    if status == "CANCELLED" {
+        return Ok(None);
+    }
+    match crate::commands::mail::validate_cancel_ics_inputs(&start_at, &end_at, all_day == 1) {
+        Ok(()) => Ok(None),
+        Err(e) => Ok(Some(e.to_string())),
+    }
+}
+
 /// LIKE pattern for "this `caldav_push_log.caldav_href` belongs to the event
 /// calendar with base URL `current_base`". Single definition shared by the
 /// remote-deletion detection and `purge_stale_event_push_log`.
@@ -816,15 +836,35 @@ async fn pull_and_reconcile_events(
                         });
                     }
                     if !fetched_uid_set.contains(caldav_uid.as_str()) {
-                        // Event was pushed but no longer on iCloud -> cancel locally
-                        if let Err(e) = sqlx::query(
-                            "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, updated_at = datetime('now') WHERE id = ?"
-                        )
-                        .bind(item_id)
-                        .execute(db)
-                        .await
+                        // Event was pushed but no longer on iCloud -> cancel locally.
+                        // INT-09 (D-13): preflight first; an event whose CANCEL ICS
+                        // cannot be built is NOT flipped. The error blocks the CTag
+                        // and the push_log row stays, so every run reports it again
+                        // until the data is fixed.
+                        match cancel_preflight_error(db, *item_id).await {
+                            Ok(Some(text)) => {
+                                errors.push(format!(
+                                    "Termin {} wurde auf iCloud gelöscht, aber lokal nicht abgesagt: {}",
+                                    item_id, text
+                                ));
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                errors.push(format!(
+                                    "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                    item_id, e
+                                ));
+                                continue;
+                            }
+                        }
+                        if let Err(e) =
+                            crate::commands::mail::validate_and_flip_cancel(db, *item_id).await
                         {
-                            errors.push(format!("Remote-Loeschung UPDATE-Fehler fuer Event {}: {}", item_id, e));
+                            errors.push(format!(
+                                "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                item_id, e
+                            ));
                             continue;
                         }
                         if let Err(e) = sqlx::query(
