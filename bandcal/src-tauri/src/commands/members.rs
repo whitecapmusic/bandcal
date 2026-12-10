@@ -109,8 +109,8 @@ pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: b
     Ok(())
 }
 
-/// Hard-deletes a member after rejecting the call if open REQUEST mails exist
-/// (CANCEL must be sent via the event-edit-modal removal path first).
+/// Hard-deletes a member after rejecting the call if a send-log obligation is
+/// still open (see `delete_member_inner`). The delete path never sends mail.
 /// Uses manual deletion in a transaction: deterministische Loesch-Reihenfolge, die nicht vom FK-Enforcement-Status der Verbindung abhaengt (sqlx-sqlite schaltet PRAGMA foreign_keys per Default EIN).
 #[tauri::command]
 pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
@@ -119,12 +119,19 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 
 /// Inner implementation for `delete_member` — testable via in-memory SQLite.
 ///
-/// Per BEH01/BEH02 (.planning/todos/pending/59 + 60):
-/// - **BEH01 Guard:** Refuses the delete when the member still has rows in
-///   `event_send_log` with `method='REQUEST' AND status='sent'`. This preserves
-///   the audit trail required by `mail.rs` CANCEL-detection JOIN — the user must
-///   first remove the member from the affected events (which sends CANCEL mails
-///   automatically) before hard-deleting.
+/// Per BEH01/BEH02 (.planning/todos/pending/59 + 60), guard reworked by
+/// INT-07 / D-08 / D-20:
+/// - **Guard (BEH01, INT-07):** Refuses the delete while the member has an open
+///   obligation in any event, i.e. for some event the LAST sent row of the pair
+///   (event, member) is a `REQUEST` (`LAST_SENT_IS_REQUEST_SQL`, D-05, variant 2:
+///   no membership clause, no time filter). This contains the old BEH01 case
+///   (still enrolled, REQUEST sent) and the case the old guard missed: a member
+///   already removed from the event whose CANCEL is still owed — the DELETE
+///   below would cascade the REQUEST rows away and the CANCEL could never be
+///   sent. A delivered CANCEL ends the obligation, so a member in a cancelled
+///   event is deletable (D-08, resolves the former deadlock). No time filter
+///   (D-20): obligations on past events block too. The delete path sends no mail
+///   and takes no send lock (D-08, OQ6).
 /// - **BEH02 SEQUENCE bump:** Increments `events.sequence` (and refreshes
 ///   `events.updated_at`) for every event the member is attached to, BEFORE the
 ///   `event_members` rows are deleted. This satisfies RFC 5545 §3.8.7.4 — any
@@ -136,22 +143,30 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     let mut tx = db.begin().await?;
 
-    // (a) Guard (BEH01): refuse if any open REQUEST send-log rows exist.
-    let open_requests: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM event_members em \
-         JOIN event_send_log esl \
-           ON esl.event_id = em.event_id AND esl.member_id = em.member_id \
-         WHERE em.member_id = ? AND esl.method = 'REQUEST' AND esl.status = 'sent'",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    if open_requests > 0 {
+    // (a) Guard (BEH01 / INT-07): count the distinct events with an open duty.
+    // AssertSqlSafe: the only interpolated part is the constant
+    // `LAST_SENT_IS_REQUEST_SQL` (no user input); `member_id` is bound. Runs on
+    // the transaction, never on the pool.
+    let sql_open = format!(
+        "SELECT COUNT(DISTINCT l.event_id) FROM event_send_log l \
+         WHERE l.member_id = ? AND {}",
+        crate::commands::mail::LAST_SENT_IS_REQUEST_SQL
+    );
+    let open_events: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql_open))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if open_events > 0 {
         // Early-return drops `tx` and rolls back implicitly (matches the
         // convention used in `update_event_status_inner` in events.rs).
-        return Err(AppError::Other(
-            "Mitglied hat offene Einladungen. Bitte zuerst aus betroffenen Events entfernen (CANCEL-Mail wird automatisch verschickt) und dann loeschen.".to_string(),
-        ));
+        let termine = if open_events == 1 {
+            "1 Termin".to_string()
+        } else {
+            format!("{open_events} Terminen")
+        };
+        return Err(AppError::Other(format!(
+            "Mitglied hat offene Einladungen oder Absagen in {termine}. Bitte zuerst die ausstehende Einladung bzw. Absage für diese Termine senden (beim nächsten Sync oder manuell über „Einladung senden“ am Termin) und das Mitglied aus noch laufenden Terminen austragen, danach löschen."
+        )));
     }
 
     // (b) SEQUENCE bump (BEH02): MUST run BEFORE the `event_members` DELETE
@@ -259,6 +274,272 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert event_send_log");
+    }
+
+    /// Helper (INT-07): insert one send-log row with explicit method, status
+    /// and `sequence_sent`. Rows are inserted in call order, so a later call
+    /// gets the higher `id` (the D-05 tie-break).
+    async fn insert_log(
+        pool: &sqlx::SqlitePool,
+        eid: i64,
+        mid: i64,
+        method: &str,
+        status: &str,
+        sequence_sent: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO event_send_log (event_id, member_id, method, status, sequence_sent) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(eid)
+        .bind(mid)
+        .bind(method)
+        .bind(status)
+        .bind(sequence_sent)
+        .execute(pool)
+        .await
+        .expect("insert event_send_log row");
+    }
+
+    /// Helper (INT-07): remove the membership row (member removed from event).
+    async fn unlink(pool: &sqlx::SqlitePool, eid: i64, mid: i64) {
+        sqlx::query("DELETE FROM event_members WHERE event_id = ? AND member_id = ?")
+            .bind(eid)
+            .bind(mid)
+            .execute(pool)
+            .await
+            .expect("delete event_members link");
+    }
+
+    /// INT-07 / Pflichtszenario (d) / D-08: a member who was removed from an
+    /// event after a sent REQUEST (CANCEL still owed) must NOT be deletable —
+    /// the delete would cascade the REQUEST row away and the CANCEL would
+    /// never be sent.
+    #[test]
+    fn int07_blocks_removed_member_with_open_cancel() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            unlink(&pool, 1, 1).await;
+
+            let res = delete_member_inner(&pool, 1).await;
+            let err = res.expect_err("removed member with open CANCEL must not be deletable");
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("offene Einladungen"),
+                "german guard message expected, got: {msg}"
+            );
+
+            let n_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            assert_eq!(n_members, 1, "member row must still exist after guard");
+            let n_log: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_send_log WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count event_send_log");
+            assert_eq!(n_log, 1, "send-log row (open duty) must survive the guard");
+            let seq: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read sequence");
+            assert_eq!(seq, 0, "events.sequence must NOT be bumped on guard refuse");
+        });
+    }
+
+    /// INT-07 / D-08 (deadlock relief): a member whose last sent row per event
+    /// is a CANCEL is deletable even while still enrolled in the (cancelled)
+    /// event.
+    #[test]
+    fn int07_deletable_when_cancel_sent_on_cancelled_event() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("cancel event");
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "sent", 1).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect("member with delivered CANCEL must be deletable");
+
+            let n_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            assert_eq!(n_members, 0, "member row must be deleted");
+            let n_log: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_send_log WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count event_send_log");
+            assert_eq!(n_log, 0, "send-log rows must be gone with the member");
+        });
+    }
+
+    /// INT-07 / D-20: the message names the number of affected events and the
+    /// way out (manual send). Two open rows of the same pair count as ONE event.
+    #[test]
+    fn int07_error_names_event_count_and_way_out() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_event(&pool, 2).await;
+            // Event 1: two REQUEST rows for the same pair (re-send after an edit).
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 1).await;
+            // Event 2: one REQUEST row.
+            insert_log(&pool, 2, 1, "REQUEST", "sent", 0).await;
+
+            let err = delete_member_inner(&pool, 1)
+                .await
+                .expect_err("open duties must block");
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("in 2 Terminen"),
+                "two events must be counted as 2, got: {msg}"
+            );
+            assert!(
+                msg.contains("Einladung senden"),
+                "way out via manual send expected, got: {msg}"
+            );
+            assert!(
+                msg.contains("offene Einladungen oder Absagen"),
+                "german guard message expected, got: {msg}"
+            );
+        });
+
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+
+            let err = delete_member_inner(&pool, 1)
+                .await
+                .expect_err("open duty must block");
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("in 1 Termin."),
+                "singular form expected, got: {msg}"
+            );
+        });
+    }
+
+    /// INT-07 / D-20: no time filter — an obligation on an event that ended in
+    /// the past still blocks the delete.
+    #[test]
+    fn int07_past_event_obligation_blocks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            sqlx::query(
+                "UPDATE events SET start_at = '2020-01-01T00:00:00.000Z', \
+                 end_at = '2020-01-01T01:00:00.000Z' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("move event into the past");
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("obligation on a past event must still block (D-20)");
+        });
+    }
+
+    /// INT-07 control (old BEH01 case): still enrolled with a sent REQUEST
+    /// stays blocked — contained in the new predicate.
+    #[test]
+    fn int07_still_linked_with_sent_request_blocks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("enrolled member with sent REQUEST must stay blocked");
+        });
+    }
+
+    /// INT-07 control: removed from the event, REQUEST then CANCEL delivered —
+    /// the duty is done, delete succeeds.
+    #[test]
+    fn int07_deletable_after_cancel_sent_unlinked() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "sent", 1).await;
+            unlink(&pool, 1, 1).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect("delivered CANCEL ends the duty");
+        });
+    }
+
+    /// INT-07 control: failed rows are invisible to the predicate. A lone
+    /// failed REQUEST is no duty; a failed CANCEL after a sent REQUEST does
+    /// not end the duty.
+    #[test]
+    fn int07_failed_rows_do_not_block() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "failed", 0).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect("a failed REQUEST creates no CANCEL duty");
+        });
+
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "failed", 1).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("a failed CANCEL must not end the duty");
+        });
+    }
+
+    /// INT-07 control: re-entry after a delivered CANCEL opens a new duty.
+    #[test]
+    fn int07_reentry_blocks_again() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "sent", 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 2).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect_err("re-entry (REQUEST after CANCEL) must block again");
+        });
     }
 
     /// Happy path: no send-log rows → delete succeeds, sequence bumped once,
