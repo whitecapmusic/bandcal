@@ -777,14 +777,11 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
 fn build_test_mail(settings: &Settings, recipient: &str) -> Result<lettre::Message> {
     use lettre::{message::header::ContentType, Message};
 
-    // Build From address — use organizer name if available. CR/LF are stripped
-    // from the display name (header-injection guard, ASVS V5).
-    let organizer_name = crate::ics::strip_crlf(settings.organizer_name.trim());
-    let from_addr = if organizer_name.is_empty() {
-        settings.organizer_email.trim().parse()?
-    } else {
-        format!("{} <{}>", organizer_name, settings.organizer_email.trim()).parse()?
-    };
+    // From address with the organizer name as display name (D-14): built
+    // structurally, never by parsing free text. CR/LF removal (header-injection
+    // guard, ASVS V5) and the empty-name case are handled in build_mailbox.
+    let from_addr =
+        crate::commands::mail::build_mailbox(&settings.organizer_name, &settings.organizer_email)?;
 
     let email = Message::builder()
         .from(from_addr)

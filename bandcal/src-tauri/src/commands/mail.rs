@@ -3863,6 +3863,90 @@ mod tests {
         );
     }
 
+    /// The cancel path goes through the same `build_mime_email`: a recipient and
+    /// an organizer with special characters in their names still get the CANCEL.
+    #[test]
+    fn int06_cancel_core_special_chars() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CANCELLED", 3, "2026-08-01", "2026-08-01").await;
+            insert_member(
+                &pool,
+                1,
+                "Müller, Hans (Bass)",
+                "hans@band.de",
+                "Musiker",
+                1,
+            )
+            .await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_log_row(&pool, 1, 1, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            let mut settings = unreachable_smtp_settings();
+            settings.organizer_name = "Re: Band".to_string();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("cancel core runs");
+
+            assert_eq!((r.succeeded, r.failed), (1, 0), "(succeeded, failed)");
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, "CANCEL");
+            assert_eq!(
+                sent[0].to_mailbox,
+                Some((
+                    Some("Müller, Hans (Bass)".to_string()),
+                    "hans@band.de".to_string()
+                ))
+            );
+            assert_eq!(
+                sent[0].from_mailbox,
+                Some((Some("Re: Band".to_string()), "band@example.com".to_string()))
+            );
+        });
+    }
+
+    /// A member name carrying CR LF and a header line does not add a header:
+    /// the message goes out and no wire line starts with `Bcc:`.
+    #[test]
+    fn int06_crlf_payload_adds_no_header_line() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(
+                &pool,
+                1,
+                "Anna\r\nBcc: evil@x.de",
+                "anna@band.de",
+                "Musiker",
+                1,
+            )
+            .await;
+            insert_event_member(&pool, 1, 1).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs");
+
+            assert_eq!((r.succeeded, r.failed), (1, 0), "(succeeded, failed)");
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                !sent[0]
+                    .wire
+                    .split("\r\n")
+                    .any(|l| l.to_ascii_lowercase().starts_with("bcc:")),
+                "no Bcc header line may be injected via the display name"
+            );
+            assert_eq!(sent[0].to, vec!["anna@band.de".to_string()]);
+        });
+    }
+
     // ----- INT-05: exactly one CANCEL per removal (D-05, D-06, D-18) -----
 
     /// Event 1 (CONFIRMED, seq 1) with Anna (1) and Bert (2), both assigned and
