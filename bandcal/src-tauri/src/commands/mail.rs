@@ -2023,15 +2023,24 @@ pub(crate) fn validate_cancel_ics_inputs(
 /// Connection variant: runs on the caller's connection so that
 /// `update_event_status_inner` can keep preflight and flip inside its open
 /// transaction (D-12). Returns `Ok(true)` if the event was flipped now.
+///
+/// The preflight protects only the change TO CANCELLED: an already cancelled
+/// event is a no-op (`Ok(false)`, sequence untouched) regardless of its dates,
+/// checked BEFORE the preflight. This keeps the remote sites idempotent for
+/// cancelled events (H-1), which so far relied on the status condition in the
+/// UPDATE of `apply_cancel_status_flip` (still kept there as a second guard).
 pub(crate) async fn validate_and_flip_cancel_conn(
     conn: &mut sqlx::SqliteConnection,
     event_id: i64,
 ) -> Result<bool> {
-    let (start_at, end_at, all_day): (String, String, i64) =
-        sqlx::query_as("SELECT start_at, end_at, all_day FROM events WHERE id = ?")
+    let (status, start_at, end_at, all_day): (String, String, String, i64) =
+        sqlx::query_as("SELECT status, start_at, end_at, all_day FROM events WHERE id = ?")
             .bind(event_id)
             .fetch_one(&mut *conn)
             .await?;
+    if status == "CANCELLED" {
+        return Ok(false);
+    }
     validate_cancel_ics_inputs(&start_at, &end_at, all_day == 1)?;
     apply_cancel_status_flip(conn, event_id).await
 }
