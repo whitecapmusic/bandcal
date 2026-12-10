@@ -3743,6 +3743,97 @@ mod tests {
         });
     }
 
+    // ----- INT-06: display names with special characters (D-14, D-15) -----
+
+    /// Name classes that broke the free-text mailbox parse: comma, `@`, round
+    /// brackets, double quote, colon, semicolon, and all of them combined.
+    const INT06_NAMES: [&str; 7] = [
+        "Müller, Hans",
+        "Hans (Gitarre)",
+        "A@B",
+        "Re: Band",
+        "a;b",
+        "Say \"Hi\"",
+        "Müller, Hans (Bass) \"Mü\": a;b@c",
+    ];
+
+    /// Every member name of the table goes out as typed: the typed `To:` header
+    /// carries the exact name and the address, the envelope is untouched.
+    #[test]
+    fn int06_core_member_name_special_chars() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            for (i, name) in INT06_NAMES.iter().enumerate() {
+                let id = i as i64 + 1;
+                insert_member(&pool, id, name, &format!("m{id}@band.de"), "Musiker", 1).await;
+                insert_event_member(&pool, 1, id).await;
+            }
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs");
+
+            assert_eq!(
+                (r.succeeded, r.failed),
+                (INT06_NAMES.len(), 0),
+                "every special-character name must be sent (succeeded, failed)"
+            );
+            let sent = rec.sent();
+            for (i, name) in INT06_NAMES.iter().enumerate() {
+                let addr = format!("m{}@band.de", i + 1);
+                let m = sent
+                    .iter()
+                    .find(|m| m.to == vec![addr.clone()])
+                    .unwrap_or_else(|| panic!("no message to {addr} for name {name:?}"));
+                assert_eq!(
+                    m.to_mailbox,
+                    Some((Some(name.to_string()), addr.clone())),
+                    "typed To: header must carry the exact name {name:?}"
+                );
+            }
+        });
+    }
+
+    /// Same for the organizer name in `From:`. One fresh pool per name: on the
+    /// same event at an unchanged sequence the duplicate guard would skip every
+    /// run after the first, because the REQUEST for it was already sent.
+    #[test]
+    fn int06_core_organizer_name_special_chars() {
+        for name in INT06_NAMES {
+            block_on(async {
+                let pool = mem_pool().await;
+                insert_event(&pool, 1, "CONFIRMED", 1).await;
+                insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+                insert_event_member(&pool, 1, 1).await;
+                let mut settings = unreachable_smtp_settings();
+                settings.organizer_name = name.to_string();
+                let rec = RecordingSender::new();
+                let emit = |_: &SendProgress| {};
+
+                let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                    .await
+                    .expect("core runs");
+
+                assert_eq!(
+                    (r.succeeded, r.failed),
+                    (1, 0),
+                    "organizer name {name:?} must not break the send (succeeded, failed)"
+                );
+                let sent = rec.sent();
+                assert_eq!(sent.len(), 1, "exactly one message for {name:?}");
+                assert_eq!(
+                    sent[0].from_mailbox,
+                    Some((Some(name.to_string()), "band@example.com".to_string())),
+                    "typed From: header must carry the exact organizer name {name:?}"
+                );
+            });
+        }
+    }
+
     // ----- INT-05: exactly one CANCEL per removal (D-05, D-06, D-18) -----
 
     /// Event 1 (CONFIRMED, seq 1) with Anna (1) and Bert (2), both assigned and
