@@ -853,27 +853,27 @@ pub(crate) async fn select_updated_mail_event_ids_at(
     q.bind(now_canonical).fetch_all(db).await
 }
 
-/// CANCELLED Events, die noch eine CANCEL-Mail schulden. Kein now-Vergleich.
+/// CANCELLED Events aktivierter Typen, die noch eine CANCEL-Mail schulden
+/// (INT-08 / D-19). Pro Mitglied: gewaehlt wird ein Termin, wenn fuer mindestens
+/// ein Nicht-Manager-Mitglied die letzte gesendete Zeile ein REQUEST ist
+/// (`cancelled_event_owes_cancel_sql`, dieselbe Definition wie die
+/// Statusanzeige). Ein teilweise gescheitertes CANCEL bleibt damit bis zum
+/// letzten Empfaenger gewaehlt; kein Sequenzvergleich, kein JOIN auf
+/// `event_members`, kein now-Vergleich (auch vergangene Termine werden nachgesendet).
 pub(crate) async fn select_cancelled_mail_event_ids(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
 ) -> sqlx::Result<Vec<i64>> {
     let sql = format!(
-        "SELECT DISTINCT e.id FROM events e \
-          INNER JOIN event_members em ON em.event_id = e.id \
+        "SELECT e.id FROM events e \
           WHERE LOWER(e.event_type) IN ({}) \
           AND e.status = 'CANCELLED' \
-          AND EXISTS ( \
-            SELECT 1 FROM event_send_log esl \
-            WHERE esl.event_id = e.id AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-          ) \
-          AND e.sequence > ( \
-            SELECT COALESCE(MAX(esl2.sequence_sent), -1) FROM event_send_log esl2 \
-            WHERE esl2.event_id = e.id AND esl2.method = 'CANCEL' AND esl2.status = 'sent' \
-          )",
-        type_placeholders(enabled_types)
+          AND {}",
+        type_placeholders(enabled_types),
+        crate::commands::mail::cancelled_event_owes_cancel_sql(),
     );
-    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter; die Typen werden gebunden.
+    // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, das Fragment
+    // ist eine Konstante ohne Nutzereingabe; die Typen werden gebunden.
     let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
@@ -1697,17 +1697,16 @@ mod tests {
     ///   E seq 1; REQUEST sent 0, CANCEL failed 1 -> true (bricht, wenn eine Seite
     ///     den Status-Filter `sent` verliert)
     ///   F seq 2; REQUEST sent 0, REQUEST sent 1 -> true
-    ///   G seq 2; REQUEST sent 0, CANCEL sent 1 -> true (Re-Bump, z. B. members.rs)
-    ///
-    /// NICHT abgedeckt (kein Aequivalenz-Beweis): Fall H -- CANCELLED, REQUEST sent
-    /// mit sequence_sent == sequence, kein CANCEL. Dort waere der Sync true
-    /// (kein CANCEL gesendet), has_pending_update false. Heute unerreichbar, weil
-    /// jeder Wechsel nach CANCELLED die sequence erhoeht (events.rs ~348-356,
-    /// mail.rs ~1803, caldav.rs ~738/944/2491).
+    ///   G seq 2; REQUEST sent 0, CANCEL sent 1 -> false (D-18/D-19/D-21: eine
+    ///     erneute Sequenz-Erhoehung nach gesendetem CANCEL schuldet nichts mehr;
+    ///     frueher true, vgl. Re-Bump in members.rs)
+    ///   H seq 1; REQUEST sent 1, kein CANCEL -> true (frueher ausgeklammert:
+    ///     has_pending_update verglich Sequenzen und waere false gewesen; seit
+    ///     D-21 teilen alle drei Seiten das D-05-Praedikat)
     #[test]
     fn q1hw_pending_update_matches_sync_cancel_predicate() {
         type LogRow = (&'static str, &'static str, i64);
-        let cases: [(&str, i64, Vec<LogRow>, bool); 7] = [
+        let cases: [(&str, i64, Vec<LogRow>, bool); 8] = [
             ("A", 1, vec![], false),
             ("B", 1, vec![("REQUEST", "sent", 0)], true),
             (
@@ -1733,8 +1732,9 @@ mod tests {
                 "G",
                 2,
                 vec![("REQUEST", "sent", 0), ("CANCEL", "sent", 1)],
-                true,
+                false,
             ),
+            ("H", 1, vec![("REQUEST", "sent", 1)], true),
         ];
         block_on(async {
             let pool = setup_pool().await;
@@ -1805,6 +1805,105 @@ mod tests {
                     "Fall {name}: select_cancelled_mail_event_ids"
                 );
             }
+        });
+    }
+
+    // ----- INT-08 / D-19: Cancelled-Selektor pro Mitglied -----
+
+    /// Legt einen CANCELLED-Termin (Seq 3, Typ `event_type`) und ein Mitglied mit
+    /// `role` an, dessen letzte gesendete Zeile ein REQUEST ist. Kein
+    /// `event_members`-Eintrag; den setzt der Aufrufer bei Bedarf.
+    async fn int08_seed_cancelled(
+        pool: &sqlx::SqlitePool,
+        event_id: i64,
+        event_type: &str,
+        member_id: i64,
+        role: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
+              VALUES (?, ?, 'E', '2099-01-01T10:00:00.000Z', '2099-01-01T12:00:00.000Z', ?, 'CANCELLED', 3)",
+        )
+        .bind(event_id)
+        .bind(format!("uid-{}", event_id))
+        .bind(event_type)
+        .execute(pool)
+        .await
+        .expect("event");
+        sqlx::query("INSERT INTO members (id, name, email, role, active) VALUES (?, 'M', ?, ?, 1)")
+            .bind(member_id)
+            .bind(format!("m{}@test.local", member_id))
+            .bind(role)
+            .execute(pool)
+            .await
+            .expect("member");
+        sqlx::query(
+            "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status) \
+              VALUES (?, ?, 2, 'REQUEST', 'sent')",
+        )
+        .bind(event_id)
+        .bind(member_id)
+        .execute(pool)
+        .await
+        .expect("send log");
+    }
+
+    /// Der Selektor spiegelt den Empfaengerfilter von `send_cancel_core`: ein
+    /// inzwischen zum Manager gewordenes Mitglied mit offenem REQUEST macht den
+    /// Termin nicht waehlbar. Kontrolle: derselbe Aufbau mit Rolle Musiker wird
+    /// gewaehlt (sonst waere der Test leer).
+    #[test]
+    fn int08_cancelled_selector_ignores_manager_only() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed_cancelled(&pool, 1, "Gig", 1, "Manager").await;
+            int08_seed_cancelled(&pool, 2, "Gig", 2, "Musiker").await;
+
+            let ids = select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                .await
+                .expect("select");
+            assert!(!ids.contains(&1), "Manager-only darf nicht gewaehlt werden");
+            assert!(ids.contains(&2), "Kontrolle: Musiker wird gewaehlt");
+        });
+    }
+
+    /// Ein ausgetragenes Mitglied (keine `event_members`-Zeile) mit offenem
+    /// REQUEST schuldet weiter ein CANCEL: kein JOIN auf `event_members`.
+    #[test]
+    fn int08_cancelled_selector_without_event_members() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed_cancelled(&pool, 1, "Gig", 1, "Musiker").await;
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_members")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(rows, 0, "Fixture: keine event_members-Zeilen");
+
+            let ids = select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                .await
+                .expect("select");
+            assert!(ids.contains(&1), "ohne event_members trotzdem gewaehlt");
+        });
+    }
+
+    /// Typfilter: ein Termin eines nicht aktivierten Typs wird nicht gewaehlt,
+    /// derselbe Termin mit aktiviertem Typ schon.
+    #[test]
+    fn int08_cancelled_selector_respects_type_filter() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed_cancelled(&pool, 1, "Gig", 1, "Musiker").await;
+
+            let other = select_cancelled_mail_event_ids(&pool, &["probe".to_string()])
+                .await
+                .expect("select other type");
+            assert!(!other.contains(&1), "Typ nicht in der Liste");
+
+            let enabled = select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                .await
+                .expect("select enabled type");
+            assert!(enabled.contains(&1), "Kontrolle: aktivierter Typ");
         });
     }
 }

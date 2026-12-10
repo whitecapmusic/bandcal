@@ -297,6 +297,27 @@ l.method = 'REQUEST' AND l.status = 'sent' AND l.id = (\
 SELECT MAX(l2.id) FROM event_send_log l2 \
 WHERE l2.event_id = l.event_id AND l2.member_id = l.member_id AND l2.status = 'sent')";
 
+/// INT-08 / D-19 (variant 3 of `LAST_SENT_IS_REQUEST_SQL`): the ONE definition
+/// of "this CANCELLED event still owes a CANCEL mail", shared by the sync
+/// selector (`select_cancelled_mail_event_ids`) and the status display
+/// (`has_pending_update` of CANCELLED events, D-21).
+///
+/// A boolean SQL expression correlated on the alias `e` (table `events`): it
+/// holds when at least one non-Manager member's last *sent* row for the event
+/// is a REQUEST. No membership clause (the members of a cancelled event stay in
+/// `event_members`), no `m.active` filter and no sequence comparison; the role
+/// filter mirrors `expanded_cancel_recipients_and_attendees`. The fragment
+/// declares its own `l`/`m` aliases inside the `EXISTS`, so it can be embedded
+/// into queries that already use `l`. It carries no placeholders and no user
+/// input.
+pub(crate) fn cancelled_event_owes_cancel_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM event_send_log l \
+         INNER JOIN members m ON m.id = l.member_id \
+         WHERE l.event_id = e.id AND m.role != 'Manager' AND {LAST_SENT_IS_REQUEST_SQL})"
+    )
+}
+
 /// INT-05 / D-05: method (`REQUEST` or `CANCEL`) of the last *sent* row of the
 /// pair (event, member), picked by highest `id`; `None` without any sent row.
 /// The `Result` is NOT collapsed (fail-closed, like `recipient_already_sent`).
@@ -915,23 +936,34 @@ pub(crate) async fn get_event_send_status_inner(
 
     // Check if the event was updated after the last successful send
     let has_pending_update = {
-        let row = sqlx::query(
-            "SELECT e.sequence, COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent \
+        // AssertSqlSafe: das Fragment `cancelled_event_owes_cancel_sql()` ist
+        // eine Konstante ohne Nutzereingabe; `event_id` wird gebunden.
+        let sql = format!(
+            "SELECT e.sequence, e.status, COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent, \
+             {owes_cancel} AS owes_cancel \
              FROM events e \
              LEFT JOIN event_send_log l ON l.event_id = e.id AND l.status = 'sent' \
              WHERE e.id = ? \
              GROUP BY e.id",
-        )
-        .bind(event_id)
-        .fetch_optional(db)
-        .await?;
+            owes_cancel = cancelled_event_owes_cancel_sql(),
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(event_id)
+            .fetch_optional(db)
+            .await?;
 
         match row {
             None => false,
             Some(r) => {
-                let sequence: i64 = r.get("sequence");
-                let last_seq_sent: i64 = r.get("last_seq_sent");
-                last_seq_sent >= 0 && sequence > last_seq_sent
+                let status: String = r.get("status");
+                if status == "CANCELLED" {
+                    // D-21: same definition as the sync selector.
+                    r.get::<bool, _>("owes_cancel")
+                } else {
+                    let sequence: i64 = r.get("sequence");
+                    let last_seq_sent: i64 = r.get("last_seq_sent");
+                    last_seq_sent >= 0 && sequence > last_seq_sent
+                }
             }
         }
     };
@@ -1062,15 +1094,19 @@ pub(crate) async fn get_send_statuses_batch_inner(
 
     // --- Query 2: Pending updates (sequence comparison) ---
     let sql_pending = format!(
-        "SELECT e.id AS event_id, e.sequence, COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent \
+        "SELECT e.id AS event_id, e.sequence, e.status, \
+         COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent, \
+         {owes_cancel} AS owes_cancel \
          FROM events e \
          LEFT JOIN event_send_log l ON l.event_id = e.id AND l.status = 'sent' \
          WHERE e.id IN ({placeholders}) \
          GROUP BY e.id",
         placeholders = placeholders,
+        owes_cancel = cancelled_event_owes_cancel_sql(),
     );
 
     // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID); alle IDs werden gebunden.
+    // `cancelled_event_owes_cancel_sql()` ist eine Konstante ohne Nutzereingabe.
     let mut q2 = sqlx::query(sqlx::AssertSqlSafe(sql_pending));
     for &id in &event_ids {
         q2 = q2.bind(id);
@@ -1080,9 +1116,16 @@ pub(crate) async fn get_send_statuses_batch_inner(
     let mut pending_map: HashMap<i64, bool> = HashMap::new();
     for row in &pending_rows {
         let eid: i64 = row.get("event_id");
-        let sequence: i64 = row.get("sequence");
-        let last_seq_sent: i64 = row.get("last_seq_sent");
-        pending_map.insert(eid, last_seq_sent >= 0 && sequence > last_seq_sent);
+        let status: String = row.get("status");
+        let pending = if status == "CANCELLED" {
+            // D-21: same definition as the sync selector.
+            row.get::<bool, _>("owes_cancel")
+        } else {
+            let sequence: i64 = row.get("sequence");
+            let last_seq_sent: i64 = row.get("last_seq_sent");
+            last_seq_sent >= 0 && sequence > last_seq_sent
+        };
+        pending_map.insert(eid, pending);
     }
 
     // --- Query 3: events with a sent REQUEST for ANY member (WR-01) ---
@@ -3580,6 +3623,123 @@ mod tests {
                     (2, "CANCEL".to_string(), "failed".to_string(), 3),
                 ]
             );
+        });
+    }
+
+    // ----- INT-08 / D-19: a partly failed CANCEL is retried by the next sync -----
+
+    /// CANCELLED event 1 (type Gig, seq 3) with Anna, Bert and Cora, each
+    /// holding a sent REQUEST at seq 2.
+    async fn int08_cancel_fixture(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 1, "CANCELLED", 3).await;
+        sqlx::query("UPDATE events SET event_type = 'Gig' WHERE id = 1")
+            .execute(pool)
+            .await
+            .expect("set event type");
+        for (id, name, email) in [
+            (1, "Anna", "anna@band.de"),
+            (2, "Bert", "bert@band.de"),
+            (3, "Cora", "cora@band.de"),
+        ] {
+            insert_member(pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(pool, 1, id).await;
+            insert_log_row(pool, 1, id, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+        }
+    }
+
+    /// The seam selector -> `send_cancel_core` -> selector: one recipient of
+    /// three fails, the event stays selected and only that recipient is
+    /// served by the retry; afterwards it drops out of the selection.
+    #[test]
+    fn int08_partial_cancel_retried_next_sync() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int08_cancel_fixture(&pool).await;
+            let types = vec!["gig".to_string()];
+            let settings = unreachable_smtp_settings();
+            let emit = |_: &SendProgress| {};
+
+            let ids = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &types)
+                .await
+                .expect("select 1");
+            assert!(ids.contains(&1), "(1) owed CANCEL must be selected");
+
+            let failing = RecordingSender::failing(&["bert@band.de"]);
+            let r = send_cancel_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                false,
+                Some(&failing),
+                Some(&settings),
+            )
+            .await
+            .expect("first run");
+            assert_eq!(
+                (r.succeeded, r.failed, r.skipped),
+                (2, 1, 0),
+                "(2) Bert fails"
+            );
+
+            let ids = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &types)
+                .await
+                .expect("select 2");
+            assert!(
+                ids.contains(&1),
+                "(3) a partly failed CANCEL must stay selected for the next sync"
+            );
+
+            let ok = RecordingSender::new();
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&ok), Some(&settings))
+                .await
+                .expect("retry run");
+            let sent = ok.sent();
+            assert_eq!(sent.len(), 1, "(4) only the failed recipient is served");
+            assert_eq!(sent[0].method, "CANCEL");
+            assert_eq!(sent[0].to, vec!["bert@band.de".to_string()]);
+            assert_eq!((r.succeeded, r.failed, r.skipped), (1, 0, 2), "(4) counts");
+
+            let ids = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &types)
+                .await
+                .expect("select 3");
+            assert!(
+                !ids.contains(&1),
+                "(5) fully served event must not be selected again"
+            );
+        });
+    }
+
+    /// D-18/D-19: all recipients hold a sent CANCEL; the sequence is bumped
+    /// again afterwards (e.g. a later edit). The event is not selected again and
+    /// the core sends nothing, everyone counts as skipped.
+    #[test]
+    fn int08_done_cancel_rebump_sends_nothing() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int08_cancel_fixture(&pool).await;
+            for id in [1, 2, 3] {
+                insert_log_row(&pool, 1, id, 3, "CANCEL", "sent", "2026-11-26 11:00:00").await;
+            }
+            sqlx::query("UPDATE events SET sequence = 4 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("re-bump");
+
+            let ids =
+                crate::commands::sync::select_cancelled_mail_event_ids(&pool, &["gig".to_string()])
+                    .await
+                    .expect("select");
+            assert!(!ids.contains(&1), "done CANCELs must not be selected again");
+
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs");
+            assert!(rec.sent().is_empty(), "no second CANCEL");
+            assert_eq!((r.succeeded, r.failed, r.skipped), (0, 0, 3));
         });
     }
 
