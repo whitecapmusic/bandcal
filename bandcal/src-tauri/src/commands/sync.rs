@@ -804,7 +804,11 @@ pub(crate) async fn select_new_mail_event_ids_at(
 
 /// AKTUALISIERTE Events: aktivierter Typ, NICHT CANCELLED, bereits ein
 /// erfolgreicher REQUEST im Event und mindestens ein ausstehendes Mitglied
-/// (D-09: auch nachtraeglich Zugeordnete und frueher gescheiterte Empfaenger).
+/// (D-09: auch nachtraeglich Zugeordnete und frueher gescheiterte Empfaenger)
+/// ODER eine offene CANCEL-Pflicht (D-07, D-05: die letzte gesendete Zeile eines
+/// Mitglieds ist ein REQUEST und das Mitglied ist nicht mehr zugeordnet; so wird
+/// auch das Austragen des letzten Mitglieds ausgeloest). Kein Rollen-/Aktiv-Filter
+/// auf der Pflicht, der Versandkern filtert Ausgetragene ebenfalls nicht.
 /// Berlin-kanonisches "jetzt".
 pub(crate) async fn select_updated_mail_event_ids(
     db: &sqlx::SqlitePool,
@@ -827,10 +831,18 @@ pub(crate) async fn select_updated_mail_event_ids_at(
           AND e.status != 'CANCELLED' \
           AND e.end_at >= ? \
           AND {invited} \
-          AND {pending}",
+          AND ({pending} OR EXISTS ( \
+            SELECT 1 FROM event_send_log l \
+            WHERE l.event_id = e.id AND {last_sent_is_request} \
+            AND NOT EXISTS ( \
+              SELECT 1 FROM event_members emd \
+              WHERE emd.event_id = l.event_id AND emd.member_id = l.member_id \
+            ) \
+          ))",
         types = type_placeholders(enabled_types),
         pending = PENDING_MEMBER_SQL,
         invited = ALREADY_INVITED_SQL,
+        last_sent_is_request = crate::commands::mail::LAST_SENT_IS_REQUEST_SQL,
     );
     // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, die uebrigen
     // Fragmente sind Konstanten ohne Nutzereingabe; die Typen werden gebunden.
