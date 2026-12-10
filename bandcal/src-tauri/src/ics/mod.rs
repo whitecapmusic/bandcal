@@ -142,9 +142,27 @@ pub fn escape_text(text: &str) -> String {
 /// quoted-string param values, so we strip rather than escape.
 ///
 /// Scope is strictly `\r` and `\n` only (per phase-16 D-08). Other
-/// CN-problematic characters (e.g. `"`) are out of scope here.
+/// CN-problematic characters (e.g. `"`) are handled by [`cn_param_value`],
+/// which the CN parameters of ORGANIZER and ATTENDEE use instead.
 pub(crate) fn strip_crlf(s: &str) -> String {
     s.replace(['\r', '\n'], "")
+}
+
+/// Sanitize a display name for use inside a quoted `CN="…"` param-value.
+///
+/// RFC 5545 §3.1 has no escape mechanism inside a quoted-string param-value,
+/// so a `"` in the name cannot be escaped and would close the quote early
+/// (parameter injection, e.g. `x";ROLE=CHAIR;CN="y`). Therefore: CR/LF are
+/// stripped (see [`strip_crlf`]), every `"` is replaced by `'` (replaced, not
+/// removed, so the name stays readable — INT-06 / D-16), and remaining control
+/// characters are removed. Comma, colon and semicolon are legal inside the
+/// quotes and stay untouched.
+fn cn_param_value(s: &str) -> String {
+    strip_crlf(s)
+        .replace('"', "'")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// Assert that the ICS string has no bare LF — every \n must be preceded by \r.
@@ -283,7 +301,7 @@ pub fn build_ics(
     // ORGANIZER — CN quoted per RFC 5545, folded if > 75 octets
     let organizer_line = format!(
         "ORGANIZER;CN=\"{}\":mailto:{}",
-        strip_crlf(organizer_name),
+        cn_param_value(organizer_name),
         strip_crlf(organizer_email)
     );
     ics.push_str(&fold_line(&organizer_line));
@@ -301,7 +319,7 @@ pub fn build_ics(
         let attendee_line = format!(
             "ATTENDEE;ROLE={};PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"{}\":mailto:{}",
             ics_role,
-            strip_crlf(&att.name),
+            cn_param_value(&att.name),
             strip_crlf(&att.email)
         );
         ics.push_str(&fold_line(&attendee_line));
@@ -759,6 +777,91 @@ mod tests {
             ics.contains("DTEND;TZID=Europe/Berlin:20260315T200000\r\n"),
             "DTEND must use TZID=Europe/Berlin with the DB wall-clock time (no UTC conversion)"
         );
+    }
+
+    // --- cn_param_value / INT-06 (phase 09, D-16) ---
+
+    fn build_cn_ics(organizer_name: &str, attendees: &[AttendeeInfo]) -> String {
+        build_ics(
+            "REQUEST",
+            "cn-quote-test",
+            0,
+            "CONFIRMED",
+            "Test Event",
+            None,
+            None,
+            "2026-03-15T18:00:00Z",
+            "2026-03-15T20:00:00Z",
+            false,
+            organizer_name,
+            "max@band.de",
+            attendees,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn int06_ics_cn_quote_in_attendee_name_adds_no_param() {
+        let attendees = vec![AttendeeInfo {
+            email: "m@test.de".to_string(),
+            name: "x\";ROLE=CHAIR;CN=\"y".to_string(),
+            role: "Musiker".to_string(),
+        }];
+        let ics = build_cn_ics("Max Mustermann", &attendees);
+        assert_crlf(&ics);
+        let unfolded = unfold_ics(&ics);
+        let lines: Vec<&str> = unfolded
+            .lines()
+            .filter(|l| l.starts_with("ATTENDEE"))
+            .collect();
+        assert_eq!(lines.len(), 1, "exactly one ATTENDEE line expected");
+        assert_eq!(
+            lines[0].matches('"').count(),
+            2,
+            "ATTENDEE line must contain exactly two double quotes: {}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[0],
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"x';ROLE=CHAIR;CN='y\":mailto:m@test.de"
+        );
+    }
+
+    #[test]
+    fn int06_ics_cn_quote_in_organizer_name_adds_no_param() {
+        let ics = build_cn_ics("Band \"Die Lauten\"", &make_attendees());
+        assert_crlf(&ics);
+        let unfolded = unfold_ics(&ics);
+        let lines: Vec<&str> = unfolded
+            .lines()
+            .filter(|l| l.starts_with("ORGANIZER"))
+            .collect();
+        assert_eq!(lines.len(), 1, "exactly one ORGANIZER line expected");
+        assert_eq!(
+            lines[0],
+            "ORGANIZER;CN=\"Band 'Die Lauten'\":mailto:max@band.de"
+        );
+    }
+
+    #[test]
+    fn int06_ics_cn_control_chars_removed() {
+        assert_eq!(cn_param_value("A\u{0007}n\tna\u{007f}"), "Anna");
+    }
+
+    #[test]
+    fn int06_ics_cn_keeps_comma_colon_semicolon() {
+        let input = "Müller, Hans: a;b (Bass) @x";
+        assert_eq!(cn_param_value(input), input);
+    }
+
+    #[test]
+    fn int06_ics_cn_crlf_and_quote_combined() {
+        assert_eq!(cn_param_value("Mal\r\n\"lory"), "Mal'lory");
+    }
+
+    #[test]
+    fn int06_ics_cn_plain_name_is_identity() {
+        assert_eq!(cn_param_value("Max Mustermann"), "Max Mustermann");
     }
 
     // --- strip_crlf unit tests (phase 16 SEC-02) ---
