@@ -2998,7 +2998,8 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 /// Apply detected iCloud changes to forwarded BandCal events.
 /// Modified iCloud events update the BandCal event fields + increment sequence.
 /// Deleted iCloud events set the BandCal event to CANCELLED + increment sequence.
-/// Returns (modified_count, cancelled_count).
+/// Returns (modified_count, cancelled_count). The Wrapper below discards the
+/// third value of [`apply_icloud_changes_inner_at`].
 ///
 /// Wrapper um [`apply_icloud_changes_inner_at`] mit `Utc::now()`. Produktiv ruft
 /// nur `full_sync_inner` die `_at`-Variante; der Wrapper bleibt fuer die
@@ -3006,16 +3007,24 @@ pub async fn check_icloud_changes(state: State<'_, AppState>) -> Result<Vec<IClo
 /// Region-Gate in 08-03 schneidet beim ersten `#[cfg(test)]` der Datei ab).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn apply_icloud_changes_inner(db: &sqlx::SqlitePool) -> Result<(usize, usize)> {
-    apply_icloud_changes_inner_at(db, chrono::Utc::now()).await
+    let (modified, cancelled, _warnings) =
+        apply_icloud_changes_inner_at(db, chrono::Utc::now()).await?;
+    Ok((modified, cancelled))
 }
 
 /// [`apply_icloud_changes_inner`] mit explizitem Instant (D-05: `full_sync_inner`
 /// bildet ein `now` je Lauf und reicht es an Pull und Apply; Tests setzen einen
 /// festen Instant).
+///
+/// Rueckgabe: `(geaendert, abgesagt, warnungen)`. Die Warnungen (INT-09, D-13)
+/// nennen Absagen, die abgelehnt wurden, weil die CANCEL-ICS des Termins nicht
+/// gebaut werden kann (kaputte Ganztagsdaten); der Termin bleibt dann
+/// unveraendert und die Warnung kommt bei jedem Sync erneut, bis die Daten
+/// korrigiert sind.
 pub(crate) async fn apply_icloud_changes_inner_at(
     db: &sqlx::SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, Vec<String>)> {
     // D-02 (CAL-02, Defense-in-Depth Teil b) / L-3: dasselbe Sync-Fenster wie
     // sync_caldav_inner_at. Ein Forward ohne aktuelle icloud_events-Row wird
     // nur dann als "auf iCloud geloescht" gewertet, wenn sein Snapshot-Start
@@ -3041,6 +3050,7 @@ pub(crate) async fn apply_icloud_changes_inner_at(
 
     let mut modified_count: usize = 0;
     let mut cancelled_count: usize = 0;
+    let mut warnings: Vec<String> = Vec::new();
 
     for row in &rows {
         let icloud_event_id: i64 = row.get("icloud_event_id");
@@ -3058,16 +3068,23 @@ pub(crate) async fn apply_icloud_changes_inner_at(
                 continue;
             }
 
-            // iCloud event deleted -> cancel BandCal event (guard: only if not already cancelled)
-            let result = sqlx::query(
-                "UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
-                 updated_at = datetime('now') WHERE id = ? AND status != 'CANCELLED'",
-            )
-            .bind(bandcal_event_id)
-            .execute(db)
-            .await?;
-
-            if result.rows_affected() > 0 {
+            // iCloud event deleted -> cancel BandCal event. INT-09 (D-12/D-13):
+            // zuerst der Preflight (CANCEL-ICS baubar?), dann der Flip nur ueber
+            // den gemeinsamen Helfer. Ein bereits abgesagter Termin liefert
+            // `None` bzw. `Ok(false)`: kein Zaehler, keine Warnung.
+            if let Some(text) = cancel_preflight_error(db, bandcal_event_id).await? {
+                log::warn!(
+                    "iCloud-Event geloescht, BandCal Event {} nicht abgesagt: {}",
+                    bandcal_event_id,
+                    text
+                );
+                warnings.push(format!(
+                    "Termin {} wurde nicht abgesagt (iCloud-Termin gelöscht): {}",
+                    bandcal_event_id, text
+                ));
+                continue;
+            }
+            if crate::commands::mail::validate_and_flip_cancel(db, bandcal_event_id).await? {
                 log::info!(
                     "iCloud-Event geloescht -> BandCal Event {} auf CANCELLED gesetzt",
                     bandcal_event_id
@@ -3231,7 +3248,7 @@ pub(crate) async fn apply_icloud_changes_inner_at(
         cancelled_count
     );
 
-    Ok((modified_count, cancelled_count))
+    Ok((modified_count, cancelled_count, warnings))
 }
 
 // ---------------------------------------------------------------------------
@@ -5048,7 +5065,7 @@ mod tests {
             let now = chrono::DateTime::parse_from_rfc3339("2027-07-15T12:00:00Z")
                 .expect("rfc3339")
                 .to_utc();
-            let (modified, cancelled) = apply_icloud_changes_inner_at(&pool, now)
+            let (modified, cancelled, _warnings) = apply_icloud_changes_inner_at(&pool, now)
                 .await
                 .expect("apply");
             assert_eq!(modified, 0);
@@ -10766,6 +10783,269 @@ mod tests {
             assert_eq!(event_sequence(&pool, 1).await, 1);
             assert_eq!(fake_delete_count(&fake), 1);
         });
+    }
+
+    /// INT-09 Site 3 fixture: forwards without a current `icloud_events` row
+    /// (the "source deleted" branch of `apply_icloud_changes_inner_at`) for the
+    /// given BandCal event ids, snapshot start inside the sync window of
+    /// `INT09_APPLY_NOW`. FK is switched OFF for the dangling forwards (same
+    /// approach as `int02_apply_window_consistency`).
+    const INT09_APPLY_NOW: &str = "2027-07-15T12:00:00Z";
+
+    fn int09_apply_now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(INT09_APPLY_NOW)
+            .expect("rfc3339")
+            .to_utc()
+    }
+
+    async fn int09_apply_dangling_forwards(pool: &sqlx::SqlitePool, ids: &[(i64, i64)]) {
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(pool)
+            .await
+            .expect("disable fk for orphan fixture");
+        let inside = "2027-07-09T10:00:00.000Z";
+        for (ic_id, bc_id) in ids {
+            insert_forward(pool, *ic_id, *bc_id, "Gig", inside, inside, "etag", false).await;
+        }
+    }
+
+    /// INT-09 Site 3 baseline pin (green at HEAD and after the rebuild): an
+    /// already CANCELLED forward target with corrupt all-day dates is a no-op
+    /// (no warning, no counter, sequence unchanged); the loop is not aborted
+    /// and a second forward with valid dates in the same run is cancelled
+    /// regularly.
+    #[test]
+    fn int09_apply_flip_already_cancelled_corrupt_dates_is_noop() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let inside = "2027-07-09T10:00:00.000Z";
+            insert_event(&pool, 1, "CANCELLED", "Alt", inside, inside, 3).await;
+            insert_event(&pool, 2, "CONFIRMED", "Neu", inside, inside, 3).await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+            int09_apply_dangling_forwards(&pool, &[(998, 1), (999, 2)]).await;
+
+            let (modified, cancelled, warnings) =
+                apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                    .await
+                    .expect("apply");
+            assert_eq!((modified, cancelled), (0, 1), "nur Termin 2 wird abgesagt");
+            assert!(warnings.is_empty(), "{:?}", warnings);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 3, "Sequenz unveraendert");
+            assert_eq!(event_status(&pool, 2).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 2).await, 4, "Sequenz + 1");
+
+            let (modified, cancelled, warnings) =
+                apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                    .await
+                    .expect("apply 2");
+            assert_eq!((modified, cancelled), (0, 0));
+            assert!(warnings.is_empty(), "{:?}", warnings);
+        });
+    }
+
+    /// INT-09 (Pflichtszenario g, Site 3, D-13): the "source deleted" branch of
+    /// the apply step does not cancel an event with corrupt all-day dates: no
+    /// flip, sequence unchanged, one German warning naming "nicht abgesagt".
+    /// The forward stays, so the warning repeats on the next run (like D-10).
+    #[test]
+    fn int09_apply_flip_corrupt_dates_warns_no_flip() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let inside = "2027-07-09T10:00:00.000Z";
+            insert_event(&pool, 1, "CONFIRMED", "Gig", inside, inside, 3).await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+            int09_apply_dangling_forwards(&pool, &[(998, 1)]).await;
+
+            for run in 1..=2 {
+                let (modified, cancelled, warnings) =
+                    apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                        .await
+                        .expect("apply");
+                assert_eq!((modified, cancelled), (0, 0), "Lauf {run}: kein Flip");
+                assert_eq!(warnings.len(), 1, "Lauf {run}: {:?}", warnings);
+                assert!(
+                    warnings[0].contains("nicht abgesagt"),
+                    "Lauf {run}: {:?}",
+                    warnings
+                );
+                assert!(
+                    warnings[0].contains("iCloud-Termin gelöscht"),
+                    "Lauf {run}: {:?}",
+                    warnings
+                );
+                assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+                assert_eq!(event_sequence(&pool, 1).await, 3, "Sequenz unveraendert");
+            }
+        });
+    }
+
+    /// INT-09 Site 3 control: valid dates behave as before (cancelled, sequence
+    /// + 1, counted); the second run finds nothing to do.
+    #[test]
+    fn int09_apply_flip_valid_dates_still_cancels() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let inside = "2027-07-09T10:00:00.000Z";
+            insert_event(&pool, 1, "CONFIRMED", "Gig", inside, inside, 3).await;
+            int09_apply_dangling_forwards(&pool, &[(998, 1)]).await;
+
+            let (modified, cancelled, warnings) =
+                apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                    .await
+                    .expect("apply");
+            assert_eq!((modified, cancelled), (0, 1));
+            assert!(warnings.is_empty(), "{:?}", warnings);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 4, "Sequenz + 1");
+
+            let (modified, cancelled, warnings) =
+                apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                    .await
+                    .expect("apply 2");
+            assert_eq!((modified, cancelled), (0, 0));
+            assert!(warnings.is_empty(), "{:?}", warnings);
+        });
+    }
+
+    /// INT-09 seam: the Site-3 warning reaches `FullSyncResult.icloud_errors`
+    /// through `full_sync_inner` with the prefix "Apply-Changes: ".
+    #[test]
+    fn int09_apply_flip_warning_reaches_full_sync_result() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
+            insert_event(&pool, 1, "CONFIRMED", "Gig", &start, &end, 3).await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&pool)
+                .await
+                .expect("disable fk for orphan fixture");
+            insert_forward(&pool, 998, 1, "Gig", &start, &end, "etag", false).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let result = crate::commands::sync::full_sync_inner(&pool, None, &no_cancel(), false)
+                .await
+                .expect("full_sync_inner");
+
+            assert!(
+                result
+                    .icloud_errors
+                    .iter()
+                    .any(|e| e.starts_with("Apply-Changes: ") && e.contains("nicht abgesagt")),
+                "icloud_errors: {:?}",
+                result.icloud_errors
+            );
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_sequence(&pool, 1).await, 3, "Sequenz unveraendert");
+        });
+    }
+
+    /// INT-09 (D-12, T-09-28): every way to CANCELLED runs through the cancel
+    /// preflight. Scan over the production parts of the six command files:
+    /// exactly ONE fixed `SET status = 'CANCELLED'` statement exists, in
+    /// `apply_cancel_status_flip` (mail.rs); the callers go through
+    /// `validate_and_flip_cancel(_conn)`.
+    ///
+    /// The one guided exception is `update_event_inner` (events.rs): the status is
+    /// a bound parameter there, the sequence already rises on its own and corrupt
+    /// all-day dates are excluded by `validate_event_input` before the
+    /// transaction starts (test `int09_update_event_rejects_corrupt_dates`, 09-08).
+    ///
+    /// Limit: only fixed CANCELLED literals in UPDATE statements are detected; a
+    /// future path that sets CANCELLED through a bound parameter is covered in
+    /// events.rs only via the two named functions.
+    ///
+    /// Assert lines never match themselves: the scan cuts each file at the start of
+    /// its `tests` module (this test lives in caldav.rs's `tests` module).
+    #[test]
+    fn int09_cancelled_flip_only_via_preflight() {
+        fn production(src: &str) -> String {
+            let src = src.replace("\r\n", "\n");
+            match src.find("#[cfg(test)]\nmod tests") {
+                Some(i) => src[..i].to_string(),
+                None => src,
+            }
+        }
+        fn code_lines(src: &str) -> Vec<&str> {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect()
+        }
+        fn body<'a>(src: &'a str, start_marker: &str) -> &'a str {
+            let start = src
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("{start_marker} present"));
+            let rest = &src[start..];
+            &rest[..rest.find("\n}\n").expect("end of function")]
+        }
+
+        let files = [
+            ("mail.rs", production(include_str!("mail.rs")), 1usize),
+            ("events.rs", production(include_str!("events.rs")), 0),
+            ("caldav.rs", production(include_str!("caldav.rs")), 0),
+            ("sync.rs", production(include_str!("sync.rs")), 0),
+            ("members.rs", production(include_str!("members.rs")), 0),
+            ("conflicts.rs", production(include_str!("conflicts.rs")), 0),
+        ];
+        for (name, prod, expected) in &files {
+            assert!(
+                prod.len() > 1000,
+                "{name}: production part suspiciously short"
+            );
+            let hits = code_lines(prod)
+                .iter()
+                .filter(|l| l.contains("SET status = 'CANCELLED'"))
+                .count();
+            assert_eq!(
+                hits, *expected,
+                "{name}: Zahl der festen UPDATE ... SET status = 'CANCELLED' im Produktionsteil"
+            );
+        }
+
+        let mail = &files[0].1;
+        let flip_fn = "async fn apply_cancel_status_flip(";
+        assert!(mail.contains(flip_fn), "apply_cancel_status_flip present");
+        assert!(
+            body(mail, flip_fn).contains("SET status = 'CANCELLED'"),
+            "the one CANCELLED UPDATE lives in apply_cancel_status_flip"
+        );
+
+        let events = &files[1].1;
+        assert!(
+            body(events, "async fn update_event_status_inner(")
+                .contains("validate_and_flip_cancel_conn("),
+            "update_event_status_inner must flip via validate_and_flip_cancel_conn"
+        );
+        let update_body = body(events, "async fn update_event_inner(");
+        let update_code = code_lines(update_body).join("\n");
+        let validate_at = update_code
+            .find("validate_event_input(")
+            .expect("update_event_inner validates the input");
+        let begin_at = update_code
+            .find("db.begin()")
+            .expect("update_event_inner opens a transaction");
+        assert!(
+            validate_at < begin_at,
+            "update_event_inner: validate_event_input must run before db.begin()"
+        );
+
+        let caldav_code = code_lines(&files[2].1).join("\n");
+        let flips = caldav_code.matches("validate_and_flip_cancel(").count();
+        let preflights = caldav_code.matches("cancel_preflight_error(").count();
+        assert!(
+            flips >= 3,
+            "caldav.rs: three remote flips use validate_and_flip_cancel, found {flips}"
+        );
+        assert!(
+            preflights >= 4,
+            "caldav.rs: definition + three preflight calls expected, found {preflights}"
+        );
     }
 
     /// G4 (INT-04, Event-Aufrufstelle): Cancel-Term. Der Mirror-DELETE der
