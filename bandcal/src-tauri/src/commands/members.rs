@@ -261,6 +261,117 @@ mod tests {
         .expect("insert event_send_log");
     }
 
+    /// Helper (INT-07): insert one send-log row with explicit method, status
+    /// and `sequence_sent`. Rows are inserted in call order, so a later call
+    /// gets the higher `id` (the D-05 tie-break).
+    async fn insert_log(
+        pool: &sqlx::SqlitePool,
+        eid: i64,
+        mid: i64,
+        method: &str,
+        status: &str,
+        sequence_sent: i64,
+    ) {
+        sqlx::query(
+            "INSERT INTO event_send_log (event_id, member_id, method, status, sequence_sent) \
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(eid)
+        .bind(mid)
+        .bind(method)
+        .bind(status)
+        .bind(sequence_sent)
+        .execute(pool)
+        .await
+        .expect("insert event_send_log row");
+    }
+
+    /// Helper (INT-07): remove the membership row (member removed from event).
+    async fn unlink(pool: &sqlx::SqlitePool, eid: i64, mid: i64) {
+        sqlx::query("DELETE FROM event_members WHERE event_id = ? AND member_id = ?")
+            .bind(eid)
+            .bind(mid)
+            .execute(pool)
+            .await
+            .expect("delete event_members link");
+    }
+
+    /// INT-07 / Pflichtszenario (d) / D-08: a member who was removed from an
+    /// event after a sent REQUEST (CANCEL still owed) must NOT be deletable —
+    /// the delete would cascade the REQUEST row away and the CANCEL would
+    /// never be sent.
+    #[test]
+    fn int07_blocks_removed_member_with_open_cancel() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            unlink(&pool, 1, 1).await;
+
+            let res = delete_member_inner(&pool, 1).await;
+            let err = res.expect_err("removed member with open CANCEL must not be deletable");
+            let msg = format!("{}", err);
+            assert!(
+                msg.contains("offene Einladungen"),
+                "german guard message expected, got: {msg}"
+            );
+
+            let n_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            assert_eq!(n_members, 1, "member row must still exist after guard");
+            let n_log: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_send_log WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count event_send_log");
+            assert_eq!(n_log, 1, "send-log row (open duty) must survive the guard");
+            let seq: i64 = sqlx::query_scalar("SELECT sequence FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read sequence");
+            assert_eq!(seq, 0, "events.sequence must NOT be bumped on guard refuse");
+        });
+    }
+
+    /// INT-07 / D-08 (deadlock relief): a member whose last sent row per event
+    /// is a CANCEL is deletable even while still enrolled in the (cancelled)
+    /// event.
+    #[test]
+    fn int07_deletable_when_cancel_sent_on_cancelled_event() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("cancel event");
+            link(&pool, 1, 1).await;
+            insert_log(&pool, 1, 1, "REQUEST", "sent", 0).await;
+            insert_log(&pool, 1, 1, "CANCEL", "sent", 1).await;
+
+            delete_member_inner(&pool, 1)
+                .await
+                .expect("member with delivered CANCEL must be deletable");
+
+            let n_members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            assert_eq!(n_members, 0, "member row must be deleted");
+            let n_log: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_send_log WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count event_send_log");
+            assert_eq!(n_log, 0, "send-log rows must be gone with the member");
+        });
+    }
+
     /// Happy path: no send-log rows → delete succeeds, sequence bumped once,
     /// member row is gone afterwards.
     #[test]
