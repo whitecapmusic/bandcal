@@ -3375,11 +3375,12 @@ mod tests {
                 Some("band@example.com")
             );
             assert!(sent[0].wire.contains("method=REQUEST"));
+            let rows = send_log_rows(&pool, 1).await;
             let ev = emitted.lock().unwrap();
             assert_eq!(ev.len(), 2);
             assert!(ev.iter().all(|p| p.event_id == 1 && p.total == 2));
             assert_eq!(
-                send_log_rows(&pool, 1).await,
+                rows,
                 vec![
                     (1, "REQUEST".to_string(), "sent".to_string(), 1),
                     (2, "REQUEST".to_string(), "sent".to_string(), 1),
