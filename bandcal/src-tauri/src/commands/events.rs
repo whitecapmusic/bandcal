@@ -1277,6 +1277,65 @@ mod tests {
         .expect("insert event");
     }
 
+    /// INT-09 helper: all-day event with free-form date strings (so corrupt
+    /// stored values can be seeded) and an explicit sequence.
+    async fn insert_all_day_event_raw(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        status: &str,
+        seq: i64,
+        start_at: &str,
+        end_at: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, all_day, event_type, status, sequence) \
+             VALUES (?, ?, 'Ganztag', ?, ?, 1, 'Gig', ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("uid-{}", id))
+        .bind(start_at)
+        .bind(end_at)
+        .bind(status)
+        .bind(seq)
+        .execute(pool)
+        .await
+        .expect("insert all-day event");
+    }
+
+    async fn int09_status_and_seq(pool: &sqlx::SqlitePool, id: i64) -> (String, i64) {
+        sqlx::query_as("SELECT status, sequence FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("reload event")
+    }
+
+    /// INT-09 / D-12 (Pflichtszenario f): cancelling an all-day event whose
+    /// stored dates cannot be turned into a cancel ICS is refused; status and
+    /// sequence stay untouched (CANCELLED is final).
+    #[test]
+    fn int09_status_preflight_rejects_corrupt_all_day() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_all_day_event_raw(&pool, 1, "CONFIRMED", 4, "kaputt", "2026-08-01").await;
+            insert_all_day_event_raw(&pool, 2, "CONFIRMED", 4, "2026-08-01", "x").await;
+
+            for id in [1, 2] {
+                let r = update_event_status_inner(&pool, id, "CANCELLED".to_string()).await;
+                let err = r.expect_err("corrupt all-day dates must block the cancel");
+                assert!(
+                    err.to_string().contains("ungültiges"),
+                    "German date message expected, got {err}"
+                );
+                assert_eq!(
+                    int09_status_and_seq(&pool, id).await,
+                    ("CONFIRMED".to_string(), 4),
+                    "event {id} must stay untouched"
+                );
+            }
+        });
+    }
+
     /// M-8: the happy path commits the new status and bumps SEQUENCE by exactly 1.
     #[test]
     fn update_event_status_inner_commits_and_bumps_sequence() {
