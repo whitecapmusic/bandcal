@@ -3583,6 +3583,90 @@ mod tests {
         });
     }
 
+    // ----- INT-08 / D-19: a partly failed CANCEL is retried by the next sync -----
+
+    /// CANCELLED event 1 (type Gig, seq 3) with Anna, Bert and Cora, each
+    /// holding a sent REQUEST at seq 2.
+    async fn int08_cancel_fixture(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 1, "CANCELLED", 3).await;
+        sqlx::query("UPDATE events SET event_type = 'Gig' WHERE id = 1")
+            .execute(pool)
+            .await
+            .expect("set event type");
+        for (id, name, email) in [
+            (1, "Anna", "anna@band.de"),
+            (2, "Bert", "bert@band.de"),
+            (3, "Cora", "cora@band.de"),
+        ] {
+            insert_member(pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(pool, 1, id).await;
+            insert_log_row(pool, 1, id, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+        }
+    }
+
+    /// The seam selector -> `send_cancel_core` -> selector: one recipient of
+    /// three fails, the event stays selected and only that recipient is
+    /// served by the retry; afterwards it drops out of the selection.
+    #[test]
+    fn int08_partial_cancel_retried_next_sync() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int08_cancel_fixture(&pool).await;
+            let types = vec!["gig".to_string()];
+            let settings = unreachable_smtp_settings();
+            let emit = |_: &SendProgress| {};
+
+            let ids = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &types)
+                .await
+                .expect("select 1");
+            assert!(ids.contains(&1), "(1) owed CANCEL must be selected");
+
+            let failing = RecordingSender::failing(&["bert@band.de"]);
+            let r = send_cancel_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                false,
+                Some(&failing),
+                Some(&settings),
+            )
+            .await
+            .expect("first run");
+            assert_eq!(
+                (r.succeeded, r.failed, r.skipped),
+                (2, 1, 0),
+                "(2) Bert fails"
+            );
+
+            let ids = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &types)
+                .await
+                .expect("select 2");
+            assert!(
+                ids.contains(&1),
+                "(3) a partly failed CANCEL must stay selected for the next sync"
+            );
+
+            let ok = RecordingSender::new();
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&ok), Some(&settings))
+                .await
+                .expect("retry run");
+            let sent = ok.sent();
+            assert_eq!(sent.len(), 1, "(4) only the failed recipient is served");
+            assert_eq!(sent[0].method, "CANCEL");
+            assert_eq!(sent[0].to, vec!["bert@band.de".to_string()]);
+            assert_eq!((r.succeeded, r.failed, r.skipped), (1, 0, 2), "(4) counts");
+
+            let ids = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &types)
+                .await
+                .expect("select 3");
+            assert!(
+                !ids.contains(&1),
+                "(5) fully served event must not be selected again"
+            );
+        });
+    }
+
     // ----- INT-05: exactly one CANCEL per removal (D-05, D-06, D-18) -----
 
     /// Event 1 (CONFIRMED, seq 1) with Anna (1) and Bert (2), both assigned and
