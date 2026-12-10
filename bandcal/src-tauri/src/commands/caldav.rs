@@ -10837,6 +10837,108 @@ mod tests {
         });
     }
 
+    /// INT-09 (Pflichtszenario g, Site 3, D-13): the "source deleted" branch of
+    /// the apply step does not cancel an event with corrupt all-day dates: no
+    /// flip, sequence unchanged, one German warning naming "nicht abgesagt".
+    /// The forward stays, so the warning repeats on the next run (like D-10).
+    #[test]
+    fn int09_apply_flip_corrupt_dates_warns_no_flip() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let inside = "2027-07-09T10:00:00.000Z";
+            insert_event(&pool, 1, "CONFIRMED", "Gig", inside, inside, 3).await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+            int09_apply_dangling_forwards(&pool, &[(998, 1)]).await;
+
+            for run in 1..=2 {
+                let (modified, cancelled, warnings) =
+                    apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                        .await
+                        .expect("apply");
+                assert_eq!((modified, cancelled), (0, 0), "Lauf {run}: kein Flip");
+                assert_eq!(warnings.len(), 1, "Lauf {run}: {:?}", warnings);
+                assert!(
+                    warnings[0].contains("nicht abgesagt"),
+                    "Lauf {run}: {:?}",
+                    warnings
+                );
+                assert!(
+                    warnings[0].contains("iCloud-Termin gelöscht"),
+                    "Lauf {run}: {:?}",
+                    warnings
+                );
+                assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+                assert_eq!(event_sequence(&pool, 1).await, 3, "Sequenz unveraendert");
+            }
+        });
+    }
+
+    /// INT-09 Site 3 control: valid dates behave as before (cancelled, sequence
+    /// + 1, counted); the second run finds nothing to do.
+    #[test]
+    fn int09_apply_flip_valid_dates_still_cancels() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let inside = "2027-07-09T10:00:00.000Z";
+            insert_event(&pool, 1, "CONFIRMED", "Gig", inside, inside, 3).await;
+            int09_apply_dangling_forwards(&pool, &[(998, 1)]).await;
+
+            let (modified, cancelled, warnings) =
+                apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                    .await
+                    .expect("apply");
+            assert_eq!((modified, cancelled), (0, 1));
+            assert!(warnings.is_empty(), "{:?}", warnings);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 4, "Sequenz + 1");
+
+            let (modified, cancelled, warnings) =
+                apply_icloud_changes_inner_at(&pool, int09_apply_now())
+                    .await
+                    .expect("apply 2");
+            assert_eq!((modified, cancelled), (0, 0));
+            assert!(warnings.is_empty(), "{:?}", warnings);
+        });
+    }
+
+    /// INT-09 seam: the Site-3 warning reaches `FullSyncResult.icloud_errors`
+    /// through `full_sync_inner` with the prefix "Apply-Changes: ".
+    #[test]
+    fn int09_apply_flip_warning_reaches_full_sync_result() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
+            insert_event(&pool, 1, "CONFIRMED", "Gig", &start, &end, 3).await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&pool)
+                .await
+                .expect("disable fk for orphan fixture");
+            insert_forward(&pool, 998, 1, "Gig", &start, &end, "etag", false).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let result = crate::commands::sync::full_sync_inner(&pool, None, &no_cancel(), false)
+                .await
+                .expect("full_sync_inner");
+
+            assert!(
+                result
+                    .icloud_errors
+                    .iter()
+                    .any(|e| e.starts_with("Apply-Changes: ") && e.contains("nicht abgesagt")),
+                "icloud_errors: {:?}",
+                result.icloud_errors
+            );
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_sequence(&pool, 1).await, 3, "Sequenz unveraendert");
+        });
+    }
+
     /// G4 (INT-04, Event-Aufrufstelle): Cancel-Term. Der Mirror-DELETE der
     /// Zombie-Kaskade (204 -> Pull sonst sauber, `pull_incomplete == false`)
     /// setzt am Fake das Abbruch-Flag, NACH den Cancel-Checks des Pulls. Nur der
