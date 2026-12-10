@@ -771,6 +771,33 @@ pub async fn send_test_email(state: State<'_, AppState>, recipient: String) -> R
     send_test_email_inner(&state.db, &recipient).await
 }
 
+/// Builds the test message: From from the organizer settings (display name
+/// optional), To from `recipient`. Separate from the send so the headers can be
+/// checked without a transport.
+fn build_test_mail(settings: &Settings, recipient: &str) -> Result<lettre::Message> {
+    use lettre::{message::header::ContentType, Message};
+
+    // Build From address — use organizer name if available. CR/LF are stripped
+    // from the display name (header-injection guard, ASVS V5).
+    let organizer_name = crate::ics::strip_crlf(settings.organizer_name.trim());
+    let from_addr = if organizer_name.is_empty() {
+        settings.organizer_email.trim().parse()?
+    } else {
+        format!("{} <{}>", organizer_name, settings.organizer_email.trim()).parse()?
+    };
+
+    let email = Message::builder()
+        .from(from_addr)
+        .to(recipient.trim().parse()?)
+        .subject("BandCal Test-E-Mail")
+        .header(ContentType::TEXT_PLAIN)
+        .body(
+            "Dies ist eine Test-E-Mail von BandCal. Ihre SMTP-Konfiguration funktioniert korrekt."
+                .to_string(),
+        )?;
+    Ok(email)
+}
+
 /// MAIL-09: reads the settings row, validates required fields, builds the message
 /// and sends it through `mail.rs::build_mailer` -- exactly the production
 /// transport path (encryption match, H-6 unknown-encryption rejection, and the
@@ -783,7 +810,7 @@ pub(crate) async fn send_test_email_inner(
 ) -> Result<String> {
     log::info!("Test-E-Mail senden an {}", recipient);
 
-    use lettre::{message::header::ContentType, AsyncTransport, Message};
+    use lettre::AsyncTransport;
 
     let settings = get_settings_inner(db).await?;
 
@@ -807,24 +834,7 @@ pub(crate) async fn send_test_email_inner(
         ));
     }
 
-    // Build From address — use organizer name if available. CR/LF are stripped
-    // from the display name (header-injection guard, ASVS V5).
-    let organizer_name = crate::ics::strip_crlf(settings.organizer_name.trim());
-    let from_addr = if organizer_name.is_empty() {
-        settings.organizer_email.trim().parse()?
-    } else {
-        format!("{} <{}>", organizer_name, settings.organizer_email.trim()).parse()?
-    };
-
-    let email = Message::builder()
-        .from(from_addr)
-        .to(recipient.trim().parse()?)
-        .subject("BandCal Test-E-Mail")
-        .header(ContentType::TEXT_PLAIN)
-        .body(
-            "Dies ist eine Test-E-Mail von BandCal. Ihre SMTP-Konfiguration funktioniert korrekt."
-                .to_string(),
-        )?;
+    let email = build_test_mail(&settings, recipient)?;
 
     // MAIL-09 / D-12 / D-10: one transport builder for test and production mail.
     // build_mailer decrypts the stored password via smtp_password_for_send (or
@@ -2726,6 +2736,71 @@ mod tests {
                 .await
                 .expect_err("unknown encryption must be rejected before any send");
             assert_eq!(err.to_string(), expected);
+        });
+    }
+
+    /// Typed `From:` header of a built message as (display name, address).
+    fn int06_from_mailbox(msg: &lettre::Message) -> Option<(Option<String>, String)> {
+        let h = msg.headers().get::<lettre::message::header::From>()?;
+        let boxes: lettre::message::Mailboxes = h.into();
+        boxes
+            .iter()
+            .next()
+            .map(|b| (b.name.clone(), b.email.to_string()))
+    }
+
+    /// Name classes that broke the free-text mailbox parse (see mail.rs INT-06).
+    const INT06_NAMES: [&str; 7] = [
+        "Müller, Hans",
+        "Hans (Gitarre)",
+        "A@B",
+        "Re: Band",
+        "a;b",
+        "Say \"Hi\"",
+        "Müller, Hans (Bass) \"Mü\": a;b@c",
+    ];
+
+    /// The test mail goes out with the organizer name as typed (INT-06, D-14).
+    #[test]
+    fn int06_test_mail_organizer_name_special_chars() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let mut settings = get_settings_inner(&pool).await.expect("settings");
+            settings.organizer_email = "band@example.com".to_string();
+            for name in INT06_NAMES {
+                settings.organizer_name = name.to_string();
+
+                let msg = build_test_mail(&settings, "empf@example.com")
+                    .unwrap_or_else(|e| panic!("organizer name {name:?} must build: {e}"));
+
+                assert_eq!(
+                    int06_from_mailbox(&msg),
+                    Some((Some(name.to_string()), "band@example.com".to_string())),
+                    "typed From: header must carry the exact name {name:?}"
+                );
+                let to: Vec<String> = msg.envelope().to().iter().map(|a| a.to_string()).collect();
+                assert_eq!(to, vec!["empf@example.com".to_string()]);
+            }
+        });
+    }
+
+    #[test]
+    fn int06_test_mail_empty_organizer_name() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let mut settings = get_settings_inner(&pool).await.expect("settings");
+            settings.organizer_email = "band@example.com".to_string();
+            for name in ["", "   "] {
+                settings.organizer_name = name.to_string();
+
+                let msg = build_test_mail(&settings, "empf@example.com").expect("builds");
+
+                assert_eq!(
+                    int06_from_mailbox(&msg),
+                    Some((None, "band@example.com".to_string())),
+                    "blank organizer name {name:?} must give a From without display name"
+                );
+            }
         });
     }
 
