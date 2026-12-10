@@ -368,13 +368,19 @@ pub(crate) async fn full_sync_inner(
 
     // Apply iCloud changes to forwarded BandCal events (non-fatal, D-09).
     match apply_icloud_changes_inner_at(db, now).await {
-        Ok((modified, cancelled_count)) => {
+        Ok((modified, cancelled_count, apply_warnings)) => {
             if modified > 0 || cancelled_count > 0 {
                 log::info!(
                     "full_sync: {} Events aktualisiert, {} abgesagt",
                     modified,
                     cancelled_count
                 );
+            }
+            // INT-09 (D-13): abgelehnte Absagen erreichen den Nutzer ueber
+            // icloud_errors (Sync gilt damit nicht als fehlerfrei).
+            for w in apply_warnings {
+                log::warn!("full_sync: Apply-Changes-Warnung: {}", w);
+                result.icloud_errors.push(format!("Apply-Changes: {}", w));
             }
         }
         Err(e) => {
