@@ -3515,6 +3515,136 @@ mod tests {
         });
     }
 
+    // ----- INT-05: exactly one CANCEL per removal (D-05, D-06, D-18) -----
+
+    /// Event 1 (CONFIRMED, seq 1) with Anna (1) and Bert (2), both assigned and
+    /// both already holding a sent REQUEST at seq 1.
+    async fn int05_fixture(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 1, "CONFIRMED", 1).await;
+        for (id, name, email) in [(1, "Anna", "anna@band.de"), (2, "Bert", "bert@band.de")] {
+            insert_member(pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(pool, 1, id).await;
+            insert_log_row(pool, 1, id, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+        }
+    }
+
+    /// Remove `member_id` from the event (what the UI does on "austragen").
+    async fn int05_unassign(pool: &sqlx::SqlitePool, member_id: i64) {
+        sqlx::query("DELETE FROM event_members WHERE event_id = 1 AND member_id = ?")
+            .bind(member_id)
+            .execute(pool)
+            .await
+            .expect("unassign member");
+    }
+
+    async fn int05_set_sequence(pool: &sqlx::SqlitePool, seq: i64) {
+        sqlx::query("UPDATE events SET sequence = ? WHERE id = 1")
+            .bind(seq)
+            .execute(pool)
+            .await
+            .expect("set sequence");
+    }
+
+    /// One invitation-core run against `settings`; returns the result and the
+    /// messages the fake transport accepted.
+    async fn int05_run_invitation(
+        pool: &sqlx::SqlitePool,
+        sender: &RecordingSender,
+    ) -> (SendResult, Vec<Recorded>) {
+        let settings = unreachable_smtp_settings();
+        let emit = |_: &SendProgress| {};
+        let r = send_invitation_core(pool, &emit, 1, Some(sender), Some(&settings))
+            .await
+            .expect("invitation core runs");
+        (r, sender.sent())
+    }
+
+    fn int05_count(sent: &[Recorded], method: &str, addr: &str) -> usize {
+        sent.iter()
+            .filter(|m| m.method == method && m.to == vec![addr.to_string()])
+            .count()
+    }
+
+    async fn int05_cancel_rows_for(pool: &sqlx::SqlitePool, member_id: i64, status: &str) -> usize {
+        send_log_rows(pool, 1)
+            .await
+            .into_iter()
+            .filter(|r| r.0 == member_id && r.1 == "CANCEL" && r.2 == status)
+            .count()
+    }
+
+    /// Scenario (a) / ROADMAP SC1: a delivered CANCEL stays delivered across
+    /// later sequence bumps.
+    #[test]
+    fn int05_no_second_cancel_after_sequence_bump() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+
+            let rec1 = RecordingSender::new();
+            let (_, sent1) = int05_run_invitation(&pool, &rec1).await;
+            assert_eq!(
+                int05_count(&sent1, "CANCEL", "anna@band.de"),
+                1,
+                "run 1 sends exactly one CANCEL to the removed member"
+            );
+
+            int05_set_sequence(&pool, 3).await;
+            let rec2 = RecordingSender::new();
+            let (_, sent2) = int05_run_invitation(&pool, &rec2).await;
+            assert_eq!(
+                int05_count(&sent2, "CANCEL", "anna@band.de"),
+                0,
+                "run 2 (after a sequence bump) must not repeat the CANCEL"
+            );
+            assert_eq!(
+                int05_count(&sent2, "REQUEST", "bert@band.de"),
+                1,
+                "Bert still gets his REQUEST update"
+            );
+            assert_eq!(int05_cancel_rows_for(&pool, 1, "sent").await, 1);
+        });
+    }
+
+    /// D-18: cancelling the event later does not send the removed member a
+    /// second CANCEL; the remaining member gets theirs.
+    #[test]
+    fn int05_cancel_after_removal() {
+        block_on(async {
+            let pool = mem_pool().await;
+            int05_fixture(&pool).await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+            let rec1 = RecordingSender::new();
+            int05_run_invitation(&pool, &rec1).await;
+
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+            let r = send_cancel_core(&pool, &emit, 1, None, true, Some(&rec), Some(&settings))
+                .await
+                .expect("cancel core runs");
+
+            let sent = rec.sent();
+            assert_eq!(
+                sent.len(),
+                1,
+                "only Bert gets a CANCEL, got messages to {:?}",
+                sent.iter().map(|m| m.to.clone()).collect::<Vec<_>>()
+            );
+            assert_eq!(sent[0].method, "CANCEL");
+            assert_eq!(sent[0].to, vec!["bert@band.de".to_string()]);
+            assert_eq!((r.succeeded, r.skipped), (1, 1));
+            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("event status");
+            assert_eq!(status, "CANCELLED");
+        });
+    }
+
     /// T-09-02: the recording fake lives in `mod tests` only. The needles are
     /// assembled with `concat!` so this test never matches its own source.
     #[test]
