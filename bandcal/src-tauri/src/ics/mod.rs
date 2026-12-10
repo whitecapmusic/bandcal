@@ -761,6 +761,70 @@ mod tests {
         );
     }
 
+    // --- cn_param_value / INT-06 (phase 09, D-16) ---
+
+    fn build_cn_ics(organizer_name: &str, attendees: &[AttendeeInfo]) -> String {
+        build_ics(
+            "REQUEST",
+            "cn-quote-test",
+            0,
+            "CONFIRMED",
+            "Test Event",
+            None,
+            None,
+            "2026-03-15T18:00:00Z",
+            "2026-03-15T20:00:00Z",
+            false,
+            organizer_name,
+            "max@band.de",
+            attendees,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn int06_ics_cn_quote_in_attendee_name_adds_no_param() {
+        let attendees = vec![AttendeeInfo {
+            email: "m@test.de".to_string(),
+            name: "x\";ROLE=CHAIR;CN=\"y".to_string(),
+            role: "Musiker".to_string(),
+        }];
+        let ics = build_cn_ics("Max Mustermann", &attendees);
+        assert_crlf(&ics);
+        let unfolded = unfold_ics(&ics);
+        let lines: Vec<&str> = unfolded
+            .lines()
+            .filter(|l| l.starts_with("ATTENDEE"))
+            .collect();
+        assert_eq!(lines.len(), 1, "exactly one ATTENDEE line expected");
+        assert_eq!(
+            lines[0].matches('"').count(),
+            2,
+            "ATTENDEE line must contain exactly two double quotes: {}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[0],
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=\"x';ROLE=CHAIR;CN='y\":mailto:m@test.de"
+        );
+    }
+
+    #[test]
+    fn int06_ics_cn_quote_in_organizer_name_adds_no_param() {
+        let ics = build_cn_ics("Band \"Die Lauten\"", &make_attendees());
+        assert_crlf(&ics);
+        let unfolded = unfold_ics(&ics);
+        let lines: Vec<&str> = unfolded
+            .lines()
+            .filter(|l| l.starts_with("ORGANIZER"))
+            .collect();
+        assert_eq!(lines.len(), 1, "exactly one ORGANIZER line expected");
+        assert_eq!(
+            lines[0],
+            "ORGANIZER;CN=\"Band 'Die Lauten'\":mailto:max@band.de"
+        );
+    }
+
     // --- strip_crlf unit tests (phase 16 SEC-02) ---
 
     #[test]
