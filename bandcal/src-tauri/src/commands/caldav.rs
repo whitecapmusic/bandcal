@@ -852,7 +852,7 @@ async fn pull_and_reconcile_events(
                             Ok(None) => {}
                             Err(e) => {
                                 errors.push(format!(
-                                    "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                    "Remote-Löschung: Absage-Prüfung für Termin {} fehlgeschlagen: {}",
                                     item_id, e
                                 ));
                                 continue;
@@ -862,7 +862,7 @@ async fn pull_and_reconcile_events(
                             crate::commands::mail::validate_and_flip_cancel(db, *item_id).await
                         {
                             errors.push(format!(
-                                "Remote-Loeschung UPDATE-Fehler fuer Event {}: {}",
+                                "Remote-Löschung: Absage für Termin {} fehlgeschlagen: {}",
                                 item_id, e
                             ));
                             continue;
@@ -875,7 +875,7 @@ async fn pull_and_reconcile_events(
                         .await
                         {
                             errors.push(format!(
-                                "Remote-Loeschung push_log DELETE-Fehler fuer Event {}: {}",
+                                "Remote-Löschung: push_log-Eintrag für Termin {} konnte nicht entfernt werden: {}",
                                 item_id, e
                             ));
                         }
@@ -890,7 +890,7 @@ async fn pull_and_reconcile_events(
                     );
                 }
             }
-            Err(e) => errors.push(format!("Remote-Loeschung-Erkennung-Fehler: {}", e)),
+            Err(e) => errors.push(format!("Remote-Löschung: Erkennung fehlgeschlagen: {}", e)),
         }
 
         // Pass live UIDs as a single JSON-array bind and use SQLite's json_each()
@@ -903,18 +903,23 @@ async fn pull_and_reconcile_events(
         // Wenn eine icloud_events-Row aus dem REPORT verschwindet, hatte das
         // bisher einen 4-Tabellen-hard-DELETE der weitergeleiteten BandCal-
         // Events zur Folge. Das hat den UPDATE...CANCELLED-Pfad und den
-        // CANCEL-Mail-Loop (siehe :2191) komplett ueberholt -> Termin
+        // CANCEL-Mail-Loop (`full_sync` in sync.rs, Selektor
+        // `select_cancelled_mail_event_ids`) komplett ueberholt -> Termin
         // verschwand silent, keine CANCEL-Mail, Y@bandcal.app blieb auf
         // iCloud als Geister-Termin bei Mitgliedern.
         //
-        // Soll-Verhalten (symmetrisch zu cancel_and_delete_event in
-        // events.rs:579):
+        // Soll-Verhalten (symmetrisch zu `cancel_and_delete_event` in events.rs):
+        //   0. Preflight `cancel_preflight_error` (INT-09, D-13). Ok(Some) =
+        //      Absage-ICS nicht baubar: kein Flip und kein Retry (D-22), Meldung
+        //      in `errors`. Err = DB-Fehler: Meldung, Termin zurueckgestellt, Retry
+        //      im naechsten Lauf (WR-01, `deferred_event_ids`).
         //   1. CalDAV-DELETE der Y@bandcal.app-Mirror-Kopie auf iCloud
         //      (nur wenn caldav_push_log eine PUT-Row haelt - das traegt
         //      Beweis fuer Mirror-Existenz; bei Fehler: log::warn +
         //      weiter, KEIN Sync-Abbruch)
-        //   2. UPDATE events SET status='CANCELLED', sequence=sequence+1
-        //      -> Mail-Loop bei :2191 picked das automatisch auf
+        //   2. `validate_and_flip_cancel`: status='CANCELLED', sequence+1
+        //      -> der Mail-Loop in `full_sync` picked das automatisch auf
+        //      (Err beim Flip: wie Schritt 0, WR-01)
         //   3. UPDATE icloud_event_forwards SET suppressed_at=...
         //      -> Re-Import-Schutz (tragender Mechanismus, nicht der DELETE)
         //   4. caldav_push_log nur loeschen NACH erfolgreichem CalDAV-DELETE
@@ -1094,9 +1099,10 @@ async fn pull_and_reconcile_events(
                 }
             }
 
-            // 2) Status auf CANCELLED + sequence++ -> Mail-Loop (:2191)
-            //    picked das automatisch auf und sendet CANCEL an alle
-            //    Mitglieder mit prior REQUEST (Join auf event_send_log).
+            // 2) Status auf CANCELLED + sequence++ -> der Mail-Loop in `full_sync`
+            //    (sync.rs) picked das automatisch auf und sendet CANCEL an alle
+            //    Nicht-Manager-Mitglieder, deren letzte gesendete Zeile ein REQUEST
+            //    ist (`cancelled_event_owes_cancel_sql`, D-19).
             //    H-1: Idempotenz-Guard. Ohne ihn wird ein bereits abgesagtes Event
             //    bei JEDEM Sync erneut gebumpt (die iCloud-Quelle bleibt ja
             //    dauerhaft weg, also wird es jedes Mal re-selektiert) -> der
@@ -1126,7 +1132,7 @@ async fn pull_and_reconcile_events(
                 }
             };
 
-            // 3) Re-Import-Schutz: Auto-Import-Filter (:544-548) skippt
+            // 3) Re-Import-Schutz: Auto-Import-Filter (Auto-Import-Schritt dieser Datei) skippt
             //    suppressed Forwards. Tragender Mechanismus.
             if let Err(e) = sqlx::query(
                 "UPDATE icloud_event_forwards SET suppressed_at = CURRENT_TIMESTAMP \
@@ -10726,10 +10732,12 @@ mod tests {
         });
     }
 
-    /// INT-09 / D-22 (User-Entscheidung, kein echter Retry): after the refused
-    /// cascade Step A/B have removed forward and source, so the second run has
-    /// no candidate. The event stays active, the run is clean and stores the
-    /// CTag. The one-time warning of the first run is all there is.
+    /// INT-09 / D-22 (User-Entscheidung, kein echter Retry bei kaputten Daten,
+    /// d. h. beim Preflight-Ergebnis Ok(Some)): after the refused cascade Step A/B
+    /// have removed forward and source, so the second run has no candidate. The
+    /// event stays active, the run is clean and stores the CTag. The one-time
+    /// warning of the first run is all there is. Einen Retry gibt es nur bei einem
+    /// DB-Fehler (Err), siehe `ihi_zombie_flip_db_error_defers_and_retries`.
     #[test]
     fn int09_zombie_flip_second_run_has_no_candidate() {
         block_on(async {
