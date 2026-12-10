@@ -10589,6 +10589,152 @@ mod tests {
         });
     }
 
+    /// INT-09 fixture: same scenario as `q1hw_cascade_run` (event 1 pushed with a
+    /// relative href, forwarded from the vanished source `src-x`, its mirror UID
+    /// still in the REPORT, DELETE answers 204), but the caller gets pool + fake
+    /// to tweak event 1 before the run.
+    async fn int09_zombie_setup() -> (sqlx::SqlitePool, FakeCaldav) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+        let s = chrono::Utc::now() + chrono::Duration::days(30);
+        let start = berlin(s);
+        let end = berlin(s + chrono::Duration::hours(2));
+        insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+        insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+        fake.set_ctag(Some("c1"));
+        fake.set_delete_status(204);
+        fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+        (pool, fake)
+    }
+
+    async fn int09_stored_ctag(pool: &sqlx::SqlitePool) -> Option<String> {
+        load_ctag(pool, CtagKind::Events)
+            .await
+            .unwrap()
+            .map(|c| c.ctag)
+    }
+
+    /// INT-09 (Pflichtszenario g, Site 2, D-13): zombie cascade with corrupt
+    /// all-day dates: no flip, NO remote DELETE of the pushed copy, a German
+    /// error naming "nicht abgesagt", no CTag, push_log row stays.
+    #[test]
+    fn int09_zombie_flip_corrupt_dates_first_run() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Status unveraendert"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0, "Sequenz unveraendert");
+            assert!(
+                resp.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Fehler mit 'nicht abgesagt' erwartet: {:?}",
+                resp.errors
+            );
+            assert_eq!(int09_stored_ctag(&pool).await, None, "kein CTag");
+            assert_eq!(
+                fake_delete_count(&fake),
+                0,
+                "die gepushte Kopie darf nicht geloescht werden"
+            );
+            assert_eq!(event_push_log_rows(&pool).await, 1, "push_log bleibt");
+        });
+    }
+
+    /// INT-09 / D-22 (User-Entscheidung, kein echter Retry): after the refused
+    /// cascade Step A/B have removed forward and source, so the second run has
+    /// no candidate. The event stays active, the run is clean and stores the
+    /// CTag. The one-time warning of the first run is all there is.
+    #[test]
+    fn int09_zombie_flip_second_run_has_no_candidate() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            let first = sync_caldav_inner(&pool, &no_cancel()).await.expect("run 1");
+            assert!(
+                first.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Lauf 1: {:?}",
+                first.errors
+            );
+            let forwards: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM icloud_event_forwards")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(forwards, 0, "Step A hat den Forward entfernt");
+
+            let second = sync_caldav_inner(&pool, &no_cancel()).await.expect("run 2");
+            assert!(
+                !second.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Lauf 2 ohne Kandidat, keine Meldung: {:?}",
+                second.errors
+            );
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Termin bleibt aktiv"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(
+                int09_stored_ctag(&pool).await.as_deref(),
+                Some("c1"),
+                "zweiter Lauf sauber: CTag gespeichert"
+            );
+            assert_eq!(fake_delete_count(&fake), 0);
+        });
+    }
+
+    /// INT-09 baseline pin (green at HEAD and after the rebuild): an already
+    /// CANCELLED event with corrupt all-day dates in the zombie cascade stays a
+    /// no-op: no error, `cascade_incomplete` not set (CTag stored), sequence
+    /// unchanged.
+    #[test]
+    fn int09_zombie_flip_already_cancelled_corrupt_dates_is_noop() {
+        block_on(async {
+            let (pool, _fake) = int09_zombie_setup().await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED', sequence = 3 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(
+                !resp.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "{:?}",
+                resp.errors
+            );
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 3, "Sequenz unveraendert");
+            assert_eq!(
+                int09_stored_ctag(&pool).await.as_deref(),
+                Some("c1"),
+                "cascade_incomplete darf nicht gesetzt sein"
+            );
+        });
+    }
+
+    /// INT-09 control: valid dates behave as before (cancelled, sequence + 1,
+    /// exactly one remote DELETE).
+    #[test]
+    fn int09_zombie_flip_valid_dates_unchanged_behaviour() {
+        block_on(async {
+            let (pool, fake) = int09_zombie_setup().await;
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 1);
+            assert_eq!(fake_delete_count(&fake), 1);
+        });
+    }
+
     /// G4 (INT-04, Event-Aufrufstelle): Cancel-Term. Der Mirror-DELETE der
     /// Zombie-Kaskade (204 -> Pull sonst sauber, `pull_incomplete == false`)
     /// setzt am Fake das Abbruch-Flag, NACH den Cancel-Checks des Pulls. Nur der
