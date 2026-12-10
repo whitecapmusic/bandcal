@@ -1315,6 +1315,136 @@ mod tests {
         vec!["gig".to_string()]
     }
 
+    // ----- INT-08: New-/Updated-Selektor pro Mitglied (D-09, D-07) -----
+
+    /// Injiziertes "jetzt" fuer die int08-Tests: alle Fixture-Events enden danach.
+    const INT08_NOW: &str = "2099-06-01T12:00:00.000Z";
+
+    /// Legt Mitglied `id` an (idempotent); E-Mail leitet sich aus der ID ab.
+    async fn int08_member(pool: &sqlx::SqlitePool, id: i64, role: &str, active: i64) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO members (id, name, email, role, active) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("M{id}"))
+        .bind(format!("m{id}@test.local"))
+        .bind(role)
+        .bind(active)
+        .execute(pool)
+        .await
+        .expect("member");
+    }
+
+    /// Seedet ein Gig-Event (CONFIRMED, Ende nach `INT08_NOW`) mit Sequenz
+    /// `seq`. `members`: (Mitglied-ID, Rolle, aktiv), alle dem Event zugeordnet.
+    /// `log`: (Mitglied-ID, Methode, Status, sequence_sent) in Einfuegereihenfolge;
+    /// Mitglieder, die nur im Log stehen, werden als aktive Musiker angelegt,
+    /// aber nicht zugeordnet (= ausgetragen).
+    async fn int08_seed(
+        pool: &sqlx::SqlitePool,
+        event_id: i64,
+        seq: i64,
+        members: &[(i64, &str, i64)],
+        log: &[(i64, &str, &str, i64)],
+    ) {
+        sqlx::query(
+            "INSERT INTO events (id, uid, title, start_at, end_at, event_type, status, sequence) \
+              VALUES (?, ?, 'E', '2099-07-01T10:00:00.000Z', '2099-07-01T12:00:00.000Z', \
+              'Gig', 'CONFIRMED', ?)",
+        )
+        .bind(event_id)
+        .bind(format!("uid-{event_id}"))
+        .bind(seq)
+        .execute(pool)
+        .await
+        .expect("event");
+        for (id, role, active) in members {
+            int08_member(pool, *id, role, *active).await;
+            sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
+                .bind(event_id)
+                .bind(*id)
+                .execute(pool)
+                .await
+                .expect("event_member");
+        }
+        for (member_id, method, status, seq_sent) in log {
+            int08_member(pool, *member_id, "Musiker", 1).await;
+            sqlx::query(
+                "INSERT INTO event_send_log (event_id, member_id, sequence_sent, method, status) \
+                  VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(event_id)
+            .bind(*member_id)
+            .bind(*seq_sent)
+            .bind(*method)
+            .bind(*status)
+            .execute(pool)
+            .await
+            .expect("send log");
+        }
+    }
+
+    /// (NEW-IDs, UPDATED-IDs) zum injizierten "jetzt".
+    async fn int08_selected(pool: &sqlx::SqlitePool) -> (Vec<i64>, Vec<i64>) {
+        let new = select_new_mail_event_ids_at(pool, &q1hw_gig_types(), INT08_NOW)
+            .await
+            .expect("new selector");
+        let updated = select_updated_mail_event_ids_at(pool, &q1hw_gig_types(), INT08_NOW)
+            .await
+            .expect("updated selector");
+        (new, updated)
+    }
+
+    /// Nur Manager und ein inaktiver Musiker verbleiben, das ausgetragene
+    /// Mitglied hat sein CANCEL schon erhalten: niemand ist ausstehend, keine
+    /// CANCEL-Pflicht offen -> kein Dauer-Feuern (D-07-Pruefauftrag).
+    #[test]
+    fn int08_no_pending_only_manager_or_inactive() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed(
+                &pool,
+                1,
+                2,
+                &[(1, "Manager", 1), (2, "Musiker", 0)],
+                &[(3, "REQUEST", "sent", 1), (3, "CANCEL", "sent", 2)],
+            )
+            .await;
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(
+                !new.contains(&1),
+                "Manager/inaktiv sind keine Empfaenger, NEW darf nicht feuern: {new:?}"
+            );
+            assert!(
+                !updated.contains(&1),
+                "Manager/inaktiv sind keine Empfaenger, UPDATED darf nicht feuern: {updated:?}"
+            );
+        });
+    }
+
+    /// Mitglied 1 hat die aktuelle Sequenz, Mitglied 2 wurde nachtraeglich
+    /// zugeordnet und hat nichts erhalten -> UPDATED waehlt das Event.
+    #[test]
+    fn int08_late_added_member_selected() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed(
+                &pool,
+                1,
+                1,
+                &[(1, "Musiker", 1), (2, "Musiker", 1)],
+                &[(1, "REQUEST", "sent", 1)],
+            )
+            .await;
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(
+                updated.contains(&1),
+                "nachtraeglich zugeordnetes Mitglied muss UPDATED ausloesen: {updated:?}"
+            );
+            assert!(!new.contains(&1), "bereits eingeladen, nicht NEW: {new:?}");
+        });
+    }
+
     /// IN-01: mit injiziertem "jetzt" (2099) zaehlt Ende == jetzt und Ende
     /// danach, Ende davor nicht -- fuer "neu" UND "aktualisiert". Rueckdrehung-
     /// fest: mit der SQLite-Uhrzeit (2026) waere auch das 08:00-Event "Zukunft".

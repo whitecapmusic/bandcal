@@ -4294,4 +4294,85 @@ mod tests {
             assert_eq!(subjects[1], "[Gig] Auftritt");
         });
     }
+
+    // ----- INT-08 / INT-05: the seam selector -> send core -> selector (D-07, D-09) -----
+
+    /// Selector inputs for tests that live in this module: the fixture events
+    /// carry no `event_type`, so event 1 becomes a Gig; "now" lies before the
+    /// fixture date (never the real clock).
+    const INT08_NOW: &str = "2026-07-01T00:00:00.000Z";
+
+    async fn int08_make_gig(pool: &sqlx::SqlitePool) {
+        sqlx::query("UPDATE events SET event_type = 'Gig' WHERE id = 1")
+            .execute(pool)
+            .await
+            .expect("set event type");
+    }
+
+    /// (NEW ids, UPDATED ids) as the sync's selectors see the database now.
+    async fn int08_selected(pool: &sqlx::SqlitePool) -> (Vec<i64>, Vec<i64>) {
+        let types = vec!["gig".to_string()];
+        let new = crate::commands::sync::select_new_mail_event_ids_at(pool, &types, INT08_NOW)
+            .await
+            .expect("new selector");
+        let updated =
+            crate::commands::sync::select_updated_mail_event_ids_at(pool, &types, INT08_NOW)
+                .await
+                .expect("updated selector");
+        (new, updated)
+    }
+
+    /// Scenario (e) / ROADMAP SC4: 3 recipients, one fails. The next selector
+    /// run picks the event again, the core mails only the failed recipient,
+    /// afterwards no selector picks the event any more.
+    #[test]
+    fn int08_partial_first_invite_resent_next_sync() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            int08_make_gig(&pool).await;
+            for (id, name, email) in [
+                (1, "Anna", "anna@band.de"),
+                (2, "Bert", "bert@band.de"),
+                (3, "Cora", "cora@band.de"),
+            ] {
+                insert_member(&pool, id, name, email, "Musiker", 1).await;
+                insert_event_member(&pool, 1, id).await;
+            }
+
+            let (new, _) = int08_selected(&pool).await;
+            assert!(new.contains(&1), "(1) fresh event is NEW, got {new:?}");
+
+            let rec1 = RecordingSender::failing(&["bert@band.de"]);
+            let (r1, _) = int05_run_invitation(&pool, &rec1).await;
+            assert_eq!(
+                (r1.succeeded, r1.failed, r1.skipped),
+                (2, 1, 0),
+                "(2) first run: Bert fails"
+            );
+
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(
+                !new.contains(&1),
+                "(3) a REQUEST went out, so the event is no longer NEW, got {new:?}"
+            );
+            assert!(
+                updated.contains(&1),
+                "(3) Bert still owes a REQUEST: UPDATED must select the event, got {updated:?}"
+            );
+
+            let rec2 = RecordingSender::new();
+            let (r2, sent2) = int05_run_invitation(&pool, &rec2).await;
+            assert_eq!(sent2.len(), 1, "(4) only the failed recipient is mailed");
+            assert_eq!(sent2[0].method, "REQUEST");
+            assert_eq!(sent2[0].to, vec!["bert@band.de".to_string()]);
+            assert_eq!((r2.succeeded, r2.failed, r2.skipped), (1, 0, 2));
+
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(
+                !new.contains(&1) && !updated.contains(&1),
+                "(5) nothing pending any more: new={new:?} updated={updated:?}"
+            );
+        });
+    }
 }
