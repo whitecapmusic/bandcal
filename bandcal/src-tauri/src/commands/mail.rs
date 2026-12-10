@@ -719,6 +719,26 @@ fn nl2br(s: &str) -> String {
     s.replace('\n', "<br>")
 }
 
+/// Build a header mailbox from a display name and an address (D-14).
+///
+/// Never parses free text: the address is parsed on its own and the name is
+/// attached with `Mailbox::new`, so commas, `@`, brackets, quotes, colons and
+/// semicolons in a name are encoded by lettre instead of breaking the parse or
+/// being dropped. CR and LF are removed from the name (SMTP header-injection
+/// guard, K-4); the name is trimmed, and an empty result yields a mailbox
+/// without display name (never an empty one in the header).
+pub(crate) fn build_mailbox(name: &str, email: &str) -> Result<lettre::message::Mailbox> {
+    let address: lettre::Address = email.trim().parse()?;
+    let name = crate::ics::strip_crlf(name);
+    let name = name.trim();
+    let display = if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    };
+    Ok(lettre::message::Mailbox::new(display, address))
+}
+
 /// Build a lettre::Message with the correct MIME structure for cross-client
 /// calendar Accept/Decline buttons.
 ///
@@ -745,23 +765,10 @@ fn build_mime_email(
 ) -> std::result::Result<lettre::Message, AppError> {
     use lettre::message::{header::ContentType, Attachment, Message, MultiPart, SinglePart};
 
-    // Strip CR/LF from user-controlled display names to prevent SMTP header
-    // injection via event titles / member names (K-4). The Mailbox parser also
-    // rejects CRLF, but sanitizing first avoids a spurious parse error.
-    let from_name = crate::ics::strip_crlf(from_name);
-    let to_name = crate::ics::strip_crlf(to_name);
-
-    let from_mailbox: lettre::message::Mailbox = if from_name.trim().is_empty() {
-        from.parse()?
-    } else {
-        format!("{} <{}>", from_name.trim(), from.trim()).parse()?
-    };
-
-    let to_mailbox: lettre::message::Mailbox = if to_name.trim().is_empty() {
-        to_email.parse()?
-    } else {
-        format!("{} <{}>", to_name.trim(), to_email.trim()).parse()?
-    };
+    // From and To are built structurally (D-14). The CR/LF protection against
+    // SMTP header injection (K-4) lives in `build_mailbox`.
+    let from_mailbox = build_mailbox(from_name, from)?;
+    let to_mailbox = build_mailbox(to_name, to_email)?;
 
     // text/calendar content type with method parameter
     let cal_ct = ContentType::parse(&format!("text/calendar; charset=utf-8; method={}", method))
@@ -2469,10 +2476,9 @@ mod tests {
 
     #[test]
     fn test_build_mime_email_strips_display_name_crlf() {
-        // A CRLF without a colon still parses after stripping; this proves
-        // strip_crlf runs on the display name. (A colon-bearing payload is
-        // rejected by the Mailbox parser outright, which is also safe —
-        // fail-closed, no email is built.)
+        // A CRLF in the display name is stripped before it reaches the header.
+        // (A colon-bearing name is no longer rejected: build_mailbox attaches
+        // the name with Mailbox::new and lettre encodes it, see INT-06.)
         let email = build_mime_email(
             "organizer@example.com",
             "Anna\r\nReally",
@@ -3740,6 +3746,204 @@ mod tests {
                 .expect("core runs");
             assert!(rec.sent().is_empty(), "no second CANCEL");
             assert_eq!((r.succeeded, r.failed, r.skipped), (0, 0, 3));
+        });
+    }
+
+    // ----- INT-06: display names with special characters (D-14, D-15) -----
+
+    /// Name classes that broke the free-text mailbox parse: comma, `@`, round
+    /// brackets, double quote, colon, semicolon, and all of them combined.
+    const INT06_NAMES: [&str; 7] = [
+        "Müller, Hans",
+        "Hans (Gitarre)",
+        "A@B",
+        "Re: Band",
+        "a;b",
+        "Say \"Hi\"",
+        "Müller, Hans (Bass) \"Mü\": a;b@c",
+    ];
+
+    /// Every member name of the table goes out as typed: the typed `To:` header
+    /// carries the exact name and the address, the envelope is untouched.
+    #[test]
+    fn int06_core_member_name_special_chars() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            for (i, name) in INT06_NAMES.iter().enumerate() {
+                let id = i as i64 + 1;
+                insert_member(&pool, id, name, &format!("m{id}@band.de"), "Musiker", 1).await;
+                insert_event_member(&pool, 1, id).await;
+            }
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs");
+
+            assert_eq!(
+                (r.succeeded, r.failed),
+                (INT06_NAMES.len(), 0),
+                "every special-character name must be sent (succeeded, failed)"
+            );
+            let sent = rec.sent();
+            for (i, name) in INT06_NAMES.iter().enumerate() {
+                let addr = format!("m{}@band.de", i + 1);
+                let m = sent
+                    .iter()
+                    .find(|m| m.to == vec![addr.clone()])
+                    .unwrap_or_else(|| panic!("no message to {addr} for name {name:?}"));
+                assert_eq!(
+                    m.to_mailbox,
+                    Some((Some(name.to_string()), addr.clone())),
+                    "typed To: header must carry the exact name {name:?}"
+                );
+            }
+        });
+    }
+
+    /// Same for the organizer name in `From:`. One fresh pool per name: on the
+    /// same event at an unchanged sequence the duplicate guard would skip every
+    /// run after the first, because the REQUEST for it was already sent.
+    #[test]
+    fn int06_core_organizer_name_special_chars() {
+        for name in INT06_NAMES {
+            block_on(async {
+                let pool = mem_pool().await;
+                insert_event(&pool, 1, "CONFIRMED", 1).await;
+                insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+                insert_event_member(&pool, 1, 1).await;
+                let mut settings = unreachable_smtp_settings();
+                settings.organizer_name = name.to_string();
+                let rec = RecordingSender::new();
+                let emit = |_: &SendProgress| {};
+
+                let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                    .await
+                    .expect("core runs");
+
+                assert_eq!(
+                    (r.succeeded, r.failed),
+                    (1, 0),
+                    "organizer name {name:?} must not break the send (succeeded, failed)"
+                );
+                let sent = rec.sent();
+                assert_eq!(sent.len(), 1, "exactly one message for {name:?}");
+                assert_eq!(
+                    sent[0].from_mailbox,
+                    Some((Some(name.to_string()), "band@example.com".to_string())),
+                    "typed From: header must carry the exact organizer name {name:?}"
+                );
+            });
+        }
+    }
+
+    /// An empty or whitespace-only name yields no display name at all (an empty
+    /// one would render as `""` in the header); the address is trimmed.
+    #[test]
+    fn int06_build_mailbox_empty_name_has_no_display_name() {
+        for name in ["", "   ", "\r\n"] {
+            let m = build_mailbox(name, "a@b.de").expect("valid address");
+            assert_eq!(m.name, None, "name {name:?} must give no display name");
+            assert_eq!(m.email.to_string(), "a@b.de");
+        }
+        let m = build_mailbox("Anna", " a@b.de ").expect("address is trimmed");
+        assert_eq!(m.name.as_deref(), Some("Anna"));
+        assert_eq!(m.email.to_string(), "a@b.de");
+    }
+
+    #[test]
+    fn int06_build_mailbox_invalid_address_is_address_error() {
+        let r = build_mailbox("Anna", "kein-at");
+        assert!(
+            matches!(r, Err(AppError::Address(_))),
+            "an invalid address must stay an AppError::Address, got {r:?}"
+        );
+    }
+
+    /// The cancel path goes through the same `build_mime_email`: a recipient and
+    /// an organizer with special characters in their names still get the CANCEL.
+    #[test]
+    fn int06_cancel_core_special_chars() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_all_day_event(&pool, 1, "CANCELLED", 3, "2026-08-01", "2026-08-01").await;
+            insert_member(
+                &pool,
+                1,
+                "Müller, Hans (Bass)",
+                "hans@band.de",
+                "Musiker",
+                1,
+            )
+            .await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_log_row(&pool, 1, 1, 2, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            let mut settings = unreachable_smtp_settings();
+            settings.organizer_name = "Re: Band".to_string();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_cancel_core(&pool, &emit, 1, None, false, Some(&rec), Some(&settings))
+                .await
+                .expect("cancel core runs");
+
+            assert_eq!((r.succeeded, r.failed), (1, 0), "(succeeded, failed)");
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].method, "CANCEL");
+            assert_eq!(
+                sent[0].to_mailbox,
+                Some((
+                    Some("Müller, Hans (Bass)".to_string()),
+                    "hans@band.de".to_string()
+                ))
+            );
+            assert_eq!(
+                sent[0].from_mailbox,
+                Some((Some("Re: Band".to_string()), "band@example.com".to_string()))
+            );
+        });
+    }
+
+    /// A member name carrying CR LF and a header line does not add a header:
+    /// the message goes out and no wire line starts with `Bcc:`.
+    #[test]
+    fn int06_crlf_payload_adds_no_header_line() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(
+                &pool,
+                1,
+                "Anna\r\nBcc: evil@x.de",
+                "anna@band.de",
+                "Musiker",
+                1,
+            )
+            .await;
+            insert_event_member(&pool, 1, 1).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                .await
+                .expect("core runs");
+
+            assert_eq!((r.succeeded, r.failed), (1, 0), "(succeeded, failed)");
+            let sent = rec.sent();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                !sent[0]
+                    .wire
+                    .split("\r\n")
+                    .any(|l| l.to_ascii_lowercase().starts_with("bcc:")),
+                "no Bcc header line may be injected via the display name"
+            );
+            assert_eq!(sent[0].to, vec!["anna@band.de".to_string()]);
         });
     }
 
