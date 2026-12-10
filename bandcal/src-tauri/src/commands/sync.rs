@@ -1473,6 +1473,117 @@ mod tests {
         });
     }
 
+    /// NEW und UPDATED sind disjunkt; die Zuordnung ist NEW, UPDATED, keine,
+    /// UPDATED (Event 4 haengt nur an der offenen CANCEL-Pflicht des
+    /// ausgetragenen Mitglieds 3, D-07).
+    #[test]
+    fn int08_new_and_updated_are_disjoint() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // 1: ausstehend, kein Log -> NEW
+            int08_seed(&pool, 1, 1, &[(1, "Musiker", 1)], &[]).await;
+            // 2: frueherer REQUEST bei seq 1, Event jetzt seq 2 -> UPDATED
+            int08_seed(
+                &pool,
+                2,
+                2,
+                &[(1, "Musiker", 1)],
+                &[(1, "REQUEST", "sent", 1)],
+            )
+            .await;
+            // 3: alle aktuell -> keine
+            int08_seed(
+                &pool,
+                3,
+                1,
+                &[(1, "Musiker", 1)],
+                &[(1, "REQUEST", "sent", 1)],
+            )
+            .await;
+            // 4: nur Manager verbleibt, Mitglied 3 hat REQUEST und wurde ausgetragen
+            int08_seed(
+                &pool,
+                4,
+                1,
+                &[(2, "Manager", 1)],
+                &[(3, "REQUEST", "sent", 1)],
+            )
+            .await;
+
+            let (mut new, mut updated) = int08_selected(&pool).await;
+            new.sort();
+            updated.sort();
+            assert!(
+                new.iter().all(|id| !updated.contains(id)),
+                "NEW und UPDATED muessen disjunkt sein: new={new:?} updated={updated:?}"
+            );
+            assert_eq!(new, vec![1], "NEW");
+            assert_eq!(updated, vec![2, 4], "UPDATED");
+        });
+    }
+
+    /// Die offene CANCEL-Pflicht umgeht die Filter aus D-11 nicht: abgesagte,
+    /// beendete und typ-deaktivierte Events bleiben draussen (diese Pflichten
+    /// loest der Sync nicht ab, vgl. D-20 in 09-05); Kontrolle: Event 4 wird
+    /// gewaehlt.
+    #[test]
+    fn int08_open_cancel_duty_respects_filters() {
+        block_on(async {
+            let pool = setup_pool().await;
+            for id in 1..=4 {
+                int08_seed(
+                    &pool,
+                    id,
+                    1,
+                    &[(2, "Manager", 1)],
+                    &[(3, "REQUEST", "sent", 1)],
+                )
+                .await;
+            }
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("cancel");
+            sqlx::query("UPDATE events SET end_at = '2099-01-01T00:00:00.000Z' WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("past");
+            sqlx::query("UPDATE events SET event_type = 'Sonstiges' WHERE id = 3")
+                .execute(&pool)
+                .await
+                .expect("type");
+            let (_, updated) = int08_selected(&pool).await;
+            assert_eq!(
+                updated,
+                vec![4],
+                "nur das ungefilterte Event 4 traegt die Pflicht in die Auswahl"
+            );
+        });
+    }
+
+    /// Ein fehlgeschlagener REQUEST zaehlt nicht als "eingeladen": das Event
+    /// bleibt NEW, nicht UPDATED.
+    #[test]
+    fn int08_failed_request_only_is_new() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int08_seed(
+                &pool,
+                1,
+                1,
+                &[(1, "Musiker", 1)],
+                &[(1, "REQUEST", "failed", 1)],
+            )
+            .await;
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(new.contains(&1), "nur REQUEST/failed -> NEW: {new:?}");
+            assert!(
+                !updated.contains(&1),
+                "nur REQUEST/failed -> nicht UPDATED: {updated:?}"
+            );
+        });
+    }
+
     /// IN-01: mit injiziertem "jetzt" (2099) zaehlt Ende == jetzt und Ende
     /// danach, Ende davor nicht -- fuer "neu" UND "aktualisiert". Rueckdrehung-
     /// fest: mit der SQLite-Uhrzeit (2026) waere auch das 08:00-Event "Zukunft".

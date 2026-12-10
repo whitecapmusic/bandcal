@@ -4375,4 +4375,45 @@ mod tests {
             );
         });
     }
+
+    /// Scenario (c) / D-07: the last assigned member is removed. The UPDATED
+    /// selector picks the event through the open CANCEL obligation, exactly one
+    /// CANCEL goes out, then no selector fires and a later sequence bump stays
+    /// silent.
+    #[test]
+    fn int05_last_member_removed_gets_exactly_one_cancel() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            int08_make_gig(&pool).await;
+            insert_member(&pool, 1, "Anna", "anna@band.de", "Musiker", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            int05_unassign(&pool, 1).await;
+            int05_set_sequence(&pool, 2).await;
+
+            let (_, updated) = int08_selected(&pool).await;
+            assert!(
+                updated.contains(&1),
+                "(1) open CANCEL obligation must select the event, got {updated:?}"
+            );
+
+            let rec = RecordingSender::new();
+            let (_, sent) = int05_run_invitation(&pool, &rec).await;
+            assert_eq!(sent.len(), 1, "(2) exactly one message");
+            assert_eq!(sent[0].method, "CANCEL");
+            assert_eq!(sent[0].to, vec!["anna@band.de".to_string()]);
+
+            let (new, updated) = int08_selected(&pool).await;
+            assert!(
+                !new.contains(&1) && !updated.contains(&1),
+                "(3) obligation settled: new={new:?} updated={updated:?}"
+            );
+
+            int05_set_sequence(&pool, 3).await;
+            let rec2 = RecordingSender::new();
+            let (_, sent2) = int05_run_invitation(&pool, &rec2).await;
+            assert!(sent2.is_empty(), "(4) no second CANCEL after a bump");
+        });
+    }
 }
