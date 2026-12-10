@@ -10046,6 +10046,108 @@ mod tests {
         });
     }
 
+    /// Corrupts the all-day dates of event `id` so the CANCEL-ICS preflight
+    /// (`validate_cancel_ics_inputs`) rejects it (INT-09).
+    async fn int09_corrupt_all_day_dates(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query("UPDATE events SET all_day = 1, start_at = 'kaputt' WHERE id = ?")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("corrupt dates");
+    }
+
+    /// INT-09 (Pflichtszenario g, Site 1, D-13): a pushed event that is gone
+    /// from the REPORT but has corrupt all-day dates is NOT cancelled: no flip,
+    /// no sequence bump, a German error naming "nicht abgesagt", no CTag, and
+    /// the push_log row stays so the next run sees the case again.
+    #[test]
+    fn int09_remote_flip_corrupt_dates_no_flip_no_ctag() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            seed_mail_ready(&pool, 1).await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(
+                event_status(&pool, 1).await,
+                "CONFIRMED",
+                "Termin mit kaputten Daten darf nicht abgesagt werden"
+            );
+            assert_eq!(event_sequence(&pool, 1).await, 0, "Sequenz unveraendert");
+            assert!(
+                r.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "Fehler mit 'nicht abgesagt' erwartet: {:?}",
+                r.errors
+            );
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events).await.unwrap(),
+                None,
+                "CTag darf nach abgelehnter Absage nicht gespeichert werden"
+            );
+            assert_eq!(event_push_log_rows(&pool).await, 1, "push_log bleibt");
+            assert!(cancel_mail_candidates(&pool).await.is_empty());
+        });
+    }
+
+    /// INT-09 Site 1: the refusal repeats on every run until the data is fixed;
+    /// afterwards the event is cancelled regularly (status, sequence + 1, CTag,
+    /// CANCEL mail candidate).
+    #[test]
+    fn int09_remote_flip_error_repeats_until_fixed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            seed_mail_ready(&pool, 1).await;
+            let (orig_start, orig_end): (String, String) =
+                sqlx::query_as("SELECT start_at, end_at FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            for run in 1..=2 {
+                let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+                assert!(
+                    r.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                    "Lauf {run}: Fehler erwartet: {:?}",
+                    r.errors
+                );
+                assert_eq!(event_status(&pool, 1).await, "CONFIRMED", "Lauf {run}");
+                assert_eq!(event_push_log_rows(&pool).await, 1, "Lauf {run}");
+            }
+
+            // Fix the data (valid all-day values), third run cancels regularly.
+            sqlx::query("UPDATE events SET all_day = 1, start_at = ?, end_at = ? WHERE id = 1")
+                .bind(&orig_start)
+                .bind(&orig_end)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 1);
+            assert_eq!(
+                load_ctag(&pool, CtagKind::Events)
+                    .await
+                    .unwrap()
+                    .map(|c| c.ctag)
+                    .as_deref(),
+                Some("c1")
+            );
+            assert_eq!(cancel_mail_candidates(&pool).await, vec![1]);
+        });
+    }
+
     /// Re-selecting the SAME calendar is no switch: push_log stays.
     #[test]
     fn cr01_reselecting_same_calendar_keeps_push_log() {
