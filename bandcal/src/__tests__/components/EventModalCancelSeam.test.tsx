@@ -61,6 +61,7 @@ const CANCEL_OWED: EventSendStatus = {
   has_pending_update: true,
   has_sent_request: true,
   has_current_recipient: false,
+  has_pending_member: false,
   method: 'REQUEST',
   recipients: [],
 };

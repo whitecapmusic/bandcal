@@ -1806,7 +1806,7 @@ mod tests {
         bool,
     );
 
-    /// Fixture der Faelle A bis K (alle CONFIRMED, Typ Gig, Ende nach `INT08_NOW`;
+    /// Fixture der Faelle A bis L (alle CONFIRMED, Typ Gig, Ende nach `INT08_NOW`;
     /// Event-ID = laufende Nummer ab 1, Mitglieder-IDs je Fall disjunkt). Liefert
     /// je Fall (Name, Event-ID, erwartetes `has_pending_update`); die Erwartung
     /// ist eine feste Spalte, nie aus einer Seite abgeleitet. Von 09-12
@@ -1827,6 +1827,8 @@ mod tests {
     ///     hat REQUEST sent 0 -> false (Gegenrichtung)
     ///   J seq 1; M; REQUEST sent 0 und REQUEST sent 1 -> false
     ///   K seq 0; niemand zugeordnet; kein Log -> false
+    ///   L seq 1; M zugeordnet; REQUEST sent 0 und CANCEL sent 1 -> true (CANCEL zum
+    ///     aktuellen Stand ist kein aktueller REQUEST)
     async fn g091_seed_cases(pool: &sqlx::SqlitePool) -> Vec<(&'static str, i64, bool)> {
         const M: &str = "Musiker";
         const R: &str = "REQUEST";
@@ -1879,6 +1881,18 @@ mod tests {
                 false,
             ),
             ("K", 0, vec![], vec![], false),
+            // Defensiver Pin fuer den Methodenfilter in SENT_CURRENT_REQUEST_SQL
+            // (WR-01 aus 09-REVIEW). Im Produktivfluss unerreichbar: Wiederzuordnen
+            // aendert die Empfaengerliste und erhoeht damit die Sequenz (events.rs,
+            // ics_changed bzw. sequence + 1 in update_event), Mitglied-Loeschen
+            // erhoeht sie ebenfalls (members.rs, BEH02). Kein Bug-Fix.
+            (
+                "L",
+                1,
+                vec![(140, M, 1)],
+                vec![(140, R, "sent", 0), (140, C, "sent", 1)],
+                true,
+            ),
         ];
         let mut out = Vec::new();
         for (i, (name, seq, members, log, expected)) in cases.iter().enumerate() {
@@ -1978,24 +1992,49 @@ mod tests {
         });
     }
 
-    /// G-09-1 / D-24: `has_current_recipient` in Einzel- und Batch-Pfad gegen eine
-    /// feste Erwartungsspalte (nie aus einer Seite abgeleitet). Fixture A bis K aus
-    /// `g091_seed_cases`, dazu drei Zusatzfaelle (Event-IDs 12 bis 14):
-    ///   L seq 0; nur ein inaktiver Musiker zugeordnet, REQUEST sent 0 -> false
-    ///   M seq 0; nur ein Manager zugeordnet, REQUEST sent 0 -> false
-    ///   N wie C, Status per UPDATE auf CANCELLED -> false
-    /// Der Test sammelt alle Abweichungen (Fall, Seite, Ist, Soll).
+    /// G-09-1 / D-24 und IN-03: `has_current_recipient` und `has_pending_member` in
+    /// Einzel- und Batch-Pfad gegen eine feste Erwartungsspalte (nie aus einer Seite
+    /// abgeleitet; je Fall ein Paar). Fixture A bis L aus `g091_seed_cases`, dazu
+    /// fuenf Zusatzfaelle (Event-IDs 13 bis 17):
+    ///   M seq 0; nur ein inaktiver Musiker zugeordnet, REQUEST sent 0 -> false/false
+    ///   N seq 0; nur ein Manager zugeordnet, REQUEST sent 0 -> false/false
+    ///   O wie C, Status per UPDATE auf CANCELLED -> false/false
+    ///   P seq 0; aktiver Musiker zugeordnet, kein Log, Status per UPDATE auf
+    ///     CANCELLED -> false/false (das rohe SQL waere pending true: prueft das
+    ///     Erzwingen bei CANCELLED)
+    ///   Q seq 1; Musiker 1 REQUEST sent 0 und 1, Musiker 2 REQUEST sent 0 ->
+    ///     true/true (IN-03-Gegenbeispiel: `has_current_recipient` allein trennt
+    ///     reine Absage-Schuld nicht von ausstehenden Mitgliedern)
+    /// Der Test sammelt alle Abweichungen (Fall, Feld, Seite, Ist, Soll).
     #[test]
     fn g091_has_current_recipient_matches_table() {
         block_on(async {
             let pool = setup_pool().await;
             let cases = g091_seed_cases(&pool).await;
-            let mut expected: Vec<(&'static str, i64, bool)> = Vec::new();
-            // A bis K in Fixture-Reihenfolge (feste Spalte).
-            for ((name, id, _), want) in cases.iter().zip([
-                false, true, true, false, true, false, false, false, false, true, false,
-            ]) {
-                expected.push((*name, *id, want));
+            // (Fall, Event-ID, has_current_recipient, has_pending_member)
+            let mut expected: Vec<(&'static str, i64, bool, bool)> = Vec::new();
+            // A bis L in Fixture-Reihenfolge (feste Spalte).
+            let fixture_column = [
+                (false, true),  // A
+                (true, true),   // B
+                (true, false),  // C
+                (false, true),  // D
+                (true, false),  // E
+                (false, false), // F
+                (false, true),  // G
+                (false, true),  // H
+                (false, false), // I
+                (true, false),  // J
+                (false, false), // K
+                (false, true),  // L
+            ];
+            assert_eq!(
+                cases.len(),
+                fixture_column.len(),
+                "Fixture g091_seed_cases und Erwartungsspalte muessen gleich lang sein"
+            );
+            for ((name, id, _), (current, pending)) in cases.iter().zip(fixture_column) {
+                expected.push((*name, *id, current, pending));
             }
             let base = cases.len() as i64;
             int08_seed(
@@ -2006,7 +2045,7 @@ mod tests {
                 &[(110, "REQUEST", "sent", 0)],
             )
             .await;
-            expected.push(("L", base + 1, false));
+            expected.push(("M", base + 1, false, false));
             int08_seed(
                 &pool,
                 base + 2,
@@ -2015,7 +2054,7 @@ mod tests {
                 &[(120, "REQUEST", "sent", 0)],
             )
             .await;
-            expected.push(("M", base + 2, false));
+            expected.push(("N", base + 2, false, false));
             int08_seed(
                 &pool,
                 base + 3,
@@ -2028,24 +2067,69 @@ mod tests {
                 .bind(base + 3)
                 .execute(&pool)
                 .await
-                .expect("cancel N");
-            expected.push(("N", base + 3, false));
+                .expect("cancel O");
+            expected.push(("O", base + 3, false, false));
+            int08_seed(&pool, base + 4, 0, &[(150, "Musiker", 1)], &[]).await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = ?")
+                .bind(base + 4)
+                .execute(&pool)
+                .await
+                .expect("cancel P");
+            expected.push(("P", base + 4, false, false));
+            int08_seed(
+                &pool,
+                base + 5,
+                1,
+                &[(160, "Musiker", 1), (161, "Musiker", 1)],
+                &[
+                    (160, "REQUEST", "sent", 0),
+                    (160, "REQUEST", "sent", 1),
+                    (161, "REQUEST", "sent", 0),
+                ],
+            )
+            .await;
+            expected.push(("Q", base + 5, true, true));
 
-            let ids: Vec<i64> = expected.iter().map(|(_, id, _)| *id).collect();
+            let ids: Vec<i64> = expected.iter().map(|(_, id, _, _)| *id).collect();
             let batch = crate::commands::mail::get_send_statuses_batch_inner(&pool, ids)
                 .await
                 .expect("batch");
 
             let mut mismatches: Vec<String> = Vec::new();
-            for (name, id, want) in &expected {
+            for (name, id, want_current, want_pending) in &expected {
                 let single = crate::commands::mail::get_event_send_status_inner(&pool, *id)
                     .await
-                    .expect("single")
-                    .has_current_recipient;
-                let batch_val = batch[id].has_current_recipient;
-                for (side, actual) in [("Einzelstatus", single), ("Batch", batch_val)] {
-                    if actual != *want {
-                        mismatches.push(format!("Fall {name}, {side}: Ist {actual}, Soll {want}"));
+                    .expect("single");
+                for (field, side, actual, want) in [
+                    (
+                        "has_current_recipient",
+                        "Einzelstatus",
+                        single.has_current_recipient,
+                        *want_current,
+                    ),
+                    (
+                        "has_current_recipient",
+                        "Batch",
+                        batch[id].has_current_recipient,
+                        *want_current,
+                    ),
+                    (
+                        "has_pending_member",
+                        "Einzelstatus",
+                        single.has_pending_member,
+                        *want_pending,
+                    ),
+                    (
+                        "has_pending_member",
+                        "Batch",
+                        batch[id].has_pending_member,
+                        *want_pending,
+                    ),
+                ] {
+                    if actual != want {
+                        mismatches.push(format!(
+                            "Fall {name}, {field}, {side}: Ist {actual}, Soll {want}"
+                        ));
                     }
                 }
             }

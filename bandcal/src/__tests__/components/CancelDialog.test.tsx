@@ -181,6 +181,7 @@ const SENT: EventSendStatus = {
   has_pending_update: false,
   has_sent_request: true,
   has_current_recipient: false,
+  has_pending_member: false,
   method: 'REQUEST',
   recipients: [
     {
@@ -197,6 +198,7 @@ const NOT_SENT: EventSendStatus = {
   has_pending_update: false,
   has_sent_request: false,
   has_current_recipient: false,
+  has_pending_member: false,
   method: null,
   recipients: [
     { member_id: 1, member_name: 'Anna', status: 'ausstehend', sent_at: null, error: null },

@@ -32,6 +32,7 @@ function status(overrides: Partial<EventSendStatus>): EventSendStatus {
     method: 'REQUEST',
     has_sent_request: true,
     has_current_recipient: false,
+    has_pending_member: false,
     ...overrides,
   };
 }
@@ -41,7 +42,11 @@ function renderBadge(sendStatus: EventSendStatus) {
 }
 
 describe('SendStatusBadge G-09-1 / D-24', () => {
-  it('ausgetragenes Mitglied mit offener Absage (kein last_sent_at) -> gelb "Nicht gesendet"', () => {
+  it('offene Absage ohne aktuelles Mitglied (kein last_sent_at) -> gelb "Nicht gesendet", nie "Teilweise gesendet"', () => {
+    // Zwei Fälle mit identischer Eingabe: ausgetragenes Mitglied mit offener Absage und
+    // abgesagter Termin mit deaktiviertem eingeladenem Mitglied. Die Komponente kennt den
+    // Terminstatus nicht; das Backend erzwingt bei CANCELLED has_current_recipient false
+    // (in Rust per Fall O/P geprüft).
     renderBadge(
       status({
         last_sent_at: null,
@@ -54,22 +59,6 @@ describe('SendStatusBadge G-09-1 / D-24', () => {
     );
     const badge = screen.getByText('Nicht gesendet');
     expect(badge.className).toContain('bg-amber-100');
-  });
-
-  it('abgesagter Termin, eingeladenes Mitglied deaktiviert, CANCEL geschuldet -> "Nicht gesendet"', () => {
-    // Gleiche Feldwerte wie oben, eigener Fall: das Backend meldet für abgesagte Termine
-    // has_current_recipient immer false, has_pending_update = offene Absage.
-    renderBadge(
-      status({
-        last_sent_at: null,
-        recipients: [],
-        method: null,
-        has_sent_request: true,
-        has_pending_update: true,
-        has_current_recipient: false,
-      }),
-    );
-    expect(screen.getByText('Nicht gesendet')).toBeInTheDocument();
     expect(screen.queryByText(/Teilweise gesendet/)).not.toBeInTheDocument();
   });
 

@@ -182,11 +182,54 @@ describe('SendDialog G-09-1 Titel und Hinweis', () => {
       ...mockSendStatus,
       has_pending_update: true,
       has_sent_request: true,
+      has_pending_member: true,
     });
     render(<SendDialog open onOpenChange={vi.fn()} event={EVENT} onSent={vi.fn()} />);
     expect(await screen.findByText('Einladung erneut senden')).toBeInTheDocument();
     expect(
       screen.getByText('Noch nicht alle Mitglieder haben den aktuellen Stand erhalten'),
     ).toBeInTheDocument();
+  });
+});
+
+// IN-03 (09-REVIEW): schuldet der Termin nur noch die Absage an ausgetragene Mitglieder
+// (has_pending_member false), darf der Dialog weder "Einladung erneut senden" noch den
+// Hinweis auf fehlende Mitglieder zeigen. Das Senden selbst verschickt das CANCEL bereits.
+describe('SendDialog IN-03 reine Absage-Schuld', () => {
+  const CANCEL_ONLY = {
+    ...mockSendStatus,
+    has_pending_update: true,
+    has_sent_request: true,
+    has_current_recipient: true,
+    has_pending_member: false,
+  };
+
+  it('zeigt Titel, Beschreibung und Hinweis im Absage-Wortlaut', async () => {
+    mockGetEventSendStatus.mockResolvedValue(CANCEL_ONLY);
+    render(<SendDialog open onOpenChange={vi.fn()} event={EVENT} onSent={vi.fn()} />);
+    expect(await screen.findByText('Offene Absage senden')).toBeInTheDocument();
+    expect(
+      screen.getByText('Versende die Absage mit ICS-Anhang an ausgetragene Mitglieder.'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Alle aktuellen Mitglieder haben den aktuellen Stand. Offen ist nur noch die Absage an ausgetragene Mitglieder.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Einladung erneut senden')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Noch nicht alle Mitglieder haben den aktuellen Stand erhalten'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('Erfolgs-Toast sagt "Absagen gesendet", nie "Einladungen gesendet"', async () => {
+    mockGetEventSendStatus.mockResolvedValue(CANCEL_ONLY);
+    await renderAndStartSend();
+    await finishSend({ succeeded: 1, failed: 0, skipped: 2, errors: [] });
+    expect(toast.success).toHaveBeenCalledWith('1/1 Absagen gesendet', {
+      description: '2 bereits aktuell, übersprungen',
+      duration: 4000,
+    });
+    expect(toast.success).not.toHaveBeenCalledWith('1/1 Einladungen gesendet', expect.anything());
   });
 });

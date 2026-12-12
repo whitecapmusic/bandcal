@@ -41,6 +41,7 @@ beforeEach(() => {
           method: null,
           has_sent_request: false,
           has_current_recipient: false,
+          has_pending_member: false,
         };
       case 'get_dashboard_stats':
         return { total: 0, options: 0, negotiating: 0, confirmed: 0, cancelled: 0 };

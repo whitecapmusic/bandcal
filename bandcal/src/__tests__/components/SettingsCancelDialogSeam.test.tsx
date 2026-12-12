@@ -51,6 +51,7 @@ const SENT: EventSendStatus = {
   has_pending_update: false,
   has_sent_request: true,
   has_current_recipient: false,
+  has_pending_member: false,
   method: 'REQUEST',
   recipients: [
     {
