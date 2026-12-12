@@ -290,6 +290,12 @@ export interface RecipientStatus {
 
 export interface EventSendStatus {
   last_sent_at: string | null;
+  /**
+   * Seit G-09-1: "der Termin schuldet noch eine Mail". Nicht abgesagte Termine: New ∪
+   * Updated-Selektor des Sync ohne Zeit- und Typfilter (D-23); abgesagte Termine: offene
+   * Absage (D-21). Auch bei nie versendeten Terminen true; Verbraucher koppeln an
+   * `has_sent_request`, wenn sie "erneut" meinen.
+   */
   has_pending_update: boolean;
   recipients: RecipientStatus[];
   method: string | null; // 'REQUEST' | 'CANCEL' | null
