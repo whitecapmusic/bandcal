@@ -47,6 +47,14 @@ pub struct EventSendStatus {
     /// row. The CancelDialog derives "invited" from it. snake_case like the rest
     /// of the struct (no `rename_all`).
     pub has_sent_request: bool,
+    /// G-09-1 / D-24: true iff the event is NOT cancelled and at least one
+    /// currently assigned, active, non-Manager member has a sent REQUEST with
+    /// `sequence_sent >= events.sequence` (= someone already holds the current
+    /// state). The badge uses it to tell "Teilweise gesendet" (true) from
+    /// "Nicht gesendet" (false) when the event still owes a mail. Always false for
+    /// CANCELLED events. `recipients` cannot answer this: it only carries the
+    /// latest log row's status, neither `sequence_sent` nor the method.
+    pub has_current_recipient: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1040,6 +1048,7 @@ pub(crate) async fn get_event_send_status_inner(
         recipients,
         method: last_method,
         has_sent_request,
+        has_current_recipient: false,
     })
 }
 
@@ -1214,6 +1223,7 @@ pub(crate) async fn get_send_statuses_batch_inner(
                         recipients: d.recipients,
                         method: d.last_method,
                         has_sent_request,
+                        has_current_recipient: false,
                     },
                 );
             }
@@ -1226,6 +1236,7 @@ pub(crate) async fn get_send_statuses_batch_inner(
                         recipients: Vec::new(),
                         method: None,
                         has_sent_request,
+                        has_current_recipient: false,
                     },
                 );
             }
@@ -4762,6 +4773,7 @@ mod tests {
             recipients: Vec::new(),
             method: None,
             has_sent_request: true,
+            has_current_recipient: false,
         })
         .expect("serialize");
         assert_eq!(
