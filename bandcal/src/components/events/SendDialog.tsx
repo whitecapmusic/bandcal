@@ -75,6 +75,16 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     await handleSend();
   }
 
+  // G-09-1: has_pending_update heißt "Termin schuldet Mail", auch bei nie versendeten
+  // Terminen. "Erneut senden" gilt nur, wenn schon einmal eine Einladung rausging.
+  const isUpdate =
+    (sendStatus?.has_sent_request ?? false) && (sendStatus?.has_pending_update ?? false);
+  // IN-03: reine Absage-Schuld an ausgetragene Mitglieder, alle aktuellen Mitglieder haben den
+  // Stand (has_pending_member kommt aus pending_member_sql). Der Dialog öffnet für abgesagte
+  // Termine nie (EventModal, EventDetailPopup); die Kopplung an den Status ist defensiv.
+  const cancelOnly =
+    isUpdate && sendStatus?.has_pending_member === false && event.status !== 'CANCELLED';
+
   async function handleSend() {
     setIsSending(true);
     setProgress({ current: 0, total: 0, memberName: '' });
@@ -121,7 +131,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
         toast.info('Keine Empfänger. Es wurde keine E-Mail versendet.', { duration: 4000 });
       } else if (failed === 0) {
         setLiveStatus(`Versand abgeschlossen: ${succeeded} von ${total} erfolgreich`);
-        toast.success(`${succeeded}/${total} Einladungen gesendet`, {
+        toast.success(`${succeeded}/${total} ${cancelOnly ? 'Absagen' : 'Einladungen'} gesendet`, {
           ...(skipped > 0 ? { description: `${skipped} bereits aktuell, übersprungen` } : {}),
           duration: 4000,
         });
@@ -181,10 +191,6 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     onOpenChange(false);
   }
 
-  // G-09-1: has_pending_update heißt "Termin schuldet Mail", auch bei nie versendeten
-  // Terminen. "Erneut senden" gilt nur, wenn schon einmal eine Einladung rausging.
-  const isUpdate =
-    (sendStatus?.has_sent_request ?? false) && (sendStatus?.has_pending_update ?? false);
   const failedRecipients = sendStatus?.recipients.filter((r) => r.status === 'failed') ?? [];
 
   // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
@@ -218,11 +224,17 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
           </div>
 
           <AlertDialog.Title className="text-base font-semibold mb-1">
-            {isUpdate ? 'Einladung erneut senden' : 'Einladung senden'}
+            {cancelOnly
+              ? 'Offene Absage senden'
+              : isUpdate
+                ? 'Einladung erneut senden'
+                : 'Einladung senden'}
           </AlertDialog.Title>
 
           <AlertDialog.Description className="text-sm text-muted-foreground mt-2">
-            Versende E-Mail-Einladungen mit ICS-Anhang an die ausgewählten Mitglieder.
+            {cancelOnly
+              ? 'Versende die Absage mit ICS-Anhang an ausgetragene Mitglieder.'
+              : 'Versende E-Mail-Einladungen mit ICS-Anhang an die ausgewählten Mitglieder.'}
           </AlertDialog.Description>
 
           {loading ? (
@@ -250,7 +262,9 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
               {/* Pending update info */}
               {isUpdate && (
                 <p className="text-xs text-muted-foreground">
-                  Noch nicht alle Mitglieder haben den aktuellen Stand erhalten
+                  {cancelOnly
+                    ? 'Alle aktuellen Mitglieder haben den aktuellen Stand. Offen ist nur noch die Absage an ausgetragene Mitglieder.'
+                    : 'Noch nicht alle Mitglieder haben den aktuellen Stand erhalten'}
                 </p>
               )}
 
