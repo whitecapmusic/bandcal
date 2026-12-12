@@ -318,6 +318,59 @@ pub(crate) fn cancelled_event_owes_cancel_sql() -> String {
     )
 }
 
+/// INT-08 / D-09 "pending" (P): the event has at least one member the invitation
+/// core would write to (assigned, not a Manager, active; filters as in
+/// `send_invitation_core`) for whom NO sent REQUEST row with
+/// `sequence_sent >= events.sequence` exists. Correlated on `e.id` /
+/// `e.sequence` of the outer query. Part one of
+/// [`active_event_owes_mail_sql`].
+const PENDING_MEMBER_SQL: &str = "\
+EXISTS ( \
+  SELECT 1 FROM event_members em \
+  INNER JOIN members m ON m.id = em.member_id \
+  WHERE em.event_id = e.id AND m.role != 'Manager' AND m.active = 1 \
+  AND NOT EXISTS ( \
+    SELECT 1 FROM event_send_log esl \
+    WHERE esl.event_id = e.id AND esl.member_id = m.id \
+    AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+    AND esl.sequence_sent >= e.sequence \
+  ) \
+)";
+
+/// G-09-1 / D-23 (analogous to D-21, `cancelled_event_owes_cancel_sql`): the ONE
+/// definition of "this non-cancelled event still owes a mail", shared by the
+/// sync selectors (`select_new_mail_event_ids_at`,
+/// `select_updated_mail_event_ids_at`) and the status display
+/// (`has_pending_update` of non-CANCELLED events, single and batch path).
+///
+/// A boolean SQL expression in parentheses, correlated on the alias `e` (table
+/// `events`: `e.id`, `e.sequence`): it holds when at least one assigned, active,
+/// non-Manager member lacks a sent REQUEST with `sequence_sent >= e.sequence`
+/// (pending member) OR at least one no-longer-assigned member's last sent row is
+/// a REQUEST (open CANCEL obligation, `LAST_SENT_IS_REQUEST_SQL`, no role/active
+/// filter, as in the updated selector). It is New ∪ Updated without type and
+/// time filters: the open CANCEL obligation presupposes a sent REQUEST, so
+/// New = owes AND NOT invited, Updated = owes AND invited.
+///
+/// The type and time filters deliberately stay in the selectors, not here:
+/// (1) enabled types and auto-send are sync settings, not a state of the event,
+/// and the manual send works for every type; (2) a status that flips to "sent"
+/// merely through the passage of time would be wrong; (3) the status functions
+/// have neither `now` nor the settings. It carries no placeholders and no user
+/// input.
+pub(crate) fn active_event_owes_mail_sql() -> String {
+    format!(
+        "({PENDING_MEMBER_SQL} OR EXISTS ( \
+           SELECT 1 FROM event_send_log l \
+           WHERE l.event_id = e.id AND {LAST_SENT_IS_REQUEST_SQL} \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM event_members emd \
+             WHERE emd.event_id = l.event_id AND emd.member_id = l.member_id \
+           ) \
+         ))"
+    )
+}
+
 /// INT-05 / D-05: method (`REQUEST` or `CANCEL`) of the last *sent* row of the
 /// pair (event, member), picked by highest `id`; `None` without any sent row.
 /// The `Result` is NOT collapsed (fail-closed, like `recipient_already_sent`).
@@ -861,8 +914,9 @@ pub async fn check_send_conflicts(
 /// Get the send status for all members linked to an event.
 ///
 /// Returns per-recipient status (sent/failed/ausstehend), timestamps, and a
-/// `has_pending_update` flag that is true when the event was modified after
-/// the last successful send.
+/// `has_pending_update` flag that is true when the event still owes a mail
+/// (G-09-1: non-CANCELLED = `active_event_owes_mail_sql`, CANCELLED =
+/// `cancelled_event_owes_cancel_sql`; no sequence comparison).
 ///
 /// Uses a single LEFT JOIN with ROW_NUMBER() to fetch per-member latest send
 /// log in one query instead of N+1 individual queries.
@@ -941,18 +995,17 @@ pub(crate) async fn get_event_send_status_inner(
         });
     }
 
-    // Check if the event was updated after the last successful send
+    // Does the event still owe a mail? (G-09-1: same definitions as the sync selectors)
     let has_pending_update = {
-        // AssertSqlSafe: das Fragment `cancelled_event_owes_cancel_sql()` ist
-        // eine Konstante ohne Nutzereingabe; `event_id` wird gebunden.
+        // AssertSqlSafe: die Fragmente `cancelled_event_owes_cancel_sql()` und
+        // `active_event_owes_mail_sql()` sind Konstanten ohne Platzhalter und ohne
+        // Nutzereingabe; `event_id` wird gebunden.
         let sql = format!(
-            "SELECT e.sequence, e.status, COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent, \
-             {owes_cancel} AS owes_cancel \
+            "SELECT e.status, {owes_cancel} AS owes_cancel, {owes_mail} AS owes_mail \
              FROM events e \
-             LEFT JOIN event_send_log l ON l.event_id = e.id AND l.status = 'sent' \
-             WHERE e.id = ? \
-             GROUP BY e.id",
+             WHERE e.id = ?",
             owes_cancel = cancelled_event_owes_cancel_sql(),
+            owes_mail = active_event_owes_mail_sql(),
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(event_id)
@@ -967,9 +1020,8 @@ pub(crate) async fn get_event_send_status_inner(
                     // D-21: same definition as the sync selector.
                     r.get::<bool, _>("owes_cancel")
                 } else {
-                    let sequence: i64 = r.get("sequence");
-                    let last_seq_sent: i64 = r.get("last_seq_sent");
-                    last_seq_sent >= 0 && sequence > last_seq_sent
+                    // G-09-1 / D-23: New ∪ Updated without type and time filter.
+                    r.get::<bool, _>("owes_mail")
                 }
             }
         }
@@ -1099,21 +1151,19 @@ pub(crate) async fn get_send_statuses_batch_inner(
         });
     }
 
-    // --- Query 2: Pending updates (sequence comparison) ---
+    // --- Query 2: events that still owe a mail (G-09-1, D-21) ---
     let sql_pending = format!(
-        "SELECT e.id AS event_id, e.sequence, e.status, \
-         COALESCE(MAX(l.sequence_sent), -1) AS last_seq_sent, \
-         {owes_cancel} AS owes_cancel \
+        "SELECT e.id AS event_id, e.status, \
+         {owes_cancel} AS owes_cancel, {owes_mail} AS owes_mail \
          FROM events e \
-         LEFT JOIN event_send_log l ON l.event_id = e.id AND l.status = 'sent' \
-         WHERE e.id IN ({placeholders}) \
-         GROUP BY e.id",
+         WHERE e.id IN ({placeholders})",
         placeholders = placeholders,
         owes_cancel = cancelled_event_owes_cancel_sql(),
+        owes_mail = active_event_owes_mail_sql(),
     );
 
     // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID); alle IDs werden gebunden.
-    // `cancelled_event_owes_cancel_sql()` ist eine Konstante ohne Nutzereingabe.
+    // `cancelled_event_owes_cancel_sql()` und `active_event_owes_mail_sql()` sind Konstanten ohne Nutzereingabe.
     let mut q2 = sqlx::query(sqlx::AssertSqlSafe(sql_pending));
     for &id in &event_ids {
         q2 = q2.bind(id);
@@ -1128,9 +1178,8 @@ pub(crate) async fn get_send_statuses_batch_inner(
             // D-21: same definition as the sync selector.
             row.get::<bool, _>("owes_cancel")
         } else {
-            let sequence: i64 = row.get("sequence");
-            let last_seq_sent: i64 = row.get("last_seq_sent");
-            last_seq_sent >= 0 && sequence > last_seq_sent
+            // G-09-1 / D-23: New ∪ Updated without type and time filter.
+            row.get::<bool, _>("owes_mail")
         };
         pending_map.insert(eid, pending);
     }

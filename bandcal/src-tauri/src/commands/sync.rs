@@ -741,24 +741,6 @@ fn type_placeholders(enabled_types: &[String]) -> String {
         .join(",")
 }
 
-/// INT-08 / D-09 "ausstehend" (P): das Event hat mindestens ein Mitglied, das der
-/// Versandkern anschreiben wuerde (zugeordnet, kein Manager, aktiv; Filter wie in
-/// `send_invitation_core`) und fuer das KEINE gesendete REQUEST-Zeile mit
-/// `sequence_sent >= events.sequence` existiert. Korreliert auf `e.id` /
-/// `e.sequence` der aeusseren Abfrage.
-const PENDING_MEMBER_SQL: &str = "\
-EXISTS ( \
-  SELECT 1 FROM event_members em \
-  INNER JOIN members m ON m.id = em.member_id \
-  WHERE em.event_id = e.id AND m.role != 'Manager' AND m.active = 1 \
-  AND NOT EXISTS ( \
-    SELECT 1 FROM event_send_log esl \
-    WHERE esl.event_id = e.id AND esl.member_id = m.id \
-    AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-    AND esl.sequence_sent >= e.sequence \
-  ) \
-)";
-
 /// INT-08 "schon eingeladen" (R): fuer das Event existiert irgendeine gesendete
 /// REQUEST-Zeile. Trennt NEW (noch keine) von UPDATED (mindestens eine).
 const ALREADY_INVITED_SQL: &str = "\
@@ -767,9 +749,12 @@ EXISTS ( \
   WHERE esr.event_id = e.id AND esr.method = 'REQUEST' AND esr.status = 'sent' \
 )";
 
-/// NEUE Events: aktivierter Typ, NICHT CANCELLED, noch kein erfolgreicher
-/// REQUEST-Versand im Event und mindestens ein ausstehendes Mitglied (D-09, pro
-/// Mitglied statt eventweit). Berlin-kanonisches "jetzt" (IN-01): die
+/// NEUE Events: aktivierter Typ, NICHT CANCELLED, Ende in der Zukunft, noch kein
+/// erfolgreicher REQUEST-Versand im Event und der Termin schuldet eine Mail
+/// (`active_event_owes_mail_sql`, D-09 pro Mitglied statt eventweit; G-09-1:
+/// dieselbe Definition wie die Statusanzeige). Ohne gesendeten REQUEST kann keine
+/// CANCEL-Pflicht offen sein, "schuldet" heisst hier also: ein ausstehendes
+/// Mitglied. Berlin-kanonisches "jetzt" (IN-01): die
 /// SQLite-Uhrzeitfunktion lieferte UTC mit Leerzeichen und sortierte am selben
 /// Tag falsch gegen `end_at`.
 pub(crate) async fn select_new_mail_event_ids(
@@ -793,14 +778,15 @@ pub(crate) async fn select_new_mail_event_ids_at(
           WHERE LOWER(e.event_type) IN ({types}) \
           AND e.status != 'CANCELLED' \
           AND e.end_at >= ? \
-          AND {pending} \
+          AND {owes} \
           AND NOT {invited}",
         types = type_placeholders(enabled_types),
-        pending = PENDING_MEMBER_SQL,
+        owes = crate::commands::mail::active_event_owes_mail_sql(),
         invited = ALREADY_INVITED_SQL,
     );
     // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, die uebrigen
-    // Fragmente sind Konstanten ohne Nutzereingabe; die Typen werden gebunden.
+    // Fragmente (`active_event_owes_mail_sql()`, `ALREADY_INVITED_SQL`) sind
+    // Konstanten ohne Platzhalter und ohne Nutzereingabe; die Typen werden gebunden.
     let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
@@ -808,14 +794,15 @@ pub(crate) async fn select_new_mail_event_ids_at(
     q.bind(now_canonical).fetch_all(db).await
 }
 
-/// AKTUALISIERTE Events: aktivierter Typ, NICHT CANCELLED, bereits ein
-/// erfolgreicher REQUEST im Event und mindestens ein ausstehendes Mitglied
-/// (D-09: auch nachtraeglich Zugeordnete und frueher gescheiterte Empfaenger)
-/// ODER eine offene CANCEL-Pflicht (D-07, D-05: die letzte gesendete Zeile eines
-/// Mitglieds ist ein REQUEST und das Mitglied ist nicht mehr zugeordnet; so wird
-/// auch das Austragen des letzten Mitglieds ausgeloest). Kein Rollen-/Aktiv-Filter
-/// auf der Pflicht, der Versandkern filtert Ausgetragene ebenfalls nicht.
-/// Berlin-kanonisches "jetzt".
+/// AKTUALISIERTE Events: aktivierter Typ, NICHT CANCELLED, Ende in der Zukunft,
+/// bereits ein erfolgreicher REQUEST im Event und der Termin schuldet eine Mail
+/// (`active_event_owes_mail_sql`, G-09-1: dieselbe Definition wie die
+/// Statusanzeige): ein ausstehendes Mitglied (D-09: auch nachtraeglich
+/// Zugeordnete und frueher gescheiterte Empfaenger) ODER eine offene CANCEL-Pflicht
+/// (D-07, D-05: die letzte gesendete Zeile eines Mitglieds ist ein REQUEST und das
+/// Mitglied ist nicht mehr zugeordnet; so wird auch das Austragen des letzten
+/// Mitglieds ausgeloest). Kein Rollen-/Aktiv-Filter auf der Pflicht, der
+/// Versandkern filtert Ausgetragene ebenfalls nicht. Berlin-kanonisches "jetzt".
 pub(crate) async fn select_updated_mail_event_ids(
     db: &sqlx::SqlitePool,
     enabled_types: &[String],
@@ -837,21 +824,14 @@ pub(crate) async fn select_updated_mail_event_ids_at(
           AND e.status != 'CANCELLED' \
           AND e.end_at >= ? \
           AND {invited} \
-          AND ({pending} OR EXISTS ( \
-            SELECT 1 FROM event_send_log l \
-            WHERE l.event_id = e.id AND {last_sent_is_request} \
-            AND NOT EXISTS ( \
-              SELECT 1 FROM event_members emd \
-              WHERE emd.event_id = l.event_id AND emd.member_id = l.member_id \
-            ) \
-          ))",
+          AND {owes}",
         types = type_placeholders(enabled_types),
-        pending = PENDING_MEMBER_SQL,
         invited = ALREADY_INVITED_SQL,
-        last_sent_is_request = crate::commands::mail::LAST_SENT_IS_REQUEST_SQL,
+        owes = crate::commands::mail::active_event_owes_mail_sql(),
     );
     // AssertSqlSafe: type_placeholders() liefert nur `?`-Platzhalter, die uebrigen
-    // Fragmente sind Konstanten ohne Nutzereingabe; die Typen werden gebunden.
+    // Fragmente (`active_event_owes_mail_sql()`, `ALREADY_INVITED_SQL`) sind
+    // Konstanten ohne Platzhalter und ohne Nutzereingabe; die Typen werden gebunden.
     let mut q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql));
     for t in enabled_types {
         q = q.bind(t.as_str());
@@ -1816,6 +1796,16 @@ mod tests {
 
     // ----- G-09-1: has_pending_update nicht abgesagter Termine gegen New-/Updated-Selektor -----
 
+    /// (Name, Sequenz, zugeordnet (ID, Rolle, aktiv), Log (ID, Methode, Status,
+    /// sequence_sent), erwartetes `has_pending_update`).
+    type G091Case = (
+        &'static str,
+        i64,
+        Vec<(i64, &'static str, i64)>,
+        Vec<(i64, &'static str, &'static str, i64)>,
+        bool,
+    );
+
     /// Fixture der Faelle A bis K (alle CONFIRMED, Typ Gig, Ende nach `INT08_NOW`;
     /// Event-ID = laufende Nummer ab 1, Mitglieder-IDs je Fall disjunkt). Liefert
     /// je Fall (Name, Event-ID, erwartetes `has_pending_update`); die Erwartung
@@ -1841,13 +1831,7 @@ mod tests {
         const M: &str = "Musiker";
         const R: &str = "REQUEST";
         const C: &str = "CANCEL";
-        let cases: Vec<(
-            &'static str,
-            i64,
-            Vec<(i64, &str, i64)>,
-            Vec<(i64, &str, &str, i64)>,
-            bool,
-        )> = vec![
+        let cases: Vec<G091Case> = vec![
             ("A", 0, vec![(10, M, 1)], vec![], true),
             (
                 "B",
