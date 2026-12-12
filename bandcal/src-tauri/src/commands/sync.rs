@@ -1814,6 +1814,186 @@ mod tests {
         });
     }
 
+    // ----- G-09-1: has_pending_update nicht abgesagter Termine gegen New-/Updated-Selektor -----
+
+    /// Fixture der Faelle A bis K (alle CONFIRMED, Typ Gig, Ende nach `INT08_NOW`;
+    /// Event-ID = laufende Nummer ab 1, Mitglieder-IDs je Fall disjunkt). Liefert
+    /// je Fall (Name, Event-ID, erwartetes `has_pending_update`); die Erwartung
+    /// ist eine feste Spalte, nie aus einer Seite abgeleitet. Von 09-12
+    /// wiederverwendbar.
+    ///
+    /// Fall (Sequenz; zugeordnet; Log) -> "Termin schuldet Mail":
+    ///   A seq 0; M aktiv; kein Log -> true (New)
+    ///   B seq 0; M1, M2; M1 REQUEST sent 0, M2 REQUEST failed 0 -> true (Teilversand)
+    ///   C seq 0; M1, M2; beide REQUEST sent 0 -> false
+    ///   D seq 1; M; REQUEST sent 0 -> true
+    ///   E seq 0; M1 zugeordnet REQUEST sent 0; M2 nur im Log REQUEST sent 0 -> true
+    ///     (ausgetragen, CANCEL offen)
+    ///   F seq 0; niemand zugeordnet; M nur im Log REQUEST sent 0 -> true
+    ///   G seq 0; M; REQUEST failed 0 -> true (New, komplett gescheitert)
+    ///   H seq 1; M1 zugeordnet REQUEST sent 0; M2 nur im Log REQUEST sent 0 und
+    ///     CANCEL sent 1 -> true (M1 ausstehend; MAX ueber CANCEL-Zeile taeuscht)
+    ///   I seq 1; nur ein Manager (aktiv) und ein inaktiver Musiker, der Inaktive
+    ///     hat REQUEST sent 0 -> false (Gegenrichtung)
+    ///   J seq 1; M; REQUEST sent 0 und REQUEST sent 1 -> false
+    ///   K seq 0; niemand zugeordnet; kein Log -> false
+    async fn g091_seed_cases(pool: &sqlx::SqlitePool) -> Vec<(&'static str, i64, bool)> {
+        const M: &str = "Musiker";
+        const R: &str = "REQUEST";
+        const C: &str = "CANCEL";
+        let cases: Vec<(
+            &'static str,
+            i64,
+            Vec<(i64, &str, i64)>,
+            Vec<(i64, &str, &str, i64)>,
+            bool,
+        )> = vec![
+            ("A", 0, vec![(10, M, 1)], vec![], true),
+            (
+                "B",
+                0,
+                vec![(20, M, 1), (21, M, 1)],
+                vec![(20, R, "sent", 0), (21, R, "failed", 0)],
+                true,
+            ),
+            (
+                "C",
+                0,
+                vec![(30, M, 1), (31, M, 1)],
+                vec![(30, R, "sent", 0), (31, R, "sent", 0)],
+                false,
+            ),
+            ("D", 1, vec![(40, M, 1)], vec![(40, R, "sent", 0)], true),
+            (
+                "E",
+                0,
+                vec![(50, M, 1)],
+                vec![(50, R, "sent", 0), (51, R, "sent", 0)],
+                true,
+            ),
+            ("F", 0, vec![], vec![(60, R, "sent", 0)], true),
+            ("G", 0, vec![(70, M, 1)], vec![(70, R, "failed", 0)], true),
+            (
+                "H",
+                1,
+                vec![(80, M, 1)],
+                vec![(80, R, "sent", 0), (81, R, "sent", 0), (81, C, "sent", 1)],
+                true,
+            ),
+            (
+                "I",
+                1,
+                vec![(90, "Manager", 1), (91, M, 0)],
+                vec![(91, R, "sent", 0)],
+                false,
+            ),
+            (
+                "J",
+                1,
+                vec![(100, M, 1)],
+                vec![(100, R, "sent", 0), (100, R, "sent", 1)],
+                false,
+            ),
+            ("K", 0, vec![], vec![], false),
+        ];
+        let mut out = Vec::new();
+        for (i, (name, seq, members, log, expected)) in cases.iter().enumerate() {
+            let id = i as i64 + 1;
+            int08_seed(pool, id, *seq, members, log).await;
+            out.push((*name, id, *expected));
+        }
+        out
+    }
+
+    /// G-09-1 (UAT Test 4): fuer nicht abgesagte Termine (aktivierter Typ, Ende in
+    /// der Zukunft) ist `has_pending_update` in Einzel- und Batch-Pfad genau dann
+    /// true, wenn New- oder Updated-Selektor den Termin waehlt. Feste
+    /// Erwartungsspalte (`g091_seed_cases`). Der Test bricht nicht am ersten Fall
+    /// ab, sondern sammelt alle Abweichungen (Fall, Seite, Ist, Soll).
+    #[test]
+    fn g091_pending_update_matches_new_and_updated_selectors() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cases = g091_seed_cases(&pool).await;
+            let ids: Vec<i64> = cases.iter().map(|(_, id, _)| *id).collect();
+            let batch = crate::commands::mail::get_send_statuses_batch_inner(&pool, ids)
+                .await
+                .expect("batch");
+            let (new, updated) = int08_selected(&pool).await;
+
+            let mut mismatches: Vec<String> = Vec::new();
+            for (name, id, expected) in &cases {
+                let single = crate::commands::mail::get_event_send_status_inner(&pool, *id)
+                    .await
+                    .expect("single")
+                    .has_pending_update;
+                let batch_val = batch[id].has_pending_update;
+                let selected = new.contains(id) || updated.contains(id);
+                for (side, actual) in [
+                    ("Einzelstatus", single),
+                    ("Batch", batch_val),
+                    ("New-/Updated-Selektor", selected),
+                ] {
+                    if actual != *expected {
+                        mismatches.push(format!(
+                            "Fall {name}, {side}: Ist {actual}, Soll {expected}"
+                        ));
+                    }
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "Abweichungen ({}): {:#?}",
+                mismatches.len(),
+                mismatches
+            );
+        });
+    }
+
+    /// D-23: die Anzeige kennt weder Zeit- noch Typfilter. Zwei Termine wie
+    /// Fall B (Teilversand): einer endet vor `INT08_NOW`, einer hat einen nicht
+    /// aktivierten Typ. Anzeige true, aber kein Selektor waehlt den Termin.
+    #[test]
+    fn g091_display_ignores_time_and_type_filters() {
+        block_on(async {
+            let pool = setup_pool().await;
+            for (id, m1, m2) in [(1_i64, 20_i64, 21_i64), (2, 30, 31)] {
+                int08_seed(
+                    &pool,
+                    id,
+                    0,
+                    &[(m1, "Musiker", 1), (m2, "Musiker", 1)],
+                    &[(m1, "REQUEST", "sent", 0), (m2, "REQUEST", "failed", 0)],
+                )
+                .await;
+            }
+            sqlx::query("UPDATE events SET end_at = '2000-01-01T12:00:00.000Z' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("end_at");
+            sqlx::query("UPDATE events SET event_type = 'Probe' WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("event_type");
+
+            let batch = crate::commands::mail::get_send_statuses_batch_inner(&pool, vec![1, 2])
+                .await
+                .expect("batch");
+            let (new, updated) = int08_selected(&pool).await;
+            for (id, label) in [(1_i64, "Ende vergangen"), (2, "Typ nicht aktiviert")] {
+                let single = crate::commands::mail::get_event_send_status_inner(&pool, id)
+                    .await
+                    .expect("single");
+                assert!(single.has_pending_update, "{label}: Einzelanzeige true");
+                assert!(batch[&id].has_pending_update, "{label}: Batch-Anzeige true");
+                assert!(
+                    !new.contains(&id) && !updated.contains(&id),
+                    "{label}: kein Selektor waehlt den Termin"
+                );
+            }
+        });
+    }
+
     // ----- INT-08 / D-19: Cancelled-Selektor pro Mitglied -----
 
     /// Legt einen CANCELLED-Termin (Seq 3, Typ `event_type`) und ein Mitglied mit
