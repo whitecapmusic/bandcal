@@ -306,6 +306,11 @@ export interface EventSendStatus {
    * dagegen nur aktuelle aktive Zugewiesene mit ihrer letzten Zeile.
    */
   has_sent_request: boolean;
+  /**
+   * Seit G-09-1 (D-24): true = ein aktuell zugeordnetes, aktives Nicht-Manager-Mitglied hält einen
+   * gesendeten REQUEST zum aktuellen Stand (sequence_sent >= Termin-Sequenz); bei abgesagten Terminen immer false.
+   */
+  has_current_recipient: boolean;
 }
 
 // snake_case mirrors serde in commands/mail.rs (kein rename_all)

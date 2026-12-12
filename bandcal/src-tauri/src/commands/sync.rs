@@ -1978,6 +1978,86 @@ mod tests {
         });
     }
 
+    /// G-09-1 / D-24: `has_current_recipient` in Einzel- und Batch-Pfad gegen eine
+    /// feste Erwartungsspalte (nie aus einer Seite abgeleitet). Fixture A bis K aus
+    /// `g091_seed_cases`, dazu drei Zusatzfaelle (Event-IDs 12 bis 14):
+    ///   L seq 0; nur ein inaktiver Musiker zugeordnet, REQUEST sent 0 -> false
+    ///   M seq 0; nur ein Manager zugeordnet, REQUEST sent 0 -> false
+    ///   N wie C, Status per UPDATE auf CANCELLED -> false
+    /// Der Test sammelt alle Abweichungen (Fall, Seite, Ist, Soll).
+    #[test]
+    fn g091_has_current_recipient_matches_table() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let cases = g091_seed_cases(&pool).await;
+            let mut expected: Vec<(&'static str, i64, bool)> = Vec::new();
+            // A bis K in Fixture-Reihenfolge (feste Spalte).
+            for ((name, id, _), want) in cases.iter().zip([
+                false, true, true, false, true, false, false, false, false, true, false,
+            ]) {
+                expected.push((*name, *id, want));
+            }
+            let base = cases.len() as i64;
+            int08_seed(
+                &pool,
+                base + 1,
+                0,
+                &[(110, "Musiker", 0)],
+                &[(110, "REQUEST", "sent", 0)],
+            )
+            .await;
+            expected.push(("L", base + 1, false));
+            int08_seed(
+                &pool,
+                base + 2,
+                0,
+                &[(120, "Manager", 1)],
+                &[(120, "REQUEST", "sent", 0)],
+            )
+            .await;
+            expected.push(("M", base + 2, false));
+            int08_seed(
+                &pool,
+                base + 3,
+                0,
+                &[(130, "Musiker", 1), (131, "Musiker", 1)],
+                &[(130, "REQUEST", "sent", 0), (131, "REQUEST", "sent", 0)],
+            )
+            .await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = ?")
+                .bind(base + 3)
+                .execute(&pool)
+                .await
+                .expect("cancel N");
+            expected.push(("N", base + 3, false));
+
+            let ids: Vec<i64> = expected.iter().map(|(_, id, _)| *id).collect();
+            let batch = crate::commands::mail::get_send_statuses_batch_inner(&pool, ids)
+                .await
+                .expect("batch");
+
+            let mut mismatches: Vec<String> = Vec::new();
+            for (name, id, want) in &expected {
+                let single = crate::commands::mail::get_event_send_status_inner(&pool, *id)
+                    .await
+                    .expect("single")
+                    .has_current_recipient;
+                let batch_val = batch[id].has_current_recipient;
+                for (side, actual) in [("Einzelstatus", single), ("Batch", batch_val)] {
+                    if actual != *want {
+                        mismatches.push(format!("Fall {name}, {side}: Ist {actual}, Soll {want}"));
+                    }
+                }
+            }
+            assert!(
+                mismatches.is_empty(),
+                "Abweichungen ({}): {:#?}",
+                mismatches.len(),
+                mismatches
+            );
+        });
+    }
+
     // ----- INT-08 / D-19: Cancelled-Selektor pro Mitglied -----
 
     /// Legt einen CANCELLED-Termin (Seq 3, Typ `event_type`) und ein Mitglied mit

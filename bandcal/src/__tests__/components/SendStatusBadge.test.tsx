@@ -1,0 +1,146 @@
+import { describe, it, expect } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { SendStatusBadge } from '@/components/events/SendStatusBadge';
+import type { EventSendStatus, RecipientStatus } from '@/lib/api';
+
+// G-09-1 / D-24: Badge-Labels aus has_pending_update ("Termin schuldet Mail") und
+// has_current_recipient ("jemand hat den aktuellen Stand"). Status kommt über die
+// Prop sendStatus, kein IPC.
+
+const SENT_AT = '2026-01-01T10:00:00.000Z';
+
+const sentRecipient: RecipientStatus = {
+  member_id: 1,
+  member_name: 'Anna',
+  status: 'sent',
+  sent_at: SENT_AT,
+  error: null,
+};
+const failedRecipient: RecipientStatus = {
+  member_id: 2,
+  member_name: 'Ben',
+  status: 'failed',
+  sent_at: SENT_AT,
+  error: 'SMTP',
+};
+
+function status(overrides: Partial<EventSendStatus>): EventSendStatus {
+  return {
+    last_sent_at: SENT_AT,
+    has_pending_update: false,
+    recipients: [sentRecipient],
+    method: 'REQUEST',
+    has_sent_request: true,
+    has_current_recipient: false,
+    ...overrides,
+  };
+}
+
+function renderBadge(sendStatus: EventSendStatus) {
+  return render(<SendStatusBadge eventId={1} sendStatus={sendStatus} />);
+}
+
+describe('SendStatusBadge G-09-1 / D-24', () => {
+  it('ausgetragenes Mitglied mit offener Absage (kein last_sent_at) -> gelb "Nicht gesendet"', () => {
+    renderBadge(
+      status({
+        last_sent_at: null,
+        recipients: [],
+        method: null,
+        has_sent_request: true,
+        has_pending_update: true,
+        has_current_recipient: false,
+      }),
+    );
+    const badge = screen.getByText('Nicht gesendet');
+    expect(badge.className).toContain('bg-amber-100');
+  });
+
+  it('abgesagter Termin, eingeladenes Mitglied deaktiviert, CANCEL geschuldet -> "Nicht gesendet"', () => {
+    // Gleiche Feldwerte wie oben, eigener Fall: das Backend meldet für abgesagte Termine
+    // has_current_recipient immer false, has_pending_update = offene Absage.
+    renderBadge(
+      status({
+        last_sent_at: null,
+        recipients: [],
+        method: null,
+        has_sent_request: true,
+        has_pending_update: true,
+        has_current_recipient: false,
+      }),
+    );
+    expect(screen.getByText('Nicht gesendet')).toBeInTheDocument();
+    expect(screen.queryByText(/Teilweise gesendet/)).not.toBeInTheDocument();
+  });
+
+  it('nie versendet (has_sent_request false, has_pending_update true) -> kein Badge', () => {
+    const { container } = renderBadge(
+      status({
+        last_sent_at: null,
+        recipients: [],
+        method: null,
+        has_sent_request: false,
+        has_pending_update: true,
+        has_current_recipient: false,
+      }),
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it('Teilversand (einer gesendet, einer fehlgeschlagen, aktueller Empfänger da) -> "Teilweise gesendet (1 fehlgeschlagen)"', () => {
+    renderBadge(
+      status({
+        recipients: [sentRecipient, failedRecipient],
+        has_pending_update: true,
+        has_current_recipient: true,
+      }),
+    );
+    const badge = screen.getByText('Teilweise gesendet (1 fehlgeschlagen)');
+    expect(badge.className).toContain('bg-amber-100');
+    expect(screen.queryByText(/Nicht gesendet/)).not.toBeInTheDocument();
+  });
+
+  it('niemand hat den aktuellen Stand, ein Fehlschlag -> "Nicht gesendet (1 fehlgeschlagen)"', () => {
+    renderBadge(
+      status({
+        recipients: [failedRecipient],
+        has_pending_update: true,
+        has_current_recipient: false,
+      }),
+    );
+    const badge = screen.getByText('Nicht gesendet (1 fehlgeschlagen)');
+    expect(badge.className).toContain('bg-amber-100');
+    expect(screen.queryByText(/Teilweise gesendet/)).not.toBeInTheDocument();
+  });
+
+  it('Teilversand ohne Fehlschlag (alle Empfänger sent) -> "Teilweise gesendet" ohne Klammerzusatz', () => {
+    renderBadge(
+      status({
+        recipients: [sentRecipient],
+        has_pending_update: true,
+        has_current_recipient: true,
+      }),
+    );
+    expect(screen.getByText('Teilweise gesendet')).toBeInTheDocument();
+    expect(screen.queryByText(/fehlgeschlagen/)).not.toBeInTheDocument();
+  });
+
+  it('has_current_recipient allein ändert nichts: ohne Schuld grünes "Gesendet"', () => {
+    renderBadge(status({ has_pending_update: false, has_current_recipient: true }));
+    const badge = screen.getByText('Gesendet');
+    expect(badge.className).toContain('bg-green-100');
+    expect(screen.queryByText(/Teilweise/)).not.toBeInTheDocument();
+  });
+
+  it('method CANCEL -> "Abgesagt", auch wenn has_pending_update true ist (Zweig-Reihenfolge)', () => {
+    renderBadge(
+      status({
+        method: 'CANCEL',
+        has_pending_update: true,
+        has_current_recipient: false,
+      }),
+    );
+    expect(screen.getByText('Abgesagt')).toBeInTheDocument();
+    expect(screen.queryByText(/Nicht gesendet/)).not.toBeInTheDocument();
+  });
+});

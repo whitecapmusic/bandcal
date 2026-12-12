@@ -47,6 +47,14 @@ pub struct EventSendStatus {
     /// row. The CancelDialog derives "invited" from it. snake_case like the rest
     /// of the struct (no `rename_all`).
     pub has_sent_request: bool,
+    /// G-09-1 / D-24: true iff the event is NOT cancelled and at least one
+    /// currently assigned, active, non-Manager member has a sent REQUEST with
+    /// `sequence_sent >= events.sequence` (= someone already holds the current
+    /// state). The badge uses it to tell "Teilweise gesendet" (true) from
+    /// "Nicht gesendet" (false) when the event still owes a mail. Always false for
+    /// CANCELLED events. `recipients` cannot answer this: it only carries the
+    /// latest log row's status, neither `sequence_sent` nor the method.
+    pub has_current_recipient: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -324,18 +332,48 @@ pub(crate) fn cancelled_event_owes_cancel_sql() -> String {
 /// `sequence_sent >= events.sequence` exists. Correlated on `e.id` /
 /// `e.sequence` of the outer query. Part one of
 /// [`active_event_owes_mail_sql`].
-const PENDING_MEMBER_SQL: &str = "\
-EXISTS ( \
-  SELECT 1 FROM event_members em \
-  INNER JOIN members m ON m.id = em.member_id \
-  WHERE em.event_id = e.id AND m.role != 'Manager' AND m.active = 1 \
-  AND NOT EXISTS ( \
-    SELECT 1 FROM event_send_log esl \
-    WHERE esl.event_id = e.id AND esl.member_id = m.id \
-    AND esl.method = 'REQUEST' AND esl.status = 'sent' \
-    AND esl.sequence_sent >= e.sequence \
-  ) \
-)";
+fn pending_member_sql() -> String {
+    format!(
+        "EXISTS ( \
+           SELECT 1 FROM event_members em \
+           INNER JOIN members m ON m.id = em.member_id \
+           WHERE em.event_id = e.id AND m.role != 'Manager' AND m.active = 1 \
+           AND NOT EXISTS ( {SENT_CURRENT_REQUEST_SQL} ) \
+         )"
+    )
+}
+
+/// G-09-1 / D-24: the ONE shared sub-condition "a sent REQUEST of member `m` for
+/// event `e` that covers the current state": a row with `method = 'REQUEST'`,
+/// `status = 'sent'` and `sequence_sent >= e.sequence`. Used negated in
+/// [`pending_member_sql`] (-> `active_event_owes_mail_sql`) and positively in
+/// [`event_has_current_recipient_sql`], so "owes a mail" and "someone already
+/// holds the current state" cannot drift apart. Correlated on the aliases `e`
+/// (events) and `m` (members) of the enclosing query; its own alias is `esl`. A
+/// bare SELECT (to be wrapped in `EXISTS ( ... )`), no placeholders, no user
+/// input.
+const SENT_CURRENT_REQUEST_SQL: &str = "\
+SELECT 1 FROM event_send_log esl \
+WHERE esl.event_id = e.id AND esl.member_id = m.id \
+AND esl.method = 'REQUEST' AND esl.status = 'sent' \
+AND esl.sequence_sent >= e.sequence";
+
+/// G-09-1 / D-24: boolean SQL expression correlated on the alias `e` (table
+/// `events`: `e.id`, `e.sequence`): at least one assigned, active, non-Manager
+/// member (the same filters as [`pending_member_sql`]) holds a sent REQUEST that
+/// covers the current state ([`SENT_CURRENT_REQUEST_SQL`]). Does NOT look at the
+/// event status; the callers force `false` for CANCELLED events. No placeholders,
+/// no user input.
+pub(crate) fn event_has_current_recipient_sql() -> String {
+    format!(
+        "EXISTS ( \
+           SELECT 1 FROM event_members em \
+           INNER JOIN members m ON m.id = em.member_id \
+           WHERE em.event_id = e.id AND m.role != 'Manager' AND m.active = 1 \
+           AND EXISTS ( {SENT_CURRENT_REQUEST_SQL} ) \
+         )"
+    )
+}
 
 /// G-09-1 / D-23 (analogous to D-21, `cancelled_event_owes_cancel_sql`): the ONE
 /// definition of "this non-cancelled event still owes a mail", shared by the
@@ -359,8 +397,9 @@ EXISTS ( \
 /// have neither `now` nor the settings. It carries no placeholders and no user
 /// input.
 pub(crate) fn active_event_owes_mail_sql() -> String {
+    let pending = pending_member_sql();
     format!(
-        "({PENDING_MEMBER_SQL} OR EXISTS ( \
+        "({pending} OR EXISTS ( \
            SELECT 1 FROM event_send_log l \
            WHERE l.event_id = e.id AND {LAST_SENT_IS_REQUEST_SQL} \
            AND NOT EXISTS ( \
@@ -996,16 +1035,19 @@ pub(crate) async fn get_event_send_status_inner(
     }
 
     // Does the event still owe a mail? (G-09-1: same definitions as the sync selectors)
-    let has_pending_update = {
-        // AssertSqlSafe: die Fragmente `cancelled_event_owes_cancel_sql()` und
-        // `active_event_owes_mail_sql()` sind Konstanten ohne Platzhalter und ohne
-        // Nutzereingabe; `event_id` wird gebunden.
+    // And does anyone already hold the current state? (D-24, `has_current_recipient`)
+    let (has_pending_update, has_current_recipient) = {
+        // AssertSqlSafe: die Fragmente `cancelled_event_owes_cancel_sql()`,
+        // `active_event_owes_mail_sql()` und `event_has_current_recipient_sql()` sind
+        // Konstanten ohne Platzhalter und ohne Nutzereingabe; `event_id` wird gebunden.
         let sql = format!(
-            "SELECT e.status, {owes_cancel} AS owes_cancel, {owes_mail} AS owes_mail \
+            "SELECT e.status, {owes_cancel} AS owes_cancel, {owes_mail} AS owes_mail, \
+             {has_current} AS has_current \
              FROM events e \
              WHERE e.id = ?",
             owes_cancel = cancelled_event_owes_cancel_sql(),
             owes_mail = active_event_owes_mail_sql(),
+            has_current = event_has_current_recipient_sql(),
         );
         let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(event_id)
@@ -1013,15 +1055,19 @@ pub(crate) async fn get_event_send_status_inner(
             .await?;
 
         match row {
-            None => false,
+            None => (false, false),
             Some(r) => {
                 let status: String = r.get("status");
                 if status == "CANCELLED" {
-                    // D-21: same definition as the sync selector.
-                    r.get::<bool, _>("owes_cancel")
+                    // D-21: same definition as the sync selector; D-24: no current
+                    // recipient for a cancelled event.
+                    (r.get::<bool, _>("owes_cancel"), false)
                 } else {
                     // G-09-1 / D-23: New ∪ Updated without type and time filter.
-                    r.get::<bool, _>("owes_mail")
+                    (
+                        r.get::<bool, _>("owes_mail"),
+                        r.get::<bool, _>("has_current"),
+                    )
                 }
             }
         }
@@ -1040,6 +1086,7 @@ pub(crate) async fn get_event_send_status_inner(
         recipients,
         method: last_method,
         has_sent_request,
+        has_current_recipient,
     })
 }
 
@@ -1154,16 +1201,18 @@ pub(crate) async fn get_send_statuses_batch_inner(
     // --- Query 2: events that still owe a mail (G-09-1, D-21) ---
     let sql_pending = format!(
         "SELECT e.id AS event_id, e.status, \
-         {owes_cancel} AS owes_cancel, {owes_mail} AS owes_mail \
+         {owes_cancel} AS owes_cancel, {owes_mail} AS owes_mail, \
+         {has_current} AS has_current \
          FROM events e \
          WHERE e.id IN ({placeholders})",
         placeholders = placeholders,
         owes_cancel = cancelled_event_owes_cancel_sql(),
         owes_mail = active_event_owes_mail_sql(),
+        has_current = event_has_current_recipient_sql(),
     );
 
     // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID); alle IDs werden gebunden.
-    // `cancelled_event_owes_cancel_sql()` und `active_event_owes_mail_sql()` sind Konstanten ohne Nutzereingabe.
+    // `cancelled_event_owes_cancel_sql()`, `active_event_owes_mail_sql()` und `event_has_current_recipient_sql()` sind Konstanten ohne Nutzereingabe.
     let mut q2 = sqlx::query(sqlx::AssertSqlSafe(sql_pending));
     for &id in &event_ids {
         q2 = q2.bind(id);
@@ -1171,17 +1220,23 @@ pub(crate) async fn get_send_statuses_batch_inner(
     let pending_rows = q2.fetch_all(db).await?;
 
     let mut pending_map: HashMap<i64, bool> = HashMap::new();
+    let mut current_map: HashMap<i64, bool> = HashMap::new();
     for row in &pending_rows {
         let eid: i64 = row.get("event_id");
         let status: String = row.get("status");
-        let pending = if status == "CANCELLED" {
-            // D-21: same definition as the sync selector.
-            row.get::<bool, _>("owes_cancel")
+        let (pending, current) = if status == "CANCELLED" {
+            // D-21: same definition as the sync selector; D-24: no current
+            // recipient for a cancelled event.
+            (row.get::<bool, _>("owes_cancel"), false)
         } else {
             // G-09-1 / D-23: New ∪ Updated without type and time filter.
-            row.get::<bool, _>("owes_mail")
+            (
+                row.get::<bool, _>("owes_mail"),
+                row.get::<bool, _>("has_current"),
+            )
         };
         pending_map.insert(eid, pending);
+        current_map.insert(eid, current);
     }
 
     // --- Query 3: events with a sent REQUEST for ANY member (WR-01) ---
@@ -1202,6 +1257,7 @@ pub(crate) async fn get_send_statuses_batch_inner(
     for &eid in &event_ids {
         let data = per_event.remove(&eid);
         let has_pending_update = pending_map.get(&eid).copied().unwrap_or(false);
+        let has_current_recipient = current_map.get(&eid).copied().unwrap_or(false);
         let has_sent_request = sent_request_ids.contains(&eid);
 
         match data {
@@ -1214,6 +1270,7 @@ pub(crate) async fn get_send_statuses_batch_inner(
                         recipients: d.recipients,
                         method: d.last_method,
                         has_sent_request,
+                        has_current_recipient,
                     },
                 );
             }
@@ -1226,6 +1283,7 @@ pub(crate) async fn get_send_statuses_batch_inner(
                         recipients: Vec::new(),
                         method: None,
                         has_sent_request,
+                        has_current_recipient,
                     },
                 );
             }
@@ -4762,6 +4820,7 @@ mod tests {
             recipients: Vec::new(),
             method: None,
             has_sent_request: true,
+            has_current_recipient: false,
         })
         .expect("serialize");
         assert_eq!(
