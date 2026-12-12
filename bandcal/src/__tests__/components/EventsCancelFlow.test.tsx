@@ -67,6 +67,7 @@ const SENT_STATUS: EventSendStatus = {
   last_sent_at: '2099-01-01T10:00:00.000Z',
   has_pending_update: false,
   has_sent_request: true,
+  has_current_recipient: false,
   method: 'REQUEST',
   recipients: [
     {
