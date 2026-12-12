@@ -222,6 +222,23 @@ describe('SendDialog IN-03 reine Absage-Schuld', () => {
     ).not.toBeInTheDocument();
   });
 
+  // Gegencheck 261213-0ki: "N Empfänger" zählt die aktuellen Mitglieder, die im
+  // Absage-Fall alle übersprungen werden; neben "Offene Absage senden" wäre die Zahl falsch.
+  it('blendet die Empfängerzahl aus, die normale Einladung zeigt sie weiter', async () => {
+    mockGetEventSendStatus.mockResolvedValue(CANCEL_ONLY);
+    const { unmount } = render(
+      <SendDialog open onOpenChange={vi.fn()} event={EVENT} onSent={vi.fn()} />,
+    );
+    expect(await screen.findByText('Offene Absage senden')).toBeInTheDocument();
+    expect(screen.queryByText(/^\d+ Empfänger$/)).not.toBeInTheDocument();
+    unmount();
+
+    mockGetEventSendStatus.mockResolvedValue({ ...CANCEL_ONLY, has_pending_member: true });
+    render(<SendDialog open onOpenChange={vi.fn()} event={EVENT} onSent={vi.fn()} />);
+    expect(await screen.findByText('Einladung erneut senden')).toBeInTheDocument();
+    expect(screen.getByText(/^\d+ Empfänger$/)).toBeInTheDocument();
+  });
+
   it('Erfolgs-Toast sagt "Absagen gesendet", nie "Einladungen gesendet"', async () => {
     mockGetEventSendStatus.mockResolvedValue(CANCEL_ONLY);
     await renderAndStartSend();

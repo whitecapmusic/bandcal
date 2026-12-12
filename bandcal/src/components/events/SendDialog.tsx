@@ -109,7 +109,11 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
 
     // Ankündigung: Versand startet (nach Listener-Registrierung, vor API-Call)
     const currentRecipientCount = sendStatus?.recipients.length ?? recipientCount;
-    setLiveStatus(`Versand startet, ${currentRecipientCount} Empfänger`);
+    setLiveStatus(
+      cancelOnly
+        ? 'Versand startet: offene Absagen'
+        : `Versand startet, ${currentRecipientCount} Empfänger`,
+    );
 
     let apiSucceeded = false;
     try {
@@ -245,7 +249,12 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
               <div>
                 <p className="text-sm font-semibold">{event.title}</p>
                 <p className="text-xs text-muted-foreground mt-0.5">{formattedDate}</p>
-                <p className="text-xs text-muted-foreground">{recipientCount} Empfänger</p>
+                {/* Im Absage-Fall werden alle aktuellen Mitglieder übersprungen; ihre Zahl
+                    neben "Offene Absage senden" wäre falsch, die Zahl der Absage-Empfänger
+                    liefert das Backend nicht (Gegencheck 261213-0ki). */}
+                {!cancelOnly && (
+                  <p className="text-xs text-muted-foreground">{recipientCount} Empfänger</p>
+                )}
               </div>
 
               {/* Conflict warning */}
