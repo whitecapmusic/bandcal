@@ -38,8 +38,16 @@ export function SendStatusBadge({
 
   if (!resolvedStatus) return null;
 
-  // No send log rows at all — never sent, show nothing
-  if (!resolvedStatus.last_sent_at) return null;
+  // Kein last_sent_at: nie versendet -> kein Badge (Bestandsverhalten). Ausnahme: has_pending_update
+  // ist seit G-09-1 auch für nie versendete Termine true, deshalb die Kopplung an has_sent_request.
+  // Dann gab es einen gesendeten REQUEST an ein inzwischen ausgetragenes oder deaktiviertes
+  // Mitglied und der Termin schuldet noch eine Mail (auch eine offene Absage bei abgesagten Terminen).
+  if (
+    !resolvedStatus.last_sent_at &&
+    !(resolvedStatus.has_sent_request && resolvedStatus.has_pending_update)
+  ) {
+    return null;
+  }
 
   const failedCount = resolvedStatus.recipients.filter((r) => r.status === 'failed').length;
   const failedSuffix = failedCount > 0 ? ` (${failedCount} fehlgeschlagen)` : '';
@@ -69,7 +77,9 @@ export function SendStatusBadge({
         )}
       >
         <AlertCircle size={10} className="flex-shrink-0" />
-        Nicht gesendet{failedSuffix}
+        {/* D-24: jemand hat den aktuellen Stand -> teilweise, sonst gar nicht */}
+        {resolvedStatus.has_current_recipient ? 'Teilweise gesendet' : 'Nicht gesendet'}
+        {failedSuffix}
       </span>
     );
   }
