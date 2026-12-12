@@ -181,7 +181,10 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     onOpenChange(false);
   }
 
-  const isUpdate = sendStatus?.has_pending_update ?? false;
+  // G-09-1: has_pending_update heißt "Termin schuldet Mail", auch bei nie versendeten
+  // Terminen. "Erneut senden" gilt nur, wenn schon einmal eine Einladung rausging.
+  const isUpdate =
+    (sendStatus?.has_sent_request ?? false) && (sendStatus?.has_pending_update ?? false);
   const failedRecipients = sendStatus?.recipients.filter((r) => r.status === 'failed') ?? [];
 
   // [FE-BUG-04 / D-10] Render-Pfad: Fallback statt White-Screen bei korruptem ISO.
@@ -247,7 +250,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
               {/* Pending update info */}
               {isUpdate && (
                 <p className="text-xs text-muted-foreground">
-                  Änderungen seit letztem Versand vorhanden
+                  Noch nicht alle Mitglieder haben den aktuellen Stand erhalten
                 </p>
               )}
 

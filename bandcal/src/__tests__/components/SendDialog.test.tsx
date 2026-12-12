@@ -156,3 +156,37 @@ describe('SendDialog MAIL-06 result wording (UI-SPEC S6)', () => {
     expect(toast.success).toHaveBeenCalledWith('2/2 Einladungen gesendet', { duration: 4000 });
   });
 });
+
+// G-09-1 (09-11): has_pending_update heißt jetzt "Termin schuldet Mail", auch bei nie
+// versendeten Terminen. Titel und Hinweis dürfen eine Erst-Einladung nie als
+// erneuten Versand benennen; die Kopplung an has_sent_request trägt das.
+describe('SendDialog G-09-1 Titel und Hinweis', () => {
+  it('nie versendet (has_sent_request false) -> "Einladung senden", ohne Hinweis', async () => {
+    mockGetEventSendStatus.mockResolvedValue({
+      ...mockSendStatus,
+      has_pending_update: true,
+      has_sent_request: false,
+    });
+    render(<SendDialog open onOpenChange={vi.fn()} event={EVENT} onSent={vi.fn()} />);
+    // Erst nach dem Laden des Status prüfen, sonst bestünde der Test auch vor dem Laden.
+    await waitFor(() => expect(screen.queryByText('Lade...')).not.toBeInTheDocument());
+    expect(screen.getByText('Einladung senden')).toBeInTheDocument();
+    expect(screen.queryByText('Einladung erneut senden')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Noch nicht alle Mitglieder haben den aktuellen Stand erhalten'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('schon versendet und ausstehend -> "Einladung erneut senden" mit neuem Hinweis', async () => {
+    mockGetEventSendStatus.mockResolvedValue({
+      ...mockSendStatus,
+      has_pending_update: true,
+      has_sent_request: true,
+    });
+    render(<SendDialog open onOpenChange={vi.fn()} event={EVENT} onSent={vi.fn()} />);
+    expect(await screen.findByText('Einladung erneut senden')).toBeInTheDocument();
+    expect(
+      screen.getByText('Noch nicht alle Mitglieder haben den aktuellen Stand erhalten'),
+    ).toBeInTheDocument();
+  });
+});
