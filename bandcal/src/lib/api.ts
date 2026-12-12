@@ -311,6 +311,13 @@ export interface EventSendStatus {
    * gesendeten REQUEST zum aktuellen Stand (sequence_sent >= Termin-Sequenz); bei abgesagten Terminen immer false.
    */
   has_current_recipient: boolean;
+  /**
+   * Seit IN-03 (09-REVIEW): true = ein aktuell zugeordnetes, aktives Nicht-Manager-Mitglied hat den
+   * aktuellen Stand noch nicht (kein gesendeter REQUEST mit sequence_sent >= Termin-Sequenz); bei
+   * abgesagten Terminen immer false. has_pending_update && !has_pending_member = nur noch die
+   * Absage an ausgetragene Mitglieder ist offen.
+   */
+  has_pending_member: boolean;
 }
 
 // snake_case mirrors serde in commands/mail.rs (kein rename_all)

@@ -32,6 +32,7 @@ function status(overrides: Partial<EventSendStatus>): EventSendStatus {
     method: 'REQUEST',
     has_sent_request: true,
     has_current_recipient: false,
+    has_pending_member: false,
     ...overrides,
   };
 }
