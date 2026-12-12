@@ -1806,7 +1806,7 @@ mod tests {
         bool,
     );
 
-    /// Fixture der Faelle A bis K (alle CONFIRMED, Typ Gig, Ende nach `INT08_NOW`;
+    /// Fixture der Faelle A bis L (alle CONFIRMED, Typ Gig, Ende nach `INT08_NOW`;
     /// Event-ID = laufende Nummer ab 1, Mitglieder-IDs je Fall disjunkt). Liefert
     /// je Fall (Name, Event-ID, erwartetes `has_pending_update`); die Erwartung
     /// ist eine feste Spalte, nie aus einer Seite abgeleitet. Von 09-12
@@ -1827,6 +1827,8 @@ mod tests {
     ///     hat REQUEST sent 0 -> false (Gegenrichtung)
     ///   J seq 1; M; REQUEST sent 0 und REQUEST sent 1 -> false
     ///   K seq 0; niemand zugeordnet; kein Log -> false
+    ///   L seq 1; M zugeordnet; REQUEST sent 0 und CANCEL sent 1 -> true (CANCEL zum
+    ///     aktuellen Stand ist kein aktueller REQUEST)
     async fn g091_seed_cases(pool: &sqlx::SqlitePool) -> Vec<(&'static str, i64, bool)> {
         const M: &str = "Musiker";
         const R: &str = "REQUEST";
@@ -1879,6 +1881,18 @@ mod tests {
                 false,
             ),
             ("K", 0, vec![], vec![], false),
+            // Defensiver Pin fuer den Methodenfilter in SENT_CURRENT_REQUEST_SQL
+            // (WR-01 aus 09-REVIEW). Im Produktivfluss unerreichbar: Wiederzuordnen
+            // aendert die Empfaengerliste und erhoeht damit die Sequenz (events.rs,
+            // ics_changed bzw. sequence + 1 in update_event), Mitglied-Loeschen
+            // erhoeht sie ebenfalls (members.rs, BEH02). Kein Bug-Fix.
+            (
+                "L",
+                1,
+                vec![(140, M, 1)],
+                vec![(140, R, "sent", 0), (140, C, "sent", 1)],
+                true,
+            ),
         ];
         let mut out = Vec::new();
         for (i, (name, seq, members, log, expected)) in cases.iter().enumerate() {
@@ -1979,11 +1993,11 @@ mod tests {
     }
 
     /// G-09-1 / D-24: `has_current_recipient` in Einzel- und Batch-Pfad gegen eine
-    /// feste Erwartungsspalte (nie aus einer Seite abgeleitet). Fixture A bis K aus
-    /// `g091_seed_cases`, dazu drei Zusatzfaelle (Event-IDs 12 bis 14):
-    ///   L seq 0; nur ein inaktiver Musiker zugeordnet, REQUEST sent 0 -> false
-    ///   M seq 0; nur ein Manager zugeordnet, REQUEST sent 0 -> false
-    ///   N wie C, Status per UPDATE auf CANCELLED -> false
+    /// feste Erwartungsspalte (nie aus einer Seite abgeleitet). Fixture A bis L aus
+    /// `g091_seed_cases`, dazu drei Zusatzfaelle (Event-IDs 13 bis 15):
+    ///   M seq 0; nur ein inaktiver Musiker zugeordnet, REQUEST sent 0 -> false
+    ///   N seq 0; nur ein Manager zugeordnet, REQUEST sent 0 -> false
+    ///   O wie C, Status per UPDATE auf CANCELLED -> false
     /// Der Test sammelt alle Abweichungen (Fall, Seite, Ist, Soll).
     #[test]
     fn g091_has_current_recipient_matches_table() {
@@ -1991,10 +2005,16 @@ mod tests {
             let pool = setup_pool().await;
             let cases = g091_seed_cases(&pool).await;
             let mut expected: Vec<(&'static str, i64, bool)> = Vec::new();
-            // A bis K in Fixture-Reihenfolge (feste Spalte).
-            for ((name, id, _), want) in cases.iter().zip([
-                false, true, true, false, true, false, false, false, false, true, false,
-            ]) {
+            // A bis L in Fixture-Reihenfolge (feste Spalte).
+            let fixture_column = [
+                false, true, true, false, true, false, false, false, false, true, false, false,
+            ];
+            assert_eq!(
+                cases.len(),
+                fixture_column.len(),
+                "Fixture g091_seed_cases und Erwartungsspalte muessen gleich lang sein"
+            );
+            for ((name, id, _), want) in cases.iter().zip(fixture_column) {
                 expected.push((*name, *id, want));
             }
             let base = cases.len() as i64;
@@ -2006,7 +2026,7 @@ mod tests {
                 &[(110, "REQUEST", "sent", 0)],
             )
             .await;
-            expected.push(("L", base + 1, false));
+            expected.push(("M", base + 1, false));
             int08_seed(
                 &pool,
                 base + 2,
@@ -2015,7 +2035,7 @@ mod tests {
                 &[(120, "REQUEST", "sent", 0)],
             )
             .await;
-            expected.push(("M", base + 2, false));
+            expected.push(("N", base + 2, false));
             int08_seed(
                 &pool,
                 base + 3,
@@ -2028,8 +2048,8 @@ mod tests {
                 .bind(base + 3)
                 .execute(&pool)
                 .await
-                .expect("cancel N");
-            expected.push(("N", base + 3, false));
+                .expect("cancel O");
+            expected.push(("O", base + 3, false));
 
             let ids: Vec<i64> = expected.iter().map(|(_, id, _)| *id).collect();
             let batch = crate::commands::mail::get_send_statuses_batch_inner(&pool, ids)
