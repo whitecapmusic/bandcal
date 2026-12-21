@@ -121,15 +121,37 @@ describe('SendStatusBadge G-09-1 / D-24', () => {
     expect(screen.queryByText(/Teilweise/)).not.toBeInTheDocument();
   });
 
-  it('method CANCEL -> "Abgesagt", auch wenn has_pending_update true ist (Zweig-Reihenfolge)', () => {
+  // Abgesagter Termin: das Backend erzwingt has_pending_member = false.
+  it('method CANCEL ohne ausstehendes Mitglied -> "Abgesagt", auch bei has_pending_update', () => {
     renderBadge(
       status({
         method: 'CANCEL',
         has_pending_update: true,
         has_current_recipient: false,
+        has_pending_member: false,
       }),
     );
     expect(screen.getByText('Abgesagt')).toBeInTheDocument();
     expect(screen.queryByText(/Nicht gesendet/)).not.toBeInTheDocument();
   });
+
+  // Ausgetragen, per CANCEL informiert, wieder eingetragen: der Termin läuft weiter.
+  it.each([
+    { has_current_recipient: false, label: 'Nicht gesendet' },
+    { has_current_recipient: true, label: 'Teilweise gesendet' },
+  ])(
+    'method CANCEL mit ausstehendem Mitglied -> "$label", nie "Abgesagt"',
+    ({ has_current_recipient, label }) => {
+      renderBadge(
+        status({
+          method: 'CANCEL',
+          has_pending_update: true,
+          has_current_recipient,
+          has_pending_member: true,
+        }),
+      );
+      expect(screen.getByText(label).className).toContain('bg-amber-100');
+      expect(screen.queryByText(/Abgesagt/)).not.toBeInTheDocument();
+    },
+  );
 });

@@ -53,7 +53,10 @@ export function SendStatusBadge({
   const failedSuffix = failedCount > 0 ? ` (${failedCount} fehlgeschlagen)` : '';
 
   // Determine badge type
-  if (resolvedStatus.method === 'CANCEL') {
+  // Eine CANCEL-Zeile allein heißt nicht "Termin abgesagt": Ein ausgetragenes und wieder
+  // eingetragenes Mitglied hat sie auch bei laufenden Terminen, wartet dann aber auf seine
+  // Einladung (has_pending_member). Bei abgesagten Terminen ist das Feld immer false.
+  if (resolvedStatus.method === 'CANCEL' && !resolvedStatus.has_pending_member) {
     return (
       <span
         className={cn(
