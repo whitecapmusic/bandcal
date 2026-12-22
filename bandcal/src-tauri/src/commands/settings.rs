@@ -4446,7 +4446,7 @@ mod tests {
         "reset_db_path",
     ];
     /// Commands, die den App-Pool selbst schließen.
-    const APP_POOL_COMMANDS: [&str; 3] = ["factory_reset", "reset_db_path", "restore_backup"];
+    const APP_POOL_COMMANDS: [&str; 2] = ["factory_reset", "reset_db_path"];
     /// Helfer, die den App-Pool schließen, selbst oder über einen anderen
     /// gelisteten Helfer.
     const APP_POOL_HELPERS: [&str; 3] = [
@@ -5102,6 +5102,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn int10_restore_source_survives_rotation() {
+        block_on(async {
+            let data_dir = int10_dir("restore_rotation");
+            let db_path = data_dir.join("bandcal.sqlite");
+            // BACKUP_KEEP ältere Sicherungen, die älteste ist die Quelle.
+            let source = data_dir.join(format!("{BACKUP_PREFIX}20200101-100000"));
+            int10_db_with_number(&source, 42).await;
+            for n in 1..BACKUP_KEEP {
+                let newer = data_dir.join(format!("{BACKUP_PREFIX}20200101-10000{n}"));
+                std::fs::write(newer, b"alt").expect("write newer backup");
+            }
+            int10_db_with_number(&db_path, 7).await;
+            let pool = raw_file_pool(&db_path).await;
+            let part = stage_import_source(&source, &db_path).await.expect("stage");
+
+            close_backup_and_promote(&pool, &db_path, &part, &data_dir)
+                .await
+                .expect("Wiederherstellung");
+
+            assert!(!source.exists(), "die Quelle muss wegrotiert sein");
+            assert_eq!(numbers_in(&db_path).await, vec![42]);
+            // Der Stand davor lässt sich zurückholen.
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), BACKUP_KEEP, "Sicherungen: {backups:?}");
+            assert_eq!(numbers_in(&backups[0].0).await, vec![7]);
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
     /// Rumpf des ersten Blocks hinter `head`, per Klammerzählung.
     fn block_after<'a>(flat: &'a str, head: &str) -> &'a str {
         let from = flat.find(head).unwrap_or_else(|| panic!("{head} fehlt"));
@@ -5164,6 +5195,33 @@ mod tests {
                 "{name}: neue Config vor der Kopie"
             );
         }
+
+        // Import und Wiederherstellen: nach dem Kern nur noch Neustart.
+        for (name, call) in [
+            (
+                "import_database",
+                "close_backup_and_promote(&state.db,&db_path,&import_part,&data_dir",
+            ),
+            (
+                "restore_backup",
+                "close_backup_and_promote(&state.db,&state.db_path,&part,&data_dir",
+            ),
+        ] {
+            let flat = compact(body_of(&fns, name));
+            let at = flat
+                .find(call)
+                .unwrap_or_else(|| panic!("{name}: {call} fehlt"));
+            let after = &flat[at..];
+            no_err(name, after);
+            assert!(
+                after.contains("restart_after_post_close_failure("),
+                "{name}: Fehler des Kerns führt nicht in den Neustart"
+            );
+        }
+        assert!(
+            compact(body_of(&fns, "import_database")).contains("letdb_path=state.db_path.clone();"),
+            "import_database: db_path ist nicht die Datei des App-Pools"
+        );
 
         let reset = compact(body_of(&fns, "reset_db_path"));
         // D-08: die Sicherung des Ziels bricht sauber ab, bevor geschlossen wird.
