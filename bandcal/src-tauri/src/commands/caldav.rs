@@ -4,6 +4,7 @@ use crate::dateutil::{format_utc_canonical, SyncWindow};
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    guards::{lock_caldav_config, try_sync_guard},
 };
 use sqlx::Row;
 use std::collections::HashMap;
@@ -256,6 +257,13 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
     // Zeitbasis-Ausnahme (D-07): `detached_at` ist ein reiner Protokoll-Zeitstempel (echtes UTC gewollt, weil er nie gegen start_at/end_at/pushed_* verglichen wird).
     let detached_at = format_utc_canonical(chrono::Utc::now());
 
+    let principal: Option<String> =
+        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await?;
+    let account = Some(normalize_principal(&principal.unwrap_or_default()))
+        .filter(|account| !account.is_empty());
+
     // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
     // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
     let moved = sqlx::query(
@@ -264,8 +272,7 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
           source_start_at, source_end_at, source_location, source_description, detached_at, \
           account) \
          SELECT f.bandcal_event_id, ie.uid, f.suppressed_at, f.source_etag, f.source_title, \
-                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, \
-                (SELECT NULLIF(caldav_principal_path, '') FROM settings WHERE id = 1) \
+                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, ? \
          FROM icloud_event_forwards f \
          JOIN icloud_events ie ON ie.id = f.icloud_event_id \
          WHERE 1 \
@@ -284,6 +291,7 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
            transfer_allowed = NULL",
     )
     .bind(&detached_at)
+    .bind(&account)
     .execute(&mut *conn)
     .await?
     .rows_affected() as usize;
@@ -296,6 +304,139 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
         .await?;
 
     Ok(moved)
+}
+
+/// Vergleichs- und Speicherform eines Principals (D-36): bei voller URL nur der
+/// Pfad, Prozentkodierung aufgeloest, genau ein Schraegstrich am Ende, leer
+/// bleibt leer. Die uebliche iCloud-Form bleibt unveraendert. Das Backend liest
+/// den Principal nie fuer Requests.
+pub(crate) fn normalize_principal(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut path = match reqwest::Url::parse(raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => url.path().to_string(),
+        _ => raw.to_string(),
+    };
+    // Bis zum Fixpunkt: eine gespeicherte Form wird beim naechsten Vergleich
+    // erneut normalisiert und muss dabei gleich bleiben.
+    loop {
+        let decoded = percent_decode(&path);
+        if decoded == path {
+            break;
+        }
+        path = decoded;
+    }
+    format!("{}/", path.trim_end_matches('/'))
+}
+
+/// Loest `%XX` auf. Ergibt das kein gueltiges UTF-8, bleibt der Text wie er ist.
+fn percent_decode(text: &str) -> String {
+    let hex = |b: u8| (b as char).to_digit(16);
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Schreibt gemerkte Herkunft und Antwort eines Kontos von der bisher
+/// gespeicherten auf die normalisierte Schreibweise um.
+pub(crate) async fn normalize_stored_account_conn(
+    conn: &mut sqlx::SqliteConnection,
+    stored: &str,
+) -> Result<()> {
+    let normalized = normalize_principal(stored);
+    if normalized == stored {
+        return Ok(());
+    }
+    sqlx::query("UPDATE icloud_event_forwards_detached SET account = ? WHERE account = ?")
+        .bind(&normalized)
+        .bind(stored)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE icloud_event_forwards_detached SET transfer_account = ? \
+         WHERE transfer_account = ?",
+    )
+    .bind(&normalized)
+    .bind(stored)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Verwirft lokal alles, was an das bisherige Konto gebunden ist: Weiterleitungen
+/// werden abgetrennt (mit Konto, deshalb vor dem Leeren der Einstellungen), Push-
+/// Log, Tombstones und CTags fallen weg. Sendet nichts.
+async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
+    // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
+    // neu.
+    detach_forwards_conn(conn).await?;
+    // Ohne Zeile gilt ein Termin als ungepusht; mit Zeile saehe die im neuen
+    // Konto fehlende Kopie wie "in iCloud geloescht" aus.
+    sqlx::query("DELETE FROM caldav_push_log")
+        .execute(&mut *conn)
+        .await?;
+    // D-13 (INT-03): Tombstones gehoeren zum bisherigen Konto/Kalender; ein Retry
+    // wuerde an der geleerten Verbindung scheitern. Ohne Remote-DELETE verwerfen
+    // (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
+    sqlx::query("DELETE FROM caldav_source_tombstones")
+        .execute(&mut *conn)
+        .await?;
+    // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
+    clear_ctag_conn(conn, CtagKind::Events).await?;
+    clear_ctag_conn(conn, CtagKind::Blockers).await?;
+    Ok(())
+}
+
+/// D-12/D-36: Kontowechsel ohne vorheriges Trennen. Anders als beim Trennen wird
+/// remote bewusst NICHTS geloescht: die Zugangsdaten gehoeren schon dem neuen
+/// Konto, ein DELETE ginge an fremde Adressen und ein 404 saehe wie Erfolg aus.
+/// Zugangsdaten und URL bleiben, die schreibt der Aufrufer, der auch die
+/// Transaktion stellt. Gibt die Zahl der verworfenen Sperrtermin-Zeilen zurueck
+/// (deren Eintraege bleiben im alten Konto stehen), fuer
+/// [`log_account_change`] nach dem Commit.
+pub(crate) async fn reset_for_account_change_conn(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<i64> {
+    let segments: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    drop_account_bound_state_conn(conn).await?;
+    sqlx::query(
+        "UPDATE settings SET \
+         caldav_calendar_path = '', \
+         caldav_calendar_name = '', \
+         caldav_blocker_calendar_path = '', \
+         caldav_blocker_calendar_name = '', \
+         caldav_principal_path = '', \
+         caldav_connected = 0 \
+         WHERE id = 1",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(segments)
+}
+
+pub(crate) fn log_account_change(segments: i64) {
+    log::warn!(
+        "CalDAV-Kontowechsel: Verbindung zurueckgesetzt, {} Sperrtermin-Eintraege bleiben im alten Konto stehen",
+        segments
+    );
 }
 
 /// CAL-09: haengt abgetrennte Forwards wieder an, sobald ihre UID im (neuen)
@@ -1812,6 +1953,10 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
 /// Verschluesselt `password` VOR dem Binden -- ohne diese Extraktion wuerde
 /// jeder erfolgreiche Verbindungstest den Ciphertext wieder mit Klartext
 /// ueberschreiben und CRED-01 waere hier faktisch wirkungslos.
+///
+/// D-36: meldet der Test ein anderes Konto als das gespeicherte, wird die alte
+/// Verbindung in derselben Transaktion zurueckgesetzt, bevor die neuen
+/// Zugangsdaten stehen. Der Verbindungstest loescht dabei nichts remote (D-12).
 pub(crate) async fn persist_caldav_connection(
     db: &sqlx::SqlitePool,
     calendar_home_url: &str,
@@ -1826,21 +1971,100 @@ pub(crate) async fn persist_caldav_connection(
             e
         ))
     })?;
+    let principal = normalize_principal(principal_path);
+
+    let mut tx = db.begin().await?;
+    // Der erste Zugriff schreibt, damit die Transaktion nicht zwischen Lesen und
+    // Schreiben an einem anderen Schreiber scheitert.
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query(
+        "SELECT caldav_principal_path, caldav_username, caldav_connected \
+         FROM settings WHERE id = 1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored_raw: String = row.get("caldav_principal_path");
+    normalize_stored_account_conn(&mut tx, &stored_raw).await?;
+    let stored = normalize_principal(&stored_raw);
+    let account_changed = if stored.is_empty() {
+        // Verbunden ohne gemerkten Principal: dann entscheidet der Benutzername.
+        row.get::<i64, _>("caldav_connected") == 1
+            && row.get::<String, _>("caldav_username") != username
+    } else {
+        stored != principal
+    };
+    let discarded = if account_changed {
+        Some(reset_for_account_change_conn(&mut tx).await?)
+    } else {
+        None
+    };
+
     sqlx::query(
         "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ?, \
          caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
     )
     .bind(calendar_home_url)
-    .bind(principal_path)
+    .bind(&principal)
     .bind(caldav_url)
     .bind(username)
     .bind(&encrypted)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     // CAL-05: neue Verbindungsdaten (anderer Server/Account) -> keine CTags
     // der alten Verbindung weiterverwenden.
-    clear_ctag(db, CtagKind::Events).await?;
-    clear_ctag(db, CtagKind::Blockers).await?;
+    clear_ctag_conn(&mut tx, CtagKind::Events).await?;
+    clear_ctag_conn(&mut tx, CtagKind::Blockers).await?;
+    tx.commit().await?;
+
+    if let Some(segments) = discarded {
+        log_account_change(segments);
+    }
+    Ok(())
+}
+
+/// D-02: Vorab-Check des Verbindungstests, damit er bei laufendem Sync scheitert,
+/// bevor ein Request rausgeht. Wartet auf andere Speichervorgaenge (beim ersten
+/// Einrichten speichert das verlassene Feld fast gleichzeitig) und gibt beide
+/// Sperren sofort wieder frei -- ueber den Netzwerkaufruf wird nichts gehalten.
+pub(crate) async fn ensure_no_sync_for_connection_test(state: &AppState) -> Result<()> {
+    let _config = lock_caldav_config().await;
+    let _sync = try_sync_guard(state)?;
+    Ok(())
+}
+
+/// D-02: Speicherteil des Verbindungstests (Verbindung und Zeitpunkt des Tests).
+/// Ist inzwischen ein Sync gestartet, wird nichts gespeichert.
+pub(crate) async fn persist_connection_guarded(
+    state: &AppState,
+    calendar_home_url: &str,
+    principal_path: &str,
+    caldav_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    // Zwei Bindungen: der Sync-Guard faellt vor der Config-Sperre.
+    let _config = lock_caldav_config().await;
+    let _sync = try_sync_guard(state)?;
+    persist_caldav_connection(
+        &state.db,
+        calendar_home_url,
+        principal_path,
+        caldav_url,
+        username,
+        password,
+    )
+    .await?;
+
+    // Zeitbasis-Ausnahme (D-07): `caldav_last_test_at` ist nur eine Anzeige "zuletzt getestet" (echtes UTC gewollt, weil nie gegen start_at/end_at/pushed_* verglichen).
+    let now = format_utc_canonical(chrono::Utc::now());
+    sqlx::query(
+        "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1",
+    )
+    .bind(&now)
+    .execute(&state.db)
+    .await?;
     Ok(())
 }
 
@@ -1853,6 +2077,7 @@ pub async fn test_caldav_connection(
     password: String,
 ) -> Result<Vec<CalendarInfoResponse>> {
     log::info!("CalDAV Verbindungstest gestartet");
+    ensure_no_sync_for_connection_test(&state).await?;
 
     // NOTE: credentials are persisted only AFTER a successful test (see below).
     // discover()/list_calendars() use the in-memory params directly, so the test
@@ -1876,24 +2101,14 @@ pub async fn test_caldav_connection(
     // a failed test never leaves a half-written settings row behind (L09 — discovery
     // metadata was previously persisted before list_calendars(), which violated the
     // M04 all-or-nothing contract on the credential triple).
-    persist_caldav_connection(
-        &state.db,
+    persist_connection_guarded(
+        &state,
         &discovery.calendar_home_url,
         &discovery.principal_path,
         &caldav_url,
         &username,
         &password,
     )
-    .await?;
-
-    // Update test metadata
-    // Zeitbasis-Ausnahme (D-07): `caldav_last_test_at` ist nur eine Anzeige "zuletzt getestet" (echtes UTC gewollt, weil nie gegen start_at/end_at/pushed_* verglichen).
-    let now = format_utc_canonical(chrono::Utc::now());
-    sqlx::query(
-        "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1",
-    )
-    .bind(&now)
-    .execute(&state.db)
     .await?;
 
     // Convert to response type (note: server_url here is actually calendar_home_url
@@ -2245,23 +2460,7 @@ pub(crate) async fn disconnect_caldav_inner(
 /// Alle lokalen Schritte des Trennens. Der Aufrufer stellt die Transaktion;
 /// die Funktion nimmt nichts vom Pool und sendet nichts.
 async fn reset_caldav_connection_conn(conn: &mut sqlx::SqliteConnection) -> Result<()> {
-    // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
-    // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
-    // neu. Jede Zeile traegt ihr Konto, deshalb VOR dem Leeren der Einstellungen.
-    detach_forwards_conn(conn).await?;
-    // Clear push log entries
-    sqlx::query("DELETE FROM caldav_push_log")
-        .execute(&mut *conn)
-        .await?;
-    // D-13 (INT-03): Tombstones gehoeren zum getrennten Konto/Kalender; ein Retry
-    // wuerde ohnehin an der geleerten Verbindung scheitern. Ohne Remote-DELETE
-    // verwerfen (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
-    sqlx::query("DELETE FROM caldav_source_tombstones")
-        .execute(&mut *conn)
-        .await?;
-    // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
-    clear_ctag_conn(conn, CtagKind::Events).await?;
-    clear_ctag_conn(conn, CtagKind::Blockers).await?;
+    drop_account_bound_state_conn(conn).await?;
 
     // Reset all CalDAV settings to defaults
     // D-11a: bewusst kein encrypt_secret -- caldav_password bleibt ein reiner
@@ -10988,6 +11187,478 @@ mod tests {
             .unwrap();
             assert_eq!(connection, (1, SC6_PRINCIPAL.to_string()));
         });
+    }
+
+    // ----- INT-11 / D-36: Kontowechsel beim Verbindungstest -----
+
+    const SC6_OTHER_PRINCIPAL: &str = "/2/principal/";
+
+    async fn sc6_set_principal(pool: &sqlx::SqlitePool, principal: &str) {
+        sqlx::query("UPDATE settings SET caldav_principal_path = ? WHERE id = 1")
+            .bind(principal)
+            .execute(pool)
+            .await
+            .expect("principal");
+    }
+
+    /// Verbunden am Fake mit Konto `principal`: eine Weiterleitung (Termin 10),
+    /// ein gepushter Termin (20), ein Sperrtermin-Segment und ein Tombstone.
+    async fn sc6_seed_account(pool: &sqlx::SqlitePool, fake: &FakeCaldav, principal: &str) {
+        seed_caldav_settings(pool, fake).await;
+        sc6_set_principal(pool, principal).await;
+        sqlx::query(
+            "UPDATE settings SET caldav_calendar_name = 'Band', \
+             caldav_blocker_calendar_name = 'Sperren' WHERE id = 1",
+        )
+        .execute(pool)
+        .await
+        .expect("calendar names");
+        let base = fake.base_url();
+        sc6_seed_forward(pool, 1, "ic-a", 10).await;
+        seed_pushed_event(pool, 20, &format!("{base}/cal/uid-20.ics")).await;
+        int11_seed_log_row(pool, "blocker_segment", 11, &format!("{base}/block/a.ics")).await;
+        int03_seed_tombstone(pool, "ic-weg", &format!("{base}/cal/weg.ics")).await;
+        for kind in [CtagKind::Events, CtagKind::Blockers] {
+            store_ctag(pool, kind, "c", "cal", "2026-01-01")
+                .await
+                .expect("store ctag");
+        }
+    }
+
+    /// Verbindungstest gegen den Fake, so wie ihn das Kommando speichert.
+    async fn sc6_persist(
+        pool: &sqlx::SqlitePool,
+        fake: &FakeCaldav,
+        principal: &str,
+        username: &str,
+        password: &str,
+    ) {
+        persist_caldav_connection(
+            pool,
+            &fake.base_url(),
+            principal,
+            "https://caldav.icloud.com",
+            username,
+            password,
+        )
+        .await
+        .expect("persist");
+    }
+
+    async fn sc6_setting(pool: &sqlx::SqlitePool, column: &'static str) -> String {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(COALESCE({column}, '') AS TEXT) FROM settings WHERE id = 1"
+        )))
+        .fetch_one(pool)
+        .await
+        .expect("settings column")
+    }
+
+    async fn sc6_password(pool: &sqlx::SqlitePool) -> String {
+        crate::crypto::decrypt_secret(&sc6_setting(pool, "caldav_password").await).expect("decrypt")
+    }
+
+    const SC6_SELECTION: [&str; 4] = [
+        "caldav_calendar_path",
+        "caldav_calendar_name",
+        "caldav_blocker_calendar_path",
+        "caldav_blocker_calendar_name",
+    ];
+
+    /// Die alte Verbindung steht unveraendert: Weiterleitung, Log, Tombstone,
+    /// Kalenderwahl.
+    async fn sc6_assert_untouched(pool: &sqlx::SqlitePool) {
+        assert_eq!(count_table(pool, "icloud_event_forwards").await, 1);
+        assert_eq!(count_table(pool, "icloud_event_forwards_detached").await, 0);
+        assert_eq!(
+            int11_log_rows(pool).await,
+            vec!["blocker_segment:11", "event:20"]
+        );
+        assert_eq!(count_table(pool, "caldav_source_tombstones").await, 1);
+        assert_eq!(sc6_setting(pool, "caldav_connected").await, "1");
+        for (column, value) in SC6_SELECTION
+            .iter()
+            .zip(["/cal/", "Band", "/block/", "Sperren"])
+        {
+            assert_eq!(sc6_setting(pool, column).await, value, "{column}");
+        }
+    }
+
+    /// D-12/D-36: ein anderer Principal setzt die alte Verbindung zurueck, ohne
+    /// einen einzigen Request an irgendeinen Server.
+    #[test]
+    fn sc6_account_change_resets_without_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_seed_account(&pool, &fake, SC6_PRINCIPAL).await;
+
+            sc6_persist(&pool, &fake, SC6_OTHER_PRINCIPAL, "neu", "neues-pw").await;
+
+            assert_eq!(*fake.requests.lock().unwrap(), Vec::<String>::new());
+            assert_eq!(int11_log_rows(&pool).await, Vec::<String>::new());
+            assert_eq!(count_table(&pool, "caldav_source_tombstones").await, 0);
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(10, Some(SC6_PRINCIPAL.to_string()), None, None)]
+            );
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 0);
+            assert_eq!(sc6_setting(&pool, "caldav_connected").await, "0");
+            for column in SC6_SELECTION {
+                assert_eq!(sc6_setting(&pool, column).await, "", "{column}");
+            }
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                assert_eq!(load_ctag(&pool, kind).await.unwrap(), None, "{kind:?}");
+            }
+            assert_eq!(
+                sc6_setting(&pool, "caldav_principal_path").await,
+                SC6_OTHER_PRINCIPAL
+            );
+            assert_eq!(sc6_setting(&pool, "caldav_username").await, "neu");
+            assert_eq!(
+                sc6_setting(&pool, "caldav_server_url").await,
+                fake.base_url()
+            );
+            assert_eq!(sc6_password(&pool).await, "neues-pw");
+        });
+    }
+
+    /// Naht (D-12): nach dem Wechsel gilt der frueher gepushte Termin nicht als
+    /// "in iCloud geloescht". Der neue Kalender liegt unter demselben Pfad wie
+    /// der alte und liefert nur einen fremden Termin -- so waere eine
+    /// liegengebliebene Log-Zeile fuer die Loesch-Erkennung sichtbar.
+    #[test]
+    fn sc6_account_change_never_cancels_events() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+
+            sc6_persist(&pool, &fake, SC6_OTHER_PRINCIPAL, "neu", "neues-pw").await;
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("select calendar");
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+        });
+    }
+
+    /// D-36: "Kalender laden" oder ein neues App-Passwort ist kein Wechsel.
+    #[test]
+    fn sc6_same_account_retest_keeps_everything() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_seed_account(&pool, &fake, SC6_PRINCIPAL).await;
+
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "neues-pw").await;
+
+            sc6_assert_untouched(&pool).await;
+            assert_eq!(sc6_password(&pool).await, "neues-pw");
+        });
+    }
+
+    /// D-36: volle URL, fehlender Schraegstrich und Prozentkodierung sind
+    /// dasselbe Konto; Einstellung und `account` werden vereinheitlicht.
+    #[test]
+    fn sc6_same_principal_other_spelling() {
+        block_on(async {
+            for (stored, new, expected) in [
+                (
+                    SC6_PRINCIPAL,
+                    "https://p01-caldav.icloud.com/1/principal",
+                    SC6_PRINCIPAL,
+                ),
+                (
+                    "/1/a@b/principal/",
+                    "/1/a%40b/principal/",
+                    "/1/a@b/principal/",
+                ),
+                ("/1/principal", SC6_PRINCIPAL, SC6_PRINCIPAL),
+                (
+                    "https://p01-caldav.icloud.com/1/principal",
+                    SC6_PRINCIPAL,
+                    SC6_PRINCIPAL,
+                ),
+            ] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                sc6_seed_account(&pool, &fake, stored).await;
+                insert_event(&pool, 11, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+                sqlx::query(
+                    "INSERT INTO icloud_event_forwards_detached \
+                     (bandcal_event_id, icloud_uid, detached_at, account, transfer_account, \
+                      transfer_allowed) \
+                     VALUES (11, 'ic-b', '2026-05-01T00:00:00.000Z', ?, ?, 1)",
+                )
+                .bind(stored)
+                .bind(stored)
+                .execute(&pool)
+                .await
+                .expect("seed detached row");
+
+                sc6_persist(&pool, &fake, new, "user", "secret").await;
+
+                assert_eq!(
+                    sc6_setting(&pool, "caldav_connected").await,
+                    "1",
+                    "{stored} -> {new}"
+                );
+                assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+                assert_eq!(int11_log_rows(&pool).await.len(), 2);
+                assert_eq!(sc6_setting(&pool, "caldav_principal_path").await, expected);
+                let own = Some(expected.to_string());
+                assert_eq!(
+                    sc6_origins(&pool).await,
+                    vec![(11, own.clone(), own, Some(1))],
+                    "{stored} -> {new}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn sc6_normalize_principal_forms() {
+        for (raw, expected) in [
+            ("", ""),
+            ("/1/principal/", "/1/principal/"),
+            ("/1/principal", "/1/principal/"),
+            ("/1/principal//", "/1/principal/"),
+            ("https://p01-caldav.icloud.com/1/principal", "/1/principal/"),
+            ("http://127.0.0.1:5/1/principal/", "/1/principal/"),
+            ("/users/john%20doe/", "/users/john doe/"),
+            ("/users/a%2540b/", "/users/a@b/"),
+            ("/users/100%/", "/users/100%/"),
+            ("/users/%zz/", "/users/%zz/"),
+        ] {
+            let once = normalize_principal(raw);
+            assert_eq!(once, expected, "{raw}");
+            assert_eq!(normalize_principal(&once), once, "idempotent: {raw}");
+        }
+    }
+
+    /// Ohne gespeicherten Principal und ohne Verbindung gibt es nichts zu
+    /// wechseln -- auch nicht fuer frueher abgetrennte Zeilen.
+    #[test]
+    fn sc6_first_connection_is_no_change() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            insert_event(&pool, 11, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at, account) \
+                 VALUES (11, 'ic-b', '2026-05-01T00:00:00.000Z', '/9/principal/')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed detached row");
+            // Markierung: ein Zuruecksetzen wuerde Zeile und Pfad entfernen.
+            int11_seed_log_row(&pool, "event", 11, "https://x/cal/a.ics").await;
+            sqlx::query("UPDATE settings SET caldav_calendar_path = '/cal/' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("marker");
+
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+
+            assert_eq!(int11_log_rows(&pool).await, vec!["event:11"]);
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_path").await, "/cal/");
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(11, Some("/9/principal/".to_string()), None, None)]
+            );
+            assert_eq!(
+                sc6_setting(&pool, "caldav_principal_path").await,
+                SC6_PRINCIPAL
+            );
+        });
+    }
+
+    /// Verbunden ohne Principal (nur durch direktes Schreiben moeglich): dann
+    /// entscheidet der Benutzername.
+    #[test]
+    fn sc6_connected_without_principal_uses_username() {
+        block_on(async {
+            let fake = FakeCaldav::start();
+
+            let pool = setup_pool().await;
+            sc6_seed_account(&pool, &fake, "").await;
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+            sc6_assert_untouched(&pool).await;
+            assert_eq!(
+                sc6_setting(&pool, "caldav_principal_path").await,
+                SC6_PRINCIPAL
+            );
+
+            let pool = setup_pool().await;
+            sc6_seed_account(&pool, &fake, "").await;
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "anderer", "secret").await;
+            assert_eq!(sc6_setting(&pool, "caldav_connected").await, "0");
+            assert_eq!(int11_log_rows(&pool).await, Vec::<String>::new());
+            // Herkunft unbekannt: nicht dem neuen Konto zuschreiben.
+            assert_eq!(sc6_origins(&pool).await, vec![(10, None, None, None)]);
+        });
+    }
+
+    // ----- INT-10 / D-02: Verbindungstest gegen laufenden Sync -----
+
+    fn int10_app_state(pool: sqlx::SqlitePool) -> AppState {
+        AppState {
+            db: pool,
+            db_path: std::path::PathBuf::from("test.sqlite"),
+            sync_cancel: no_cancel(),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_fallback_from: None,
+            startup_fallback_reason: None,
+            credentials_unreadable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn int10_save_connection(state: &AppState) -> Result<()> {
+        persist_connection_guarded(
+            state,
+            "https://p01-caldav.icloud.com/1/calendars/",
+            SC6_PRINCIPAL,
+            "https://caldav.icloud.com",
+            "user",
+            "neues-pw",
+        )
+        .await
+    }
+
+    #[test]
+    fn int10_connection_test_rejected_during_sync() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "UPDATE settings SET caldav_username = 'alt', caldav_password = 'altes' \
+                 WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed");
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                store_ctag(&pool, kind, "c", "cal", "2026-01-01")
+                    .await
+                    .expect("store ctag");
+            }
+            let state = int10_app_state(pool);
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            let err = ensure_no_sync_for_connection_test(&state)
+                .await
+                .expect_err("Vorab-Check");
+            assert!(err.to_string().contains("Sync"), "Meldung: {err}");
+            let err = int10_save_connection(&state)
+                .await
+                .expect_err("Speicherteil");
+            assert!(err.to_string().contains("Sync"), "Meldung: {err}");
+
+            assert_eq!(sc6_setting(&state.db, "caldav_username").await, "alt");
+            assert_eq!(sc6_setting(&state.db, "caldav_password").await, "altes");
+            assert_eq!(sc6_setting(&state.db, "caldav_last_test_ok").await, "0");
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                assert!(load_ctag(&state.db, kind).await.unwrap().is_some());
+            }
+        });
+    }
+
+    /// Eine Feldspeicherung haelt Config-Sperre und Sync-Guard kurz, wie
+    /// `update_setting_guarded` -- kein Sync.
+    async fn int10_hold_like_field_save(state: &AppState) -> tauri::async_runtime::JoinHandle<()> {
+        let config = crate::guards::lock_caldav_config().await;
+        let sync = crate::guards::try_sync_guard(state).expect("kein Sync");
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(sync);
+            drop(config);
+        })
+    }
+
+    #[test]
+    fn int10_connection_test_waits_for_field_save() {
+        block_on(async {
+            let state = int10_app_state(setup_pool().await);
+
+            let field_save = int10_hold_like_field_save(&state).await;
+            ensure_no_sync_for_connection_test(&state)
+                .await
+                .expect("Vorab-Check wartet auf die Feldspeicherung");
+            field_save.await.expect("field save");
+
+            let field_save = int10_hold_like_field_save(&state).await;
+            int10_save_connection(&state)
+                .await
+                .expect("Speicherteil wartet auf die Feldspeicherung");
+            field_save.await.expect("field save");
+        });
+    }
+
+    #[test]
+    fn int10_field_save_during_network_phase() {
+        block_on(async {
+            let state = int10_app_state(setup_pool().await);
+
+            ensure_no_sync_for_connection_test(&state)
+                .await
+                .expect("Vorab-Check");
+            // Die Zeitgrenze macht aus einer weiter gehaltenen Sperre einen
+            // Fehlschlag statt eines haengenden Tests.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::commands::settings::update_setting_guarded(
+                    &state,
+                    "caldav_username",
+                    "neu@example.com".to_string(),
+                ),
+            )
+            .await
+            .expect("keine Sperre ueber der Netzwerkphase")
+            .expect("Feldspeicherung");
+            int10_save_connection(&state).await.expect("Speicherteil");
+
+            assert_eq!(sc6_setting(&state.db, "caldav_username").await, "user");
+            assert_eq!(sc6_setting(&state.db, "caldav_last_test_ok").await, "1");
+            assert_eq!(sc6_password(&state.db).await, "neues-pw");
+        });
+    }
+
+    /// Das Kommando braucht einen Tauri-`State` und das Netz: Reihenfolge per
+    /// Quelltext-Scan.
+    #[test]
+    fn int10_connection_test_guard_order() {
+        let src = include_str!("caldav.rs").replace("\r\n", "\n");
+        let start = src.find("pub async fn test_caldav_connection(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body: String = src[start..end].split_whitespace().collect();
+        let at = |call: &str| {
+            body.find(call)
+                .unwrap_or_else(|| panic!("{call} fehlt im Kommando"))
+        };
+
+        let check = at("ensure_no_sync_for_connection_test(&state).await?");
+        let discover = at("client::discover(");
+        let list = at("client::list_calendars(");
+        let save = at("persist_connection_guarded(");
+        assert!(check < discover && discover < list && list < save);
+        // Keine eigene Sperre und kein Schreiben am Helfer vorbei.
+        for forbidden in [
+            "lock_caldav_config",
+            "try_sync_guard",
+            "try_begin",
+            "persist_caldav_connection(",
+            "UPDATEsettings",
+        ] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
     }
 
     // ----- IN-01: Berlin-kanonisches "jetzt" im CalDAV-Push -----

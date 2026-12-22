@@ -1,4 +1,8 @@
 use crate::{
+    commands::caldav::{
+        log_account_change, normalize_principal, normalize_stored_account_conn,
+        reset_for_account_change_conn,
+    },
     db::AppState,
     error::{AppError, Result},
     guards::{
@@ -567,6 +571,63 @@ pub(crate) async fn update_setting_guarded(
     update_setting_inner(&state.db, key, value).await
 }
 
+/// D-12/D-36: schreibt einen Schlüssel, der das CalDAV-Konto kennzeichnet.
+/// Ändert sich sein Wert bei bestehender Verbindung, wird diese in derselben
+/// Transaktion zurückgesetzt, sonst liefe der nächste Sync mit den Adressen und
+/// dem Push-Log des alten Kontos. `key` muss aus den Identitäts-Armen von
+/// [`update_setting_inner`] stammen; Prüfungen wie HTTPS laufen davor.
+async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) -> Result<()> {
+    let is_principal = key == "caldav_principal_path";
+    let value = if is_principal {
+        normalize_principal(&value)
+    } else {
+        value
+    };
+
+    let mut tx = db.begin().await?;
+    // Der erste Zugriff schreibt, damit die Transaktion nicht zwischen Lesen und
+    // Schreiben an einem anderen Schreiber scheitert.
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *tx)
+        .await?;
+    // AssertSqlSafe: `key` ist auf die Literale der Identitäts-Arme beschränkt.
+    let (current, principal, connected): (String, String, i64) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {}, caldav_principal_path, caldav_connected FROM settings WHERE id = 1",
+            key
+        )))
+        .fetch_one(&mut *tx)
+        .await?;
+    normalize_stored_account_conn(&mut tx, &principal).await?;
+
+    let changed = if is_principal {
+        normalize_principal(&current) != value
+    } else {
+        current != value
+    };
+    let connected = connected == 1 || !principal.is_empty();
+    let discarded = if changed && connected {
+        Some(reset_for_account_change_conn(&mut tx).await?)
+    } else {
+        None
+    };
+
+    // AssertSqlSafe: wie oben; der Wert wird gebunden.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE settings SET {} = ? WHERE id = 1",
+        key
+    )))
+    .bind(&value)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    if let Some(segments) = discarded {
+        log_account_change(segments);
+    }
+    Ok(())
+}
+
 /// `_inner` variant (project convention, see `get_settings_inner`,
 /// `sync_caldav_inner`, `full_sync_inner`) so the write path is testable
 /// without a Tauri `State`.
@@ -661,10 +722,12 @@ pub(crate) async fn update_setting_inner(
                     value
                 )));
             }
-            sqlx::query("UPDATE settings SET caldav_url = ? WHERE id = 1")
-                .bind(&value)
-                .execute(db)
-                .await?;
+            write_caldav_identity(db, key, value).await?;
+        }
+
+        // Diese Schlüssel kennzeichnen wie `caldav_url` das Konto.
+        "caldav_username" | "caldav_server_url" | "caldav_principal_path" => {
+            write_caldav_identity(db, key, value).await?;
         }
 
         // Unvalidated text fields — value is stored as-is. The two SMTP/
@@ -675,11 +738,8 @@ pub(crate) async fn update_setting_inner(
         | "band_name"
         | "band_logo"
         | "smtp_user"
-        | "caldav_username"
         | "caldav_calendar_path"
         | "caldav_calendar_name"
-        | "caldav_server_url"
-        | "caldav_principal_path"
         | "enabled_event_types" => {
             // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -4329,6 +4389,238 @@ mod tests {
                 crate::crypto::decrypt_secret(&stored).expect("decrypt"),
                 "geheim"
             );
+        });
+    }
+
+    // --- INT-11 / D-12 / D-36: Kontowechsel über update_setting ---
+
+    /// (Schlüssel, gespeicherter Wert, neuer Wert)
+    const SC6_IDENTITY: [(&str, &str, &str); 4] = [
+        ("caldav_username", "band@example.com", "neu@example.com"),
+        (
+            "caldav_url",
+            "https://dav.example.com",
+            "https://dav.example.org",
+        ),
+        (
+            "caldav_server_url",
+            "https://p01.example.com",
+            "https://p02.example.com",
+        ),
+        ("caldav_principal_path", "/1/principal/", "/2/principal/"),
+    ];
+
+    async fn sc6_exec(pool: &sqlx::SqlitePool, sql: &'static str) {
+        sqlx::query(sql).execute(pool).await.expect(sql);
+    }
+
+    /// Verbindung mit Kalenderwahl, einer Weiterleitung und einem gepushten Termin.
+    async fn sc6_connection_pool() -> sqlx::SqlitePool {
+        let pool = mem_pool().await;
+        for sql in [
+            "UPDATE settings SET caldav_connected = 1, \
+             caldav_url = 'https://dav.example.com', caldav_username = 'band@example.com', \
+             caldav_server_url = 'https://p01.example.com', \
+             caldav_principal_path = '/1/principal/', caldav_calendar_path = '/cal/', \
+             caldav_blocker_calendar_path = '/block/' WHERE id = 1",
+            "INSERT INTO events (id, uid, title, start_at, end_at, status, sequence) \
+             VALUES (10, 'uid-10', 'Gig', '2027-06-01T10:00:00.000Z', \
+             '2027-06-01T11:00:00.000Z', 'CONFIRMED', 0)",
+            "INSERT INTO icloud_events (id, uid, etag, title, start_at, end_at, all_day) \
+             VALUES (1, 'ic-a', 'e1', 'Gig', '2027-06-01T10:00:00.000Z', \
+             '2027-06-01T11:00:00.000Z', 0)",
+            "INSERT INTO icloud_event_forwards (icloud_event_id, bandcal_event_id, \
+             source_etag, source_title, source_start_at, source_end_at) \
+             VALUES (1, 10, 'e1', 'Gig', '2027-06-01T10:00:00.000Z', \
+             '2027-06-01T11:00:00.000Z')",
+            "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
+             VALUES ('event', 10, 'uid-10@bandcal.app', \
+             'https://p01.example.com/cal/uid-10.ics')",
+        ] {
+            sc6_exec(&pool, sql).await;
+        }
+        pool
+    }
+
+    async fn sc6_column(pool: &sqlx::SqlitePool, column: &str) -> String {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST({column} AS TEXT) FROM settings WHERE id = 1"
+        )))
+        .fetch_one(pool)
+        .await
+        .expect("settings column")
+    }
+
+    /// (aktive Weiterleitungen, Push-Log-Zeilen)
+    async fn sc6_counts(pool: &sqlx::SqlitePool) -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM icloud_event_forwards), \
+                    (SELECT COUNT(*) FROM caldav_push_log)",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("counts")
+    }
+
+    async fn sc6_detached(pool: &sqlx::SqlitePool) -> Vec<(i64, Option<String>)> {
+        sqlx::query_as(
+            "SELECT bandcal_event_id, account FROM icloud_event_forwards_detached \
+             ORDER BY bandcal_event_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("detached rows")
+    }
+
+    async fn sc6_assert_kept(pool: &sqlx::SqlitePool, context: &str) {
+        assert_eq!(sc6_column(pool, "caldav_connected").await, "1", "{context}");
+        assert_eq!(sc6_column(pool, "caldav_calendar_path").await, "/cal/");
+        assert_eq!(sc6_counts(pool).await, (1, 1), "{context}");
+        assert_eq!(sc6_detached(pool).await, vec![], "{context}");
+    }
+
+    #[test]
+    fn sc6_update_setting_identity_change_resets() {
+        block_on(async {
+            // "Verbunden" heisst Flag ODER gemerkter Principal.
+            for half in [
+                None,
+                Some("UPDATE settings SET caldav_connected = 0 WHERE id = 1"),
+                Some("UPDATE settings SET caldav_principal_path = '' WHERE id = 1"),
+            ] {
+                for (key, _, new) in SC6_IDENTITY {
+                    let pool = sc6_connection_pool().await;
+                    let mut account = Some("/1/principal/".to_string());
+                    if let Some(sql) = half {
+                        sc6_exec(&pool, sql).await;
+                        if sql.contains("principal") {
+                            account = None;
+                        }
+                    }
+
+                    update_setting_inner(&pool, key, new.to_string())
+                        .await
+                        .expect(key);
+
+                    assert_eq!(sc6_column(&pool, key).await, new, "{key} {half:?}");
+                    assert_eq!(sc6_column(&pool, "caldav_connected").await, "0", "{key}");
+                    assert_eq!(sc6_column(&pool, "caldav_calendar_path").await, "");
+                    assert_eq!(sc6_column(&pool, "caldav_blocker_calendar_path").await, "");
+                    assert_eq!(sc6_counts(&pool).await, (0, 0), "{key} {half:?}");
+                    assert_eq!(sc6_detached(&pool).await, vec![(10, account)], "{key}");
+                    if key != "caldav_principal_path" {
+                        assert_eq!(sc6_column(&pool, "caldav_principal_path").await, "");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn sc6_update_setting_same_value_is_noop() {
+        block_on(async {
+            for (key, old, _) in SC6_IDENTITY {
+                let pool = sc6_connection_pool().await;
+                update_setting_inner(&pool, key, old.to_string())
+                    .await
+                    .expect(key);
+                sc6_assert_kept(&pool, key).await;
+            }
+
+            // Andere Schreibweise desselben Principals, auch fuer gemerkte Zeilen.
+            let pool = sc6_connection_pool().await;
+            sc6_exec(
+                &pool,
+                "UPDATE settings SET caldav_principal_path = '/1/principal' WHERE id = 1",
+            )
+            .await;
+            sc6_exec(
+                &pool,
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at, account) \
+                 VALUES (10, 'ic-alt', '2026-05-01T00:00:00.000Z', '/1/principal')",
+            )
+            .await;
+
+            update_setting_inner(
+                &pool,
+                "caldav_principal_path",
+                "https://p01.example.com/1/principal".to_string(),
+            )
+            .await
+            .expect("same principal");
+
+            assert_eq!(sc6_column(&pool, "caldav_connected").await, "1");
+            assert_eq!(sc6_counts(&pool).await, (1, 1));
+            assert_eq!(
+                sc6_column(&pool, "caldav_principal_path").await,
+                "/1/principal/"
+            );
+            assert_eq!(
+                sc6_detached(&pool).await,
+                vec![(10, Some("/1/principal/".to_string()))]
+            );
+        });
+    }
+
+    #[test]
+    fn sc6_update_setting_password_is_no_account_change() {
+        block_on(async {
+            let pool = sc6_connection_pool().await;
+            update_setting_inner(&pool, "caldav_password", "neues-pw".to_string())
+                .await
+                .expect("password");
+            sc6_assert_kept(&pool, "caldav_password").await;
+        });
+    }
+
+    #[test]
+    fn sc6_update_setting_disconnected_only_writes() {
+        block_on(async {
+            for (key, _, new) in SC6_IDENTITY {
+                let pool = sc6_connection_pool().await;
+                sc6_exec(
+                    &pool,
+                    "UPDATE settings SET caldav_connected = 0, caldav_principal_path = '' \
+                     WHERE id = 1",
+                )
+                .await;
+                sc6_exec(
+                    &pool,
+                    "INSERT INTO icloud_event_forwards_detached \
+                     (bandcal_event_id, icloud_uid, detached_at, account) \
+                     VALUES (10, 'ic-alt', '2026-05-01T00:00:00.000Z', '/9/principal/')",
+                )
+                .await;
+
+                update_setting_inner(&pool, key, new.to_string())
+                    .await
+                    .expect(key);
+
+                assert_eq!(sc6_column(&pool, key).await, new, "{key}");
+                assert_eq!(sc6_column(&pool, "caldav_calendar_path").await, "/cal/");
+                assert_eq!(sc6_counts(&pool).await, (1, 1), "{key}");
+                assert_eq!(
+                    sc6_detached(&pool).await,
+                    vec![(10, Some("/9/principal/".to_string()))],
+                    "{key}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn sc6_update_setting_insecure_url_rejected_without_reset() {
+        block_on(async {
+            let pool = sc6_connection_pool().await;
+            update_setting_inner(&pool, "caldav_url", "http://dav.example.org".to_string())
+                .await
+                .expect_err("nur HTTPS");
+            assert_eq!(
+                sc6_column(&pool, "caldav_url").await,
+                "https://dav.example.com"
+            );
+            sc6_assert_kept(&pool, "http url").await;
         });
     }
 
