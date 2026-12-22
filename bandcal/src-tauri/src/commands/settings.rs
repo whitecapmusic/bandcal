@@ -1899,7 +1899,7 @@ pub async fn change_db_path(
 ///   same validation as `import_database` before touching anything.
 /// - `"overwrite"`: a timestamp-backup of the EXISTING target file is made
 ///   first (mirrors `import_database`'s backup pattern), then the shared
-///   checkpoint/close/copy/write_config/restart flow runs via
+///   close/copy/rename/write_config/restart flow runs via
 ///   `finish_db_path_change`. Deliberately OUT of scope for the WR-02b
 ///   validation below: this branch copies the RUNNING db over the target, so
 ///   no foreign schema is ever adopted -- `validate_import_source` would be
