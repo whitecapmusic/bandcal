@@ -1413,11 +1413,26 @@ pub(crate) async fn ingest_feed_body(
     } else {
         (fetched.etag.clone(), fetched.last_modified.clone())
     };
+    // D-19: `feed` wurde VOR dem HTTP-Abruf geladen. Wurde seither der Filter
+    // geaendert oder das Mitglied umbenannt, gehoeren die Validatoren zum alten
+    // Zustand und duerfen den Reset nicht ueberschreiben -- sonst antwortet der
+    // Server mit 304 und die Aenderung wirkt bis zu
+    // CONDITIONAL_GET_MAX_AGE_DAYS nicht. Pruefung und Schreiben sind EIN
+    // Statement, es gibt kein Zeitfenster dazwischen. Beide Sync-Einstiege
+    // (`sync_all_feeds`, `sync_single_member_feed`) schreiben nur hier.
     sqlx::query(
-        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?, last_error = NULL, \
-         etag = ?, last_modified = ? WHERE id = ?"
+        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?1, last_error = NULL, \
+         etag = CASE WHEN filter_mode = ?2 \
+             AND (SELECT name FROM members WHERE members.id = member_feeds.member_id) = ?3 \
+             THEN ?4 ELSE NULL END, \
+         last_modified = CASE WHEN filter_mode = ?2 \
+             AND (SELECT name FROM members WHERE members.id = member_feeds.member_id) = ?3 \
+             THEN ?5 ELSE NULL END \
+         WHERE id = ?6"
     )
     .bind(upsert_count as i64)
+    .bind(&feed.filter_mode)
+    .bind(&feed.member_name)
     .bind(&etag)
     .bind(&last_modified)
     .bind(feed.id)
@@ -8413,6 +8428,19 @@ END:VCALENDAR
         budget: &MappingBudget,
     ) {
         let feed = feed_row_with(None, None);
+        // D-19: Validatoren werden nur gespeichert, wenn Filter und Name der
+        // FeedRow noch zur DB passen. Ohne diese Angleichung waeren auch die
+        // beiden B-WR-01-Negativfaelle immer (None, None) und damit wirkungslos.
+        sqlx::query("UPDATE members SET name = ? WHERE id = 1")
+            .bind(&feed.member_name)
+            .execute(pool)
+            .await
+            .expect("name angleichen");
+        sqlx::query("UPDATE member_feeds SET filter_mode = ? WHERE id = 10")
+            .bind(&feed.filter_mode)
+            .execute(pool)
+            .await
+            .expect("filter angleichen");
         let (window_start, window_end) = wide_window();
         ingest_feed_body(
             pool,
