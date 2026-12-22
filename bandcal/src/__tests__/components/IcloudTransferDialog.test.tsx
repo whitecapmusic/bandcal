@@ -1,16 +1,22 @@
-import { StrictMode, useEffect } from 'react';
+import { StrictMode, useCallback, useEffect, useState } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { createMemoryRouter, RouterProvider } from 'react-router';
 import { toast } from 'sonner';
 import { IcloudTransferDialog } from '@/components/icloud/IcloudTransferDialog';
+import AppShell from '@/components/layout/AppShell';
+import { CalDavSection } from '@/components/settings/CalDavSection';
 import { SettingsProvider, useSettings } from '@/hooks/useSettings';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
-import type { Settings } from '@/lib/api';
+import { api, type Settings } from '@/lib/api';
 
 // D-32 / INT-11: Rückfrage nach einem Kontowechsel. Nur `api` ist gemockt,
 // SettingsProvider und Dialog sind echt.
 
 const mockGetSettings = vi.fn();
+const mockRevealPassword = vi.fn();
+const mockTestConnection = vi.fn();
+const mockSelectCalendar = vi.fn();
 const mockGetQuestion = vi.fn();
 const mockAnswer = vi.fn();
 
@@ -21,6 +27,9 @@ vi.mock('@/lib/api', async (importOriginal) => {
     api: {
       ...original.api,
       getSettings: () => mockGetSettings() as Promise<unknown>,
+      revealPassword: () => mockRevealPassword() as Promise<unknown>,
+      testCaldavConnection: () => mockTestConnection() as Promise<unknown>,
+      selectCaldavCalendar: () => mockSelectCalendar() as Promise<unknown>,
       getIcloudTransferQuestion: () => mockGetQuestion() as Promise<unknown>,
       answerIcloudTransfer: (...args: unknown[]) => mockAnswer(...args) as Promise<unknown>,
     },
@@ -29,6 +38,14 @@ vi.mock('@/lib/api', async (importOriginal) => {
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), custom: vi.fn() },
+}));
+// Für die Naht mit dem echten AppShell, wie in AppShell.test.tsx.
+vi.mock('@/components/layout/Sidebar', () => ({ default: () => null }));
+vi.mock('@/components/layout/Header', () => ({ default: () => null }));
+vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }));
+vi.mock('@/hooks/useSyncState', () => ({
+  SyncProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  useSyncState: () => ({ triggerFullSync: vi.fn() }),
 }));
 
 const ACCOUNT = '/123456/principal/';
@@ -347,5 +364,100 @@ describe('IcloudTransferDialog (D-32)', () => {
 
     expect(await screen.findByRole('alertdialog')).toBeInTheDocument();
     expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
+  });
+});
+
+/**
+ * Wie die Einstellungsseite: eigener Stand, den `onRefresh` neu lädt. Der
+ * Kontext ändert sich nur durch das, was `CalDavSection` selbst meldet.
+ */
+function CalDavHarness() {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const load = useCallback(() => void api.getSettings().then(setSettings), []);
+  useEffect(() => load(), [load]);
+  return settings ? <CalDavSection settings={settings} onRefresh={load} /> : null;
+}
+
+describe('IcloudTransferDialog im Zusammenspiel (D-32)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetSettings.mockReset().mockResolvedValue(connected);
+    mockGetQuestion.mockReset().mockResolvedValue({ account: ACCOUNT, count: 2 });
+    mockAnswer.mockReset().mockResolvedValue(2);
+  });
+
+  it('erscheint im echten AppShell auf der Startseite und übersteht Routenwechsel', async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/',
+          element: <AppShell />,
+          children: [
+            { index: true, element: <div>Startseite</div> },
+            { path: 'members', element: <div>Mitgliederseite</div> },
+          ],
+        },
+      ],
+      { initialEntries: ['/'] },
+    );
+    render(<RouterProvider router={router} />);
+
+    const dialog = await screen.findByRole('alertdialog');
+    expect(dialog).toHaveTextContent('2 früher weitergeleitete Termine');
+    expect(screen.getByText('Startseite')).toBeInTheDocument();
+
+    await act(() => router.navigate('/members'));
+    await flush();
+
+    expect(screen.getByText('Mitgliederseite')).toBeInTheDocument();
+    expect(screen.getByRole('alertdialog')).toBe(dialog);
+    expect(mockGetQuestion).toHaveBeenCalledTimes(1);
+  });
+
+  it('erscheint genau nach dem Verbinden in den Einstellungen', async () => {
+    const before: Settings = {
+      ...disconnected,
+      caldav_calendar_name: '',
+      caldav_username: 'test@icloud.com',
+      caldav_password_state: 'set',
+    };
+    let stored = before;
+    mockGetSettings.mockImplementation(() => Promise.resolve(stored));
+    mockRevealPassword.mockResolvedValue('app-specific-password');
+    mockTestConnection.mockResolvedValue([
+      {
+        href: '/cal/band/',
+        displayName: 'Bandkalender',
+        color: null,
+        supportsVevent: true,
+        ctag: null,
+      },
+    ]);
+    mockSelectCalendar.mockImplementation(() => {
+      stored = { ...before, caldav_connected: 1, caldav_calendar_name: 'Bandkalender' };
+      return Promise.resolve({ syncWarning: null });
+    });
+
+    render(
+      <SettingsProvider>
+        <SettingsControl />
+        <CalDavHarness />
+        <IcloudTransferDialog />
+      </SettingsProvider>,
+    );
+    await settingsLoaded();
+
+    fireEvent.click(await screen.findByRole('button', { name: /Verbindung testen/i }));
+    const connect = await screen.findByRole('button', { name: /Bandkalender verbinden/i });
+    await flush();
+    expect(mockGetQuestion).not.toHaveBeenCalled();
+
+    fireEvent.click(connect);
+
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent(
+      '2 früher weitergeleitete Termine',
+    );
+    expect(mockSelectCalendar).toHaveBeenCalledTimes(1);
+    expect(mockGetQuestion).toHaveBeenCalledTimes(1);
   });
 });
