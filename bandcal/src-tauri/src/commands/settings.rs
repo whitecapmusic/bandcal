@@ -1243,9 +1243,8 @@ pub async fn import_database(
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
     // PERS-01: derive the primary db_path from state.db_path (the actually
     // configured DB -- default or custom via change_db_path), not a
-    // hardcoded data_dir.join("bandcal.sqlite"). The timestamped backup path
-    // below stays in data_dir for Phase 1 (full close()/copy() robustness for
-    // custom paths is PERS-04, Phase 4, Landmine L-6 -- not pulled forward).
+    // hardcoded data_dir.join("bandcal.sqlite"). The automatic backup still
+    // lives in data_dir (D-23), see `close_backup_and_promote`.
     let db_path = state.db_path.clone();
 
     // Open native file picker
