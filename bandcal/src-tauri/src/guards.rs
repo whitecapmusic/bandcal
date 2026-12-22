@@ -13,7 +13,7 @@ use crate::{
     error::{AppError, Result},
 };
 use std::time::Duration;
-use tokio::sync::{MutexGuard, OwnedMutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const SYNC_BUSY: &str =
     "Es läuft gerade ein Sync — bitte warten oder abbrechen und dann erneut versuchen";
@@ -26,6 +26,17 @@ pub(crate) const DB_REPLACE_LOCK_WAIT: Duration = Duration::from_secs(15);
 /// Schreiber: ein DB-Wechsel. Leser: mehrstufige Abläufe, die währenddessen
 /// denselben Pool brauchen (`enter_db_use`).
 static DB_REPLACE_GATE: RwLock<()> = RwLock::const_new(());
+
+/// Kurze Sperre für alles, was CalDAV-Einstellungen schreibt.
+static CALDAV_CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// Wartet, bis andere Schreiber der CalDAV-Einstellungen fertig sind, damit kurz
+/// nacheinander gespeicherte Felder sich nicht gegenseitig mit der Sync-Meldung
+/// ablehnen. Reihenfolge: erst diese Sperre, dann `try_sync_guard`; den
+/// Sync-Guard vor ihr wieder freigeben. Nie über einen Netzwerkaufruf halten.
+pub(crate) async fn lock_caldav_config() -> MutexGuard<'static, ()> {
+    CALDAV_CONFIG_LOCK.lock().await
+}
 
 /// Alles, was ein DB-ersetzender Command bis zum Neustart halten muss.
 /// Feldreihenfolge = Freigabereihenfolge, also umgekehrt zum Erwerb.

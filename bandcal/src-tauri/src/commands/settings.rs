@@ -1,7 +1,10 @@
 use crate::{
     db::AppState,
     error::{AppError, Result},
-    guards::{acquire_db_replace, DbReplaceGuards, DB_REPLACE_LOCK_WAIT},
+    guards::{
+        acquire_db_replace, lock_caldav_config, try_sync_guard, DbReplaceGuards,
+        DB_REPLACE_LOCK_WAIT,
+    },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use tauri::State;
@@ -540,12 +543,27 @@ pub async fn update_setting(state: State<'_, AppState>, key: String, value: Stri
     update_setting_guarded(&state, &key, value).await
 }
 
-/// Durchreicher ohne Sperren (roter Lauf).
+/// D-02: CalDAV-Einstellungen lassen sich nicht ändern, während ein Sync sie
+/// benutzt. Alle anderen Schlüssel bleiben jederzeit speicherbar (D-15).
 pub(crate) async fn update_setting_guarded(
     state: &AppState,
     key: &str,
     value: String,
 ) -> Result<()> {
+    let caldav = key.starts_with("caldav_");
+    // Erst auf andere Speichervorgänge warten, dann den Sync prüfen. Zwei
+    // getrennte Bindungen: so fällt der Sync-Guard vor der CalDAV-Sperre, und
+    // der nächste Wartende sieht keinen vermeintlichen Sync.
+    let _config = if caldav {
+        Some(lock_caldav_config().await)
+    } else {
+        None
+    };
+    let _sync = if caldav {
+        Some(try_sync_guard(state)?)
+    } else {
+        None
+    };
     update_setting_inner(&state.db, key, value).await
 }
 
