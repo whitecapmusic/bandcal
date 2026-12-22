@@ -16644,4 +16644,29 @@ mod tests {
             assert_eq!(sc6q_pushable(&pool).await, vec![10]);
         });
     }
+
+    /// Die Oberflaeche erreicht beide Commands nur ueber `generate_handler!`.
+    #[test]
+    fn sc6_transfer_commands_registered() {
+        let src = include_str!("../lib.rs").replace("\r\n", "\n");
+        let start = src.find("generate_handler![").expect("handler list");
+        let len = src[start..].find("])").expect("end of handler list");
+        let list = &src[start..start + len];
+        for command in ["get_icloud_transfer_question", "answer_icloud_transfer"] {
+            let entry = format!("commands::caldav::{command},");
+            assert!(list.lines().any(|line| line.trim() == entry), "{command}");
+        }
+    }
+
+    #[test]
+    fn sc6_question_serializes_account_and_count() {
+        let question = IcloudTransferQuestion {
+            account: SC6_SECOND.to_string(),
+            count: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(question).expect("serialize"),
+            serde_json::json!({ "account": "/2/principal/", "count": 2 })
+        );
+    }
 }
