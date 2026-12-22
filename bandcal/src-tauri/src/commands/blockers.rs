@@ -8486,6 +8486,109 @@ END:VCALENDAR
         });
     }
 
+    /// Feed 10 so laden, wie es beide Sync-Einstiege tun (JOIN auf `members`).
+    async fn load_feed_10(pool: &sqlx::SqlitePool) -> FeedRow {
+        let r = sqlx::query(
+            "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, \
+             mf.last_full_fetch_at, mf.label, m.name as member_name \
+             FROM member_feeds mf JOIN members m ON m.id = mf.member_id WHERE mf.id = 10",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("load feed 10");
+        FeedRow {
+            id: r.get("id"),
+            member_id: r.get("member_id"),
+            url: r.get("url"),
+            filter_mode: r.get("filter_mode"),
+            member_name: r.get("member_name"),
+            etag: r.get("etag"),
+            last_modified: r.get("last_modified"),
+            last_full_fetch_at: r.get("last_full_fetch_at"),
+            label: r.get("label"),
+        }
+    }
+
+    /// Zweite Haelfte eines Feed-Syncs mit frischen Validatoren vom Server.
+    async fn ingest_fetched_v1(
+        pool: &sqlx::SqlitePool,
+        feed: &FeedRow,
+        events: &[&str],
+    ) -> std::result::Result<(usize, Vec<String>), String> {
+        let (window_start, window_end) = far_future_window();
+        ingest_feed_body(
+            pool,
+            feed,
+            FetchedFeed {
+                body: ics_with(events),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: Some("Mon, 01 Jan 2027 00:00:00 GMT".to_string()),
+            },
+            window_start,
+            window_end,
+            &MappingBudget::production(),
+        )
+        .await
+    }
+
+    /// D-19: aendern sich Filter oder Mitgliedsname, waehrend der Sync laeuft,
+    /// darf er die Validatoren des alten Zustands nicht speichern.
+    #[test]
+    fn int10_stale_feed_row_does_not_store_validators() {
+        block_on(async {
+            let mut states = Vec::new();
+            for case in ["filter", "name", "unveraendert"] {
+                let pool = setup_pool().await;
+                seed_member_and_feed(&pool).await;
+                let feed = load_feed_10(&pool).await;
+                assert_eq!(feed.filter_mode, "all_day", "Ausgangszustand");
+
+                // Aenderung zwischen Laden und Schreiben, je Fall genau eine.
+                match case {
+                    "filter" => crate::commands::feeds::update_member_feed_filter_inner(
+                        &pool,
+                        10,
+                        "all".to_string(),
+                    )
+                    .await
+                    .expect("filterwechsel"),
+                    "name" => {
+                        sqlx::query("UPDATE members SET name = 'Neuer Name' WHERE id = 1")
+                            .execute(&pool)
+                            .await
+                            .expect("umbenennung");
+                    }
+                    _ => {}
+                }
+
+                ingest_fetched_v1(&pool, &feed, &[FUTURE_EVENING])
+                    .await
+                    .expect("ingest");
+
+                let synced: Option<String> =
+                    sqlx::query_scalar("SELECT last_synced_at FROM member_feeds WHERE id = 10")
+                        .fetch_one(&pool)
+                        .await
+                        .expect("last_synced_at");
+                assert!(synced.is_some(), "{case}: last_synced_at gesetzt");
+                states.push((case, feed_10_conditional_state(&pool).await));
+            }
+
+            let stored = (
+                Some("\"v1\"".to_string()),
+                Some("Mon, 01 Jan 2027 00:00:00 GMT".to_string()),
+            );
+            assert_eq!(
+                states,
+                vec![
+                    ("filter", (None, None)),
+                    ("name", (None, None)),
+                    ("unveraendert", stored),
+                ]
+            );
+        });
+    }
+
     /// B-WR-02: ein 304 raeumt `last_error` ab, ruehrt `last_full_fetch_at`
     /// aber nicht an (HI-02-A-Invariante).
     #[test]
