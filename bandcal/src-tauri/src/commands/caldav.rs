@@ -1988,13 +1988,36 @@ pub(crate) async fn sync_caldav_run_at(
     })
 }
 
+/// D-37: keine Import-Sperre fuer die iCloud-Zeile `ie`. `?1` ist das
+/// normalisierte aktuelle Konto; ist eine der beiden Seiten unbekannt (leer),
+/// sperrt sie immer.
+macro_rules! source_not_blocked {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM icloud_import_blocks b \
+         WHERE b.icloud_uid = ie.uid AND (?1 = '' OR b.account = '' OR b.account = ?1))"
+    };
+}
+
+/// D-23: aus der iCloud-Zeile `ie` darf noch ein Termin werden. Eigene UIDs
+/// (`substr` statt `LIKE`: gross/klein wie `ends_with`), jede Weiterleitung auch
+/// unterdrueckt, abgetrennt gemerkte und zur Loeschung vorgemerkte fallen raus.
+macro_rules! source_is_free {
+    () => {
+        "substr(ie.uid, -12) <> '@bandcal.app' \
+         AND NOT EXISTS (SELECT 1 FROM icloud_event_forwards f WHERE f.icloud_event_id = ie.id) \
+         AND NOT EXISTS (SELECT 1 FROM icloud_event_forwards_detached d WHERE d.icloud_uid = ie.uid) \
+         AND NOT EXISTS (SELECT 1 FROM caldav_source_tombstones t WHERE t.icloud_uid = ie.uid)"
+    };
+}
+
 /// Auto-import new iCloud band calendar events as BandCal "Gig" events.
 /// Only imports events that have no entry in icloud_event_forwards yet.
 /// Assigns all active members and creates forward tracking snapshots.
+/// Die Einfuegung teilt er sich mit dem Weiterleiten von Hand (D-23).
 async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
-    let (account, rows) = auto_import_candidates(db).await?;
+    let (account, candidates) = auto_import_candidates(db).await?;
 
-    if rows.is_empty() {
+    if candidates.is_empty() {
         return Ok(0);
     }
 
@@ -2005,8 +2028,8 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
 
     let mut count = 0usize;
 
-    for row in &rows {
-        if import_one_candidate(db, &account, &member_ids, row).await {
+    for candidate in &candidates {
+        if import_one_candidate(db, &account, &member_ids, candidate).await {
             count += 1;
         }
     }
@@ -2018,11 +2041,10 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     Ok(count)
 }
 
-/// Kandidaten des Auto-Imports samt aktuellem Konto, ausserhalb jeder
-/// Transaktion gelesen.
-async fn auto_import_candidates(
-    db: &sqlx::SqlitePool,
-) -> Result<(String, Vec<sqlx::sqlite::SqliteRow>)> {
+/// Kandidaten (id, Titel) des Auto-Imports samt aktuellem Konto. Nur eine
+/// Vorauswahl ausserhalb jeder Transaktion -- ueber Doppelte entscheidet erst
+/// [`insert_event_for_source_conn`].
+async fn auto_import_candidates(db: &sqlx::SqlitePool) -> Result<(String, Vec<(i64, String)>)> {
     // Find iCloud events not yet forwarded to BandCal.
     // CAL-09: UIDs of forwards detached by a calendar switch are excluded too
     // (icloud_uid is NOT NULL, so the NOT IN has no NULL trap).
@@ -2035,138 +2057,55 @@ async fn auto_import_candidates(
     // Loesch-Request aus, und die Quelle bleibt in der Importansicht. Sie gilt je
     // Konto; ist eine der beiden Seiten unbekannt (leer), sperrt sie immer.
     let account = current_account_conn(&mut *db.acquire().await?).await?;
-    let rows = sqlx::query(
-        "SELECT id, etag, title, start_at, end_at, location, description, all_day \
-         FROM icloud_events \
-         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)          AND uid NOT IN (SELECT icloud_uid FROM icloud_event_forwards_detached) \
-         AND NOT EXISTS (SELECT 1 FROM icloud_import_blocks b \
-             WHERE b.icloud_uid = icloud_events.uid \
-             AND (?1 = '' OR b.account = '' OR b.account = ?1))",
-    )
+    let candidates = sqlx::query_as(concat!(
+        "SELECT ie.id, ie.title FROM icloud_events ie \
+         WHERE ie.id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards) \
+         AND ie.uid NOT IN (SELECT icloud_uid FROM icloud_event_forwards_detached) \
+         AND ",
+        source_not_blocked!()
+    ))
     .bind(&account)
     .fetch_all(db)
     .await?;
 
-    Ok((account, rows))
+    Ok((account, candidates))
 }
 
-/// Legt aus einem Kandidaten den BandCal-Termin an. `true`, wenn er committet ist.
+/// D-23: legt aus einem Kandidaten einen Gig mit allen aktiven Mitgliedern an.
+/// `true`, wenn er committet ist. Ein Fehler wird geloggt und darf den Import
+/// der uebrigen Kandidaten nicht abbrechen.
 async fn import_one_candidate(
     db: &sqlx::SqlitePool,
-    _account: &str,
+    account: &str,
     member_ids: &[i64],
-    row: &sqlx::sqlite::SqliteRow,
+    (icloud_event_id, title): &(i64, String),
 ) -> bool {
-    let icloud_id: i64 = row.get("id");
-    let etag: Option<String> = row.get("etag");
-    let title: String = row.get("title");
-    let start_at: String = row.get("start_at");
-    let end_at: String = row.get("end_at");
-    let location: Option<String> = row.get("location");
-    let description: Option<String> = row.get("description");
-    let all_day: bool = row.get("all_day");
-
-    // Generate a new UID for the BandCal event
-    let uid = uuid::Uuid::new_v4().to_string();
-
-    // Open a per-event transaction so the row is all-or-nothing:
-    // event INSERT + member assignments + forward anchor commit together.
-    // A failed begin() must not abort the whole import.
-    let mut tx = match db.begin().await {
-        Ok(t) => t,
-        Err(e) => {
-            log::warn!(
-                "Auto-Import: Transaktion fuer '{}' konnte nicht gestartet werden: {}",
-                title,
-                e
+    let result: Result<bool> = async {
+        let mut tx = db.begin().await?;
+        let created = insert_event_for_source_conn(
+            &mut tx,
+            *icloud_event_id,
+            member_ids,
+            SourceOrigin::Auto { account },
+        )
+        .await?;
+        if created.is_none() {
+            tx.rollback().await?;
+            log::info!(
+                "Auto-Import: '{}' uebersprungen, inzwischen vergeben, gesperrt oder weg",
+                title
             );
-            return false;
+            return Ok(false);
         }
-    };
-
-    // Create BandCal event (Gig, TENTATIVE, preserve all_day from iCloud)
-    let insert_result = sqlx::query(
-        "INSERT INTO events (title, location, description, start_at, end_at, \
-             event_type, all_day, status, sequence, uid) \
-             VALUES (?, ?, ?, ?, ?, 'Gig', ?, 'TENTATIVE', 0, ?)",
-    )
-    .bind(&title)
-    .bind(&location)
-    .bind(&description)
-    .bind(&start_at)
-    .bind(&end_at)
-    .bind(all_day)
-    .bind(&uid)
-    .execute(&mut *tx)
+        tx.commit().await?;
+        Ok(true)
+    }
     .await;
 
-    let new_event_id = match insert_result {
-        Ok(r) => r.last_insert_rowid(),
-        Err(e) => {
-            log::warn!(
-                "Auto-Import: Event '{}' konnte nicht erstellt werden: {}",
-                title,
-                e
-            );
-            let _ = tx.rollback().await;
-            return false;
-        }
-    };
-
-    // Assign all active members. Any failure rolls back the whole row.
-    let mut member_ok = true;
-    for member_id in member_ids {
-        if let Err(e) =
-            sqlx::query("INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, ?)")
-                .bind(new_event_id)
-                .bind(member_id)
-                .execute(&mut *tx)
-                .await
-        {
-            log::warn!("Auto-Import: Mitglied-Zuweisung fehlgeschlagen: {}", e);
-            member_ok = false;
-            break;
-        }
-    }
-    if !member_ok {
-        let _ = tx.rollback().await;
-        return false;
-    }
-
-    // Create forward tracking snapshot (the only dedup anchor).
-    if let Err(e) = sqlx::query(
-            "INSERT INTO icloud_event_forwards \
-             (icloud_event_id, bandcal_event_id, source_etag, source_title, \
-              source_start_at, source_end_at, source_location, source_description) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(icloud_event_id, bandcal_event_id) DO UPDATE SET \
-               source_etag=excluded.source_etag, source_title=excluded.source_title, \
-               source_start_at=excluded.source_start_at, source_end_at=excluded.source_end_at, \
-               source_location=excluded.source_location, source_description=excluded.source_description"
-        )
-        .bind(icloud_id)
-        .bind(new_event_id)
-        .bind(&etag)
-        .bind(&title)
-        .bind(&start_at)
-        .bind(&end_at)
-        .bind(&location)
-        .bind(&description)
-        .execute(&mut *tx)
-        .await
-        {
-            log::warn!("Auto-Import: Forward-Tracking fuer '{}' fehlgeschlagen: {}", title, e);
-            let _ = tx.rollback().await;
-            return false;
-        }
-
-    // Commit the whole row; only count fully-durable imports.
-    if let Err(e) = tx.commit().await {
-        log::warn!("Auto-Import: Commit fuer '{}' fehlgeschlagen: {}", title, e);
-        return false;
-    }
-
-    true
+    result.unwrap_or_else(|e| {
+        log::warn!("Auto-Import: '{}' fehlgeschlagen: {}", title, e);
+        false
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3723,33 +3662,10 @@ async fn create_event_from_icloud_inner(
 enum SourceOrigin<'a> {
     /// Auto-Import: Felder aus der iCloud-Zeile, Typ Gig, eine Import-Sperre
     /// fuer `account` (leer = unbekannt) haelt ihn auf (D-37).
-    #[allow(dead_code)]
     Auto { account: &'a str },
     /// Der Nutzer leitet selbst weiter: seine geprueften Felder, die Sperren der
     /// UID fallen (D-37).
     Manual(&'a ForwardedEventFields),
-}
-
-/// D-37: keine Import-Sperre fuer die iCloud-Zeile `ie`. `?1` ist das
-/// normalisierte aktuelle Konto; ist eine der beiden Seiten unbekannt (leer),
-/// sperrt sie immer.
-macro_rules! source_not_blocked {
-    () => {
-        "NOT EXISTS (SELECT 1 FROM icloud_import_blocks b \
-         WHERE b.icloud_uid = ie.uid AND (?1 = '' OR b.account = '' OR b.account = ?1))"
-    };
-}
-
-/// D-23: aus der iCloud-Zeile `ie` darf noch ein Termin werden. Eigene UIDs
-/// (`substr` statt `LIKE`: gross/klein wie `ends_with`), jede Weiterleitung auch
-/// unterdrueckt, abgetrennt gemerkte und zur Loeschung vorgemerkte fallen raus.
-macro_rules! source_is_free {
-    () => {
-        "substr(ie.uid, -12) <> '@bandcal.app' \
-         AND NOT EXISTS (SELECT 1 FROM icloud_event_forwards f WHERE f.icloud_event_id = ie.id) \
-         AND NOT EXISTS (SELECT 1 FROM icloud_event_forwards_detached d WHERE d.icloud_uid = ie.uid) \
-         AND NOT EXISTS (SELECT 1 FROM caldav_source_tombstones t WHERE t.icloud_uid = ie.uid)"
-    };
 }
 
 /// D-23: legt aus der iCloud-Quelle hoechstens einen Termin an (Option, Sequenz 0,
