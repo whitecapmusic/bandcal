@@ -3762,6 +3762,35 @@ mod tests {
         });
     }
 
+    /// INT-11 / D-17: a cancelled event (stale "Erneut senden" toast, or a
+    /// cancel between selection and send) gets no invitation any more.
+    #[test]
+    fn int11_invitation_rejects_cancelled_event() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            validate_and_flip_cancel(&pool, 1).await.expect("cancel");
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings)).await;
+
+            assert!(
+                matches!(r, Err(AppError::EventCancelled)),
+                "cancelled event must be refused, sent: {}",
+                rec.sent().len()
+            );
+            assert!(rec.sent().is_empty());
+            assert!(send_log_rows(&pool, 1).await.is_empty());
+
+            // Refused before a mailer is built: without a shared one, the
+            // unreachable SMTP server is never contacted.
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&settings)).await;
+            assert!(matches!(r, Err(AppError::EventCancelled)));
+        });
+    }
+
     #[test]
     fn int09_core_sends_cancel_to_removed_member() {
         block_on(async {

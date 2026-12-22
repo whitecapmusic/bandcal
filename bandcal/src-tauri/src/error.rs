@@ -18,6 +18,11 @@ pub enum AppError {
     #[error("Email build error: {0}")]
     Email(#[from] lettre::error::Error),
 
+    /// INT-11 / D-17: an invitation was requested for a cancelled event. Its own
+    /// variant so `full_sync` can skip it without comparing message texts.
+    #[error("Termin ist abgesagt — es wird keine Einladung mehr verschickt")]
+    EventCancelled,
+
     #[error("{0}")]
     Other(String),
 }
