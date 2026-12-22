@@ -77,6 +77,16 @@ pub async fn update_member(
 }
 
 /// Inner implementation for `update_member` — testable via in-memory SQLite.
+///
+/// INT-12 / D-25: a rename also updates what was derived from the old name, in
+/// the same transaction:
+/// - feed blockers of this member whose title equals the old initials (the
+///   fallback for an event without SUMMARY) get the new initials. A real title
+///   that happens to equal them is renamed too and heals on the next full fetch.
+/// - `etag` / `last_modified` of this member's feeds are cleared, so the next
+///   sync fetches them in full.
+///
+/// An unknown `id` is `Ok` without effect.
 async fn update_member_inner(
     db: &sqlx::SqlitePool,
     id: i64,
@@ -91,9 +101,25 @@ async fn update_member_inner(
             "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format".to_string(),
         ));
     }
+    let mut tx = db.begin().await?;
+
+    // The first statement writes: a transaction that reads first and writes
+    // later fails with SQLITE_BUSY if a sync committed in between.
+    sqlx::query("UPDATE members SET updated_at = datetime('now') WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let old_name: Option<String> = sqlx::query_scalar("SELECT name FROM members WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(old_name) = old_name else {
+        return Ok(());
+    };
+
     sqlx::query(
-        "UPDATE members SET name = ?, email = ?, role = ?, instrument = ?, tags = ?, \
-         updated_at = datetime('now') WHERE id = ?",
+        "UPDATE members SET name = ?, email = ?, role = ?, instrument = ?, tags = ? \
+         WHERE id = ?",
     )
     .bind(name)
     .bind(email)
@@ -101,9 +127,32 @@ async fn update_member_inner(
     .bind(&instrument)
     .bind(&tags)
     .bind(id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
 
+    if old_name != name {
+        let old_initials = crate::caldav::push::derive_initials(&old_name);
+        let new_initials = crate::caldav::push::derive_initials(name);
+        if old_initials != new_initials {
+            sqlx::query(
+                "UPDATE blockers SET title = ? \
+                 WHERE source = 'feed' AND member_id = ? AND title = ?",
+            )
+            .bind(&new_initials)
+            .bind(id)
+            .bind(&old_initials)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE member_feeds SET etag = NULL, last_modified = NULL WHERE member_id = ?",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
     Ok(())
 }
 
