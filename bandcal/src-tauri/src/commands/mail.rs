@@ -1637,6 +1637,9 @@ pub(crate) async fn send_invitation_core(
         + cancel_guard_failed.len()
         + request_to_send.len()
         + request_guard_failed.len();
+    // D-24: from here until the last log row, closing the window has to ask.
+    // Guard failures are never sent, so they do not count.
+    let _send_marker = crate::send_activity::begin_if(cancel_to_send.len() + request_to_send.len());
     log::info!(
         "E-Mail-Einladung senden: Event {} an {} Empfaenger ({} bereits aktuell uebersprungen)",
         event_id,
@@ -2373,6 +2376,8 @@ pub(crate) async fn send_cancel_core(
     let (to_send, skipped, guard_failed) =
         partition_recipients(db, event_id, event_seq, "CANCEL", &members, |m| m.id).await;
     let total = to_send.len() + guard_failed.len();
+    // D-24: see `send_invitation_core`. `total` would also count guard failures.
+    let _send_marker = crate::send_activity::begin_if(to_send.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();

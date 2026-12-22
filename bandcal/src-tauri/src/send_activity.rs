@@ -3,7 +3,6 @@
 //!
 //! Endet der Prozess, während eine Mail schon beim Server, aber noch nicht
 //! protokolliert ist, bekommt der Empfänger sie beim nächsten Lauf doppelt.
-#![allow(dead_code)] // RED: noch ohne Aufrufer
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -48,8 +47,12 @@ impl SendActivity {
 
     /// Marker für `pending` ausstehende Mails; ohne ausstehende Mail keiner.
     #[must_use = "der Marker wirkt nur, solange er gebunden bleibt"]
-    pub(crate) fn begin_if(&self, _pending: usize) -> Option<SendMarker<'_>> {
-        None
+    pub(crate) fn begin_if(&self, pending: usize) -> Option<SendMarker<'_>> {
+        if pending == 0 {
+            return None;
+        }
+        self.running.fetch_add(1, Ordering::SeqCst);
+        Some(SendMarker { activity: self })
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -59,7 +62,16 @@ impl SendActivity {
     /// Entscheidet über einen Schließwunsch. Bei `Ask` gilt die Rückfrage ab
     /// sofort als offen (atomar), bis `dialog_closed` gerufen wird.
     pub(crate) fn close_decision(&self) -> CloseDecision {
-        CloseDecision::Close
+        if !self.is_active() {
+            return CloseDecision::Close;
+        }
+        match self
+            .dialog_open
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => CloseDecision::Ask,
+            Err(_) => CloseDecision::Ignore,
+        }
     }
 
     pub(crate) fn dialog_closed(&self) {
@@ -75,10 +87,12 @@ pub(crate) fn begin_if(pending: usize) -> Option<SendMarker<'static>> {
     SEND_ACTIVITY.begin_if(pending)
 }
 
+#[allow(dead_code)] // Aufrufer folgt mit dem Fensterereignis (Task 2)
 pub(crate) fn close_decision() -> CloseDecision {
     SEND_ACTIVITY.close_decision()
 }
 
+#[allow(dead_code)] // Aufrufer folgt mit dem Fensterereignis (Task 2)
 pub(crate) fn dialog_closed() {
     SEND_ACTIVITY.dialog_closed();
 }

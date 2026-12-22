@@ -588,6 +588,10 @@ pub(crate) async fn full_sync_inner(
     let combined_total = new_event_ids.len() + updated_event_ids.len() + cancelled_event_ids.len();
     let mut mail_done = 0usize;
 
+    // D-24: ein Marker um die ganze Mail-Phase, damit auch die Pausen zwischen
+    // zwei Terminen als Versand gelten. Ohne ausstehende Mail keiner.
+    let _send_marker = crate::send_activity::begin_if(combined_total);
+
     // M12: EIN SMTP-Transport fuer den gesamten Lauf statt eines Handschlags
     // pro Event. Graceful fallback: bei fehlendem/nicht erreichbarem SMTP wird
     // None an die _inner-Fns gereicht, die dann pro Event selbst auf-/testen.
