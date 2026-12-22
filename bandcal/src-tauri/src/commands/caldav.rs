@@ -579,14 +579,22 @@ async fn transfer_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<Opti
     sqlx::query("UPDATE settings SET id = id WHERE id = 1")
         .execute(&mut *conn)
         .await?;
-    let row =
-        sqlx::query("SELECT caldav_principal_path, caldav_connected FROM settings WHERE id = 1")
-            .fetch_one(&mut *conn)
-            .await?;
-    if row.get::<i64, _>("caldav_connected") != 1 {
+    let connected: i64 = sqlx::query_scalar("SELECT caldav_connected FROM settings WHERE id = 1")
+        .fetch_one(&mut *conn)
+        .await?;
+    if connected != 1 {
         return Ok(None);
     }
-    normalize_stored_account_conn(conn, &row.get::<String, _>("caldav_principal_path")).await?;
+    // Von den Zeilen aus, nicht von der Einstellung: das Trennen leert sie, eine
+    // aeltere Schreibweise in der Zeile bliebe sonst ein fremdes Konto.
+    let accounts: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT account FROM icloud_event_forwards_detached WHERE account IS NOT NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for account in &accounts {
+        normalize_stored_account_conn(conn, account).await?;
+    }
     Ok(Some(current_account_conn(conn).await?).filter(|account| !account.is_empty()))
 }
 
