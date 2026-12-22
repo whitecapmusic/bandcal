@@ -7,6 +7,7 @@ import Sidebar from './Sidebar';
 import Header from './Header';
 import { ErrorFallback } from './ErrorFallback';
 import { Toaster } from '../ui/sonner';
+import { IcloudTransferDialog } from '../icloud/IcloudTransferDialog';
 import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
 import { SettingsProvider } from '../../hooks/useSettings';
 import { api, type StartupStatus } from '../../lib/api';
@@ -151,6 +152,8 @@ export default function AppShell() {
     <SettingsProvider>
       <SyncProvider>
         <AppShellInner />
+        {/* D-32: neben `main`, damit ein Routenwechsel die Rückfrage nicht neu aufbaut. */}
+        <IcloudTransferDialog />
         <Toaster position="bottom-right" richColors />
       </SyncProvider>
     </SettingsProvider>
