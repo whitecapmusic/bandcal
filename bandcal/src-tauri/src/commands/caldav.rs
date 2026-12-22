@@ -256,6 +256,13 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
     // Zeitbasis-Ausnahme (D-07): `detached_at` ist ein reiner Protokoll-Zeitstempel (echtes UTC gewollt, weil er nie gegen start_at/end_at/pushed_* verglichen wird).
     let detached_at = format_utc_canonical(chrono::Utc::now());
 
+    let principal: Option<String> =
+        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
+            .fetch_optional(&mut *conn)
+            .await?;
+    let account = Some(normalize_principal(&principal.unwrap_or_default()))
+        .filter(|account| !account.is_empty());
+
     // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
     // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
     let moved = sqlx::query(
@@ -264,8 +271,7 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
           source_start_at, source_end_at, source_location, source_description, detached_at, \
           account) \
          SELECT f.bandcal_event_id, ie.uid, f.suppressed_at, f.source_etag, f.source_title, \
-                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, \
-                (SELECT NULLIF(caldav_principal_path, '') FROM settings WHERE id = 1) \
+                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, ? \
          FROM icloud_event_forwards f \
          JOIN icloud_events ie ON ie.id = f.icloud_event_id \
          WHERE 1 \
@@ -284,6 +290,7 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
            transfer_allowed = NULL",
     )
     .bind(&detached_at)
+    .bind(&account)
     .execute(&mut *conn)
     .await?
     .rows_affected() as usize;
@@ -296,6 +303,139 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
         .await?;
 
     Ok(moved)
+}
+
+/// Vergleichs- und Speicherform eines Principals (D-36): bei voller URL nur der
+/// Pfad, Prozentkodierung aufgeloest, genau ein Schraegstrich am Ende, leer
+/// bleibt leer. Die uebliche iCloud-Form bleibt unveraendert. Das Backend liest
+/// den Principal nie fuer Requests.
+pub(crate) fn normalize_principal(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut path = match reqwest::Url::parse(raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => url.path().to_string(),
+        _ => raw.to_string(),
+    };
+    // Bis zum Fixpunkt: eine gespeicherte Form wird beim naechsten Vergleich
+    // erneut normalisiert und muss dabei gleich bleiben.
+    loop {
+        let decoded = percent_decode(&path);
+        if decoded == path {
+            break;
+        }
+        path = decoded;
+    }
+    format!("{}/", path.trim_end_matches('/'))
+}
+
+/// Loest `%XX` auf. Ergibt das kein gueltiges UTF-8, bleibt der Text wie er ist.
+fn percent_decode(text: &str) -> String {
+    let hex = |b: u8| (b as char).to_digit(16);
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Schreibt gemerkte Herkunft und Antwort eines Kontos von der bisher
+/// gespeicherten auf die normalisierte Schreibweise um.
+pub(crate) async fn normalize_stored_account_conn(
+    conn: &mut sqlx::SqliteConnection,
+    stored: &str,
+) -> Result<()> {
+    let normalized = normalize_principal(stored);
+    if normalized == stored {
+        return Ok(());
+    }
+    sqlx::query("UPDATE icloud_event_forwards_detached SET account = ? WHERE account = ?")
+        .bind(&normalized)
+        .bind(stored)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "UPDATE icloud_event_forwards_detached SET transfer_account = ? \
+         WHERE transfer_account = ?",
+    )
+    .bind(&normalized)
+    .bind(stored)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Verwirft lokal alles, was an das bisherige Konto gebunden ist: Weiterleitungen
+/// werden abgetrennt (mit Konto, deshalb vor dem Leeren der Einstellungen), Push-
+/// Log, Tombstones und CTags fallen weg. Sendet nichts.
+async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+    // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
+    // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
+    // neu.
+    detach_forwards_conn(conn).await?;
+    // Ohne Zeile gilt ein Termin als ungepusht; mit Zeile saehe die im neuen
+    // Konto fehlende Kopie wie "in iCloud geloescht" aus.
+    sqlx::query("DELETE FROM caldav_push_log")
+        .execute(&mut *conn)
+        .await?;
+    // D-13 (INT-03): Tombstones gehoeren zum bisherigen Konto/Kalender; ein Retry
+    // wuerde an der geleerten Verbindung scheitern. Ohne Remote-DELETE verwerfen
+    // (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
+    sqlx::query("DELETE FROM caldav_source_tombstones")
+        .execute(&mut *conn)
+        .await?;
+    // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
+    clear_ctag_conn(conn, CtagKind::Events).await?;
+    clear_ctag_conn(conn, CtagKind::Blockers).await?;
+    Ok(())
+}
+
+/// D-12/D-36: Kontowechsel ohne vorheriges Trennen. Anders als beim Trennen wird
+/// remote bewusst NICHTS geloescht: die Zugangsdaten gehoeren schon dem neuen
+/// Konto, ein DELETE ginge an fremde Adressen und ein 404 saehe wie Erfolg aus.
+/// Zugangsdaten und URL bleiben, die schreibt der Aufrufer, der auch die
+/// Transaktion stellt. Gibt die Zahl der verworfenen Sperrtermin-Zeilen zurueck
+/// (deren Eintraege bleiben im alten Konto stehen), fuer
+/// [`log_account_change`] nach dem Commit.
+pub(crate) async fn reset_for_account_change_conn(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<i64> {
+    let segments: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    drop_account_bound_state_conn(conn).await?;
+    sqlx::query(
+        "UPDATE settings SET \
+         caldav_calendar_path = '', \
+         caldav_calendar_name = '', \
+         caldav_blocker_calendar_path = '', \
+         caldav_blocker_calendar_name = '', \
+         caldav_principal_path = '', \
+         caldav_connected = 0 \
+         WHERE id = 1",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(segments)
+}
+
+pub(crate) fn log_account_change(segments: i64) {
+    log::warn!(
+        "CalDAV-Kontowechsel: Verbindung zurueckgesetzt, {} Sperrtermin-Eintraege bleiben im alten Konto stehen",
+        segments
+    );
 }
 
 /// CAL-09: haengt abgetrennte Forwards wieder an, sobald ihre UID im (neuen)
@@ -1812,6 +1952,10 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
 /// Verschluesselt `password` VOR dem Binden -- ohne diese Extraktion wuerde
 /// jeder erfolgreiche Verbindungstest den Ciphertext wieder mit Klartext
 /// ueberschreiben und CRED-01 waere hier faktisch wirkungslos.
+///
+/// D-36: meldet der Test ein anderes Konto als das gespeicherte, wird die alte
+/// Verbindung in derselben Transaktion zurueckgesetzt, bevor die neuen
+/// Zugangsdaten stehen. Der Verbindungstest loescht dabei nichts remote (D-12).
 pub(crate) async fn persist_caldav_connection(
     db: &sqlx::SqlitePool,
     calendar_home_url: &str,
@@ -1826,21 +1970,56 @@ pub(crate) async fn persist_caldav_connection(
             e
         ))
     })?;
+    let principal = normalize_principal(principal_path);
+
+    let mut tx = db.begin().await?;
+    // Der erste Zugriff schreibt, damit die Transaktion nicht zwischen Lesen und
+    // Schreiben an einem anderen Schreiber scheitert.
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *tx)
+        .await?;
+    let row = sqlx::query(
+        "SELECT caldav_principal_path, caldav_username, caldav_connected \
+         FROM settings WHERE id = 1",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let stored_raw: String = row.get("caldav_principal_path");
+    normalize_stored_account_conn(&mut tx, &stored_raw).await?;
+    let stored = normalize_principal(&stored_raw);
+    let account_changed = if stored.is_empty() {
+        // Verbunden ohne gemerkten Principal: dann entscheidet der Benutzername.
+        row.get::<i64, _>("caldav_connected") == 1
+            && row.get::<String, _>("caldav_username") != username
+    } else {
+        stored != principal
+    };
+    let discarded = if account_changed {
+        Some(reset_for_account_change_conn(&mut tx).await?)
+    } else {
+        None
+    };
+
     sqlx::query(
         "UPDATE settings SET caldav_server_url = ?, caldav_principal_path = ?, \
          caldav_url = ?, caldav_username = ?, caldav_password = ? WHERE id = 1",
     )
     .bind(calendar_home_url)
-    .bind(principal_path)
+    .bind(&principal)
     .bind(caldav_url)
     .bind(username)
     .bind(&encrypted)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
     // CAL-05: neue Verbindungsdaten (anderer Server/Account) -> keine CTags
     // der alten Verbindung weiterverwenden.
-    clear_ctag(db, CtagKind::Events).await?;
-    clear_ctag(db, CtagKind::Blockers).await?;
+    clear_ctag_conn(&mut tx, CtagKind::Events).await?;
+    clear_ctag_conn(&mut tx, CtagKind::Blockers).await?;
+    tx.commit().await?;
+
+    if let Some(segments) = discarded {
+        log_account_change(segments);
+    }
     Ok(())
 }
 
@@ -2245,23 +2424,7 @@ pub(crate) async fn disconnect_caldav_inner(
 /// Alle lokalen Schritte des Trennens. Der Aufrufer stellt die Transaktion;
 /// die Funktion nimmt nichts vom Pool und sendet nichts.
 async fn reset_caldav_connection_conn(conn: &mut sqlx::SqliteConnection) -> Result<()> {
-    // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
-    // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
-    // neu. Jede Zeile traegt ihr Konto, deshalb VOR dem Leeren der Einstellungen.
-    detach_forwards_conn(conn).await?;
-    // Clear push log entries
-    sqlx::query("DELETE FROM caldav_push_log")
-        .execute(&mut *conn)
-        .await?;
-    // D-13 (INT-03): Tombstones gehoeren zum getrennten Konto/Kalender; ein Retry
-    // wuerde ohnehin an der geleerten Verbindung scheitern. Ohne Remote-DELETE
-    // verwerfen (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
-    sqlx::query("DELETE FROM caldav_source_tombstones")
-        .execute(&mut *conn)
-        .await?;
-    // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
-    clear_ctag_conn(conn, CtagKind::Events).await?;
-    clear_ctag_conn(conn, CtagKind::Blockers).await?;
+    drop_account_bound_state_conn(conn).await?;
 
     // Reset all CalDAV settings to defaults
     // D-11a: bewusst kein encrypt_secret -- caldav_password bleibt ein reiner
@@ -11223,6 +11386,26 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn sc6_normalize_principal_forms() {
+        for (raw, expected) in [
+            ("", ""),
+            ("/1/principal/", "/1/principal/"),
+            ("/1/principal", "/1/principal/"),
+            ("/1/principal//", "/1/principal/"),
+            ("https://p01-caldav.icloud.com/1/principal", "/1/principal/"),
+            ("http://127.0.0.1:5/1/principal/", "/1/principal/"),
+            ("/users/john%20doe/", "/users/john doe/"),
+            ("/users/a%2540b/", "/users/a@b/"),
+            ("/users/100%/", "/users/100%/"),
+            ("/users/%zz/", "/users/%zz/"),
+        ] {
+            let once = normalize_principal(raw);
+            assert_eq!(once, expected, "{raw}");
+            assert_eq!(normalize_principal(&once), once, "idempotent: {raw}");
+        }
     }
 
     /// Ohne gespeicherten Principal und ohne Verbindung gibt es nichts zu
