@@ -2319,6 +2319,70 @@ mod tests {
         });
     }
 
+    /// Hält den Versand an, bis der Test ihn freigibt.
+    #[derive(Default)]
+    struct PausingSender {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl MailSender for PausingSender {
+        fn send<'a>(
+            &'a self,
+            _msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(())
+            })
+        }
+    }
+
+    /// Ein DB-Wechsel mitten in der Absage lehnt ab, und die Absage läuft danach
+    /// vollständig zu Ende. Die Zeitgrenze macht aus einem Hänger einen Fehler.
+    #[test]
+    fn int11_db_replace_times_out_while_cancel_runs() {
+        block_on(async {
+            let _serial = INT11_FLOW.lock().await;
+            let pool = int11_fixture().await;
+            let state = AppState {
+                db: pool.clone(),
+                db_path: std::path::PathBuf::from("test.sqlite"),
+                sync_cancel: Default::default(),
+                sync_lock: Default::default(),
+                startup_fallback_from: None,
+                startup_fallback_reason: None,
+                credentials_unreadable: Default::default(),
+            };
+            let sender = PausingSender::default();
+            let emit = |_: &SendProgress| {};
+
+            let flow = cancel_and_delete_core(&pool, &emit, Some(&sender), None, 1, None);
+            let replace = async {
+                sender.entered.notified().await;
+                let result = crate::guards::acquire_db_replace(
+                    &state,
+                    std::time::Duration::from_millis(200),
+                )
+                .await;
+                sender.release.notify_one();
+                result
+            };
+            let (flow_result, replace_result) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                futures::future::join(flow, replace),
+            )
+            .await
+            .expect("Absage und DB-Wechsel verklemmt");
+
+            let err = replace_result.expect_err("während der Absage muss abgelehnt werden");
+            assert!(err.to_string().contains("E-Mails"), "Meldung: {err}");
+            flow_result.expect("cancel and delete");
+            int11_assert_cancelled_and_blocked(&pool).await;
+        });
+    }
+
     /// Rumpf der Funktion ab `signature` ohne Kommentarzeilen.
     fn int11_body(src: &str, signature: &str) -> String {
         let start = src
