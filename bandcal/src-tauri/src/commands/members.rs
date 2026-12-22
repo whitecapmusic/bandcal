@@ -110,7 +110,8 @@ pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: b
 }
 
 /// Hard-deletes a member after rejecting the call if a send-log obligation is
-/// still open (see `delete_member_inner`). The delete path never sends mail.
+/// still open (see `delete_member_inner`). The delete path sends no mail, but it
+/// takes the send lock.
 /// Uses manual deletion in a transaction: deterministische Loesch-Reihenfolge, die nicht vom FK-Enforcement-Status der Verbindung abhaengt (sqlx-sqlite schaltet PRAGMA foreign_keys per Default EIN).
 #[tauri::command]
 pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
@@ -130,8 +131,11 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 ///   below would cascade the REQUEST rows away and the CANCEL could never be
 ///   sent. A delivered CANCEL ends the obligation, so a member in a cancelled
 ///   event is deletable (D-08, resolves the former deadlock). No time filter
-///   (D-20): obligations on past events block too. The delete path sends no mail
-///   and takes no send lock (D-08, OQ6).
+///   (D-20): obligations on past events block too.
+/// - **Send lock (INT-11 / D-16):** The delete path sends no mail (D-08), but it
+///   holds the send lock so that the guard sees the current send log: without
+///   it the delete could run between an SMTP send and its log row, and the owed
+///   CANCEL would be lost. Taken before `begin()` (D-04), released on return.
 /// - **BEH02 SEQUENCE bump:** Increments `events.sequence` (and refreshes
 ///   `events.updated_at`) for every event the member is attached to, BEFORE the
 ///   `event_members` rows are deleted. This satisfies RFC 5545 §3.8.7.4 — any
@@ -141,6 +145,7 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 /// All steps run inside a single transaction — on any error the entire op rolls
 /// back (no partial state).
 async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
+    let _send_guard = crate::commands::mail::acquire_send_lock().await;
     let mut tx = db.begin().await?;
 
     // (a) Guard (BEH01 / INT-07): count the distinct events with an open duty.
