@@ -1413,11 +1413,26 @@ pub(crate) async fn ingest_feed_body(
     } else {
         (fetched.etag.clone(), fetched.last_modified.clone())
     };
+    // D-19: `feed` wurde VOR dem HTTP-Abruf geladen. Wurde seither der Filter
+    // geaendert oder das Mitglied umbenannt, gehoeren die Validatoren zum alten
+    // Zustand und duerfen den Reset nicht ueberschreiben -- sonst antwortet der
+    // Server mit 304 und die Aenderung wirkt bis zu
+    // CONDITIONAL_GET_MAX_AGE_DAYS nicht. Pruefung und Schreiben sind EIN
+    // Statement, es gibt kein Zeitfenster dazwischen. Beide Sync-Einstiege
+    // (`sync_all_feeds`, `sync_single_member_feed`) schreiben nur hier.
     sqlx::query(
-        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?, last_error = NULL, \
-         etag = ?, last_modified = ? WHERE id = ?"
+        "UPDATE member_feeds SET last_synced_at = datetime('now'), last_full_fetch_at = datetime('now'), event_count = ?1, last_error = NULL, \
+         etag = CASE WHEN filter_mode = ?2 \
+             AND (SELECT name FROM members WHERE members.id = member_feeds.member_id) = ?3 \
+             THEN ?4 ELSE NULL END, \
+         last_modified = CASE WHEN filter_mode = ?2 \
+             AND (SELECT name FROM members WHERE members.id = member_feeds.member_id) = ?3 \
+             THEN ?5 ELSE NULL END \
+         WHERE id = ?6"
     )
     .bind(upsert_count as i64)
+    .bind(&feed.filter_mode)
+    .bind(&feed.member_name)
     .bind(&etag)
     .bind(&last_modified)
     .bind(feed.id)
@@ -8413,6 +8428,19 @@ END:VCALENDAR
         budget: &MappingBudget,
     ) {
         let feed = feed_row_with(None, None);
+        // D-19: Validatoren werden nur gespeichert, wenn Filter und Name der
+        // FeedRow noch zur DB passen. Ohne diese Angleichung waeren auch die
+        // beiden B-WR-01-Negativfaelle immer (None, None) und damit wirkungslos.
+        sqlx::query("UPDATE members SET name = ? WHERE id = 1")
+            .bind(&feed.member_name)
+            .execute(pool)
+            .await
+            .expect("name angleichen");
+        sqlx::query("UPDATE member_feeds SET filter_mode = ? WHERE id = 10")
+            .bind(&feed.filter_mode)
+            .execute(pool)
+            .await
+            .expect("filter angleichen");
         let (window_start, window_end) = wide_window();
         ingest_feed_body(
             pool,
@@ -8483,6 +8511,148 @@ END:VCALENDAR
             )
             .await;
             assert_eq!(feed_10_conditional_state(&pool).await, expected);
+        });
+    }
+
+    /// Feed 10 so laden, wie es beide Sync-Einstiege tun (JOIN auf `members`).
+    async fn load_feed_10(pool: &sqlx::SqlitePool) -> FeedRow {
+        let r = sqlx::query(
+            "SELECT mf.id, mf.member_id, mf.url, mf.filter_mode, mf.etag, mf.last_modified, \
+             mf.last_full_fetch_at, mf.label, m.name as member_name \
+             FROM member_feeds mf JOIN members m ON m.id = mf.member_id WHERE mf.id = 10",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("load feed 10");
+        FeedRow {
+            id: r.get("id"),
+            member_id: r.get("member_id"),
+            url: r.get("url"),
+            filter_mode: r.get("filter_mode"),
+            member_name: r.get("member_name"),
+            etag: r.get("etag"),
+            last_modified: r.get("last_modified"),
+            last_full_fetch_at: r.get("last_full_fetch_at"),
+            label: r.get("label"),
+        }
+    }
+
+    /// Zweite Haelfte eines Feed-Syncs mit frischen Validatoren vom Server.
+    async fn ingest_fetched_v1(
+        pool: &sqlx::SqlitePool,
+        feed: &FeedRow,
+        events: &[&str],
+    ) -> std::result::Result<(usize, Vec<String>), String> {
+        let (window_start, window_end) = far_future_window();
+        ingest_feed_body(
+            pool,
+            feed,
+            FetchedFeed {
+                body: ics_with(events),
+                etag: Some("\"v1\"".to_string()),
+                last_modified: Some("Mon, 01 Jan 2027 00:00:00 GMT".to_string()),
+            },
+            window_start,
+            window_end,
+            &MappingBudget::production(),
+        )
+        .await
+    }
+
+    /// D-19: aendern sich Filter oder Mitgliedsname, waehrend der Sync laeuft,
+    /// darf er die Validatoren des alten Zustands nicht speichern.
+    #[test]
+    fn int10_stale_feed_row_does_not_store_validators() {
+        block_on(async {
+            let mut states = Vec::new();
+            for case in ["filter", "name", "unveraendert"] {
+                let pool = setup_pool().await;
+                seed_member_and_feed(&pool).await;
+                let feed = load_feed_10(&pool).await;
+                assert_eq!(feed.filter_mode, "all_day", "Ausgangszustand");
+
+                // Aenderung zwischen Laden und Schreiben, je Fall genau eine.
+                match case {
+                    "filter" => crate::commands::feeds::update_member_feed_filter_inner(
+                        &pool,
+                        10,
+                        "all".to_string(),
+                    )
+                    .await
+                    .expect("filterwechsel"),
+                    "name" => {
+                        sqlx::query("UPDATE members SET name = 'Neuer Name' WHERE id = 1")
+                            .execute(&pool)
+                            .await
+                            .expect("umbenennung");
+                    }
+                    _ => {}
+                }
+
+                ingest_fetched_v1(&pool, &feed, &[FUTURE_EVENING])
+                    .await
+                    .expect("ingest");
+
+                let synced: Option<String> =
+                    sqlx::query_scalar("SELECT last_synced_at FROM member_feeds WHERE id = 10")
+                        .fetch_one(&pool)
+                        .await
+                        .expect("last_synced_at");
+                assert!(synced.is_some(), "{case}: last_synced_at gesetzt");
+                states.push((case, feed_10_conditional_state(&pool).await));
+            }
+
+            let stored = (
+                Some("\"v1\"".to_string()),
+                Some("Mon, 01 Jan 2027 00:00:00 GMT".to_string()),
+            );
+            assert_eq!(
+                states,
+                vec![
+                    ("filter", (None, None)),
+                    ("name", (None, None)),
+                    ("unveraendert", stored),
+                ]
+            );
+        });
+    }
+
+    /// D-21: Feed loeschen, waehrend sein Sync laeuft. Der Fremdschluessel
+    /// bricht den Lauf beim ersten INSERT ab, es bleibt kein Blocker zurueck.
+    #[test]
+    fn d21_feed_deleted_during_sync_leaves_no_blockers() {
+        const SECOND: &str = "UID:G\nDTSTART;TZID=Europe/Berlin:20980602T190000\nDTEND;TZID=Europe/Berlin:20980602T210000\nSUMMARY:Zukunft 2";
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            // 'all': mit dem Default 'all_day' fielen beide Termine weg, der
+            // INSERT und damit der Fremdschluessel wuerden nie erreicht.
+            crate::commands::feeds::update_member_feed_filter_inner(&pool, 10, "all".to_string())
+                .await
+                .expect("filter");
+            let feed = load_feed_10(&pool).await;
+
+            crate::commands::feeds::delete_member_feed_inner(&pool, 10)
+                .await
+                .expect("delete");
+            let result = ingest_fetched_v1(&pool, &feed, &[FUTURE_EVENING, SECOND]).await;
+
+            let blockers: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_id = 10")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("blockers zaehlen");
+            assert_eq!(blockers, 0, "keine Blocker des geloeschten Feeds");
+            let feeds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds")
+                .fetch_one(&pool)
+                .await
+                .expect("feeds zaehlen");
+            assert_eq!(feeds, 0, "der Lauf legt den Feed nicht wieder an");
+            let err = result.expect_err("der Lauf endet mit einem Feed-Fehler");
+            assert!(
+                err.contains("Feed wurde waehrend des Syncs geloescht"),
+                "{err}"
+            );
         });
     }
 
