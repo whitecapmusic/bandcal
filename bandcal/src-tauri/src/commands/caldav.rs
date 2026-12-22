@@ -2187,6 +2187,10 @@ pub(crate) async fn disconnect_caldav_inner(
 ) -> Result<BlockerCleanupResponse> {
     log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
 
+    // SC3 / D-11: zuerst die eigenen Segmente remote loeschen -- danach sind
+    // Push-Log und Zugangsdaten leer. Siehe `delete_own_blocker_segments`.
+    let cleanup = cleanup_blocker_segments(db).await?;
+
     // Clear cached events and forwards
     sqlx::query("DELETE FROM icloud_events").execute(db).await?;
     sqlx::query("DELETE FROM icloud_event_forwards")
@@ -2237,7 +2241,7 @@ pub(crate) async fn disconnect_caldav_inner(
     .execute(db)
     .await?;
 
-    Ok(BlockerCleanupResponse::default())
+    Ok(cleanup)
 }
 
 /// Sync CalDAV events from the connected calendar.
