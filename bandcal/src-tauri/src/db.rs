@@ -431,29 +431,50 @@ pub(crate) fn standard_db_escape_available(app_data_dir: &Path, force_default: b
 ///
 /// Der Aufrufer verwirft das Backup, wenn dieser Schritt fehlschlaegt --
 /// lieber kein Downgrade-Pfad als einer mit Klartext-Zugangsdaten.
-/// Windows gibt das Dateihandle nach dem Schliessen eines SQLite-Pools nicht
-/// immer sofort frei (dasselbe Muster, das `promote_part_file` als "Pitfall 4 --
-/// sharing violation" kennt); zusaetzlich greifen Virenscanner und der
-/// Suchindex kurz zu. Ein einzelner `rename`-Versuch direkt nach
-/// `strip_credentials_from_backup` ist deshalb gelegentlich zu frueh -- in
-/// einem von vier Testlaeufen unter paralleler Last beobachtet.
 ///
-/// Bewusst nur wenige kurze Versuche: schlaegt es dauerhaft fehl, ist das
-/// Handle wirklich blockiert, und der Aufrufer verwirft das Backup.
+/// `rename` mit wachsenden Wartezeiten, gehaertet gegen kurze Fremdsperren
+/// (Virenscanner, Suchindex, ein spaet freigegebenes Handle).
+///
+/// INT-14 / D-34: echter Auslöser unbelegt. Der gelegentlich kippende Test
+/// liess sich nicht reproduzieren; die kurze Fremdsperre ist eine Annahme.
+///
+/// `NotFound` kommt sofort zurueck (Warten hilft nicht), alle anderen Fehler
+/// werden wiederholt. Bleibt die Datei gesperrt, liefert die Funktion nach
+/// rund 2 s den letzten Fehler, und der Aufrufer verwirft das Backup.
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last = match std::fs::rename(from, to) {
-        Ok(()) => return Ok(()),
-        Err(e) => e,
-    };
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = e,
+    let mut delays = RENAME_RETRY_DELAYS_MS.iter();
+    let mut retries = 0usize;
+    let mut last_os_error = None;
+    loop {
+        let error = match std::fs::rename(from, to) {
+            Ok(()) => {
+                if retries > 0 {
+                    // Beleg fuer einen kuenftigen Fall -- bewusst ohne Pfade.
+                    log::info!(
+                        "Umbenennen gelang im {}. Versuch (letzter raw_os_error={:?})",
+                        retries + 1,
+                        last_os_error
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Err(error);
         }
+        let Some(&delay_ms) = delays.next() else {
+            return Err(error);
+        };
+        last_os_error = error.raw_os_error();
+        retries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     }
-    Err(last)
 }
+
+/// Wartezeiten zwischen den Versuchen von `rename_with_retry`, zusammen rund
+/// 2 s -- so lange haelt eine dauerhaft gesperrte Datei den Start hoechstens auf.
+const RENAME_RETRY_DELAYS_MS: [u64; 7] = [25, 50, 100, 200, 400, 600, 700];
 
 async fn strip_credentials_from_backup(path: &Path) -> Result<(), sqlx::Error> {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
