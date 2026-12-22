@@ -10600,36 +10600,297 @@ mod tests {
         });
     }
 
-    /// WR-02: disconnect clears the detached forward links (CAL-09), so a
-    /// formerly forwarded event is pushed again after reconnecting elsewhere.
+    // ----- INT-11 / D-22: Trennen behaelt die Weiterleitungen (mit Konto) -----
+
+    const SC6_MIGRATION_VERSION: i64 = 20261221120000;
+    const SC6_PRINCIPAL: &str = "/1/principal/";
+
+    /// (bandcal_event_id, account, transfer_account, transfer_allowed)
+    type Sc6Origin = (i64, Option<String>, Option<String>, Option<i64>);
+
+    async fn sc6_origins(pool: &sqlx::SqlitePool) -> Vec<Sc6Origin> {
+        sqlx::query_as(
+            "SELECT bandcal_event_id, account, transfer_account, transfer_allowed \
+             FROM icloud_event_forwards_detached ORDER BY bandcal_event_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("detached rows")
+    }
+
+    /// Verbunden mit Event-Kalender /cal/ und dem Konto `SC6_PRINCIPAL`.
+    async fn sc6_seed_connected(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "UPDATE settings SET caldav_connected = 1, caldav_calendar_path = '/cal/', \
+             caldav_principal_path = ? WHERE id = 1",
+        )
+        .bind(SC6_PRINCIPAL)
+        .execute(pool)
+        .await
+        .expect("seed connection");
+    }
+
+    /// Zukuenftiges BandCal-Event `bc_id` mit aktiver Weiterleitung. Zukuenftig,
+    /// damit der Push-Ausschluss nicht schon am Datum haengt.
+    async fn sc6_seed_forward(pool: &sqlx::SqlitePool, ic_id: i64, uid: &str, bc_id: i64) {
+        insert_event(pool, bc_id, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+        insert_icloud(pool, ic_id, uid, "Gig", CAL13_START, CAL13_END, "e1").await;
+        insert_forward(
+            pool,
+            ic_id,
+            bc_id,
+            "Gig",
+            CAL13_START,
+            CAL13_END,
+            "e1",
+            false,
+        )
+        .await;
+    }
+
+    /// D-22 (Naht): Import, Trennen, neu verbinden mit demselben Konto, Sync --
+    /// es bleibt bei EINEM BandCal-Termin, und die Weiterleitung haengt wieder an ihm.
     #[test]
-    fn wr02_disconnect_clears_detached_forwards() {
+    fn sc6_reconnect_same_account_no_duplicate() {
         block_on(async {
             let pool = setup_pool().await;
-            insert_event(&pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
-            insert_icloud(&pool, 1, "ic-a", "Gig", CAL13_START, CAL13_END, "e1").await;
-            insert_forward(&pool, 1, 10, "Gig", CAL13_START, CAL13_END, "e1", false).await;
-            detach_forwards_for_calendar_switch(&pool)
+            let fake = FakeCaldav::start();
+            fake.set_report(&[("ic-a", "Gig")]);
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query("UPDATE settings SET caldav_principal_path = ? WHERE id = 1")
+                .bind(SC6_PRINCIPAL)
+                .execute(&pool)
                 .await
-                .expect("detach");
-            assert_eq!(
-                count_table(&pool, "icloud_event_forwards_detached").await,
-                1
-            );
-            assert!(
-                load_events_for_push(&pool).await.unwrap().is_empty(),
-                "detached forward is excluded from the push"
-            );
+                .expect("principal");
+
+            sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("first sync");
+            assert_eq!(count_table(&pool, "events").await, 1, "Auto-Import");
+            let event_id: i64 = sqlx::query_scalar("SELECT id FROM events")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
 
             disconnect_caldav_inner(&pool).await.expect("disconnect");
+            persist_caldav_connection(
+                &pool,
+                &fake.base_url(),
+                SC6_PRINCIPAL,
+                "https://caldav.icloud.com",
+                "user",
+                "secret",
+            )
+            .await
+            .expect("reconnect");
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("select calendar");
+            sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("second sync");
 
+            assert_eq!(count_table(&pool, "events").await, 1, "kein Duplikat");
+            let forwarded: Vec<i64> =
+                sqlx::query_scalar("SELECT bandcal_event_id FROM icloud_event_forwards")
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(forwarded, vec![event_id], "wieder am selben Termin");
             assert_eq!(
                 count_table(&pool, "icloud_event_forwards_detached").await,
                 0
             );
-            let events = load_events_for_push(&pool).await.unwrap();
-            assert_eq!(events.len(), 1);
-            assert_eq!(events[0].0.id, 10);
+        });
+    }
+
+    /// D-22/D-32 (loest `wr02_disconnect_clears_detached_forwards` ab): Trennen
+    /// behaelt die Weiterleitung mit ihrem Konto; der Termin wird nicht gepusht.
+    /// Eine frisch abgetrennte Zeile ist eine neue Frage (Antwort offen).
+    #[test]
+    fn sc6_disconnect_keeps_forwards_detached() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            sc6_seed_forward(&pool, 1, "ic-a", 10).await;
+            // Termin 11: schon einmal abgetrennt (anderes Konto, beantwortet) und
+            // inzwischen wieder aktiv weitergeleitet.
+            sc6_seed_forward(&pool, 2, "ic-b", 11).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at, account, transfer_account, \
+                  transfer_allowed) \
+                 VALUES (11, 'ic-b', '2026-05-01T00:00:00.000Z', '/2/alt/', '/3/neu/', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed answered row");
+            // Kontrolle: ein Termin ohne Weiterleitung wird gepusht.
+            insert_event(&pool, 20, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            let own = Some(SC6_PRINCIPAL.to_string());
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(10, own.clone(), None, None), (11, own, None, None)]
+            );
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 0);
+            assert_eq!(count_table(&pool, "icloud_events").await, 0);
+            let pushed: Vec<i64> = load_events_for_push(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|e| e.0.id)
+                .collect();
+            assert_eq!(pushed, vec![20]);
+        });
+    }
+
+    /// Pool im Stand VOR der Konto-Migration, also eine installierte DB.
+    async fn sc6_pool_before_migration() -> sqlx::SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        let mut migrator = sqlx::migrate!("./migrations");
+        let older: Vec<_> = migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version < SC6_MIGRATION_VERSION)
+            .cloned()
+            .collect();
+        assert!(
+            older.len() < migrator.migrations.len(),
+            "the account migration must exist in ./migrations"
+        );
+        migrator.migrations = std::borrow::Cow::Owned(older);
+        migrator.run(&pool).await.expect("old migrations");
+        pool
+    }
+
+    /// Alle Spalten, die es vor der Migration schon gab.
+    async fn sc6_old_columns(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT quote(bandcal_event_id) || '|' || quote(icloud_uid) || '|' || \
+             quote(suppressed_at) || '|' || quote(source_etag) || '|' || \
+             quote(source_title) || '|' || quote(source_start_at) || '|' || \
+             quote(source_end_at) || '|' || quote(source_location) || '|' || \
+             quote(source_description) || '|' || quote(detached_at) \
+             FROM icloud_event_forwards_detached ORDER BY bandcal_event_id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("old columns")
+    }
+
+    /// D-22/D-32: Die Migration ordnet vorhandene Zeilen dem verbundenen Konto
+    /// zu; ohne Verbindung oder Principal bleibt die Herkunft unbekannt.
+    /// Gebaut mit dem echten Migrator auf einer DB im alten Stand.
+    #[test]
+    fn sc6_migration_backfills_account() {
+        block_on(async {
+            for (connected, principal, expected) in [
+                (1, SC6_PRINCIPAL, Some(SC6_PRINCIPAL.to_string())),
+                (1, "", None),
+                (0, SC6_PRINCIPAL, None),
+            ] {
+                let pool = sc6_pool_before_migration().await;
+                sqlx::query(
+                    "UPDATE settings SET caldav_connected = ?, caldav_principal_path = ? \
+                     WHERE id = 1",
+                )
+                .bind(connected)
+                .bind(principal)
+                .execute(&pool)
+                .await
+                .expect("seed connection");
+                insert_event(&pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+                sqlx::query(
+                    "INSERT INTO icloud_event_forwards_detached \
+                     (bandcal_event_id, icloud_uid, suppressed_at, source_etag, source_title, \
+                      source_start_at, source_end_at, source_location, source_description, \
+                      detached_at) \
+                     VALUES (10, 'ic-a', '2026-05-25T00:00:00.000Z', 'e1', 'Gig', ?, ?, \
+                             'Ort', 'Text', '2026-05-26T00:00:00.000Z')",
+                )
+                .bind(CAL13_START)
+                .bind(CAL13_END)
+                .execute(&pool)
+                .await
+                .expect("seed detached row");
+                let before = sc6_old_columns(&pool).await;
+                assert_eq!(before.len(), 1);
+
+                sqlx::migrate!("./migrations")
+                    .run(&pool)
+                    .await
+                    .expect("account migration on existing data");
+
+                assert_eq!(
+                    sc6_origins(&pool).await,
+                    vec![(10, expected, None, None)],
+                    "connected={connected} principal={principal:?}"
+                );
+                assert_eq!(sc6_old_columns(&pool).await, before);
+            }
+        });
+    }
+
+    /// D-32: Eine Zeile unbekannter Herkunft bekommt weder beim Kalenderwechsel
+    /// noch beim Trennen den aktuellen Principal; nur frisch abgetrennte tragen ihn.
+    #[test]
+    fn sc6_unknown_account_stays_unknown() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            insert_event(&pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at) \
+                 VALUES (10, 'ic-old', '2026-05-01T00:00:00.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed unknown row");
+            let own = Some(SC6_PRINCIPAL.to_string());
+
+            sc6_seed_forward(&pool, 2, "ic-b", 11).await;
+            switch_event_calendar_inner(&pool, "/other/", "Anderer")
+                .await
+                .expect("switch");
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(10, None, None, None), (11, own.clone(), None, None)]
+            );
+
+            sc6_seed_forward(&pool, 3, "ic-c", 12).await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![
+                    (10, None, None, None),
+                    (11, own.clone(), None, None),
+                    (12, own, None, None)
+                ]
+            );
+        });
+    }
+
+    /// INT-11 (Idempotenz): Das zweite Trennen aendert nichts mehr.
+    #[test]
+    fn sc6_disconnect_twice_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            sc6_seed_forward(&pool, 1, "ic-a", 10).await;
+            let expected = vec![(10, Some(SC6_PRINCIPAL.to_string()), None, None)];
+
+            disconnect_caldav_inner(&pool).await.expect("first");
+            assert_eq!(sc6_origins(&pool).await, expected);
+            disconnect_caldav_inner(&pool).await.expect("second");
+            assert_eq!(sc6_origins(&pool).await, expected);
         });
     }
 
