@@ -245,6 +245,15 @@ pub(crate) async fn detach_forwards_for_calendar_switch(db: &sqlx::SqlitePool) -
     Ok(moved)
 }
 
+/// Normalisierter Principal der eingestellten Verbindung, leer = unbekannt.
+async fn current_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<String> {
+    let principal: Option<String> =
+        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
+            .fetch_optional(conn)
+            .await?;
+    Ok(normalize_principal(&principal.unwrap_or_default()))
+}
+
 /// Kern von [`detach_forwards_for_calendar_switch`] fuer Aufrufer mit eigener
 /// Transaktion.
 ///
@@ -257,12 +266,7 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
     // Zeitbasis-Ausnahme (D-07): `detached_at` ist ein reiner Protokoll-Zeitstempel (echtes UTC gewollt, weil er nie gegen start_at/end_at/pushed_* verglichen wird).
     let detached_at = format_utc_canonical(chrono::Utc::now());
 
-    let principal: Option<String> =
-        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
-            .fetch_optional(&mut *conn)
-            .await?;
-    let account = Some(normalize_principal(&principal.unwrap_or_default()))
-        .filter(|account| !account.is_empty());
+    let account = Some(current_account_conn(conn).await?).filter(|account| !account.is_empty());
 
     // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
     // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
@@ -373,12 +377,22 @@ pub(crate) async fn normalize_stored_account_conn(
     .bind(stored)
     .execute(&mut *conn)
     .await?;
+    // D-37: besteht die Sperre in der neuen Form schon, faellt die alte Zeile weg.
+    sqlx::query("UPDATE OR IGNORE icloud_import_blocks SET account = ? WHERE account = ?")
+        .bind(&normalized)
+        .bind(stored)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM icloud_import_blocks WHERE account = ?")
+        .bind(stored)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
 /// Verwirft lokal alles, was an das bisherige Konto gebunden ist: Weiterleitungen
-/// werden abgetrennt (mit Konto, deshalb vor dem Leeren der Einstellungen), Push-
-/// Log, Tombstones und CTags fallen weg. Sendet nichts.
+/// werden abgetrennt, Tombstones zu Import-Sperren (beides mit Konto, deshalb vor
+/// dem Leeren der Einstellungen), Push-Log und CTags fallen weg. Sendet nichts.
 async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
     // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
@@ -391,10 +405,10 @@ async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Res
         .await?;
     // D-13 (INT-03): Tombstones gehoeren zum bisherigen Konto/Kalender; ein Retry
     // wuerde an der geleerten Verbindung scheitern. Ohne Remote-DELETE verwerfen
-    // (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
-    sqlx::query("DELETE FROM caldav_source_tombstones")
-        .execute(&mut *conn)
-        .await?;
+    // (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen. D-37: die
+    // UIDs bleiben als Sperre.
+    let account = current_account_conn(conn).await?;
+    convert_tombstones_to_blocks_conn(conn, &account).await?;
     // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
     clear_ctag_conn(conn, CtagKind::Events).await?;
     clear_ctag_conn(conn, CtagKind::Blockers).await?;
@@ -511,6 +525,38 @@ pub(crate) async fn block_detached_source_conn(
     .bind(normalize_principal(&account.unwrap_or_default()))
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// D-37: Tombstones, die ohne Remote-Zugriff verworfen werden (Trennen, Konto-
+/// und Kalenderwechsel), werden zu Import-Sperren des bisherigen Kontos --
+/// bestaetigte wie unbestaetigte, denn iCloud kann die Quelle noch listen. Danach
+/// ist die Tombstone-Tabelle leer. Der Aufrufer stellt die Transaktion.
+async fn convert_tombstones_to_blocks_conn(
+    conn: &mut sqlx::SqliteConnection,
+    account: &str,
+) -> Result<()> {
+    // `WHERE 1`: siehe `detach_forwards_conn`.
+    sqlx::query(
+        "INSERT INTO icloud_import_blocks (icloud_uid, account) \
+         SELECT icloud_uid, ? FROM caldav_source_tombstones WHERE 1 \
+         ON CONFLICT(icloud_uid, account) DO NOTHING",
+    )
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM caldav_source_tombstones")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// D-37: hebt alle Sperren einer UID auf -- der Nutzer will den Termin wieder.
+async fn clear_import_block_conn(conn: &mut sqlx::SqliteConnection, uid: &str) -> Result<()> {
+    sqlx::query("DELETE FROM icloud_import_blocks WHERE icloud_uid = ?")
+        .bind(uid)
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -1838,11 +1884,7 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     // neu angelegt. Anders als ein Tombstone loest die Sperre nie einen
     // Loesch-Request aus, und die Quelle bleibt in der Importansicht. Sie gilt je
     // Konto; ist eine der beiden Seiten unbekannt (leer), sperrt sie immer.
-    let principal: Option<String> =
-        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
-            .fetch_optional(db)
-            .await?;
-    let account = normalize_principal(&principal.unwrap_or_default());
+    let account = current_account_conn(&mut *db.acquire().await?).await?;
     let rows = sqlx::query(
         "SELECT id, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
@@ -2184,10 +2226,12 @@ pub(crate) async fn switch_event_calendar_inner(
     calendar_name: &str,
 ) -> Result<()> {
     // Check if a different calendar was previously connected
-    let prev =
-        sqlx::query("SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1")
-            .fetch_one(db)
-            .await?;
+    let prev = sqlx::query(
+        "SELECT caldav_calendar_path, caldav_connected, caldav_principal_path \
+         FROM settings WHERE id = 1",
+    )
+    .fetch_one(db)
+    .await?;
 
     let prev_path: String = prev.get("caldav_calendar_path");
     let prev_connected: i64 = prev.get("caldav_connected");
@@ -2218,10 +2262,12 @@ pub(crate) async fn switch_event_calendar_inner(
         // D-13 (INT-03): die Tombstones der Quell-Kopien zeigen auf den ALTEN Kalender;
         // ihr href ist im neuen nicht erreichbar. Ohne Remote-DELETE verwerfen (wie die
         // push_log-Zeilen oben, D-15) -- sonst wuerde jeder Sync einen DELETE gegen
-        // einen href des falschen Kalenders versuchen und dauerhaft warnen.
-        sqlx::query("DELETE FROM caldav_source_tombstones")
-            .execute(db)
-            .await?;
+        // einen href des falschen Kalenders versuchen und dauerhaft warnen. D-37: die
+        // UIDs bleiben als Sperre, sonst kaemen die Termine bei der Rueckkehr wieder.
+        let account = normalize_principal(&prev.get::<String, _>("caldav_principal_path"));
+        let mut tx = db.begin().await?;
+        convert_tombstones_to_blocks_conn(&mut tx, &account).await?;
+        tx.commit().await?;
     }
     // CAL-05: auch bei erneuter Auswahl desselben Kalenders -- der initiale Sync
     // unten muss immer ein voller Pull sein.
@@ -3412,6 +3458,7 @@ async fn forward_icloud_event_inner(
     let location: Option<String> = row.get("location");
     let description: Option<String> = row.get("description");
 
+    let mut tx = db.begin().await?;
     sqlx::query(
         "INSERT INTO icloud_event_forwards \
          (icloud_event_id, bandcal_event_id, source_etag, source_title, source_start_at, source_end_at, source_location, source_description) \
@@ -3430,8 +3477,11 @@ async fn forward_icloud_event_inner(
     .bind(&end_at)
     .bind(&location)
     .bind(&description)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    // D-37: wer die Quelle selbst weiterleitet, will den Termin -- Sperre faellt.
+    clear_import_block_conn(&mut tx, &uid).await?;
+    tx.commit().await?;
 
     Ok(())
 }
