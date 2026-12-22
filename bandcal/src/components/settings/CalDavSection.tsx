@@ -21,6 +21,12 @@ import { SettingsField } from './SettingsField';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 
+// D-10: Sperrtermine, die im bisherigen Kalender stehen geblieben sind.
+function remainingText(remaining: number): string {
+  const subject = remaining === 1 ? '1 Eintrag konnte' : `${remaining} Einträge konnten`;
+  return `${subject} im alten Sperrtermin-Kalender nicht gelöscht werden. Bitte dort bei Bedarf von Hand entfernen.`;
+}
+
 interface CalDavSectionProps {
   settings: Settings;
   onRefresh: () => void;
@@ -155,13 +161,20 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   async function handleDisconnect() {
     setIsDisconnecting(true);
     try {
-      await api.disconnectCaldav();
+      const { remaining } = await api.disconnectCaldav();
       applyLocalSettingsPatch({
         caldav_connected: 0,
         caldav_calendar_name: '',
         caldav_blocker_calendar_name: '',
       });
-      toast.success('iCloud-Kalender getrennt', { duration: 5000 });
+      if (remaining > 0) {
+        toast.warning('iCloud-Kalender getrennt', {
+          description: remainingText(remaining),
+          duration: Infinity,
+        });
+      } else {
+        toast.success('iCloud-Kalender getrennt', { duration: 5000 });
+      }
       setCalendars(null);
       setSelectedCalendar(null);
       setShowBlockerPicker(false);
@@ -257,8 +270,13 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
     setIsConnectingBlocker(true);
     try {
-      await api.selectCaldavBlockerCalendar(cal.href, cal.displayName);
-      toast.success(`Sperrtermin-Kalender "${cal.displayName}" verbunden`, { duration: 5000 });
+      const { remaining } = await api.selectCaldavBlockerCalendar(cal.href, cal.displayName);
+      const title = `Sperrtermin-Kalender "${cal.displayName}" verbunden`;
+      if (remaining > 0) {
+        toast.warning(title, { description: remainingText(remaining), duration: Infinity });
+      } else {
+        toast.success(title, { duration: 5000 });
+      }
       setShowBlockerPicker(false);
       setCalendars(null);
       onRefresh();
@@ -752,9 +770,10 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               id="disconnect-caldav-description"
               className="text-sm text-muted-foreground mt-2"
             >
-              Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden gelöscht. Bereits
-              weitergeleitete Termine bleiben erhalten. Beide Kalender (Bandkalender und
-              Sperrtermin-Kalender) werden getrennt.
+              Die gespeicherten Zugangsdaten und der lokale Termin-Cache werden gelöscht. BandCal
+              entfernt dabei seine Sperrtermine aus dem iCloud-Kalender. Bereits weitergeleitete
+              Termine bleiben erhalten. Beide Kalender (Bandkalender und Sperrtermin-Kalender)
+              werden getrennt.
             </AlertDialog.Description>
 
             <div className="mt-5 flex justify-end gap-2">
