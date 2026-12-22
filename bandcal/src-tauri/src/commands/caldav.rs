@@ -10905,6 +10905,56 @@ mod tests {
         });
     }
 
+    /// D-22: Scheitert der letzte Schritt des Trennens, bleibt die Verbindung mit
+    /// Cache, Weiterleitungen, Push-Log, Tombstones und CTags unveraendert.
+    #[test]
+    fn sc6_disconnect_is_transactional() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            sc6_seed_forward(&pool, 1, "ic-a", 10).await;
+            // Typ `event`: Segment-Zeilen raeumt das Trennen vorab remote ab.
+            int01_seed_old_push_log(&pool, "event", 10).await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                store_ctag(&pool, kind, "c1", "/cal/", "2026-12-22")
+                    .await
+                    .expect("seed ctag");
+            }
+            // Erst nach dem Seeden: auch das Seeden aendert `settings`.
+            sqlx::query(
+                "CREATE TRIGGER sc6_block_settings BEFORE UPDATE ON settings \
+                 BEGIN SELECT RAISE(ABORT, 'sc6 forced failure'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let res = disconnect_caldav_inner(&pool).await;
+
+            assert!(res.is_err(), "failing statement must surface as Err");
+            for (table, rows) in [
+                ("icloud_events", 1),
+                ("icloud_event_forwards", 1),
+                ("icloud_event_forwards_detached", 0),
+                ("caldav_push_log", 1),
+                ("caldav_source_tombstones", 1),
+            ] {
+                assert_eq!(count_table(&pool, table).await, rows, "{table}");
+            }
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                assert!(load_ctag(&pool, kind).await.unwrap().is_some(), "{kind:?}");
+            }
+            let connection: (i64, String) = sqlx::query_as(
+                "SELECT caldav_connected, caldav_principal_path FROM settings WHERE id = 1",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(connection, (1, SC6_PRINCIPAL.to_string()));
+        });
+    }
+
     // ----- IN-01: Berlin-kanonisches "jetzt" im CalDAV-Push -----
 
     async fn q1hw_seed_member(pool: &sqlx::SqlitePool) {
