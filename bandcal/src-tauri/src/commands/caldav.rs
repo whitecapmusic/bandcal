@@ -1984,6 +1984,10 @@ pub async fn select_caldav_calendar(
     })
 }
 
+/// Meldung der Verbindungs-Commands, die waehrend eines Syncs sofort ablehnen (D-01).
+const SYNC_RUNNING_MSG: &str =
+    "Es läuft gerade ein Sync — bitte warten oder abbrechen und dann erneut versuchen";
+
 /// Select a CalDAV calendar for blocker push (separate from the main event calendar).
 #[tauri::command]
 pub async fn select_caldav_blocker_calendar(
@@ -1991,6 +1995,10 @@ pub async fn select_caldav_blocker_calendar(
     calendar_path: String,
     calendar_name: String,
 ) -> Result<()> {
+    // D-01: bis zum Funktionsende halten; lehnt sofort ab, statt zu warten.
+    let _guard = state
+        .try_begin_cancellable()
+        .ok_or_else(|| AppError::Other(SYNC_RUNNING_MSG.to_string()))?;
     log::info!(
         "Blocker-Kalender ausgewaehlt: {} ({})",
         calendar_name,
@@ -2013,6 +2021,10 @@ pub async fn select_caldav_blocker_calendar(
 /// Disconnect CalDAV: clear all cached data and reset settings.
 #[tauri::command]
 pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
+    // D-01: kein Trennen mitten in einem Sync.
+    let _guard = state
+        .try_begin_cancellable()
+        .ok_or_else(|| AppError::Other(SYNC_RUNNING_MSG.to_string()))?;
     disconnect_caldav_inner(&state.db).await
 }
 
