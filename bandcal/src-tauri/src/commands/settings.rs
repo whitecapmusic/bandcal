@@ -221,6 +221,18 @@ impl FactoryResetError {
     }
 }
 
+/// D-06: die Ablehnung (Sync oder Versand läuft) passiert, bevor irgendetwas
+/// geändert ist -- sie muss daher `pool_closed: false` tragen, sonst erzwingt
+/// das Frontend einen Neustart.
+async fn factory_reset_guards(
+    state: &AppState,
+    wait: std::time::Duration,
+) -> std::result::Result<crate::guards::DbReplaceGuards, FactoryResetError> {
+    crate::guards::acquire_db_replace(state, wait)
+        .await
+        .map_err(|e| FactoryResetError::pool_alive(e.to_string()))
+}
+
 /// Performs a full factory reset: closes the DB pool, deletes the custom DB
 /// (if `delete_custom_db` is set and applicable) and the entire app data
 /// directory, and returns `Ok(())` -- the restart itself lives in the
@@ -257,6 +269,9 @@ pub async fn factory_reset(
     } else {
         None
     };
+
+    // D-01/D-03: nicht gegen einen laufenden Sync oder Versand zurücksetzen.
+    let _guards = factory_reset_guards(&state, crate::guards::DB_REPLACE_LOCK_WAIT).await?;
 
     // Close the SQLite pool FIRST -- releases WAL file locks on Windows.
     // Everything from here on runs with a dead pool (D-18).
@@ -4153,6 +4168,41 @@ mod tests {
         assert_eq!(backup_created_at_utc("2026-08-02"), None);
         assert_eq!(backup_created_at_utc("abcdefgh-143700"), None);
         assert_eq!(backup_created_at_utc(""), None);
+    }
+
+    // --- INT-10: DB-Wechsel und CalDAV-Einstellungen gegen Sync/Versand ---
+
+    fn int10_state(pool: sqlx::SqlitePool) -> AppState {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        AppState {
+            db: pool,
+            db_path: std::path::PathBuf::from("test.sqlite"),
+            sync_cancel: Arc::new(AtomicBool::new(false)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_fallback_from: None,
+            startup_fallback_reason: None,
+            credentials_unreadable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn int10_factory_reset_rejection_keeps_pool() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            let err = factory_reset_guards(&state, std::time::Duration::from_millis(50))
+                .await
+                .expect_err("während eines Syncs muss abgelehnt werden");
+
+            assert!(!err.pool_closed, "Ablehnung darf keinen Neustart erzwingen");
+            assert!(err.message.contains("Sync"), "Meldung: {}", err.message);
+            sqlx::query("SELECT 1")
+                .execute(&state.db)
+                .await
+                .expect("der Pool muss nach der Ablehnung weiter arbeiten");
+        });
     }
 
     #[test]
