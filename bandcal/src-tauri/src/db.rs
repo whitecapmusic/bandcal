@@ -431,29 +431,50 @@ pub(crate) fn standard_db_escape_available(app_data_dir: &Path, force_default: b
 ///
 /// Der Aufrufer verwirft das Backup, wenn dieser Schritt fehlschlaegt --
 /// lieber kein Downgrade-Pfad als einer mit Klartext-Zugangsdaten.
-/// Windows gibt das Dateihandle nach dem Schliessen eines SQLite-Pools nicht
-/// immer sofort frei (dasselbe Muster, das `promote_part_file` als "Pitfall 4 --
-/// sharing violation" kennt); zusaetzlich greifen Virenscanner und der
-/// Suchindex kurz zu. Ein einzelner `rename`-Versuch direkt nach
-/// `strip_credentials_from_backup` ist deshalb gelegentlich zu frueh -- in
-/// einem von vier Testlaeufen unter paralleler Last beobachtet.
 ///
-/// Bewusst nur wenige kurze Versuche: schlaegt es dauerhaft fehl, ist das
-/// Handle wirklich blockiert, und der Aufrufer verwirft das Backup.
+/// `rename` mit wachsenden Wartezeiten, gehaertet gegen kurze Fremdsperren
+/// (Virenscanner, Suchindex, ein spaet freigegebenes Handle).
+///
+/// INT-14 / D-34: echter Auslöser unbelegt. Der gelegentlich kippende Test
+/// liess sich nicht reproduzieren; die kurze Fremdsperre ist eine Annahme.
+///
+/// `NotFound` kommt sofort zurueck (Warten hilft nicht), alle anderen Fehler
+/// werden wiederholt. Bleibt die Datei gesperrt, liefert die Funktion nach
+/// rund 2 s den letzten Fehler, und der Aufrufer verwirft das Backup.
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last = match std::fs::rename(from, to) {
-        Ok(()) => return Ok(()),
-        Err(e) => e,
-    };
-    for _ in 0..4 {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = e,
+    let mut delays = RENAME_RETRY_DELAYS_MS.iter();
+    let mut retries = 0usize;
+    let mut last_os_error = None;
+    loop {
+        let error = match std::fs::rename(from, to) {
+            Ok(()) => {
+                if retries > 0 {
+                    // Beleg fuer einen kuenftigen Fall -- bewusst ohne Pfade.
+                    log::info!(
+                        "Umbenennen gelang im {}. Versuch (letzter raw_os_error={:?})",
+                        retries + 1,
+                        last_os_error
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) => e,
+        };
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Err(error);
         }
+        let Some(&delay_ms) = delays.next() else {
+            return Err(error);
+        };
+        last_os_error = error.raw_os_error();
+        retries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
     }
-    Err(last)
 }
+
+/// Wartezeiten zwischen den Versuchen von `rename_with_retry`, zusammen rund
+/// 2 s -- so lange haelt eine dauerhaft gesperrte Datei den Start hoechstens auf.
+const RENAME_RETRY_DELAYS_MS: [u64; 7] = [25, 50, 100, 200, 400, 600, 700];
 
 async fn strip_credentials_from_backup(path: &Path) -> Result<(), sqlx::Error> {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -956,8 +977,14 @@ mod tests {
 
             // 3. Handle freigegeben: der Aufrufer benennt die Datei anschliessend um.
             let renamed = path.with_extension("renamed.sqlite");
-            rename_with_retry(&path, &renamed)
-                .expect("Datei muss nach dem Bereinigen umbenennbar sein (kein offenes Handle)");
+            rename_with_retry(&path, &renamed).unwrap_or_else(|e| {
+                panic!(
+                    "Datei muss nach dem Bereinigen umbenennbar sein (kein offenes Handle), \
+                     raw_os_error={:?}: {}",
+                    e.raw_os_error(),
+                    e
+                )
+            });
 
             let _ = std::fs::remove_file(&renamed);
         });
@@ -1055,10 +1082,114 @@ mod tests {
 
             // Auch im Fehlerfall darf kein Handle offen bleiben.
             let renamed = path.with_extension("renamed.sqlite");
-            rename_with_retry(&path, &renamed)
-                .expect("auch im Fehlerfall muss der Pool geschlossen sein");
+            rename_with_retry(&path, &renamed).unwrap_or_else(|e| {
+                panic!(
+                    "auch im Fehlerfall muss der Pool geschlossen sein, raw_os_error={:?}: {}",
+                    e.raw_os_error(),
+                    e
+                )
+            });
             let _ = std::fs::remove_file(&renamed);
         });
+    }
+
+    /// Oeffnet `path` ohne jede Freigabe -- so haelt ein fremder Prozess
+    /// (Virenscanner, Suchindex) eine Datei, die sich dann nicht umbenennen laesst.
+    #[cfg(windows)]
+    fn open_exclusive(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .expect("Datei exklusiv oeffnen")
+    }
+
+    /// INT-14 / D-34: eine 300 ms lange Fremdsperre darf das Umbenennen nicht
+    /// verhindern.
+    #[cfg(windows)]
+    #[test]
+    fn int14_rename_survives_short_exclusive_lock() {
+        let from = temp_db_path("int14_short_lock");
+        let to = from.with_extension("renamed.sqlite");
+        std::fs::write(&from, b"x").expect("Quelle anlegen");
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let locked = from.clone();
+        let holder = std::thread::spawn(move || {
+            let handle = open_exclusive(&locked);
+            held_tx.send(()).expect("Sperre melden");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(handle);
+        });
+        held_rx.recv().expect("Sperre wird gehalten");
+
+        let result = rename_with_retry(&from, &to);
+        holder.join().expect("Halter-Thread");
+        let (to_exists, from_exists) = (to.exists(), from.exists());
+        let _ = std::fs::remove_file(&from);
+        let _ = std::fs::remove_file(&to);
+
+        result.unwrap_or_else(|e| {
+            panic!(
+                "kurze Sperre nicht ueberstanden (raw_os_error={:?}): {}",
+                e.raw_os_error(),
+                e
+            )
+        });
+        assert!(to_exists, "Ziel muss existieren");
+        assert!(!from_exists, "Quelle darf nicht mehr existieren");
+    }
+
+    /// INT-14 / T-10-09: bleibt die Datei gesperrt, endet der Versuch mit dem
+    /// Fehler -- der App-Start haengt nicht.
+    #[cfg(windows)]
+    #[test]
+    fn int14_rename_gives_up_on_permanent_lock() {
+        let from = temp_db_path("int14_permanent_lock");
+        let to = from.with_extension("renamed.sqlite");
+        std::fs::write(&from, b"x").expect("Quelle anlegen");
+        let handle = open_exclusive(&from);
+
+        let started = std::time::Instant::now();
+        let result = rename_with_retry(&from, &to);
+        let elapsed = started.elapsed();
+        drop(handle);
+        let from_exists = from.exists();
+        let _ = std::fs::remove_file(&from);
+        let _ = std::fs::remove_file(&to);
+
+        let error = result.expect_err("dauerhaft gesperrte Datei muss einen Fehler liefern");
+        assert!(
+            matches!(error.raw_os_error(), Some(32) | Some(5)),
+            "erwartet Sharing Violation (32) oder Access Denied (5), war {:?}",
+            error.raw_os_error()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "Obergrenze ueberschritten: {:?}",
+            elapsed
+        );
+        assert!(from_exists, "die Quelle muss erhalten bleiben");
+    }
+
+    /// INT-14: eine fehlende Quelle heilt durch Warten nicht -- sofort zurueck.
+    #[test]
+    fn int14_rename_missing_source_fails_fast() {
+        let from = temp_db_path("int14_missing_source");
+        let to = from.with_extension("renamed.sqlite");
+
+        let started = std::time::Instant::now();
+        let result = rename_with_retry(&from, &to);
+        let elapsed = started.elapsed();
+
+        let error = result.expect_err("fehlende Quelle muss einen Fehler liefern");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "NotFound darf nicht wiederholt werden: {:?}",
+            elapsed
+        );
     }
 
     /// PERS-03: ein Migrationsfehler (hier: inkonsistente `_sqlx_migrations`-
