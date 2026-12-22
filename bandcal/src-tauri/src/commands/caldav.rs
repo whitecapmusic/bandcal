@@ -13611,4 +13611,119 @@ mod tests {
             );
         });
     }
+
+    // ----- 10-02 (INT-11, D-13/D-35): eigene Segmente sind nie fremde Blocker -----
+
+    const INT11_SEGMENT: &str = "bandcal-segment-1@bandcal.app";
+
+    #[test]
+    fn int11_own_segments_never_imported() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            // Kein CTag: jeder Lauf zieht den vollen REPORT.
+            fake.set_report(&[
+                (INT11_SEGMENT, "MM"),
+                ("x@bandcal.app.example.org", "MM"),
+                ("blk-1", "MM"),
+            ]);
+
+            for run in 1..=2 {
+                let r = sync_caldav_blockers_inner(&pool, &no_cancel())
+                    .await
+                    .expect("run");
+                assert!(r.errors.is_empty(), "Lauf {run}: {:?}", r.errors);
+                assert_eq!(r.synced, 2, "Lauf {run}");
+                assert!(r.warnings.is_empty(), "Lauf {run}: {:?}", r.warnings);
+                assert!(r.sync_warning.is_none(), "Lauf {run}: {:?}", r.sync_warning);
+                assert_eq!(
+                    caldav_uids(&pool).await,
+                    vec!["blk-1", "x@bandcal.app.example.org"],
+                    "Lauf {run}: nur die fremden Eintraege"
+                );
+            }
+            assert_eq!(fake.counts(), (2, 2));
+        });
+    }
+
+    /// Stand vor dem Update: ein zurueckgekehrtes eigenes Segment liegt als
+    /// iCloud-Blocker in der DB, der gespeicherte Blocker-CTag traegt die
+    /// Algorithmus-Kennung `algo2` und der Server meldet denselben CTag.
+    async fn int11_seed_returned_segment(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        seed_caldav_settings(pool, fake).await;
+        insert_member(pool, 1, "Max Muster").await;
+        fake.set_ctag(Some("b1"));
+        fake.set_report(&[(INT11_SEGMENT, "MM")]);
+
+        // Ein echter Lauf liefert Kalender und Tag des gespeicherten CTags.
+        sync_caldav_blockers_inner(pool, &no_cancel())
+            .await
+            .expect("seed run");
+        let stored = load_ctag(pool, CtagKind::Blockers).await.unwrap().unwrap();
+        assert_eq!(fake.counts(), (1, 1));
+
+        sqlx::query("DELETE FROM blockers")
+            .execute(pool)
+            .await
+            .unwrap();
+        insert_caldav_row(pool, 1, INT11_SEGMENT).await;
+        let fp = blocker_members_fingerprint(pool).await.unwrap();
+        store_ctag(
+            pool,
+            CtagKind::Blockers,
+            &format!("b1|{fp}|algo2"),
+            &stored.calendar,
+            &stored.day,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn int11_returned_own_segment_is_cleaned_up() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            int11_seed_returned_segment(&pool, &fake).await;
+
+            sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("run after update");
+
+            assert_eq!(fake.counts(), (2, 2), "alte Kennung erzwingt den REPORT");
+            assert!(caldav_uids(&pool).await.is_empty(), "Segment ist weg");
+        });
+    }
+
+    #[test]
+    fn int11_returned_own_segment_in_push_log_is_cleaned_up() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            int11_seed_returned_segment(&pool, &fake).await;
+            // Fremde UID ohne Endung, ebenfalls im Log: bleibt geschuetzt.
+            insert_caldav_row(&pool, 1, "P1").await;
+            for (item_id, uid) in [(998, "P1"), (999, INT11_SEGMENT)] {
+                sqlx::query(
+                    "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                     VALUES ('blocker_segment', ?, ?)",
+                )
+                .bind(item_id)
+                .bind(uid)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("run after update");
+
+            assert_eq!(fake.counts(), (2, 2), "alte Kennung erzwingt den REPORT");
+            assert_eq!(caldav_uids(&pool).await, vec!["P1"]);
+            assert_eq!(count_table(&pool, "caldav_push_log").await, 2, "Log bleibt");
+        });
+    }
 }
