@@ -166,10 +166,13 @@ pub(crate) fn compute_success(r: &FullSyncResult) -> bool {
 }
 
 /// Eintrag fuer `email_errors`, wenn eine Einladung im Sync-Lauf mit `error`
-/// gescheitert ist.
-#[cfg_attr(not(test), allow(dead_code))]
+/// gescheitert ist. `None` heisst ueberspringen: Der Termin wurde zwischen
+/// Auswahl und Versand abgesagt (INT-11 / D-17), das ist kein Fehler des Laufs.
 fn invitation_error_entry(event_id: i64, error: &AppError) -> Option<String> {
-    Some(format!("Event {}: {}", event_id, error))
+    match error {
+        AppError::EventCancelled => None,
+        other => Some(format!("Event {}: {}", event_id, other)),
+    }
 }
 
 /// D-01: uebernimmt ein Event-Push-Ergebnis (abgebrochen ODER abgeschlossen)
@@ -628,11 +631,13 @@ pub(crate) async fn full_sync_inner(
                 result.new_emails_sent += r.succeeded as i64;
                 result.email_errors.extend(r.errors);
             }
-            Err(e) => {
-                result
-                    .email_errors
-                    .push(format!("Event {}: {}", event_id, e));
-            }
+            Err(e) => match invitation_error_entry(*event_id, &e) {
+                Some(entry) => result.email_errors.push(entry),
+                None => log::info!(
+                    "full_sync: Event {} ist abgesagt, Einladung übersprungen",
+                    event_id
+                ),
+            },
         }
         mail_done += 1;
         emit_progress(
@@ -662,11 +667,13 @@ pub(crate) async fn full_sync_inner(
                 result.update_emails_sent += r.succeeded as i64;
                 result.email_errors.extend(r.errors);
             }
-            Err(e) => {
-                result
-                    .email_errors
-                    .push(format!("Event {}: {}", event_id, e));
-            }
+            Err(e) => match invitation_error_entry(*event_id, &e) {
+                Some(entry) => result.email_errors.push(entry),
+                None => log::info!(
+                    "full_sync: Event {} ist abgesagt, Einladung übersprungen",
+                    event_id
+                ),
+            },
         }
         mail_done += 1;
         emit_progress(

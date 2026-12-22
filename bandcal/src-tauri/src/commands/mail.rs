@@ -1524,6 +1524,13 @@ pub(crate) async fn send_invitation_core(
         _ => "CONFIRMED",
     };
 
+    // INT-11 / D-17: a cancelled event gets no invitation. Checked under the
+    // send lock and keyed on the ICS status, so no REQUEST carrying
+    // STATUS:CANCELLED can leave; open CANCEL mails are `send_cancel_core`'s job.
+    if ics_status == "CANCELLED" {
+        return Err(AppError::EventCancelled);
+    }
+
     // Load all non-Manager active event members
     let members = sqlx::query(
         "SELECT m.id, m.name, m.email, m.role \
