@@ -560,6 +560,125 @@ async fn clear_import_block_conn(conn: &mut sqlx::SqliteConnection, uid: &str) -
     Ok(())
 }
 
+/// D-32: offene Rueckfrage nach einem Kontowechsel. `account` ist das Konto der
+/// bestehenden Verbindung, fuer das die Antwort gelten soll.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudTransferQuestion {
+    pub account: String,
+    pub count: i64,
+}
+
+/// Konto, fuer das gefragt und geantwortet wird: das normalisierte der
+/// bestehenden Verbindung, `None` = nicht verbunden oder unbekannt.
+///
+/// Gehoert an den Anfang der Transaktion des Aufrufers: nimmt zuerst die
+/// Schreibsperre, damit sich die Verbindung zwischen Pruefung und Schreiben
+/// nicht aendert, und zieht Bestandszeilen in aelterer Schreibweise nach.
+async fn transfer_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<Option<String>> {
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *conn)
+        .await?;
+    let connected: i64 = sqlx::query_scalar("SELECT caldav_connected FROM settings WHERE id = 1")
+        .fetch_one(&mut *conn)
+        .await?;
+    if connected != 1 {
+        return Ok(None);
+    }
+    // Von den Zeilen aus, nicht von der Einstellung: das Trennen leert sie, eine
+    // aeltere Schreibweise in der Zeile bliebe sonst ein fremdes Konto.
+    let accounts: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT account FROM icloud_event_forwards_detached WHERE account IS NOT NULL",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    for account in &accounts {
+        normalize_stored_account_conn(conn, account).await?;
+    }
+    Ok(Some(current_account_conn(conn).await?).filter(|account| !account.is_empty()))
+}
+
+/// D-32: abgetrennte Termine eines anderen (oder unbekannten) Kontos ohne
+/// Antwort fuer das aktuelle. Gezaehlt wird nur, was die Push-Auswahl nach einem
+/// "Ja" auch uebertragen wuerde: nicht abgesagt, noch nicht beendet, keine
+/// aktive Weiterleitung.
+pub(crate) async fn icloud_transfer_question_at(
+    db: &sqlx::SqlitePool,
+    now_canonical: &str,
+) -> Result<Option<IcloudTransferQuestion>> {
+    let mut tx = db.begin().await?;
+    let Some(account) = transfer_account_conn(&mut tx).await? else {
+        return Ok(None);
+    };
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM icloud_event_forwards_detached d \
+         JOIN events e ON e.id = d.bandcal_event_id \
+         WHERE d.account IS NOT ?1 \
+         AND (d.transfer_account IS NOT ?1 OR d.transfer_allowed IS NULL) \
+         AND e.status != 'CANCELLED' AND e.end_at >= ?2 \
+         AND e.id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
+    )
+    .bind(&account)
+    .bind(now_canonical)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((count > 0).then_some(IcloudTransferQuestion { account, count }))
+}
+
+/// D-32: merkt "Ja" oder "Nein" fuer alle abgetrennten Zeilen anderer Konten,
+/// die noch keine Antwort fuer `account` haben -- auch fuer gerade vergangene
+/// Termine, damit eine Verschiebung nicht erneut fragt. Eine schon gegebene
+/// Antwort bleibt. `account` stammt aus der Frage; ist es nicht mehr das der
+/// Verbindung, aendert sich nichts. Gibt die Zahl der beantworteten Zeilen
+/// zurueck.
+pub(crate) async fn answer_icloud_transfer_inner(
+    db: &sqlx::SqlitePool,
+    account: &str,
+    allow: bool,
+) -> Result<u64> {
+    let mut tx = db.begin().await?;
+    let current = transfer_account_conn(&mut tx)
+        .await?
+        .filter(|current| *current == normalize_principal(account))
+        .ok_or_else(|| {
+            AppError::Other(
+                "Die iCloud-Verbindung hat sich geändert — bitte erneut entscheiden".to_string(),
+            )
+        })?;
+    let answered = sqlx::query(
+        "UPDATE icloud_event_forwards_detached \
+         SET transfer_account = ?1, transfer_allowed = ?2 \
+         WHERE account IS NOT ?1 \
+         AND (transfer_account IS NOT ?1 OR transfer_allowed IS NULL)",
+    )
+    .bind(&current)
+    .bind(i64::from(allow))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(answered)
+}
+
+/// D-32: die offene Rueckfrage nach einem Kontowechsel, sonst `null`.
+#[tauri::command]
+pub async fn get_icloud_transfer_question(
+    state: State<'_, AppState>,
+) -> Result<Option<IcloudTransferQuestion>> {
+    icloud_transfer_question_at(&state.db, &crate::dateutil::now_berlin_canonical()).await
+}
+
+/// D-32: Antwort auf die Rueckfrage. Uebertragen wird erst beim naechsten Push.
+#[tauri::command]
+pub async fn answer_icloud_transfer(
+    state: State<'_, AppState>,
+    account: String,
+    allow: bool,
+) -> Result<u64> {
+    answer_icloud_transfer_inner(&state.db, &account, allow).await
+}
+
 /// D-08 (CAL-03): true when more than 10% of this run's raw REPORT entries
 /// failed to parse into an `ICloudEvent`. When true, callers must suspend
 /// deletion-detection for the run (D-09: user-visible via `sync_warning` +
@@ -4296,13 +4415,27 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
 /// Push SELECT of the event push: non-cancelled future events that are not
 /// forwarded iCloud events (those live in the user's own calendar already).
-/// CAL-09: forwards detached by a calendar switch count as forwarded too --
-/// their source lives in the previous calendar and must not be pushed as a copy.
+///
+/// CAL-09/D-32: a detached forward (`?2` = normalised account of the current
+/// connection, NULL = unknown) stays excluded if at least one of these holds:
+/// * it was not allowed (`transfer_allowed IS NOT 1`: unanswered or "no"),
+/// * the answer was given for another account (`transfer_account IS NOT ?2`),
+/// * its source lives in the current account (`account IS ?2`), a copy would
+///   duplicate it,
+///
+/// or if the current account is unknown. `IS` / `IS NOT` are required: with `=`
+/// or `!=` a NULL column makes the condition neither true nor false, the row
+/// drops out of the exclusion list and an unanswered event gets pushed.
 const PUSH_EVENT_SELECT_SQL: &str =
     "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
      all_day, event_type, status, sequence, created_at, updated_at \
-     FROM events WHERE status != 'CANCELLED' AND end_at >= ? \
-     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)      AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards_detached)";
+     FROM events WHERE status != 'CANCELLED' AND end_at >= ?1 \
+     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards) \
+     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards_detached \
+         WHERE ?2 IS NULL \
+         OR transfer_allowed IS NOT 1 \
+         OR transfer_account IS NOT ?2 \
+         OR account IS ?2)";
 
 /// Loads the events to push together with their participant names.
 ///
@@ -4321,10 +4454,16 @@ async fn load_events_for_push_at(
     db: &sqlx::SqlitePool,
     now_canonical: &str,
 ) -> Result<Vec<(Event, Vec<String>)>> {
+    // Konto und Auswahl aus demselben Lesestand. Das Konto wird hier statt per
+    // Unterabfrage gelesen, weil die gespeicherte Schreibweise aelter sein kann.
+    let mut tx = db.begin().await?;
+    let account = Some(current_account_conn(&mut tx).await?).filter(|account| !account.is_empty());
     let events = sqlx::query_as::<_, Event>(PUSH_EVENT_SELECT_SQL)
         .bind(now_canonical)
-        .fetch_all(db)
+        .bind(&account)
+        .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
 
     let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
     let mut members_by_event: HashMap<i64, Vec<String>> = HashMap::new();
@@ -16164,5 +16303,410 @@ mod tests {
             (helper..end).contains(&hits[0]),
             "das Leeren gehoert in den Helfer"
         );
+    }
+
+    // ----- INT-11 / D-32: Rueckfrage nach einem Kontowechsel -----
+
+    const SC6_SECOND: &str = "/2/principal/";
+    const SC6_THIRD: &str = "/3/principal/";
+    const SC6_NOW: &str = "2026-01-01T00:00:00Z";
+    const SC6_ANSWER_REJECTED: &str =
+        "Die iCloud-Verbindung hat sich geändert — bitte erneut entscheiden";
+
+    /// Weiterleitung `ic-a` -> Termin 10 im ersten Konto, danach getrennt.
+    async fn sc6q_forwarded_then_disconnected(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        seed_caldav_settings(pool, fake).await;
+        sc6_set_principal(pool, SC6_PRINCIPAL).await;
+        sc6_seed_forward(pool, 1, "ic-a", 10).await;
+        disconnect_caldav_inner(pool).await.expect("disconnect");
+    }
+
+    async fn sc6q_question(pool: &sqlx::SqlitePool) -> Option<(String, i64)> {
+        icloud_transfer_question_at(pool, SC6_NOW)
+            .await
+            .expect("question")
+            .map(|q| (q.account, q.count))
+    }
+
+    async fn sc6q_answer(pool: &sqlx::SqlitePool, account: &str, allow: bool) -> u64 {
+        answer_icloud_transfer_inner(pool, account, allow)
+            .await
+            .expect("answer")
+    }
+
+    async fn sc6q_pushable(pool: &sqlx::SqlitePool) -> Vec<i64> {
+        let mut ids: Vec<i64> = load_events_for_push_at(pool, SC6_NOW)
+            .await
+            .expect("load events")
+            .iter()
+            .map(|(event, _)| event.id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    async fn sc6q_insert_detached(
+        pool: &sqlx::SqlitePool,
+        bc_id: i64,
+        account: Option<&str>,
+        transfer_account: Option<&str>,
+        transfer_allowed: Option<i64>,
+    ) {
+        insert_event(pool, bc_id, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+        sqlx::query(
+            "INSERT INTO icloud_event_forwards_detached \
+             (bandcal_event_id, icloud_uid, detached_at, account, transfer_account, \
+              transfer_allowed) \
+             VALUES (?, ?, '2026-01-01T00:00:00Z', ?, ?, ?)",
+        )
+        .bind(bc_id)
+        .bind(format!("ic-{bc_id}"))
+        .bind(account)
+        .bind(transfer_account)
+        .bind(transfer_allowed)
+        .execute(pool)
+        .await
+        .expect("insert detached");
+    }
+
+    #[test]
+    fn sc6_question_only_for_other_account() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6q_forwarded_then_disconnected(&pool, &fake).await;
+            assert_eq!(sc6q_question(&pool).await, None, "nicht verbunden");
+
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+            assert_eq!(sc6q_question(&pool).await, None, "selbes Konto");
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+            assert_eq!(
+                sc6q_question(&pool).await,
+                Some((SC6_SECOND.to_string(), 1))
+            );
+
+            sqlx::query("UPDATE settings SET caldav_connected = 0 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("mark disconnected");
+            assert_eq!(
+                sc6q_question(&pool).await,
+                None,
+                "Konto da, nicht verbunden"
+            );
+
+            sqlx::query("UPDATE settings SET caldav_connected = 1 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("mark connected");
+            sc6_set_principal(&pool, "").await;
+            assert_eq!(sc6q_question(&pool).await, None, "Konto unbekannt");
+        });
+    }
+
+    #[test]
+    fn sc6_question_ignores_past_and_cancelled() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            sc6_seed_forward(&pool, 1, "ic-a", 10).await;
+            sc6_seed_forward(&pool, 2, "ic-b", 11).await;
+            sc6_seed_forward(&pool, 3, "ic-c", 12).await;
+            sqlx::query(
+                "UPDATE events SET start_at = '2020-01-01T18:00:00Z', \
+                 end_at = '2020-01-01T22:00:00Z' WHERE id = 11",
+            )
+            .execute(&pool)
+            .await
+            .expect("past event");
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 12")
+                .execute(&pool)
+                .await
+                .expect("cancelled event");
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+
+            assert_eq!(
+                sc6q_question(&pool).await,
+                Some((SC6_SECOND.to_string(), 1)),
+                "nur der kommende, nicht abgesagte Termin"
+            );
+            // Ende genau "jetzt" zaehlt noch, eine Sekunde spaeter nicht mehr.
+            let at_end = icloud_transfer_question_at(&pool, CAL13_END)
+                .await
+                .expect("question");
+            assert_eq!(at_end.map(|q| q.count), Some(1));
+            let after_end = icloud_transfer_question_at(&pool, "2099-06-01T22:00:01Z")
+                .await
+                .expect("question");
+            assert_eq!(after_end, None);
+        });
+    }
+
+    /// Alle 27 Kombinationen aus Herkunftskonto, Antwortkonto und Antwort.
+    #[test]
+    fn sc6_unanswered_is_never_pushed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            sc6_set_principal(&pool, SC6_SECOND).await;
+            let accounts = [None, Some(SC6_PRINCIPAL), Some(SC6_SECOND)];
+            let answers = [None, Some(0), Some(1)];
+            let mut id = 100;
+            for account in accounts {
+                for transfer_account in accounts {
+                    for allowed in answers {
+                        sc6q_insert_detached(&pool, id, account, transfer_account, allowed).await;
+                        id += 1;
+                    }
+                }
+            }
+            assert_eq!(id, 127);
+
+            // Von Hand: 108 = (unbekannt, neu, ja), 117 = (alt, neu, ja).
+            let expected: Vec<i64> = vec![108, 117];
+            assert_eq!(sc6q_pushable(&pool).await, expected);
+
+            // Ohne bekanntes Konto wird nichts Abgetrenntes uebertragen.
+            sc6_set_principal(&pool, "").await;
+            assert_eq!(sc6q_pushable(&pool).await, Vec::<i64>::new());
+
+            // Aeltere Schreibweise desselben Kontos: dasselbe Ergebnis.
+            sc6_set_principal(&pool, "https://p02-caldav.icloud.com/2/principal/").await;
+            assert_eq!(sc6q_pushable(&pool).await, expected);
+        });
+    }
+
+    #[test]
+    fn sc6_answer_yes_pushes_once() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6q_forwarded_then_disconnected(&pool, &fake).await;
+            sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+            assert_eq!(
+                sc6q_pushable(&pool).await,
+                Vec::<i64>::new(),
+                "ohne Antwort"
+            );
+
+            assert_eq!(sc6q_answer(&pool, SC6_SECOND, true).await, 1);
+            assert_eq!(sc6q_question(&pool).await, None);
+            let remote = FakeRemote::new();
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(remote.event_put_ids(), vec![10]);
+            cal13_push(&pool, &remote, false).await;
+            assert_eq!(
+                remote.event_put_ids(),
+                vec![10],
+                "zweiter Lauf legt nichts an"
+            );
+
+            assert_eq!(sc6q_answer(&pool, SC6_SECOND, true).await, 0);
+            assert_eq!(sc6q_answer(&pool, SC6_SECOND, false).await, 0);
+            assert_eq!(sc6q_pushable(&pool).await, vec![10]);
+        });
+    }
+
+    #[test]
+    fn sc6_answer_no_keeps_silent() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6q_forwarded_then_disconnected(&pool, &fake).await;
+            sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+            assert!(
+                sc6q_question(&pool).await.is_some(),
+                "Frage vor der Antwort"
+            );
+
+            assert_eq!(sc6q_answer(&pool, SC6_SECOND, false).await, 1);
+            assert_eq!(sc6q_question(&pool).await, None);
+            let remote = FakeRemote::new();
+            cal13_push(&pool, &remote, true).await;
+            assert_eq!(remote.event_put_ids(), Vec::<i64>::new());
+            assert_eq!(sc6q_answer(&pool, SC6_SECOND, true).await, 0);
+            assert_eq!(sc6q_pushable(&pool).await, Vec::<i64>::new());
+
+            // Erneut mit demselben Konto verbunden: die Antwort steht noch.
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+            assert_eq!(sc6q_question(&pool).await, None);
+            assert_eq!(sc6q_pushable(&pool).await, Vec::<i64>::new());
+        });
+    }
+
+    #[test]
+    fn sc6_answer_is_per_account() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6q_forwarded_then_disconnected(&pool, &fake).await;
+            sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+            assert_eq!(sc6q_answer(&pool, SC6_SECOND, true).await, 1);
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sc6_block_reconnect(&pool, &fake, SC6_THIRD).await;
+            assert_eq!(sc6q_question(&pool).await, Some((SC6_THIRD.to_string(), 1)));
+            assert_eq!(sc6q_pushable(&pool).await, Vec::<i64>::new());
+            assert_eq!(sc6q_answer(&pool, SC6_THIRD, true).await, 1);
+            assert_eq!(sc6q_pushable(&pool).await, vec![10]);
+        });
+    }
+
+    /// D-22/D-32 (Naht): nach Ja wie nach Nein bringt die Rueckkehr zum alten
+    /// Konto weder ein Duplikat noch einen Push.
+    #[test]
+    fn sc6_return_to_old_account_after_answer() {
+        block_on(async {
+            for allow in [true, false] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                sc6q_forwarded_then_disconnected(&pool, &fake).await;
+                sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+                assert_eq!(sc6q_answer(&pool, SC6_SECOND, allow).await, 1);
+                let second = FakeRemote::new();
+                cal13_push(&pool, &second, false).await;
+                let pushed = if allow { vec![10] } else { Vec::new() };
+                assert_eq!(second.event_put_ids(), pushed, "allow={allow}");
+
+                disconnect_caldav_inner(&pool).await.expect("disconnect");
+                // Ohne Sync verbinden, um den Stand vor dem Wiederanhaengen zu sehen.
+                sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+                switch_event_calendar_inner(&pool, "/cal/", "Band")
+                    .await
+                    .expect("select calendar");
+                assert_eq!(sc6q_question(&pool).await, None, "allow={allow}");
+                assert_eq!(
+                    sc6q_pushable(&pool).await,
+                    Vec::<i64>::new(),
+                    "schon vor dem Wiederanhaengen, allow={allow}"
+                );
+
+                // Erst der Kalender des alten Kontos listet die Quelle wieder.
+                fake.set_report(&[("ic-a", "Gig")]);
+                sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+                assert_eq!(count_table(&pool, "events").await, 1, "allow={allow}");
+                let forwarded: Vec<i64> =
+                    sqlx::query_scalar("SELECT bandcal_event_id FROM icloud_event_forwards")
+                        .fetch_all(&pool)
+                        .await
+                        .expect("forwards");
+                assert_eq!(forwarded, vec![10], "allow={allow}");
+                assert_eq!(
+                    count_table(&pool, "icloud_event_forwards_detached").await,
+                    0
+                );
+                let back = FakeRemote::new();
+                cal13_push(&pool, &back, true).await;
+                assert_eq!(back.event_put_ids(), Vec::<i64>::new(), "allow={allow}");
+            }
+        });
+    }
+
+    #[test]
+    fn sc6_answer_rejects_changed_account() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6q_forwarded_then_disconnected(&pool, &fake).await;
+            sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
+            let asked = sc6q_question(&pool).await.expect("question").0;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sc6_block_reconnect(&pool, &fake, SC6_THIRD).await;
+            let untouched = vec![(10, Some(SC6_PRINCIPAL.to_string()), None, None)];
+
+            let err = answer_icloud_transfer_inner(&pool, &asked, true)
+                .await
+                .expect_err("anderes Konto");
+            assert_eq!(err.to_string(), SC6_ANSWER_REJECTED);
+            assert_eq!(sc6_origins(&pool).await, untouched);
+
+            sqlx::query("UPDATE settings SET caldav_connected = 0 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("mark disconnected");
+            answer_icloud_transfer_inner(&pool, SC6_THIRD, true)
+                .await
+                .expect_err("nicht verbunden");
+
+            sqlx::query("UPDATE settings SET caldav_connected = 1 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("mark connected");
+            sc6_set_principal(&pool, "").await;
+            answer_icloud_transfer_inner(&pool, "", true)
+                .await
+                .expect_err("leer ist nie dasselbe Konto");
+            assert_eq!(sc6_origins(&pool).await, untouched);
+        });
+    }
+
+    /// Bestandszeilen und Einstellung in aelterer Schreibweise (Migration 10-12):
+    /// beim selben Konto keine Frage, nach "Ja" wird wirklich uebertragen.
+    #[test]
+    fn sc6_question_raw_principal_form() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            let old_raw = "https://p01-caldav.icloud.com/1/principal/";
+            sc6_set_principal(&pool, old_raw).await;
+            sc6q_insert_detached(&pool, 10, Some(old_raw), None, None).await;
+            assert_eq!(sc6q_question(&pool).await, None, "selbes Konto");
+
+            sc6_set_principal(&pool, "https://p02-caldav.icloud.com/2/principal/").await;
+            assert_eq!(
+                sc6q_question(&pool).await,
+                Some((SC6_SECOND.to_string(), 1))
+            );
+            assert_eq!(sc6q_answer(&pool, SC6_SECOND, true).await, 1);
+            assert_eq!(sc6q_pushable(&pool).await, vec![10]);
+        });
+    }
+
+    /// Die Oberflaeche erreicht beide Commands nur ueber `generate_handler!`.
+    #[test]
+    fn sc6_transfer_commands_registered() {
+        let src = include_str!("../lib.rs").replace("\r\n", "\n");
+        let start = src.find("generate_handler![").expect("handler list");
+        let len = src[start..].find("])").expect("end of handler list");
+        let list = &src[start..start + len];
+        for command in ["get_icloud_transfer_question", "answer_icloud_transfer"] {
+            let entry = format!("commands::caldav::{command},");
+            assert!(list.lines().any(|line| line.trim() == entry), "{command}");
+        }
+    }
+
+    #[test]
+    fn sc6_question_serializes_account_and_count() {
+        let question = IcloudTransferQuestion {
+            account: SC6_SECOND.to_string(),
+            count: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(question).expect("serialize"),
+            serde_json::json!({ "account": "/2/principal/", "count": 2 })
+        );
+    }
+
+    /// Bestandszeile in aelterer Schreibweise, deren Einstellung das Trennen
+    /// schon geleert hat: nach dem Neuverbinden trotzdem dasselbe Konto.
+    #[test]
+    fn sc6_question_raw_row_after_disconnect() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            let old_raw = "https://p01-caldav.icloud.com/1/principal/";
+            sc6q_insert_detached(&pool, 10, Some(old_raw), None, None).await;
+            assert_eq!(sc6q_question(&pool).await, None, "selbes Konto");
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(10, Some(SC6_PRINCIPAL.to_string()), None, None)]
+            );
+        });
     }
 }

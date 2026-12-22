@@ -489,6 +489,12 @@ export interface ICloudChangeInfo {
   changedFields: string[];
 }
 
+/** D-32: Termine aus einem anderen iCloud-Konto, über die noch nicht entschieden ist. */
+export interface IcloudTransferQuestion {
+  account: string;
+  count: number;
+}
+
 export interface PushCaldavResult {
   pushed: number;
   deleted: number;
@@ -809,6 +815,14 @@ export const api = {
   /** D-06: true, solange nach dem Update noch kein vollstaendiger CalDAV-Re-Push
    *  durchgelaufen ist (nur full_sync loescht das Flag). */
   getCaldavRepushPending: (): Promise<boolean> => invoke('get_caldav_repush_pending'),
+  /** D-32: offene Rückfrage nach einem Kontowechsel, sonst null. `account` dient
+   *  nur der Antwort und gehört weder in Toasts noch in Logs. */
+  getIcloudTransferQuestion: (): Promise<IcloudTransferQuestion | null> =>
+    invoke('get_icloud_transfer_question'),
+  /** D-32: true = beim nächsten Push übertragen, false = nie. Liefert die Zahl
+   *  der beantworteten Termine. */
+  answerIcloudTransfer: (account: string, allow: boolean): Promise<number> =>
+    invoke('answer_icloud_transfer', { account, allow }),
 };
 
 // ---------------------------------------------------------------------------
