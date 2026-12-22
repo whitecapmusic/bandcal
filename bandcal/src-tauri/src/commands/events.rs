@@ -80,7 +80,7 @@ fn validate_event_status(
 ///   (icloud_events behaelt den Wert bis zum naechsten vollen REPORT) und per
 ///   BatchForwardDialog an `create_event` weitergereicht. Dieses exakte Muster
 ///   wird auf `<Starttag>T23:59:59.000Z` normalisiert statt abgelehnt.
-fn validate_event_input(
+pub(crate) fn validate_event_input(
     title: &str,
     start_at: &str,
     end_at: &str,

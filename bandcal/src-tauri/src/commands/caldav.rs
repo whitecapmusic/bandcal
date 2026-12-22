@@ -1,6 +1,6 @@
 use crate::caldav;
-use crate::commands::events::{create_event_inner, Event};
-use crate::dateutil::{format_utc_canonical, SyncWindow};
+use crate::commands::events::{validate_event_input, Event};
+use crate::dateutil::{format_utc_canonical, normalize_datetime_to_canonical, SyncWindow};
 use crate::{
     db::AppState,
     error::{AppError, Result},
@@ -3618,8 +3618,11 @@ struct ForwardedEventFields {
     recipient_ids: Vec<i64>,
 }
 
+/// D-23: legt aus einem iCloud-Termin einen BandCal-Termin an (Status Option) und
+/// verknuepft beides in einer Transaktion. Lehnt ab, wenn die Quelle schon
+/// vergeben ist. Gibt die id des neuen Termins zurueck.
 #[tauri::command]
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_event_from_icloud(
     state: State<'_, AppState>,
     icloud_event_id: i64,
@@ -3651,24 +3654,200 @@ pub async fn create_event_from_icloud(
 async fn create_event_from_icloud_inner(
     db: &sqlx::SqlitePool,
     icloud_event_id: i64,
-    fields: ForwardedEventFields,
+    mut fields: ForwardedEventFields,
 ) -> Result<i64> {
-    let event_id = create_event_inner(
-        db,
+    log::info!(
+        "Event aus iCloud Event {} erstellt: {} ({})",
+        icloud_event_id,
         fields.title,
-        fields.start_at,
-        fields.end_at,
-        fields.location,
-        fields.description,
-        fields.manager_notes,
+        fields.event_type
+    );
+
+    // Wie `create_event`: pruefen vor der Transaktion, kanonisch speichern.
+    let end_at = validate_event_input(
+        &fields.title,
+        &fields.start_at,
+        &fields.end_at,
         fields.all_day,
-        fields.event_type,
-        "TENTATIVE".to_string(),
-        fields.recipient_ids,
+    )?;
+    fields.start_at = normalize_datetime_to_canonical(&fields.start_at);
+    fields.end_at = normalize_datetime_to_canonical(&end_at);
+    let member_ids: Vec<i64> = fields
+        .recipient_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<i64>>()
+        .into_iter()
+        .collect();
+
+    let mut tx = db.begin().await?;
+    let created = insert_event_for_source_conn(
+        &mut tx,
+        icloud_event_id,
+        &member_ids,
+        SourceOrigin::Manual(&fields),
     )
     .await?;
-    forward_icloud_event_inner(db, icloud_event_id, event_id).await?;
+    let Some(event_id) = created else {
+        tx.rollback().await?;
+        return Err(AppError::Other(
+            source_rejection_reason(db, icloud_event_id).await?,
+        ));
+    };
+    tx.commit().await?;
     Ok(event_id)
+}
+
+/// Woher der Termin kommt, den [`insert_event_for_source_conn`] anlegt.
+enum SourceOrigin<'a> {
+    /// Auto-Import: Felder aus der iCloud-Zeile, Typ Gig, eine Import-Sperre
+    /// fuer `account` (leer = unbekannt) haelt ihn auf (D-37).
+    #[allow(dead_code)]
+    Auto { account: &'a str },
+    /// Der Nutzer leitet selbst weiter: seine geprueften Felder, die Sperren der
+    /// UID fallen (D-37).
+    Manual(&'a ForwardedEventFields),
+}
+
+/// D-37: keine Import-Sperre fuer die iCloud-Zeile `ie`. `?1` ist das
+/// normalisierte aktuelle Konto; ist eine der beiden Seiten unbekannt (leer),
+/// sperrt sie immer.
+macro_rules! source_not_blocked {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM icloud_import_blocks b \
+         WHERE b.icloud_uid = ie.uid AND (?1 = '' OR b.account = '' OR b.account = ?1))"
+    };
+}
+
+/// D-23: aus der iCloud-Zeile `ie` darf noch ein Termin werden. Eigene UIDs
+/// (`substr` statt `LIKE`: gross/klein wie `ends_with`), jede Weiterleitung auch
+/// unterdrueckt, abgetrennt gemerkte und zur Loeschung vorgemerkte fallen raus.
+macro_rules! source_is_free {
+    () => {
+        "substr(ie.uid, -12) <> '@bandcal.app' \
+         AND NOT EXISTS (SELECT 1 FROM icloud_event_forwards f WHERE f.icloud_event_id = ie.id) \
+         AND NOT EXISTS (SELECT 1 FROM icloud_event_forwards_detached d WHERE d.icloud_uid = ie.uid) \
+         AND NOT EXISTS (SELECT 1 FROM caldav_source_tombstones t WHERE t.icloud_uid = ie.uid)"
+    };
+}
+
+/// D-23: legt aus der iCloud-Quelle hoechstens einen Termin an (Option, Sequenz 0,
+/// neue UUID), weist die Mitglieder zu und verknuepft ihn. `None`: die Quelle ist
+/// vergeben, gesperrt oder weg, nichts geschrieben. Der Aufrufer stellt die
+/// Transaktion und ruft dies als erste Anweisung: weil sie schreibt, sieht die
+/// Bedingung den neuesten Stand, und andere Schreiber warten bis zum Commit.
+async fn insert_event_for_source_conn(
+    conn: &mut sqlx::SqliteConnection,
+    icloud_event_id: i64,
+    member_ids: &[i64],
+    origin: SourceOrigin<'_>,
+) -> Result<Option<i64>> {
+    let uid = uuid::Uuid::new_v4().to_string();
+    let insert = match origin {
+        SourceOrigin::Auto { account } => sqlx::query(concat!(
+            "INSERT INTO events (uid, title, start_at, end_at, location, description, \
+             all_day, event_type, status, sequence) \
+             SELECT ?3, ie.title, ie.start_at, ie.end_at, ie.location, ie.description, \
+             ie.all_day, 'Gig', 'TENTATIVE', 0 \
+             FROM icloud_events ie WHERE ie.id = ?2 AND ",
+            source_is_free!(),
+            " AND ",
+            source_not_blocked!()
+        ))
+        .bind(account)
+        .bind(icloud_event_id)
+        .bind(&uid),
+        SourceOrigin::Manual(fields) => sqlx::query(concat!(
+            "INSERT INTO events (uid, title, start_at, end_at, location, description, \
+             manager_notes, all_day, event_type, status, sequence) \
+             SELECT ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'TENTATIVE', 0 \
+             FROM icloud_events ie WHERE ie.id = ?1 AND ",
+            source_is_free!()
+        ))
+        .bind(icloud_event_id)
+        .bind(&uid)
+        .bind(&fields.title)
+        .bind(&fields.start_at)
+        .bind(&fields.end_at)
+        .bind(&fields.location)
+        .bind(&fields.description)
+        .bind(&fields.manager_notes)
+        .bind(fields.all_day)
+        .bind(&fields.event_type),
+    };
+    let inserted = insert.execute(&mut *conn).await?;
+    // Ohne Zeile waere `last_insert_rowid` die eines frueheren INSERT.
+    if inserted.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let event_id = inserted.last_insert_rowid();
+
+    for member_id in member_ids {
+        sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
+            .bind(event_id)
+            .bind(member_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO icloud_event_forwards \
+         (icloud_event_id, bandcal_event_id, source_etag, source_title, source_start_at, \
+          source_end_at, source_location, source_description) \
+         SELECT id, ?1, etag, title, start_at, end_at, location, description \
+         FROM icloud_events WHERE id = ?2",
+    )
+    .bind(event_id)
+    .bind(icloud_event_id)
+    .execute(&mut *conn)
+    .await?;
+
+    if matches!(origin, SourceOrigin::Manual(_)) {
+        let source_uid: String = sqlx::query_scalar("SELECT uid FROM icloud_events WHERE id = ?")
+            .bind(icloud_event_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        clear_import_block_conn(conn, &source_uid).await?;
+    }
+
+    Ok(Some(event_id))
+}
+
+/// Meldung zur Ablehnung von [`insert_event_for_source_conn`]; liest erst nach
+/// dem Rollback und entscheidet nichts.
+async fn source_rejection_reason(db: &sqlx::SqlitePool, icloud_event_id: i64) -> Result<String> {
+    let row = sqlx::query(
+        "SELECT substr(ie.uid, -12) = '@bandcal.app' AS own, \
+         EXISTS (SELECT 1 FROM icloud_event_forwards f \
+             WHERE f.icloud_event_id = ie.id AND f.suppressed_at IS NOT NULL) AS suppressed, \
+         EXISTS (SELECT 1 FROM icloud_event_forwards f \
+             WHERE f.icloud_event_id = ie.id) AS forwarded, \
+         EXISTS (SELECT 1 FROM icloud_event_forwards_detached d \
+             WHERE d.icloud_uid = ie.uid) AS detached, \
+         EXISTS (SELECT 1 FROM caldav_source_tombstones t \
+             WHERE t.icloud_uid = ie.uid) AS tombstoned \
+         FROM icloud_events ie WHERE ie.id = ?",
+    )
+    .bind(icloud_event_id)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(format!("iCloud-Event {} nicht gefunden", icloud_event_id));
+    };
+    let reason = if row.get("own") {
+        "Dieser iCloud-Termin wurde von BandCal selbst angelegt und lässt sich nicht übernehmen"
+    } else if row.get("suppressed") {
+        "Dieser iCloud-Termin gehört zu einem abgesagten BandCal-Termin und lässt sich nicht erneut übernehmen"
+    } else if row.get("forwarded") {
+        "Dieser iCloud-Termin wurde bereits in BandCal übernommen"
+    } else if row.get("detached") {
+        "Dieser iCloud-Termin ist noch mit einem BandCal-Termin aus einem früheren Kalender oder Konto verknüpft"
+    } else if row.get("tombstoned") {
+        "Dieser iCloud-Termin ist zur Löschung vorgemerkt"
+    } else {
+        "Dieser iCloud-Termin kann gerade nicht übernommen werden, bitte erneut versuchen"
+    };
+    Ok(reason.to_string())
 }
 
 /// Check for changes in iCloud source events that have been forwarded.
@@ -5229,6 +5408,7 @@ pub(crate) async fn run_segment_push<R: caldav::push::PushRemote>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::events::create_event_inner;
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::Row;
 
