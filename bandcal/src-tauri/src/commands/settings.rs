@@ -1478,7 +1478,7 @@ pub(crate) fn classify_path_change_result(
         Ok(()) => PathChangeOutcome::Done,
         Err(PostCloseError::RenameFailed { path, source }) => PathChangeOutcome::MustRestart {
             message: format!(
-                "Die Datenbank konnte nach dem Schließen des Datenbank-Pools nicht an ihren endgültigen Ort verschoben werden ({}): {}",
+                "Die Datenbank konnte nach dem Schließen des Datenbank-Pools nicht an ihren endgültigen Ort verschoben werden ({}). Die bisherigen Daten sind unverändert. {}",
                 path.display(),
                 source
             ),
@@ -1699,9 +1699,10 @@ pub(crate) async fn close_and_copy_db(
 ///
 /// Erst den App-Pool schließen, dann die geschlossene Datenbank sichern: die
 /// Sicherung enthält so auch alles, was bis zum Schließen gespeichert wurde.
-/// Danach Rotation, Umbenennen der vorbereiteten Kopie `staged_part` auf
-/// `db_path` und Aufräumen von WAL/SHM. Scheitert die Sicherung, bleibt
-/// `db_path` unberührt und `staged_part` verschwindet; rotiert wird dann nicht.
+/// Danach Umbenennen der vorbereiteten Kopie `staged_part` auf `db_path`,
+/// Aufräumen von WAL/SHM und zuletzt die Rotation. Scheitert die Sicherung oder
+/// das Umbenennen, bleibt `db_path` unberührt und `staged_part` verschwindet;
+/// rotiert wird dann nicht.
 /// Jeder Fehler endet beim Aufrufer im Neustart (D-08).
 pub(crate) async fn close_backup_and_promote(
     pool: &sqlx::SqlitePool,
@@ -1734,12 +1735,19 @@ pub(crate) async fn close_backup_and_promote(
     }
     log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
 
-    // D-24: nach der neuen Sicherung rotieren, so bleiben genau BACKUP_KEEP.
-    // Die Quelle liegt schon in `staged_part` und kann hier nicht verloren gehen.
-    let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
-
-    promote_part_file(staged_part, db_path)?;
+    if let Err(e) = promote_part_file(staged_part, db_path) {
+        // `db_path` ist unverändert, die neue Sicherung also überflüssig. Bliebe
+        // sie liegen, verdrängte jeder Fehlversuch eine ältere Sicherung.
+        if db_path.exists() {
+            let _ = std::fs::remove_file(&backup_path);
+        }
+        return Err(e);
+    }
     remove_wal_shm_siblings(db_path);
+
+    // D-24: nach der neuen Sicherung rotieren, so bleiben genau BACKUP_KEEP.
+    // Erst nach dem Austausch: die Quelle kann selbst die älteste Sicherung sein.
+    let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
     Ok(())
 }
 
@@ -5318,6 +5326,42 @@ mod tests {
             let backups = collect_backup_files(&data_dir).expect("collect backups");
             assert_eq!(backups.len(), BACKUP_KEEP, "Sicherungen: {backups:?}");
             assert_eq!(numbers_in(&backups[0].0).await, vec![7]);
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    /// Scheitert erst der Austausch, darf keine Sicherung verloren sein, auch
+    /// nicht die älteste, aus der gerade wiederhergestellt werden sollte.
+    #[test]
+    fn int10_failed_promote_keeps_all_backups() {
+        block_on(async {
+            let data_dir = int10_dir("failed_promote");
+            let db_path = data_dir.join("bandcal.sqlite");
+            let source = data_dir.join(format!("{BACKUP_PREFIX}20200101-100000"));
+            int10_db_with_number(&source, 42).await;
+            for n in 1..BACKUP_KEEP {
+                let newer = data_dir.join(format!("{BACKUP_PREFIX}20200101-10000{n}"));
+                std::fs::write(newer, b"alt").expect("write newer backup");
+            }
+            let before = collect_backup_files(&data_dir).expect("collect backups");
+            int10_db_with_number(&db_path, 7).await;
+            let pool = raw_file_pool(&db_path).await;
+            // Ohne vorbereitete Kopie scheitert genau das Umbenennen.
+            let missing = data_dir.join("fehlt.part");
+
+            let error = close_backup_and_promote(&pool, &db_path, &missing, &data_dir)
+                .await
+                .expect_err("Austausch muss scheitern");
+
+            assert!(
+                matches!(error, PostCloseError::RenameFailed { .. }),
+                "RenameFailed erwartet: {error:?}"
+            );
+            assert_eq!(numbers_in(&db_path).await, vec![7], "alter Stand verändert");
+            assert_eq!(numbers_in(&source).await, vec![42], "Quelle verloren");
+            let after = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(after.len(), before.len(), "Sicherungen: {after:?}");
 
             let _ = std::fs::remove_dir_all(&data_dir);
         });
