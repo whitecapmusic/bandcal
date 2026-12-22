@@ -1680,8 +1680,8 @@ pub(crate) fn promote_part_file(
 }
 
 /// D-18: shared "checkpoint the WAL, then `VACUUM INTO` a `.part` sibling of
-/// `target`" step -- used by `finish_db_path_change` and (WR-04)
-/// `reset_db_path`. MUST run against the STILL OPEN `pool`. Like
+/// `target`" step -- used by (WR-04) `reset_db_path`. MUST run against the
+/// STILL OPEN `pool`. Like
 /// `stage_import_source`, this returns the raw `sqlx::Error` (not the crate
 /// `Result`) so each call site keeps its own German error wording. Returns
 /// the `.part` path on success.
@@ -1710,34 +1710,75 @@ pub(crate) async fn snapshot_db_to_part(
     Ok(part)
 }
 
-/// Zwischenstand (RED): Kopie bei offenem Pool, dann schließen.
+/// D-07: schreibt den Stand der GESCHLOSSENEN Datenbank `source` per
+/// `VACUUM INTO` in die `.part` neben `target` und gibt deren Pfad zurück.
+///
+/// Eigene Verbindung, nicht schreibgeschützt (ein übrig gebliebenes WAL muss
+/// eingespielt werden können) und ohne gesetzten journal_mode. Nie
+/// `copy_db_file_with_wal`: dessen Rohkopie kann Pager-Zustände zerreißen.
+/// Bei einem Fehler bleiben weder die `.part` noch deren `-journal` zurück.
+pub(crate) async fn snapshot_closed_db_to_part(
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, sqlx::Error> {
+    // VACUUM INTO scheitert an einem vorhandenen Ziel (L-5).
+    let part = part_path_for(target);
+    let _ = std::fs::remove_file(&part);
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(source)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let result = sqlx::query("VACUUM INTO ?")
+        .bind(part.to_string_lossy().to_string())
+        .execute(&pool)
+        .await;
+    // Vor jedem Löschen und Umbenennen schließen, sonst hält Windows die Datei.
+    pool.close().await;
+
+    if let Err(e) = result {
+        let mut journal = part.clone().into_os_string();
+        journal.push("-journal");
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(journal);
+        return Err(e);
+    }
+    Ok(part)
+}
+
+/// D-07: erst den App-Pool schließen, dann kopieren.
+///
+/// `close()` wartet auf alle ausgeliehenen Verbindungen, eine offene
+/// Transaktion wird also noch abgeschlossen; jeder spätere Schreibversuch
+/// bekommt einen Fehler. Danach ist der Pool tot: ein Fehler kommt als
+/// `PostCloseError` zurück und endet beim Aufrufer im Neustart (D-08).
 pub(crate) async fn close_and_copy_db(
     pool: &sqlx::SqlitePool,
     source: &std::path::Path,
     target: &std::path::Path,
 ) -> std::result::Result<std::path::PathBuf, PostCloseError> {
-    let _ = source;
-    let part = snapshot_db_to_part(pool, target)
+    pool.close().await;
+    snapshot_closed_db_to_part(source, target)
         .await
         .map_err(|e| PostCloseError::CopyFailed {
             path: target.to_path_buf(),
             message: e.to_string(),
-        })?;
-    pool.close().await;
-    Ok(part)
+        })
 }
 
-/// Shared checkpoint/close/copy/write_config/restart flow. Used by both the
+/// Shared close/copy/rename/write_config/restart flow. Used by both the
 /// non-conflict branch of `change_db_path` and the "overwrite" branch of
-/// `apply_db_path_change`, so the flow is implemented exactly once (no
-/// duplication of the Checkpoint/close/copy/write_config/restart block).
+/// `apply_db_path_change`, so the flow is implemented exactly once.
 ///
-/// D-18/D-20a: every fallible step now runs BEFORE `state.db.close()` --
-/// `data_dir` resolution and the `VACUUM INTO` snapshot onto a `.part`
-/// sibling both return a clean `Err` with the pool still open. AFTER
-/// `close()`, only the atomic `promote_part_file` rename and the
-/// `write_config` call remain, and neither may ever surface as `Err`: a
-/// failure forces the Variant-D dialog + restart instead (D-18/D-19/D-20a).
+/// D-07/D-08: nur `data_dir` wird vor dem Schließen aufgelöst (sauberes `Err`).
+/// Danach schließt `close_and_copy_db` den Pool und kopiert erst dann. Ab dem
+/// Schließen kommt nichts mehr als `Err` zurück: Kopie, Umbenennen oder Config
+/// gescheitert heißt Variant-D-Dialog und Neustart (D-18/D-19/D-20a). Die
+/// Config wird zuletzt geschrieben, bis dahin zeigt sie auf die alte,
+/// unveränderte Datenbank.
 async fn finish_db_path_change(
     app_handle: &tauri::AppHandle,
     state: &AppState,
@@ -1967,7 +2008,8 @@ pub async fn apply_db_path_change(
         "overwrite" => {
             // Timestamp-backup of the EXISTING target file (incl. a hot WAL,
             // BEFUND-02) before overwriting it. A failure returns BEFORE
-            // finish_db_path_change: pool still open, nothing changed.
+            // finish_db_path_change: pool still open, nothing changed (D-08:
+            // the target backup stays ahead of close()).
             backup_overwrite_target(&new_db_path).await?;
 
             finish_db_path_change(&app_handle, &state, new_db_path).await
@@ -4466,7 +4508,11 @@ mod tests {
     /// gelisteten Helfer.
     const APP_POOL_HELPERS: [&str; 2] = ["finish_db_path_change", "close_and_copy_db"];
     /// Funktionen, die nur einen selbst geöffneten Pool schließen.
-    const OWN_POOL: [&str; 2] = ["validate_import_source", "copy_db_file_with_wal"];
+    const OWN_POOL: [&str; 3] = [
+        "validate_import_source",
+        "copy_db_file_with_wal",
+        "snapshot_closed_db_to_part",
+    ];
 
     /// Aufrufe, die etwas auf der Platte verändern: keiner vor dem Guard.
     const WRITE_STEPS: [&str; 7] = [
@@ -4907,6 +4953,21 @@ mod tests {
             }
             assert_eq!(numbers_in(&source).await, vec![7]);
             assert!(!part_path_for(&target).exists(), "keine .part übrig");
+
+            // Scheitert VACUUM INTO mittendrin, ist die .part schon angelegt:
+            // sie muss wieder verschwinden. Dafür Seiten in der Mitte zerstören.
+            let broken = dir.join("kaputt.sqlite");
+            wal_file_pool(&broken).await.close().await;
+            let mut bytes = std::fs::read(&broken).expect("read db");
+            let start = bytes.len() / 2 / 4096 * 4096;
+            bytes[start..start + 16 * 4096].fill(0xAB);
+            std::fs::write(&broken, bytes).expect("damage db");
+            let target = dir.join("aus-kaputt.sqlite");
+
+            snapshot_closed_db_to_part(&broken, &target)
+                .await
+                .expect_err("beschädigte Quelle");
+            assert!(!part_path_for(&target).exists(), "angefangene .part übrig");
 
             pool.close().await;
             let _ = std::fs::remove_dir_all(&dir);
