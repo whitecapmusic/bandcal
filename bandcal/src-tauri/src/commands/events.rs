@@ -943,6 +943,12 @@ pub async fn cancel_and_delete_event(
 
 /// Ablauf von `cancel_and_delete_event` ohne `AppHandle`, damit Tests ihn mit
 /// eigenem Transport fahren können. Die Reihenfolge der Schritte steht am Command.
+///
+/// Der Lese-Guard des DB-Wechsel-Gates gilt für den ganzen Ablauf (D-20). Die
+/// Sendesperre reicht dafür nicht: sie ist nicht wiedereintrittsfähig
+/// (`send_cancel_core` nimmt sie selbst) und fällt mit dessen Ende, also vor
+/// Push-Kopie, Tombstone und Suppression. Reihenfolge: erst Gate, dann
+/// Sendesperre, wie beim DB-Wechsel.
 pub(crate) async fn cancel_and_delete_core(
     db: &sqlx::SqlitePool,
     emit: &(dyn Fn(&SendProgress) + Send + Sync),
@@ -951,6 +957,8 @@ pub(crate) async fn cancel_and_delete_core(
     id: i64,
     reason: Option<String>,
 ) -> Result<()> {
+    let _db_use = crate::guards::enter_db_use().await;
+
     log::info!("Termin absagen und loeschen: {}", id);
 
     // Step 1: Verify event exists and is not already CANCELLED.

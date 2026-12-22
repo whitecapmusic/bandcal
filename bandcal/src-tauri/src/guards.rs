@@ -79,9 +79,6 @@ pub(crate) async fn acquire_db_replace(
 
 /// Lese-Guard für mehrstufige Abläufe, die kein DB-Wechsel unterbrechen darf.
 /// Nie verschachteln: ein wartender Schreiber blockiert den zweiten Leser.
-// Erster Aufrufer außerhalb der Tests kommt mit Plan 10-10; dort entfällt das
-// `allow` wieder.
-#[allow(dead_code)]
 pub(crate) async fn enter_db_use() -> RwLockReadGuard<'static, ()> {
     DB_REPLACE_GATE.read().await
 }
