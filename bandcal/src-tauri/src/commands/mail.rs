@@ -258,6 +258,10 @@ async fn insert_send_log(
 /// twice. The lock is taken once at the top of each of those two entry points
 /// (they never call each other — tokio's Mutex is not reentrant) and covers
 /// guard check, SMTP send and `insert_send_log`.
+///
+/// Other holders send no mail but must not run between a send and its log row
+/// (hard delete of an event, delete of a member) or replace the database under
+/// a send (`guards::acquire_db_replace`). Always taken before `begin()` (D-04).
 static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Acquire the process-wide send lock (see `SEND_LOCK`).
