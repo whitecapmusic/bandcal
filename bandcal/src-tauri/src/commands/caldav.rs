@@ -2191,12 +2191,24 @@ pub(crate) async fn delete_own_blocker_segments<R: caldav::push::PushRemote>(
     })
 }
 
-/// Liegt `href` unterhalb von `base`? Verglichen wird die Form, die wirklich
-/// versendet wird: `reqwest::Url` loest `..` und `%2e%2e` auf, ein reiner
-/// Praefixvergleich der Rohtexte liesse solche Adressen durch.
+/// Ist `href` eine einzelne `.ics`-Datei direkt unterhalb von `base`? Die
+/// Kalenderadresse selbst zaehlt nicht: ein DELETE darauf loescht den ganzen
+/// Kalender. Erlaubt sind nur die Zeichen, aus denen BandCal seine Dateinamen
+/// baut, also auch kein `%2F`, keine Query und kein Fragment. Verglichen wird
+/// die Form, die wirklich versendet wird: `reqwest::Url` loest `..` und
+/// `%2e%2e` auf, ein reiner Praefixvergleich der Rohtexte liesse sie durch.
 fn href_is_below(href: &str, base: &str) -> bool {
     match (reqwest::Url::parse(href), reqwest::Url::parse(base)) {
-        (Ok(href), Ok(base)) => href.as_str().starts_with(base.as_str()),
+        (Ok(href), Ok(base)) => href
+            .as_str()
+            .strip_prefix(base.as_str())
+            .and_then(|file| file.strip_suffix(".ics"))
+            .is_some_and(|name| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c))
+            }),
         _ => false,
     }
 }
@@ -14714,5 +14726,40 @@ mod tests {
             assert_eq!(int11_delete_requests(&fake), 1);
             assert_eq!((result.removed, result.remaining), (1, 0));
         });
+    }
+
+    /// Ein DELETE darf nur eine einzelne Datei direkt im Kalender treffen. Die
+    /// Kalenderadresse selbst wuerde den ganzen Kalender loeschen.
+    #[test]
+    fn int11_delete_never_targets_the_calendar_itself() {
+        let base = "https://caldav.example.com/1/block/";
+        for own in [
+            "bandcal-segment-42.ics",
+            "0b1c2d3e-aaaa-4bbb-8ccc-123456789abc.ics",
+            "blocker-7@bandcal.app.ics",
+        ] {
+            assert!(href_is_below(&format!("{base}{own}"), base), "{own}");
+        }
+        for foreign in [
+            "",
+            ".",
+            "./",
+            "?x.ics",
+            "#x.ics",
+            ".ics",
+            "sub/",
+            "sub/a.ics",
+            "a.ics/",
+            "a.ics?x",
+            "a.ics#x",
+            "a%2F..%2Fb.ics",
+            "a.txt",
+            "../cal/a.ics",
+        ] {
+            assert!(
+                !href_is_below(&format!("{base}{foreign}"), base),
+                "{foreign:?}"
+            );
+        }
     }
 }
