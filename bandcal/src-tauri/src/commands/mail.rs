@@ -1637,6 +1637,9 @@ pub(crate) async fn send_invitation_core(
         + cancel_guard_failed.len()
         + request_to_send.len()
         + request_guard_failed.len();
+    // D-24: from here until the last log row, closing the window has to ask.
+    // Guard failures are never sent, so they do not count.
+    let _send_marker = crate::send_activity::begin_if(cancel_to_send.len() + request_to_send.len());
     log::info!(
         "E-Mail-Einladung senden: Event {} an {} Empfaenger ({} bereits aktuell uebersprungen)",
         event_id,
@@ -2373,6 +2376,8 @@ pub(crate) async fn send_cancel_core(
     let (to_send, skipped, guard_failed) =
         partition_recipients(db, event_id, event_seq, "CANCEL", &members, |m| m.id).await;
     let total = to_send.len() + guard_failed.len();
+    // D-24: see `send_invitation_core`. `total` would also count guard failures.
+    let _send_marker = crate::send_activity::begin_if(to_send.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -3780,6 +3785,59 @@ mod tests {
             insert_member(pool, id, name, email, role, active).await;
             insert_event_member(pool, 1, id).await;
         }
+    }
+
+    /// Records like `RecordingSender` and notes for every mail whether BandCal
+    /// counts a send as running at that moment.
+    struct ActivityProbeSender {
+        rec: RecordingSender,
+        seen: std::sync::Mutex<Vec<(String, bool)>>,
+    }
+
+    impl MailSender for ActivityProbeSender {
+        fn send<'a>(
+            &'a self,
+            msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                let active = crate::send_activity::is_active();
+                self.rec.send(msg).await?;
+                let method = self.rec.sent().last().expect("recorded").method.clone();
+                self.seen.lock().unwrap().push((method, active));
+                Ok(())
+            })
+        }
+    }
+
+    /// SC6 / D-24: while a core hands a mail to the transport, closing the
+    /// window has to ask. Reading the global state is safe here: every other
+    /// global marker is held by a core under `SEND_LOCK`, which we hold.
+    #[test]
+    fn sc6_send_core_marks_activity() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let probe = ActivityProbeSender {
+                rec: RecordingSender::new(),
+                seen: Default::default(),
+            };
+            let emit = |_: &SendProgress| {};
+
+            send_invitation_core(&pool, &emit, 1, Some(&probe), Some(&settings))
+                .await
+                .expect("invitation");
+            send_cancel_core(&pool, &emit, 1, None, true, Some(&probe), Some(&settings))
+                .await
+                .expect("cancel");
+
+            let seen = probe.seen.lock().unwrap().clone();
+            let expected: Vec<(String, bool)> = ["REQUEST", "REQUEST", "CANCEL", "CANCEL"]
+                .iter()
+                .map(|m| (m.to_string(), true))
+                .collect();
+            assert_eq!(seen, expected);
+        });
     }
 
     #[test]

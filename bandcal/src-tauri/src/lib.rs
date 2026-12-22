@@ -13,12 +13,15 @@ mod logging;
 mod native_dialog;
 mod net_safety;
 pub mod recurrence;
+mod send_activity;
 
 use db::{setup_db, AppState, StartupError};
 use native_dialog::StartupChoice;
+use send_activity::CloseDecision;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// BEFUND-01: Zeigt das beim Start versteckte Hauptfenster `main`.
 ///
@@ -56,6 +59,51 @@ fn reveal_main_window(app: &tauri::AppHandle, reload: bool) -> Result<(), String
         log::warn!("Hauptfenster set_focus() fehlgeschlagen: {}", e);
     }
     Ok(())
+}
+
+/// D-24 / SC6: Fragt nach, bevor das Fenster während eines Mailversands
+/// schließt (X, Alt+F4). Läuft in der Ereignisschleife und darf deshalb nie
+/// blockieren. ESC und X im Dialog zählen als „Weiter senden“.
+///
+/// `destroy()` löst kein weiteres `CloseRequested` aus. Größe und Position
+/// sichert das Window-State-Plugin trotzdem: Es merkt sie sich beim ersten
+/// `CloseRequested` und schreibt sie beim Beenden.
+fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+        return;
+    };
+    let decision = send_activity::close_decision();
+    if decision == CloseDecision::Close {
+        return;
+    }
+    api.prevent_close();
+    if decision == CloseDecision::Ignore {
+        return;
+    }
+    let target = window.clone();
+    window
+        .dialog()
+        .message(
+            "BandCal verschickt gerade E-Mails. Wenn du jetzt schließt, bekommen manche \
+             Mitglieder ihre Mail vielleicht nicht oder später doppelt.",
+        )
+        .title("E-Mails werden noch versendet")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Trotzdem schließen".into(),
+            "Weiter senden".into(),
+        ))
+        .parent(window)
+        .show(move |confirmed| {
+            send_activity::dialog_closed();
+            if !confirmed {
+                return;
+            }
+            if let Err(e) = target.destroy() {
+                log::error!("Fenster konnte nicht geschlossen werden: {}", e);
+                target.app_handle().exit(0);
+            }
+        });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -244,6 +292,7 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::settings::get_settings,
             commands::settings::reveal_password,
@@ -320,5 +369,53 @@ pub fn run() {
         let log_path = native_dialog::log_file_path();
         native_dialog::show_variant_e(&e.to_string(), &log_path);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// SC6 / D-24: Fensterereignis und nativer Dialog laufen ohne echte App
+    /// nicht, deshalb ein Quelltext-Scan. Er sichert: nie blockieren, das
+    /// Schließen wird vor dem Dialog verhindert, und nur „Trotzdem schließen“
+    /// (Ok, ESC und X zählen als Abbrechen) zerstört das Fenster.
+    #[test]
+    fn sc6_close_handler_never_blocks() {
+        // core.autocrlf=true: der Arbeitsbaum kann CRLF sein.
+        let src = include_str!("lib.rs").replace("\r\n", "\n");
+        // Ohne die Testhälfte, sonst träfen die Suchmuster sich selbst.
+        let prod = src
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production part");
+        assert!(
+            prod.contains(".on_window_event(on_window_event)"),
+            "Handler ist am Builder registriert"
+        );
+        let start = prod.find("\nfn on_window_event(").expect("handler present");
+        let body = &prod[start..];
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("handler must contain {needle}"))
+        };
+
+        assert!(at("send_activity::close_decision()") < at("api.prevent_close()"));
+        assert!(
+            at("api.prevent_close()") < at(".show("),
+            "erst das Schließen verhindern, dann fragen"
+        );
+        assert!(!body.contains("blocking_"), "keine blockierende Variante");
+        assert!(at(".show(") < at("send_activity::dialog_closed()"));
+        assert!(at("send_activity::dialog_closed()") < at(".destroy()"));
+
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains("OkCancelCustom(\"Trotzdemschließen\".into(),\"Weitersenden\".into()"),
+            "Ok ist „Trotzdem schließen“, Abbrechen ist „Weiter senden“"
+        );
+        assert!(
+            compact.contains("if!confirmed{return;}"),
+            "ohne Bestätigung läuft der Versand weiter"
+        );
     }
 }
