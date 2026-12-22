@@ -1493,12 +1493,18 @@ fn is_self_copy(new_path: &std::path::Path, current_path: &std::path::Path) -> b
 /// back to an `Err` return value of the command -- see
 /// `classify_path_change_result`, which forces a restart instead.
 #[derive(Debug)]
+// Jede Variante benennt den Schritt, der nach `close()` gescheitert ist.
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum PostCloseError {
     RenameFailed {
         path: std::path::PathBuf,
         source: std::io::Error,
     },
     ConfigWriteFailed {
+        message: String,
+    },
+    CopyFailed {
+        path: std::path::PathBuf,
         message: String,
     },
 }
@@ -1529,6 +1535,13 @@ pub(crate) fn classify_path_change_result(
         Err(PostCloseError::ConfigWriteFailed { message }) => PathChangeOutcome::MustRestart {
             message: format!(
                 "Die Konfiguration konnte nach dem Schließen des Datenbank-Pools nicht gespeichert werden: {}",
+                message
+            ),
+        },
+        Err(PostCloseError::CopyFailed { path, message }) => PathChangeOutcome::MustRestart {
+            message: format!(
+                "Die Datenbank konnte nicht an den neuen Ort kopiert werden ({}): {}\nDie bisherige Datenbank ist unverändert.",
+                path.display(),
                 message
             ),
         },
@@ -1666,48 +1679,75 @@ pub(crate) fn promote_part_file(
     })
 }
 
-/// D-18: shared "checkpoint the WAL, then `VACUUM INTO` a `.part` sibling of
-/// `target`" step -- used by `finish_db_path_change` and (WR-04)
-/// `reset_db_path`. MUST run against the STILL OPEN `pool`. Like
-/// `stage_import_source`, this returns the raw `sqlx::Error` (not the crate
-/// `Result`) so each call site keeps its own German error wording. Returns
-/// the `.part` path on success.
-pub(crate) async fn snapshot_db_to_part(
-    pool: &sqlx::SqlitePool,
+/// D-07: schreibt den Stand der GESCHLOSSENEN Datenbank `source` per
+/// `VACUUM INTO` in die `.part` neben `target` und gibt deren Pfad zurück.
+///
+/// Eigene Verbindung, nicht schreibgeschützt (ein übrig gebliebenes WAL muss
+/// eingespielt werden können) und ohne gesetzten journal_mode. Nie
+/// `copy_db_file_with_wal`: dessen Rohkopie kann Pager-Zustände zerreißen.
+/// Bei einem Fehler bleiben weder die `.part` noch deren `-journal` zurück.
+pub(crate) async fn snapshot_closed_db_to_part(
+    source: &std::path::Path,
     target: &std::path::Path,
 ) -> std::result::Result<std::path::PathBuf, sqlx::Error> {
-    // Flush WAL before copying.
-    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(pool)
-        .await;
-
-    // D-18: transactionally consistent snapshot onto a `.part` sibling,
-    // against the STILL OPEN pool -- replaces a raw `std::fs::copy` that
-    // would otherwise have to run AFTER `close()`. Failure here returns a
-    // clean `Err` with the pool still open, nothing has been changed yet.
-    // VACUUM INTO fails if the destination already exists (Landmine L-5) --
-    // remove any stale `.part` leftover first.
+    // VACUUM INTO scheitert an einem vorhandenen Ziel (L-5).
     let part = part_path_for(target);
     let _ = std::fs::remove_file(&part);
-    sqlx::query("VACUUM INTO ?")
-        .bind(part.to_string_lossy().to_string())
-        .execute(pool)
-        .await?;
 
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(source)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let result = sqlx::query("VACUUM INTO ?")
+        .bind(part.to_string_lossy().to_string())
+        .execute(&pool)
+        .await;
+    // Vor jedem Löschen und Umbenennen schließen, sonst hält Windows die Datei.
+    pool.close().await;
+
+    if let Err(e) = result {
+        let mut journal = part.clone().into_os_string();
+        journal.push("-journal");
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(journal);
+        return Err(e);
+    }
     Ok(part)
 }
 
-/// Shared checkpoint/close/copy/write_config/restart flow. Used by both the
-/// non-conflict branch of `change_db_path` and the "overwrite" branch of
-/// `apply_db_path_change`, so the flow is implemented exactly once (no
-/// duplication of the Checkpoint/close/copy/write_config/restart block).
+/// D-07: erst den App-Pool schließen, dann kopieren.
 ///
-/// D-18/D-20a: every fallible step now runs BEFORE `state.db.close()` --
-/// `data_dir` resolution and the `VACUUM INTO` snapshot onto a `.part`
-/// sibling both return a clean `Err` with the pool still open. AFTER
-/// `close()`, only the atomic `promote_part_file` rename and the
-/// `write_config` call remain, and neither may ever surface as `Err`: a
-/// failure forces the Variant-D dialog + restart instead (D-18/D-19/D-20a).
+/// `close()` wartet auf alle ausgeliehenen Verbindungen, eine offene
+/// Transaktion wird also noch abgeschlossen; jeder spätere Schreibversuch
+/// bekommt einen Fehler. Danach ist der Pool tot: ein Fehler kommt als
+/// `PostCloseError` zurück und endet beim Aufrufer im Neustart (D-08).
+pub(crate) async fn close_and_copy_db(
+    pool: &sqlx::SqlitePool,
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, PostCloseError> {
+    pool.close().await;
+    snapshot_closed_db_to_part(source, target)
+        .await
+        .map_err(|e| PostCloseError::CopyFailed {
+            path: target.to_path_buf(),
+            message: e.to_string(),
+        })
+}
+
+/// Shared close/copy/rename/write_config/restart flow. Used by both the
+/// non-conflict branch of `change_db_path` and the "overwrite" branch of
+/// `apply_db_path_change`, so the flow is implemented exactly once.
+///
+/// D-07/D-08: nur `data_dir` wird vor dem Schließen aufgelöst (sauberes `Err`).
+/// Danach schließt `close_and_copy_db` den Pool und kopiert erst dann. Ab dem
+/// Schließen kommt nichts mehr als `Err` zurück: Kopie, Umbenennen oder Config
+/// gescheitert heißt Variant-D-Dialog und Neustart (D-18/D-19/D-20a). Die
+/// Config wird zuletzt geschrieben, bis dahin zeigt sie auf die alte,
+/// unveränderte Datenbank.
 async fn finish_db_path_change(
     app_handle: &tauri::AppHandle,
     state: &AppState,
@@ -1721,14 +1761,16 @@ async fn finish_db_path_change(
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
-    let part = snapshot_db_to_part(&state.db, &new_db_path)
-        .await
-        .map_err(|e| AppError::Other(format!("Kopieren fehlgeschlagen: {}", e)))?;
-
-    // Close pool (release locks). Everything from here on runs with a dead
-    // pool (D-18) -- only atomic renames, write_config and the restart
-    // remain.
-    state.db.close().await;
+    let part = match close_and_copy_db(&state.db, &state.db_path, &new_db_path).await {
+        Ok(part) => part,
+        Err(post_close_err) => {
+            let message = match classify_path_change_result(Err(post_close_err)) {
+                PathChangeOutcome::MustRestart { message } => message,
+                PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+            };
+            restart_after_post_close_failure(app_handle, &message);
+        }
+    };
 
     // The config is NOT written yet at this point -- a rename failure here
     // means the app restarts with the OLD config, still pointing at the
@@ -1857,7 +1899,7 @@ pub async fn change_db_path(
 ///   same validation as `import_database` before touching anything.
 /// - `"overwrite"`: a timestamp-backup of the EXISTING target file is made
 ///   first (mirrors `import_database`'s backup pattern), then the shared
-///   checkpoint/close/copy/write_config/restart flow runs via
+///   close/copy/rename/write_config/restart flow runs via
 ///   `finish_db_path_change`. Deliberately OUT of scope for the WR-02b
 ///   validation below: this branch copies the RUNNING db over the target, so
 ///   no foreign schema is ever adopted -- `validate_import_source` would be
@@ -1935,7 +1977,8 @@ pub async fn apply_db_path_change(
         "overwrite" => {
             // Timestamp-backup of the EXISTING target file (incl. a hot WAL,
             // BEFUND-02) before overwriting it. A failure returns BEFORE
-            // finish_db_path_change: pool still open, nothing changed.
+            // finish_db_path_change: pool still open, nothing changed (D-08:
+            // the target backup stays ahead of close()).
             backup_overwrite_target(&new_db_path).await?;
 
             finish_db_path_change(&app_handle, &state, new_db_path).await
@@ -1972,63 +2015,46 @@ pub(crate) async fn backup_overwrite_target(
     Ok(backup_path)
 }
 
-/// CR-01: bündelt alles, was in `reset_db_path` VOR `state.db.close()`
-/// fehlschlagen darf -- das Zurückkopieren des aktuellen Datenstands an den
-/// Standardort (via `snapshot_db_to_part`) UND, falls dort bereits eine
-/// Datenbank liegt, deren Zeitstempel-Sicherung unter `BACKUP_PREFIX`.
+/// CR-01/D-08: sichert eine am Standardort liegende Datenbank als
+/// `bandcal.sqlite.bak-<ts>` und rotiert die Sicherungen. Läuft in
+/// `reset_db_path`, BEVOR der Pool schließt: ein Fehlschlag ist ein sauberes
+/// `Err`, nichts wurde verändert.
 ///
 /// Ohne diese Sicherung würde `promote_part_file` eine am Standardort
-/// liegende, dem laufenden Prozess unbekannte Datenbank per
-/// `std::fs::rename` ersatzlos überschreiben -- der einzige
-/// Überschreibe-Pfad des Moduls ohne vorherige Sicherung. Das
-/// `BACKUP_PREFIX`-Schema ist bewusst dasselbe wie bei `import_database`
-/// (nicht durch ein eigenes Namensschema ersetzen): nur so ist die
-/// Sicherung über `list_backups`/`restore_backup` wiederherstellbar und
-/// wird von `rotate_import_backups` rotiert.
-///
-/// Gibt den `.part`-Pfad des zurückkopierten Datenstands zurück; der
-/// Aufrufer promotet ihn erst NACH `state.db.close()`. Schlägt die
-/// Sicherung der Zieldatei fehl, wird die bereits angelegte `.part`-Datei
-/// entfernt und ein sauberes `Err` bei weiterhin lebendem Pool
-/// zurückgegeben -- nichts wurde bis dahin verändert. Die Sicherung schließt
-/// ein heißes WAL der Standard-DB ein (BEFUND-02, `copy_db_file_with_wal`).
-pub(crate) async fn prepare_default_db_restore(
-    pool: &sqlx::SqlitePool,
-    data_dir: &std::path::Path,
-) -> Result<std::path::PathBuf> {
+/// liegende, dem laufenden Prozess unbekannte Datenbank ersatzlos
+/// überschreiben. Das `BACKUP_PREFIX`-Schema ist bewusst dasselbe wie bei
+/// `import_database`: nur so ist die Sicherung über
+/// `list_backups`/`restore_backup` wiederherstellbar und wird rotiert. Sie
+/// schließt ein heißes WAL der Standard-DB ein (BEFUND-02,
+/// `copy_db_file_with_wal`).
+pub(crate) async fn backup_existing_default_db(data_dir: &std::path::Path) -> Result<()> {
     let default_db = data_dir.join("bandcal.sqlite");
     // Best-effort: der Datenordner kann in der Zwischenzeit verschwunden sein.
     let _ = std::fs::create_dir_all(data_dir);
-
-    let part = snapshot_db_to_part(pool, &default_db).await.map_err(|e| {
-        AppError::Other(format!(
-            "Zurückkopieren der Datenbank fehlgeschlagen: {}",
-            e
-        ))
-    })?;
-
-    if default_db.exists() {
-        let backup_path = data_dir.join(format!(
-            "{}{}",
-            BACKUP_PREFIX,
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
-        ));
-        if let Err(e) = copy_db_file_with_wal(&default_db, &backup_path).await {
-            let _ = std::fs::remove_file(&part);
-            return Err(AppError::Other(format!(
-                "Sicherung der vorhandenen Standard-Datenbank fehlgeschlagen: {} -- Zurücksetzen abgebrochen",
-                e
-            )));
-        }
-        log::info!(
-            "Vorhandene Standard-Datenbank vor Zurücksetzen gesichert: {}",
-            backup_path.display()
-        );
-        // D-24: rotieren NACH dem Anlegen, exakt wie in import_database.
-        let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
+    if !default_db.exists() {
+        return Ok(());
     }
 
-    Ok(part)
+    let backup_path = data_dir.join(format!(
+        "{}{}",
+        BACKUP_PREFIX,
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    copy_db_file_with_wal(&default_db, &backup_path)
+        .await
+        .map_err(|e| {
+            AppError::Other(format!(
+                "Sicherung der vorhandenen Standard-Datenbank fehlgeschlagen: {} -- Zurücksetzen abgebrochen",
+                e
+            ))
+        })?;
+    log::info!(
+        "Vorhandene Standard-Datenbank vor Zurücksetzen gesichert: {}",
+        backup_path.display()
+    );
+    // D-24: rotieren NACH dem Anlegen, exakt wie in import_database.
+    let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
+    Ok(())
 }
 
 /// Reset database path to default (app_data_dir).
@@ -2041,17 +2067,16 @@ pub(crate) async fn prepare_default_db_restore(
 /// land on stale data with no warning.
 ///
 /// CR-01: eine bereits am Standardort liegende Datenbank wird dabei nicht
-/// mehr stillschweigend überschrieben -- `prepare_default_db_restore`
+/// mehr stillschweigend überschrieben -- `backup_existing_default_db`
 /// sichert sie zuerst als `bandcal.sqlite.bak-<ts>` (über `list_backups`
 /// wiederherstellbar), bevor der zurückkopierte Stand promotet wird.
 ///
-/// D-18/D-20a: the fallible steps (resolving `data_dir`, the `snapshot_db_to_part`
-/// copy, the CR-01 target backup) run BEFORE `state.db.close()` and return a
-/// clean `Err` with the pool still open. AFTER `close()`, only the atomic
-/// `promote_part_file` rename, the best-effort WAL/SHM cleanup, and
-/// `write_config` remain -- none of those may ever surface as `Err`: a
-/// failure forces the Variant-D dialog + restart instead, exactly like
-/// `finish_db_path_change`/`import_database`.
+/// D-07/D-08: vor dem Schließen laufen nur die Auflösung von `data_dir` und
+/// die Sicherung des Ziels, beides mit sauberem `Err`. Danach schließt
+/// `close_and_copy_db` den Pool und kopiert erst dann. Ab dem Schließen kommt
+/// nichts mehr als `Err` zurück: Kopie, Umbenennen oder Config gescheitert
+/// heißt Variant-D-Dialog und Neustart. Die Config wird zuletzt geschrieben.
+/// Der Zweig „liegt schon am Standardort“ kopiert nichts.
 #[tauri::command]
 pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<()> {
     use tauri::Manager;
@@ -2080,16 +2105,22 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
         app_handle.restart();
     }
 
-    // Custom path -- bring the current data back to the default location
-    // first, sichert dabei CR-01-konform eine ggf. bereits vorhandene
-    // Standard-Datenbank. Fehlbar, pool still open -- clean Err on failure,
-    // nothing changed yet.
-    let part = prepare_default_db_restore(&state.db, &data_dir).await?;
+    // Custom path -- bring the current data back to the default location.
+    // CR-01/D-08: eine dort liegende Datenbank wird zuerst gesichert, noch vor
+    // dem Schließen; scheitert das, ist nichts verändert.
+    backup_existing_default_db(&data_dir).await?;
 
-    // Close pool (release locks). Everything from here on runs with a dead
-    // pool (D-18) -- only the atomic rename, WAL/SHM cleanup, write_config
-    // and the restart remain.
-    state.db.close().await;
+    // D-07: erst schließen, dann kopieren. Ab hier ist der Pool tot.
+    let part = match close_and_copy_db(&state.db, &state.db_path, &default_db).await {
+        Ok(part) => part,
+        Err(post_close_err) => {
+            let message = match classify_path_change_result(Err(post_close_err)) {
+                PathChangeOutcome::MustRestart { message } => message,
+                PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+            };
+            restart_after_post_close_failure(&app_handle, &message);
+        }
+    };
 
     if let Err(post_close_err) = promote_part_file(&part, &default_db) {
         let message = match classify_path_change_result(Err(post_close_err)) {
@@ -3056,6 +3087,17 @@ mod tests {
         }
 
         // Core assertion: there is no input that silently classifies as Done.
+        let copy_err = PostCloseError::CopyFailed {
+            path: std::path::PathBuf::from("C:/does/not/matter.sqlite"),
+            message: "Platte voll".to_string(),
+        };
+        match classify_path_change_result(Err(copy_err)) {
+            PathChangeOutcome::MustRestart { message } => {
+                assert!(!message.is_empty(), "restart message must not be empty");
+            }
+            PathChangeOutcome::Done => panic!("Err must never classify as Done"),
+        }
+
         match classify_path_change_result(Ok(())) {
             PathChangeOutcome::Done => {}
             other => panic!("Ok(()) must classify as Done, got {:?}", other),
@@ -3251,21 +3293,19 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // WR-04/CR-01: prepare_default_db_restore -- eine am Standardort
+    // WR-04/CR-01: Zurücksetzen auf den Standardort -- eine dort
     // liegende, dem Prozess unbekannte Datenbank ueberlebt den Reset als
     // Sicherung.
     // ---------------------------------------------------------------------
 
-    /// CR-01/WR-04: `prepare_default_db_restore`'s tests brauchen einen
-    /// echten dateibasierten Quell-Pool -- `VACUUM INTO` gegen einen
-    /// In-Memory-Pool (`mem_pool()`) erzeugt auf diesem SQLite-Build
-    /// nachweislich KEINE Zieldatei (`execute()` liefert `Ok` mit veraltetem
-    /// `changes`/`last_insert_rowid`, aber die Datei entsteht nie -- geprueft
-    /// sowohl mit gebundenem als auch mit literalem Parameter und einem
-    /// frischen, unbenutzten `:memory:`-Pool). Der Produktionscode ruft
-    /// `prepare_default_db_restore` ausschliesslich mit `state.db` auf, das
-    /// immer dateibasiert ist -- dieser Helfer bildet also den echten Pfad
-    /// ab, nicht `mem_pool()`.
+    /// CR-01/WR-04: die Kopier-Tests brauchen einen echten dateibasierten
+    /// Quell-Pool -- `VACUUM INTO` gegen einen In-Memory-Pool (`mem_pool()`)
+    /// erzeugt auf diesem SQLite-Build nachweislich KEINE Zieldatei
+    /// (`execute()` liefert `Ok` mit veraltetem `changes`/`last_insert_rowid`,
+    /// aber die Datei entsteht nie -- geprueft sowohl mit gebundenem als auch
+    /// mit literalem Parameter und einem frischen, unbenutzten
+    /// `:memory:`-Pool). Die App oeffnet immer eine Datei, dieser Helfer
+    /// bildet also den echten Pfad ab.
     async fn file_backed_pool(path: &std::path::Path) -> sqlx::SqlitePool {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -3284,7 +3324,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_default_db_restore_empty_target_leaves_no_backup() {
+    fn reset_restore_empty_target_leaves_no_backup() {
         block_on(async {
             let data_dir = std::env::temp_dir().join(format!(
                 "bandcal_test_reset_default_empty_{}",
@@ -3295,9 +3335,12 @@ mod tests {
             let source_db = data_dir.join("source.sqlite");
             let pool = file_backed_pool(&source_db).await;
 
-            let part = prepare_default_db_restore(&pool, &data_dir)
+            backup_existing_default_db(&data_dir)
                 .await
-                .expect("prepare_default_db_restore must succeed on an empty target");
+                .expect("backup_existing_default_db must succeed");
+            let part = close_and_copy_db(&pool, &source_db, &default_db)
+                .await
+                .expect("close_and_copy_db must succeed");
             assert!(part.exists(), ".part snapshot must exist");
 
             promote_part_file(&part, &default_db).expect("promote must succeed");
@@ -3321,7 +3364,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_default_db_restore_occupied_target_backs_up_old_content() {
+    fn reset_restore_occupied_target_backs_up_old_content() {
         block_on(async {
             let data_dir = std::env::temp_dir().join(format!(
                 "bandcal_test_reset_default_occupied_{}",
@@ -3337,9 +3380,12 @@ mod tests {
             let source_db = data_dir.join("source.sqlite");
             let pool = file_backed_pool(&source_db).await;
 
-            let part = prepare_default_db_restore(&pool, &data_dir)
+            backup_existing_default_db(&data_dir)
                 .await
-                .expect("prepare_default_db_restore must succeed on an occupied target");
+                .expect("backup_existing_default_db must succeed");
+            let part = close_and_copy_db(&pool, &source_db, &default_db)
+                .await
+                .expect("close_and_copy_db must succeed");
 
             let backups = collect_backup_files(&data_dir).expect("collect backups");
             assert_eq!(
@@ -3479,7 +3525,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_default_db_restore_backup_captures_hot_wal() {
+    fn reset_restore_backup_captures_hot_wal() {
         block_on(async {
             let data_dir = std::env::temp_dir().join(format!(
                 "bandcal_test_reset_default_hot_wal_{}",
@@ -3488,11 +3534,10 @@ mod tests {
             std::fs::create_dir_all(&data_dir).expect("create data_dir");
             let default_db = data_dir.join("bandcal.sqlite");
             write_hot_wal_fixture(&default_db, "STANDARD-WAL").await;
-            let pool = file_backed_pool(&data_dir.join("source.sqlite")).await;
 
-            prepare_default_db_restore(&pool, &data_dir)
+            backup_existing_default_db(&data_dir)
                 .await
-                .expect("prepare_default_db_restore must succeed");
+                .expect("backup_existing_default_db must succeed");
 
             let backups = collect_backup_files(&data_dir).expect("collect backups");
             assert_eq!(backups.len(), 1, "exactly one backup: {:?}", backups);
@@ -3502,13 +3547,12 @@ mod tests {
                 "die Sicherung der Standard-DB muss das heisse WAL enthalten"
             );
 
-            pool.close().await;
             let _ = std::fs::remove_dir_all(&data_dir);
         });
     }
 
     #[test]
-    fn prepare_default_db_restore_hot_wal_failure_aborts_cleanly() {
+    fn reset_restore_hot_wal_failure_aborts_cleanly() {
         block_on(async {
             let data_dir = std::env::temp_dir().join(format!(
                 "bandcal_test_reset_default_hot_wal_fail_{}",
@@ -3518,19 +3562,14 @@ mod tests {
             let default_db = data_dir.join("bandcal.sqlite");
             std::fs::write(&default_db, b"ALTBESTAND").expect("write old target");
             write_garbage_wal(&default_db);
-            let pool = file_backed_pool(&data_dir.join("source.sqlite")).await;
 
-            let err = prepare_default_db_restore(&pool, &data_dir)
+            let err = backup_existing_default_db(&data_dir)
                 .await
                 .expect_err("a failing WAL backup must abort");
             assert!(
                 err.to_string().contains("Zurücksetzen abgebrochen"),
                 "unexpected error: {}",
                 err
-            );
-            assert!(
-                !part_path_for(&default_db).exists(),
-                ".part must be removed on failure"
             );
             assert!(
                 collect_backup_files(&data_dir)
@@ -3543,12 +3582,7 @@ mod tests {
                 b"ALTBESTAND",
                 "the target must be untouched"
             );
-            sqlx::query("SELECT 1")
-                .execute(&pool)
-                .await
-                .expect("pool must still be open");
 
-            pool.close().await;
             let _ = std::fs::remove_dir_all(&data_dir);
         });
     }
@@ -3656,6 +3690,7 @@ mod tests {
                 .execute(&src_pool)
                 .await
                 .expect("insert source row");
+            src_pool.close().await;
 
             for cleanup in [false, true] {
                 let sub = dir.join(if cleanup { "mit" } else { "ohne" });
@@ -3667,7 +3702,7 @@ mod tests {
                 std::fs::write(sub.join("bandcal.sqlite-wal"), &alien_wal)
                     .expect("write target wal");
 
-                let part = snapshot_db_to_part(&src_pool, &target)
+                let part = snapshot_closed_db_to_part(&src, &target)
                     .await
                     .expect("snapshot must succeed");
                 promote_part_file(&part, &target).expect("promote must succeed");
@@ -3707,7 +3742,6 @@ mod tests {
                 }
             }
 
-            src_pool.close().await;
             let _ = std::fs::remove_dir_all(&dir);
         });
     }
@@ -4419,19 +4453,23 @@ mod tests {
         "reset_db_path",
         "restore_backup",
     ];
-    /// Helfer, die den App-Pool schließen.
-    const APP_POOL_HELPERS: [&str; 1] = ["finish_db_path_change"];
+    /// Helfer, die den App-Pool schließen, selbst oder über einen anderen
+    /// gelisteten Helfer.
+    const APP_POOL_HELPERS: [&str; 2] = ["finish_db_path_change", "close_and_copy_db"];
     /// Funktionen, die nur einen selbst geöffneten Pool schließen.
-    const OWN_POOL: [&str; 2] = ["validate_import_source", "copy_db_file_with_wal"];
+    const OWN_POOL: [&str; 3] = [
+        "validate_import_source",
+        "copy_db_file_with_wal",
+        "snapshot_closed_db_to_part",
+    ];
 
     /// Aufrufe, die etwas auf der Platte verändern: keiner vor dem Guard.
-    const WRITE_STEPS: [&str; 7] = [
+    const WRITE_STEPS: [&str; 6] = [
         "write_config(",
         "stage_import_source(",
         "snapshot_current_db(",
-        "snapshot_db_to_part(",
         "rotate_import_backups(",
-        "prepare_default_db_restore(",
+        "backup_existing_default_db(",
         "backup_overwrite_target(",
     ];
 
@@ -4571,8 +4609,13 @@ mod tests {
         let mut found = Vec::new();
         let mut closes_in_functions = 0;
         for (name, body) in &fns {
-            let closes = compact(body).matches(".close().await").count();
-            if closes == 0 {
+            let flat = compact(body);
+            let closes = flat.matches(".close().await").count();
+            let indirect = APP_POOL_HELPERS.contains(name)
+                && APP_POOL_HELPERS
+                    .iter()
+                    .any(|h| h != name && flat.contains(&format!("{h}(")));
+            if closes == 0 && !indirect {
                 continue;
             }
             closes_in_functions += closes;
@@ -4649,6 +4692,354 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- INT-10: Umzug ohne verlorene Writes (D-07/D-08) ---
+
+    fn int10_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bandcal_test_int10_{tag}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        dir
+    }
+
+    /// Datei-Pool mit den Einstellungen des App-Pools (`db.rs`: WAL,
+    /// `foreign_keys`, mehrere Verbindungen) und dem Schema der Migrationen,
+    /// dazu eine Nummerntabelle und rund 8 MB Ballast, damit eine Kopie
+    /// messbar lange läuft.
+    async fn wal_file_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .foreign_keys(true)
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+            )
+            .await
+            .expect("create WAL file pool");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        for statement in [
+            "CREATE TABLE int10_writes (n INTEGER PRIMARY KEY)",
+            "CREATE TABLE int10_ballast (data BLOB NOT NULL)",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2048) \
+             INSERT INTO int10_ballast (data) SELECT randomblob(4096) FROM c",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect("prepare int10 tables");
+        }
+        pool
+    }
+
+    struct ContinuousWriter {
+        confirmed: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+        task: tauri::async_runtime::JoinHandle<sqlx::Error>,
+    }
+
+    impl ContinuousWriter {
+        fn count(&self) -> usize {
+            self.confirmed.lock().expect("writer log").len()
+        }
+
+        /// Wartet, bis mindestens `count` Nummern bestätigt sind.
+        async fn wait_for(&self, count: usize) {
+            for _ in 0..10_000 {
+                if self.count() >= count {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            panic!(
+                "Schreiber kommt nicht voran: {} bestätigte Nummern",
+                self.count()
+            );
+        }
+
+        /// Wartet auf das Ende des Schreibers: alle bestätigten Nummern und der
+        /// Fehler, an dem er endete.
+        async fn finish(self) -> (Vec<i64>, sqlx::Error) {
+            let error = self.task.await.expect("writer task");
+            let confirmed = self.confirmed.lock().expect("writer log").clone();
+            (confirmed, error)
+        }
+    }
+
+    /// Fügt Zeilen mit fortlaufender Nummer ein, merkt sich jede mit `Ok`
+    /// bestätigte Nummer und endet beim ersten Fehler.
+    fn spawn_continuous_writer(pool: &sqlx::SqlitePool) -> ContinuousWriter {
+        let pool = pool.clone();
+        let confirmed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = confirmed.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let mut n: i64 = 0;
+            loop {
+                n += 1;
+                let insert = sqlx::query("INSERT INTO int10_writes (n) VALUES (?)")
+                    .bind(n)
+                    .execute(&pool)
+                    .await;
+                match insert {
+                    Ok(_) => log.lock().expect("writer log").push(n),
+                    Err(e) => break e,
+                }
+            }
+        });
+        ContinuousWriter { confirmed, task }
+    }
+
+    async fn numbers_in(db: &std::path::Path) -> Vec<i64> {
+        let pool = raw_file_pool(db).await;
+        let numbers: Vec<i64> = sqlx::query_scalar("SELECT n FROM int10_writes ORDER BY n")
+            .fetch_all(&pool)
+            .await
+            .expect("read int10_writes");
+        pool.close().await;
+        numbers
+    }
+
+    /// Jede bestätigte Nummer steht in `db`.
+    async fn assert_all_confirmed_in(db: &std::path::Path, confirmed: &[i64]) {
+        let copied: std::collections::HashSet<i64> = numbers_in(db).await.into_iter().collect();
+        let missing = confirmed.iter().filter(|n| !copied.contains(n)).count();
+        assert_eq!(
+            missing,
+            0,
+            "{missing} von {} bestätigten Nummern fehlen in der Kopie",
+            confirmed.len()
+        );
+    }
+
+    #[test]
+    fn int10_move_keeps_write_committed_during_move() {
+        block_on(async {
+            let dir = int10_dir("move");
+
+            let source = dir.join("alt.sqlite");
+            let pool = wal_file_pool(&source).await;
+            let writer = spawn_continuous_writer(&pool);
+            writer.wait_for(20).await;
+
+            let part = close_and_copy_db(&pool, &source, &dir.join("neu.sqlite"))
+                .await
+                .expect("Kopie");
+
+            let (confirmed, error) = writer.finish().await;
+            assert!(
+                matches!(error, sqlx::Error::PoolClosed),
+                "der Schreiber muss am geschlossenen Pool enden: {error}"
+            );
+            assert_all_confirmed_in(&part, &confirmed).await;
+
+            // Zusatzfall: eine offene Transaktion wird noch abgeschlossen.
+            let source = dir.join("offen.sqlite");
+            let pool = wal_file_pool(&source).await;
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("INSERT INTO int10_writes (n) VALUES (-1)")
+                .execute(&mut *tx)
+                .await
+                .expect("insert");
+            let commit = tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                tx.commit().await
+            });
+
+            let part = close_and_copy_db(&pool, &source, &dir.join("offen-neu.sqlite"))
+                .await
+                .expect("Kopie");
+
+            commit.await.expect("commit task").expect("commit");
+            assert_eq!(numbers_in(&part).await, vec![-1]);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn int10_copy_failure_restarts_on_old_db() {
+        block_on(async {
+            let dir = int10_dir("copy_failure");
+            let source = dir.join("alt.sqlite");
+            let target = dir.join("gibt-es-nicht").join("bandcal.sqlite");
+            let pool = wal_file_pool(&source).await;
+            sqlx::query("INSERT INTO int10_writes (n) VALUES (7)")
+                .execute(&pool)
+                .await
+                .expect("insert");
+
+            let error = close_and_copy_db(&pool, &source, &target)
+                .await
+                .expect_err("Zielordner fehlt");
+
+            let PostCloseError::CopyFailed {
+                message: ref cause, ..
+            } = error
+            else {
+                panic!("CopyFailed erwartet: {error:?}");
+            };
+            let cause = cause.clone();
+            match classify_path_change_result(Err(error)) {
+                PathChangeOutcome::MustRestart { message } => {
+                    assert!(
+                        message.contains(&target.display().to_string()),
+                        "Meldung ohne Pfad: {message}"
+                    );
+                    assert!(
+                        !cause.is_empty() && message.contains(&cause),
+                        "Meldung ohne Fehlertext: {message}"
+                    );
+                    assert!(
+                        message.contains("Die bisherige Datenbank ist unverändert."),
+                        "Meldung: {message}"
+                    );
+                }
+                PathChangeOutcome::Done => panic!("Err must never classify as Done"),
+            }
+            assert_eq!(numbers_in(&source).await, vec![7]);
+            assert!(!part_path_for(&target).exists(), "keine .part übrig");
+
+            // Scheitert VACUUM INTO mittendrin, ist die .part schon angelegt:
+            // sie muss wieder verschwinden. Dafür Seiten in der Mitte zerstören.
+            let broken = dir.join("kaputt.sqlite");
+            wal_file_pool(&broken).await.close().await;
+            let mut bytes = std::fs::read(&broken).expect("read db");
+            let start = bytes.len() / 2 / 4096 * 4096;
+            bytes[start..start + 16 * 4096].fill(0xAB);
+            std::fs::write(&broken, bytes).expect("damage db");
+            let target = dir.join("aus-kaputt.sqlite");
+
+            snapshot_closed_db_to_part(&broken, &target)
+                .await
+                .expect_err("beschädigte Quelle");
+            assert!(!part_path_for(&target).exists(), "angefangene .part übrig");
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn int10_reset_keeps_write_committed_during_move() {
+        block_on(async {
+            let data_dir = int10_dir("reset");
+            let default_db = data_dir.join("bandcal.sqlite");
+            // Kein gültiges SQLite: wird nur kopiert, so ist der Byte-Vergleich
+            // aussagekräftig.
+            std::fs::write(&default_db, b"ALTBESTAND").expect("write old target");
+            let source = data_dir.join("eigener-ort.sqlite");
+            let pool = wal_file_pool(&source).await;
+            let writer = spawn_continuous_writer(&pool);
+            writer.wait_for(20).await;
+
+            backup_existing_default_db(&data_dir)
+                .await
+                .expect("Sicherung");
+            // Die Sicherung braucht keinen geschlossenen Pool.
+            assert!(!pool.is_closed());
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 1, "genau eine Sicherung: {backups:?}");
+            assert_eq!(
+                std::fs::read(&backups[0].0).expect("read backup"),
+                b"ALTBESTAND"
+            );
+
+            let part = close_and_copy_db(&pool, &source, &default_db)
+                .await
+                .expect("Kopie");
+
+            let (confirmed, error) = writer.finish().await;
+            assert!(
+                matches!(error, sqlx::Error::PoolClosed),
+                "der Schreiber muss am geschlossenen Pool enden: {error}"
+            );
+            assert_all_confirmed_in(&part, &confirmed).await;
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    /// Rumpf des ersten Blocks hinter `head`, per Klammerzählung.
+    fn block_after<'a>(flat: &'a str, head: &str) -> &'a str {
+        let from = flat.find(head).unwrap_or_else(|| panic!("{head} fehlt"));
+        let open = from + flat[from..].find('{').expect("block start");
+        let mut depth = 0;
+        for (i, c) in flat[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return &flat[open..=open + i];
+            }
+        }
+        panic!("{head}: Block ohne Ende");
+    }
+
+    #[test]
+    fn int10_no_err_after_close() {
+        let src = production_source();
+        let fns = functions(&src);
+        let no_err = |place: &str, section: &str| {
+            assert!(!section.contains('?'), "{place}: `?` nach close()");
+            assert!(
+                !section.contains("returnErr"),
+                "{place}: `return Err` nach close()"
+            );
+        };
+
+        // Quelle der Kopie ist immer die Datei, die der App-Pool geöffnet hat.
+        for (name, call) in [
+            (
+                "finish_db_path_change",
+                "close_and_copy_db(&state.db,&state.db_path,&new_db_path)",
+            ),
+            (
+                "reset_db_path",
+                "close_and_copy_db(&state.db,&state.db_path,&default_db)",
+            ),
+        ] {
+            let flat = compact(body_of(&fns, name));
+            let at = flat
+                .find(call)
+                .unwrap_or_else(|| panic!("{name}: {call} fehlt"));
+            let after = &flat[at..];
+            no_err(name, after);
+
+            // D-08: Config zuletzt.
+            let promote = after
+                .find("promote_part_file(")
+                .unwrap_or_else(|| panic!("{name}: Umbenennen fehlt"));
+            let config = after
+                .find("write_config(")
+                .unwrap_or_else(|| panic!("{name}: write_config fehlt"));
+            assert!(promote < config, "{name}: Config vor dem Umbenennen");
+            assert!(
+                !flat[..at]
+                    .contains("write_config(&data_dir,&crate::config::DbConfig{db_path:Some"),
+                "{name}: neue Config vor der Kopie"
+            );
+        }
+
+        let reset = compact(body_of(&fns, "reset_db_path"));
+        // D-08: die Sicherung des Ziels bricht sauber ab, bevor geschlossen wird.
+        let backup = reset
+            .find("backup_existing_default_db(&data_dir).await?;")
+            .expect("reset_db_path: Sicherung mit Abbruch fehlt");
+        assert!(
+            backup < reset.find("close_and_copy_db(").expect("close_and_copy_db"),
+            "Sicherung erst nach dem Schließen"
+        );
+        // Zweig „liegt schon am Standardort“: nur bis zum Ende dieses Zweigs.
+        let branch = block_after(&reset, "if!is_custom_db_path(");
+        let close = branch
+            .find(".close().await")
+            .expect("close im ersten Zweig");
+        no_err("reset_db_path (Standardort)", &branch[close..]);
     }
 
     #[test]
