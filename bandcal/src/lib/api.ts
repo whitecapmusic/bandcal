@@ -805,6 +805,31 @@ export const api = {
   listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),
   forwardIcloudEvent: (icloudEventId: number, bandcalEventId: number): Promise<void> =>
     invoke('forward_icloud_event', { icloudEventId, bandcalEventId }),
+  /** D-23: legt den Termin an (Status Option) und verknüpft ihn in einem Schritt. */
+  createEventFromIcloud: (
+    icloudEventId: number,
+    title: string,
+    startAt: string,
+    endAt: string,
+    location: string | null,
+    description: string | null,
+    managerNotes: string | null,
+    allDay: boolean,
+    eventType: string,
+    recipientIds: number[],
+  ): Promise<number> =>
+    invoke('create_event_from_icloud', {
+      icloudEventId,
+      title,
+      startAt,
+      endAt,
+      location,
+      description,
+      managerNotes,
+      allDay,
+      eventType,
+      recipientIds,
+    }),
   checkIcloudChanges: (): Promise<ICloudChangeInfo[]> => invoke('check_icloud_changes'),
   pushBlockersToCaldav: (): Promise<PushCaldavResult> => invoke('push_blockers_to_caldav'),
   pushEventsToCaldav: (): Promise<PushCaldavResult> => invoke('push_events_to_caldav'),
