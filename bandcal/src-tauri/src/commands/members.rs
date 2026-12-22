@@ -73,24 +73,86 @@ pub async fn update_member(
     instrument: Option<String>,
     tags: Option<String>,
 ) -> Result<()> {
-    if !is_valid_email(&email) {
+    update_member_inner(&state.db, id, &name, &email, &role, instrument, tags).await
+}
+
+/// Inner implementation for `update_member` — testable via in-memory SQLite.
+///
+/// INT-12 / D-25: a rename also updates what was derived from the old name, in
+/// the same transaction:
+/// - feed blockers of this member whose title equals the old initials (the
+///   fallback for an event without SUMMARY) get the new initials. A real title
+///   that happens to equal them is renamed too and heals on the next full fetch.
+/// - `etag` / `last_modified` of this member's feeds are cleared, so the next
+///   sync fetches them in full.
+///
+/// An unknown `id` is `Ok` without effect.
+async fn update_member_inner(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    name: &str,
+    email: &str,
+    role: &str,
+    instrument: Option<String>,
+    tags: Option<String>,
+) -> Result<()> {
+    if !is_valid_email(email) {
         return Err(AppError::Other(
             "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format".to_string(),
         ));
     }
+    let mut tx = db.begin().await?;
+
+    // The first statement writes: a transaction that reads first and writes
+    // later fails with SQLITE_BUSY if a sync committed in between.
+    sqlx::query("UPDATE members SET updated_at = datetime('now') WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let old_name: Option<String> = sqlx::query_scalar("SELECT name FROM members WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(old_name) = old_name else {
+        return Ok(());
+    };
+
     sqlx::query(
-        "UPDATE members SET name = ?, email = ?, role = ?, instrument = ?, tags = ?, \
-         updated_at = datetime('now') WHERE id = ?",
+        "UPDATE members SET name = ?, email = ?, role = ?, instrument = ?, tags = ? \
+         WHERE id = ?",
     )
-    .bind(&name)
-    .bind(&email)
-    .bind(&role)
+    .bind(name)
+    .bind(email)
+    .bind(role)
     .bind(&instrument)
     .bind(&tags)
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
+    if old_name != name {
+        let old_initials = crate::caldav::push::derive_initials(&old_name);
+        let new_initials = crate::caldav::push::derive_initials(name);
+        if old_initials != new_initials {
+            sqlx::query(
+                "UPDATE blockers SET title = ? \
+                 WHERE source = 'feed' AND member_id = ? AND title = ?",
+            )
+            .bind(&new_initials)
+            .bind(id)
+            .bind(&old_initials)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "UPDATE member_feeds SET etag = NULL, last_modified = NULL WHERE member_id = ?",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
     Ok(())
 }
 
@@ -110,7 +172,8 @@ pub async fn toggle_member_active(state: State<'_, AppState>, id: i64, active: b
 }
 
 /// Hard-deletes a member after rejecting the call if a send-log obligation is
-/// still open (see `delete_member_inner`). The delete path never sends mail.
+/// still open (see `delete_member_inner`). The delete path sends no mail, but it
+/// takes the send lock.
 /// Uses manual deletion in a transaction: deterministische Loesch-Reihenfolge, die nicht vom FK-Enforcement-Status der Verbindung abhaengt (sqlx-sqlite schaltet PRAGMA foreign_keys per Default EIN).
 #[tauri::command]
 pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
@@ -130,8 +193,11 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 ///   below would cascade the REQUEST rows away and the CANCEL could never be
 ///   sent. A delivered CANCEL ends the obligation, so a member in a cancelled
 ///   event is deletable (D-08, resolves the former deadlock). No time filter
-///   (D-20): obligations on past events block too. The delete path sends no mail
-///   and takes no send lock (D-08, OQ6).
+///   (D-20): obligations on past events block too.
+/// - **Send lock (INT-11 / D-16):** The delete path sends no mail (D-08), but it
+///   holds the send lock so that the guard sees the current send log: without
+///   it the delete could run between an SMTP send and its log row, and the owed
+///   CANCEL would be lost. Taken before `begin()` (D-04), released on return.
 /// - **BEH02 SEQUENCE bump:** Increments `events.sequence` (and refreshes
 ///   `events.updated_at`) for every event the member is attached to, BEFORE the
 ///   `event_members` rows are deleted. This satisfies RFC 5545 §3.8.7.4 — any
@@ -141,6 +207,7 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 /// All steps run inside a single transaction — on any error the entire op rolls
 /// back (no partial state).
 async fn delete_member_inner(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
+    let _send_guard = crate::commands::mail::acquire_send_lock().await;
     let mut tx = db.begin().await?;
 
     // (a) Guard (BEH01 / INT-07): count the distinct events with an open duty.
@@ -309,6 +376,240 @@ mod tests {
             .execute(pool)
             .await
             .expect("delete event_members link");
+    }
+
+    // --- INT-12 / D-25: rename rewrites fallback titles and feed validators ---
+
+    /// Member 1 "Anna Meier" and member 2 "Arne Moll" (both "AM"), each with
+    /// feeds carrying validators, plus feed and manual blockers.
+    async fn seed_rename(pool: &sqlx::SqlitePool) {
+        for (mid, name) in [(1_i64, "Anna Meier"), (2, "Arne Moll")] {
+            sqlx::query(
+                "INSERT INTO members (id, name, email, role, active) \
+                 VALUES (?, ?, ?, 'member', 1)",
+            )
+            .bind(mid)
+            .bind(name)
+            .bind(format!("m{mid}@test.local"))
+            .execute(pool)
+            .await
+            .expect("insert member");
+        }
+        for (fid, mid) in [(1_i64, 1_i64), (2, 1), (3, 2)] {
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, etag, last_modified) \
+                 VALUES (?, ?, ?, '\"v1\"', 'Mon, 01 Jan 2029 00:00:00 GMT')",
+            )
+            .bind(fid)
+            .bind(mid)
+            .bind(format!("https://feed.test/{fid}.ics"))
+            .execute(pool)
+            .await
+            .expect("insert feed");
+        }
+        for (bid, mid, title, source) in [
+            (1_i64, 1_i64, "AM", "feed"),
+            (2, 1, "Urlaub", "feed"),
+            (3, 1, "AM", "manual"),
+            (4, 2, "AM", "feed"),
+        ] {
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, start_at, end_at, title, source) \
+                 VALUES (?, ?, '2029-01-01T00:00:00Z', '2029-01-02T00:00:00Z', ?, ?)",
+            )
+            .bind(bid)
+            .bind(mid)
+            .bind(title)
+            .bind(source)
+            .execute(pool)
+            .await
+            .expect("insert blocker");
+        }
+    }
+
+    async fn blocker_titles(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT title FROM blockers ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("titles")
+    }
+
+    /// (etag set, last_modified set) per feed, ordered by feed id.
+    async fn feed_validators(pool: &sqlx::SqlitePool) -> Vec<(bool, bool)> {
+        sqlx::query_as(
+            "SELECT etag IS NOT NULL, last_modified IS NOT NULL FROM member_feeds ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("validators")
+    }
+
+    async fn member_name_email_role(pool: &sqlx::SqlitePool) -> (String, String, String) {
+        sqlx::query_as("SELECT name, email, role FROM members WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .expect("member")
+    }
+
+    async fn update_1(pool: &sqlx::SqlitePool, name: &str, email: &str, role: &str) -> Result<()> {
+        update_member_inner(pool, 1, name, email, role, None, None).await
+    }
+
+    #[test]
+    fn int12_rename_updates_fallback_titles() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            update_1(&pool, "Anna Schulz", "m1@test.local", "member")
+                .await
+                .expect("rename");
+
+            assert_eq!(blocker_titles(&pool).await, ["AS", "Urlaub", "AM", "AM"]);
+            assert_eq!(
+                feed_validators(&pool).await,
+                [(false, false), (false, false), (true, true)]
+            );
+        });
+    }
+
+    /// Same initials, different name: titles stay, validators are reset anyway.
+    #[test]
+    fn int12_rename_with_same_initials_still_resets_feeds() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            update_1(&pool, "Anne Meier", "m1@test.local", "member")
+                .await
+                .expect("rename");
+
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+            assert_eq!(
+                feed_validators(&pool).await,
+                [(false, false), (false, false), (true, true)]
+            );
+        });
+    }
+
+    #[test]
+    fn int12_other_fields_do_not_reset_feeds() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            update_1(&pool, "Anna Meier", "neu@test.local", "tech")
+                .await
+                .expect("update");
+
+            assert_eq!(
+                member_name_email_role(&pool).await,
+                (
+                    "Anna Meier".to_string(),
+                    "neu@test.local".to_string(),
+                    "tech".to_string()
+                )
+            );
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+            assert_eq!(
+                feed_validators(&pool).await,
+                [(true, true), (true, true), (true, true)]
+            );
+        });
+    }
+
+    #[test]
+    fn int12_rename_is_all_or_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+            sqlx::query(
+                "CREATE TRIGGER fail_feed_update BEFORE UPDATE ON member_feeds \
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let err = update_1(&pool, "Anna Schulz", "m1@test.local", "member")
+                .await
+                .expect_err("feed reset fails");
+            assert!(err.to_string().contains("boom"), "message: {err}");
+
+            assert_eq!(member_name_email_role(&pool).await.0, "Anna Meier");
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+        });
+    }
+
+    #[test]
+    fn int12_invalid_email_rejected_and_unknown_id_ok() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            let err = update_1(&pool, "Anna Schulz", "kaputt", "member")
+                .await
+                .expect_err("invalid email");
+            assert_eq!(
+                err.to_string(),
+                "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format"
+            );
+            assert_eq!(member_name_email_role(&pool).await.0, "Anna Meier");
+
+            update_member_inner(&pool, 99, "Nie Da", "x@test.local", "member", None, None)
+                .await
+                .expect("unknown id stays Ok");
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+        });
+    }
+
+    /// INT-11 / D-16: while a send holds the send lock, the delete does not
+    /// run. The "sender" then logs its REQUEST (as `insert_send_log` would after
+    /// the SMTP send) and releases the lock -- the delete now sees the open
+    /// obligation and rejects, member and log row stay.
+    #[test]
+    fn int11_delete_member_waits_for_send_and_sees_request() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+
+            let send_guard = crate::commands::mail::acquire_send_lock().await;
+            let mut delete = Box::pin(delete_member_inner(&pool, 1));
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(300), &mut delete).await;
+            assert!(
+                early.is_err(),
+                "member delete must block while a send holds the lock"
+            );
+            let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            assert_eq!(members, 1, "nothing deleted while the lock is held");
+
+            insert_sent_request(&pool, 1, 1).await;
+            drop(send_guard);
+
+            let err = delete
+                .await
+                .expect_err("delete must see the REQUEST once the send settled");
+            assert!(
+                err.to_string().contains("offene Einladungen oder Absagen"),
+                "message: {err}"
+            );
+            let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            let log: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_send_log WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count log");
+            assert_eq!((members, log), (1, 1), "member and log row stay");
+        });
     }
 
     /// INT-07 / Pflichtszenario (d) / D-08: a member who was removed from an
