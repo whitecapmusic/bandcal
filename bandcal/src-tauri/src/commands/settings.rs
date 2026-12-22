@@ -1,6 +1,10 @@
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    guards::{
+        acquire_db_replace, lock_caldav_config, try_sync_guard, DbReplaceGuards,
+        DB_REPLACE_LOCK_WAIT,
+    },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use tauri::State;
@@ -221,6 +225,18 @@ impl FactoryResetError {
     }
 }
 
+/// D-06: die Ablehnung (Sync oder Versand läuft) passiert, bevor irgendetwas
+/// geändert ist -- sie muss daher `pool_closed: false` tragen, sonst erzwingt
+/// das Frontend einen Neustart.
+async fn factory_reset_guards(
+    state: &AppState,
+    wait: std::time::Duration,
+) -> std::result::Result<DbReplaceGuards, FactoryResetError> {
+    acquire_db_replace(state, wait)
+        .await
+        .map_err(|e| FactoryResetError::pool_alive(e.to_string()))
+}
+
 /// Performs a full factory reset: closes the DB pool, deletes the custom DB
 /// (if `delete_custom_db` is set and applicable) and the entire app data
 /// directory, and returns `Ok(())` -- the restart itself lives in the
@@ -258,9 +274,18 @@ pub async fn factory_reset(
         None
     };
 
+    // D-01/D-03: nicht gegen einen laufenden Sync oder Versand zurücksetzen.
+    let guards = factory_reset_guards(&state, DB_REPLACE_LOCK_WAIT).await?;
+
     // Close the SQLite pool FIRST -- releases WAL file locks on Windows.
     // Everything from here on runs with a dead pool (D-18).
     state.db.close().await;
+
+    // D-05: der Command kehrt mit Ok zurück, den Neustart löst erst das
+    // Frontend über `restart_app` aus. Bis dahin darf nichts gegen den toten
+    // Pool starten, deshalb bleiben die Sperren bis zum Prozessende belegt.
+    // Nur hier, nie in einem Helfer: Tests würden sonst dauerhaft blockieren.
+    std::mem::forget(guards);
 
     match classify_reset_result(perform_factory_reset_fs(&data_dir, custom_db.as_deref())) {
         ResetOutcome::Done => Ok(()),
@@ -515,7 +540,31 @@ pub(crate) fn is_valid_email(email: &str) -> bool {
 /// are checked before persisting and return German error messages on failure.
 #[tauri::command]
 pub async fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<()> {
-    update_setting_inner(&state.db, &key, value).await
+    update_setting_guarded(&state, &key, value).await
+}
+
+/// D-02: CalDAV-Einstellungen lassen sich nicht ändern, während ein Sync sie
+/// benutzt. Alle anderen Schlüssel bleiben jederzeit speicherbar (D-15).
+pub(crate) async fn update_setting_guarded(
+    state: &AppState,
+    key: &str,
+    value: String,
+) -> Result<()> {
+    let caldav = key.starts_with("caldav_");
+    // Erst auf andere Speichervorgänge warten, dann den Sync prüfen. Zwei
+    // getrennte Bindungen: so fällt der Sync-Guard vor der CalDAV-Sperre, und
+    // der nächste Wartende sieht keinen vermeintlichen Sync.
+    let _config = if caldav {
+        Some(lock_caldav_config().await)
+    } else {
+        None
+    };
+    let _sync = if caldav {
+        Some(try_sync_guard(state)?)
+    } else {
+        None
+    };
+    update_setting_inner(&state.db, key, value).await
 }
 
 /// `_inner` variant (project convention, see `get_settings_inner`,
@@ -1266,6 +1315,10 @@ pub async fn import_database(
         None => return Err(AppError::Other("Abgebrochen".to_string())),
     };
 
+    // D-05: erst nach dem Dialog, sonst hingen Versand und Löschen, solange er
+    // offen ist. Ab hier bis zum Neustart gehalten.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+
     if !source.exists() {
         return Err(AppError::Other("Datei nicht gefunden".to_string()));
     }
@@ -1767,6 +1820,10 @@ pub async fn change_db_path(
         return Ok(None);
     }
 
+    // D-05: nach dem Dialog; bei einem Konflikt unten gibt die Rückkehr die
+    // Sperren wieder frei, `apply_db_path_change` nimmt sie neu.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+
     // D-03: an existing bandcal.sqlite at the target must never be silently
     // overwritten (NAS-sharing scenario). Return a structured conflict result
     // instead of mutating anything -- the frontend must re-call with an
@@ -1815,6 +1872,14 @@ pub async fn apply_db_path_change(
     use tauri::Manager;
 
     let new_db_path = std::path::PathBuf::from(&folder).join("bandcal.sqlite");
+
+    // Eine unbekannte Aktion wird abgelehnt, ohne Sperren zu nehmen.
+    if !matches!(action.as_str(), "adopt" | "overwrite") {
+        return Err(AppError::Other("Ungültige Aktion".to_string()));
+    }
+
+    // D-01/D-05: vor beiden Zweigen, auch `adopt` startet ohne `close()` neu.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
 
     match action.as_str() {
         "adopt" => {
@@ -1997,6 +2062,9 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
     let default_db = data_dir.join("bandcal.sqlite");
 
+    // D-01/D-03: gilt für beide Zweige, beide enden mit close() und Neustart.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+
     if !is_custom_db_path(&state.db_path, &data_dir) {
         // Already at the default location -- nothing to copy back, same
         // behaviour as before this plan.
@@ -2155,6 +2223,9 @@ pub async fn restore_backup(
     if !source.exists() {
         return Err(AppError::Other("Sicherung nicht gefunden".to_string()));
     }
+
+    // D-01/D-03: vor dem ersten schreibenden Schritt, bis zum Neustart.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
 
     // H-7 pattern (see import_database): read the running DB's migration
     // version BEFORE closing it, so the mandatory schema check below can
@@ -4153,6 +4224,431 @@ mod tests {
         assert_eq!(backup_created_at_utc("2026-08-02"), None);
         assert_eq!(backup_created_at_utc("abcdefgh-143700"), None);
         assert_eq!(backup_created_at_utc(""), None);
+    }
+
+    // --- INT-10: DB-Wechsel und CalDAV-Einstellungen gegen Sync/Versand ---
+
+    fn int10_state(pool: sqlx::SqlitePool) -> AppState {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        AppState {
+            db: pool,
+            db_path: std::path::PathBuf::from("test.sqlite"),
+            sync_cancel: Arc::new(AtomicBool::new(false)),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_fallback_from: None,
+            startup_fallback_reason: None,
+            credentials_unreadable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn int10_factory_reset_rejection_keeps_pool() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            let err = factory_reset_guards(&state, std::time::Duration::from_millis(50))
+                .await
+                .expect_err("während eines Syncs muss abgelehnt werden");
+
+            assert!(!err.pool_closed, "Ablehnung darf keinen Neustart erzwingen");
+            assert!(err.message.contains("Sync"), "Meldung: {}", err.message);
+            sqlx::query("SELECT 1")
+                .execute(&state.db)
+                .await
+                .expect("der Pool muss nach der Ablehnung weiter arbeiten");
+        });
+    }
+
+    async fn settings_text(state: &AppState, column: &'static str) -> String {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COALESCE({column}, '') FROM settings WHERE id = 1"
+        )))
+        .fetch_one(&state.db)
+        .await
+        .expect("settings column")
+    }
+
+    fn ready<T>(poll: std::task::Poll<T>) -> Option<T> {
+        match poll {
+            std::task::Poll::Ready(value) => Some(value),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// Wie `tokio::join!` (das `macros`-Feature ist nicht aktiv): die drei
+    /// Futures werden reihum in derselben Task gepollt.
+    async fn join3<A, B, C>(a: A, b: B, c: C) -> (A::Output, B::Output, C::Output)
+    where
+        A: std::future::Future,
+        B: std::future::Future,
+        C: std::future::Future,
+    {
+        let mut a = std::pin::pin!(a);
+        let mut b = std::pin::pin!(b);
+        let mut c = std::pin::pin!(c);
+        let (mut done_a, mut done_b, mut done_c) = (None, None, None);
+        std::future::poll_fn(|cx| {
+            if done_a.is_none() {
+                done_a = ready(a.as_mut().poll(cx));
+            }
+            if done_b.is_none() {
+                done_b = ready(b.as_mut().poll(cx));
+            }
+            if done_c.is_none() {
+                done_c = ready(c.as_mut().poll(cx));
+            }
+            if done_a.is_some() && done_b.is_some() && done_c.is_some() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        (
+            done_a.expect("erste Future fertig"),
+            done_b.expect("zweite Future fertig"),
+            done_c.expect("dritte Future fertig"),
+        )
+    }
+
+    #[test]
+    fn int10_update_setting_caldav_rejected_during_sync() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let before = settings_text(&state, "caldav_username").await;
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            let err =
+                update_setting_guarded(&state, "caldav_username", "neu@example.com".to_string())
+                    .await
+                    .expect_err("während eines Syncs muss abgelehnt werden");
+
+            assert!(err.to_string().contains("Sync"), "Meldung: {err}");
+            assert_eq!(settings_text(&state, "caldav_username").await, before);
+        });
+    }
+
+    #[test]
+    fn int10_update_setting_other_keys_allowed_during_sync() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let wanted = if settings_text(&state, "theme").await == "dark" {
+                "light"
+            } else {
+                "dark"
+            };
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            update_setting_guarded(&state, "theme", wanted.to_string())
+                .await
+                .expect("andere Schlüssel bleiben speicherbar");
+
+            assert_eq!(settings_text(&state, "theme").await, wanted);
+        });
+    }
+
+    #[test]
+    fn int10_update_setting_caldav_ok_without_sync() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+
+            update_setting_guarded(&state, "caldav_username", "neu@example.com".to_string())
+                .await
+                .expect("ohne Sync speicherbar");
+
+            assert_eq!(
+                settings_text(&state, "caldav_username").await,
+                "neu@example.com"
+            );
+            assert!(
+                state.try_begin_cancellable().is_some(),
+                "der Sync-Lock muss danach wieder frei sein"
+            );
+        });
+    }
+
+    #[test]
+    fn int10_update_setting_parallel_caldav_fields_all_saved() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+
+            let (url, user, password) = join3(
+                update_setting_guarded(&state, "caldav_url", "https://dav.example.com".to_string()),
+                update_setting_guarded(&state, "caldav_username", "band@example.com".to_string()),
+                update_setting_guarded(&state, "caldav_password", "geheim".to_string()),
+            )
+            .await;
+
+            url.expect("caldav_url");
+            user.expect("caldav_username");
+            password.expect("caldav_password");
+            assert_eq!(
+                settings_text(&state, "caldav_url").await,
+                "https://dav.example.com"
+            );
+            assert_eq!(
+                settings_text(&state, "caldav_username").await,
+                "band@example.com"
+            );
+            let stored = settings_text(&state, "caldav_password").await;
+            assert_eq!(
+                crate::crypto::decrypt_secret(&stored).expect("decrypt"),
+                "geheim"
+            );
+        });
+    }
+
+    // Die DB-Commands brauchen ein AppHandle und sind nicht direkt aufrufbar.
+    // Reihenfolge und Vollständigkeit belegen zwei Quelltext-Scans.
+
+    /// Commands, die die Datenbank ersetzen oder umziehen (D-01).
+    const DB_REPLACE_COMMANDS: [&str; 6] = [
+        "factory_reset",
+        "import_database",
+        "restore_backup",
+        "change_db_path",
+        "apply_db_path_change",
+        "reset_db_path",
+    ];
+    /// Commands, die den App-Pool selbst schließen.
+    const APP_POOL_COMMANDS: [&str; 4] = [
+        "factory_reset",
+        "import_database",
+        "reset_db_path",
+        "restore_backup",
+    ];
+    /// Helfer, die den App-Pool schließen.
+    const APP_POOL_HELPERS: [&str; 1] = ["finish_db_path_change"];
+    /// Funktionen, die nur einen selbst geöffneten Pool schließen.
+    const OWN_POOL: [&str; 2] = ["validate_import_source", "copy_db_file_with_wal"];
+
+    /// Aufrufe, die etwas auf der Platte verändern: keiner vor dem Guard.
+    const WRITE_STEPS: [&str; 7] = [
+        "write_config(",
+        "stage_import_source(",
+        "snapshot_current_db(",
+        "snapshot_db_to_part(",
+        "rotate_import_backups(",
+        "prepare_default_db_restore(",
+        "backup_overwrite_target(",
+    ];
+
+    /// Produktionsteil von settings.rs ohne Kommentarzeilen.
+    fn production_source() -> String {
+        let src = include_str!("settings.rs").replace("\r\n", "\n");
+        let end = src
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("test module marker");
+        src[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    /// (Name, Text von der Kopfzeile bis zur schließenden Klammer in Spalte 0).
+    fn functions(src: &str) -> Vec<(&str, &str)> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for line in src.split_inclusive('\n') {
+            let header = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            let header = header.strip_prefix("async ").unwrap_or(header);
+            if let Some(rest) = header.strip_prefix("fn ") {
+                let name = &rest[..rest.find(['(', '<']).expect("fn name")];
+                let body = &src[offset..];
+                let body = &body[..body.find("\n}\n").expect("end of function")];
+                out.push((name, body));
+            }
+            offset += line.len();
+        }
+        out
+    }
+
+    fn body_of<'a>(fns: &[(&str, &'a str)], name: &str) -> &'a str {
+        fns.iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("{name}: Funktion nicht gefunden"))
+            .1
+    }
+
+    /// Ohne Leerraum, damit rustfmt-Umbrüche die Suche nicht aushebeln.
+    fn compact(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// `factory_reset` geht über den Helfer, der `pool_closed = false` setzt.
+    fn guard_call(command: &str) -> &'static str {
+        if command == "factory_reset" {
+            "factory_reset_guards("
+        } else {
+            "acquire_db_replace("
+        }
+    }
+
+    #[test]
+    fn int10_db_commands_take_guard_in_order() {
+        let src = production_source();
+        let fns = functions(&src);
+
+        for command in DB_REPLACE_COMMANDS {
+            let body = body_of(&fns, command);
+            let call = guard_call(command);
+
+            // Gebunden an einen Namen und auf oberster Ebene des Rumpfs, sonst
+            // fällt der Guard sofort oder mit dem Block.
+            let pos = body
+                .find(call)
+                .unwrap_or_else(|| panic!("{command}: Guard fehlt"));
+            let start = body[..pos].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+            let statement = body[start..pos].trim_start_matches('\n');
+            let binding = statement
+                .strip_prefix("    let ")
+                .and_then(|s| s.split_once('='))
+                .map(|(name, _)| name.trim());
+            assert!(
+                binding.is_some_and(|name| !name.is_empty() && name != "_"),
+                "{command}: Guard muss bis Funktionsende gebunden sein: {statement:?}"
+            );
+
+            let flat = compact(body);
+            let guard = flat.find(call).expect("guard in compacted body");
+
+            // D-05: Dialog vor dem Guard, keiner darunter.
+            if matches!(command, "import_database" | "change_db_path") {
+                assert!(
+                    flat[..guard].contains("blocking_pick"),
+                    "{command}: Dateidialog muss vor dem Guard liegen"
+                );
+            }
+            assert!(
+                !flat[guard..].contains("blocking_"),
+                "{command}: kein Dialog unter dem Guard"
+            );
+
+            // D-03: nichts schließen oder schreiben, bevor der Guard steht.
+            let mut closing = vec![".close().await".to_string()];
+            closing.extend(APP_POOL_HELPERS.iter().map(|h| format!("{h}(")));
+            assert!(
+                closing.iter().any(|c| flat.contains(c.as_str())),
+                "{command}: keine Schließstelle gefunden"
+            );
+            for site in closing.iter().map(String::as_str).chain(WRITE_STEPS) {
+                assert!(
+                    !flat[..guard].contains(site),
+                    "{command}: {site} vor dem Guard"
+                );
+            }
+        }
+
+        // D-05: nach dem Schließen bleibt der Guard bis zum Prozessende belegt.
+        let factory = compact(body_of(&fns, "factory_reset"));
+        let close = factory.find(".close().await").expect("close");
+        let forget = factory
+            .find("std::mem::forget(")
+            .expect("factory_reset muss die Guards belegt lassen");
+        assert!(close < forget, "forget erst nach close()");
+
+        // Der Helfer selbst muss wirklich sperren.
+        assert!(body_of(&fns, "factory_reset_guards").contains("acquire_db_replace("));
+    }
+
+    #[test]
+    fn int10_every_pool_close_is_classified() {
+        let src = production_source();
+        let fns = functions(&src);
+        let mut listed: Vec<&str> = APP_POOL_COMMANDS
+            .iter()
+            .chain(&APP_POOL_HELPERS)
+            .chain(&OWN_POOL)
+            .copied()
+            .collect();
+
+        let mut found = Vec::new();
+        let mut closes_in_functions = 0;
+        for (name, body) in &fns {
+            let closes = compact(body).matches(".close().await").count();
+            if closes == 0 {
+                continue;
+            }
+            closes_in_functions += closes;
+            assert_eq!(
+                listed.iter().filter(|l| *l == name).count(),
+                1,
+                "{name}: schließt einen Pool und muss in genau einer Liste stehen"
+            );
+            found.push(*name);
+        }
+        // Nichts darf an der Funktionserkennung vorbeilaufen, keine Liste veralten.
+        assert_eq!(
+            compact(&src).matches(".close().await").count(),
+            closes_in_functions,
+            "close() außerhalb der erkannten Funktionen"
+        );
+        found.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(found, listed);
+
+        for command in APP_POOL_COMMANDS {
+            assert!(
+                DB_REPLACE_COMMANDS.contains(&command),
+                "{command}: wird vom Reihenfolge-Scan nicht geprüft"
+            );
+        }
+
+        // Jeder Aufruf eines Helfers liegt hinter einem Guard.
+        for helper in APP_POOL_HELPERS {
+            let call = format!("{helper}(");
+            let mut calls_in_functions = 0;
+            for (name, body) in &fns {
+                let flat = compact(body);
+                let own_header = usize::from(*name == helper);
+                let calls = flat.matches(&call).count() - own_header;
+                if calls == 0 {
+                    continue;
+                }
+                calls_in_functions += calls;
+                if APP_POOL_HELPERS.contains(name) {
+                    continue;
+                }
+                assert!(
+                    DB_REPLACE_COMMANDS.contains(name),
+                    "{name}: ruft {helper} ohne gelisteter DB-Command zu sein"
+                );
+                assert!(
+                    flat.find(guard_call(name))
+                        .is_some_and(|guard| guard < flat.find(&call).expect("call")),
+                    "{name}: ruft {helper} ohne Guard davor"
+                );
+            }
+            let definitions = compact(&src).matches(&format!("fn{helper}(")).count();
+            assert_eq!(
+                compact(&src).matches(&call).count() - definitions,
+                calls_in_functions,
+                "{helper}: Aufruf außerhalb der erkannten Funktionen"
+            );
+        }
+
+        // Eigene Pools: im selben Rumpf angelegt, nie der App-Pool.
+        for name in OWN_POOL {
+            let body = body_of(&fns, name);
+            let flat = compact(body);
+            for (at, _) in flat.match_indices(".close().await") {
+                let receiver = flat[..at]
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                    .next()
+                    .unwrap_or_default();
+                assert_ne!(receiver, "state.db", "{name}: schließt den App-Pool");
+                assert!(
+                    body.contains(&format!("let {receiver} ")),
+                    "{name}: {receiver} ist nicht im Rumpf angelegt"
+                );
+            }
+        }
     }
 
     #[test]

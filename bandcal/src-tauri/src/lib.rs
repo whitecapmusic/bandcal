@@ -6,6 +6,7 @@ pub mod dateutil;
 mod db;
 mod error;
 pub mod feed_url;
+mod guards;
 pub mod ics;
 mod ics_guard;
 mod logging;
