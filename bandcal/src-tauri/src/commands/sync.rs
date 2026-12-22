@@ -1039,6 +1039,60 @@ mod tests {
         );
     }
 
+    /// SC6 / D-24: Die Mail-Phase laeuft ohne AppHandle nicht, deshalb ein
+    /// Quelltext-Scan. Er verlangt je Funktion genau einen benannt gebundenen
+    /// Marker auf Funktionsebene (4 Leerzeichen, also in keiner Schleife), an
+    /// der richtigen Stelle und mit der Zahl der anzuschreibenden Empfaenger.
+    #[test]
+    fn sc6_full_sync_marks_mail_phase() {
+        // core.autocrlf=true: der Arbeitsbaum kann CRLF sein.
+        fn body(src: &str, entry: &str) -> String {
+            let src = src.replace("\r\n", "\n");
+            let body = &src[src.find(entry).expect("function present")..];
+            body[..body.find("\n}\n").expect("end of function")].to_string()
+        }
+        // Position des Aufrufs und die ganze `let`-Anweisung ohne Leerraum.
+        fn marker(body: &str, entry: &str) -> (usize, String) {
+            const CALL: &str = "send_activity::begin_if(";
+            assert_eq!(body.matches(CALL).count(), 1, "{entry}: ein Marker");
+            let at = body.find(CALL).expect("marker");
+            let start = body[..at].rfind("\n    let ").expect("let before marker");
+            let end = at + body[at..].find(';').expect("end of statement");
+            let statement: String = body[start..end].split_whitespace().collect();
+            (at, statement.replace(",)", ")"))
+        }
+
+        let entry = "pub(crate) async fn full_sync_inner(";
+        let sync = body(include_str!("sync.rs"), entry);
+        let (at, statement) = marker(&sync, entry);
+        assert_eq!(
+            statement,
+            "let_send_marker=crate::send_activity::begin_if(combined_total)"
+        );
+        let mailer = sync.find("build_mailer_from_db(").expect("shared mailer");
+        assert!(at < mailer, "Marker vor dem Aufbau des Mailers");
+
+        for (entry, pending) in [
+            (
+                "pub(crate) async fn send_invitation_core(",
+                "cancel_to_send.len()+request_to_send.len()",
+            ),
+            ("pub(crate) async fn send_cancel_core(", "to_send.len()"),
+        ] {
+            let core = body(include_str!("mail.rs"), entry);
+            let (at, statement) = marker(&core, entry);
+            assert_eq!(
+                statement,
+                format!("let_send_marker=crate::send_activity::begin_if({pending})"),
+                "{entry}"
+            );
+            let partition = core.rfind("partition_recipients(").expect("recipients");
+            let send = core.find(".send(email)").expect("SMTP send");
+            assert!(partition < at, "{entry}: Marker nach den Empfaengern");
+            assert!(at < send, "{entry}: Marker vor dem ersten Versand");
+        }
+    }
+
     // ----- Test 4: D-12/B6 -- compute_success -----
     #[test]
     fn compute_success_matches_d12_zero_errors_of_any_kind_semantics() {

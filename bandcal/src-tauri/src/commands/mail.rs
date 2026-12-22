@@ -3782,6 +3782,59 @@ mod tests {
         }
     }
 
+    /// Records like `RecordingSender` and notes for every mail whether BandCal
+    /// counts a send as running at that moment.
+    struct ActivityProbeSender {
+        rec: RecordingSender,
+        seen: std::sync::Mutex<Vec<(String, bool)>>,
+    }
+
+    impl MailSender for ActivityProbeSender {
+        fn send<'a>(
+            &'a self,
+            msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                let active = crate::send_activity::is_active();
+                self.rec.send(msg).await?;
+                let method = self.rec.sent().last().expect("recorded").method.clone();
+                self.seen.lock().unwrap().push((method, active));
+                Ok(())
+            })
+        }
+    }
+
+    /// SC6 / D-24: while a core hands a mail to the transport, closing the
+    /// window has to ask. Reading the global state is safe here: every other
+    /// global marker is held by a core under `SEND_LOCK`, which we hold.
+    #[test]
+    fn sc6_send_core_marks_activity() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let probe = ActivityProbeSender {
+                rec: RecordingSender::new(),
+                seen: Default::default(),
+            };
+            let emit = |_: &SendProgress| {};
+
+            send_invitation_core(&pool, &emit, 1, Some(&probe), Some(&settings))
+                .await
+                .expect("invitation");
+            send_cancel_core(&pool, &emit, 1, None, true, Some(&probe), Some(&settings))
+                .await
+                .expect("cancel");
+
+            let seen = probe.seen.lock().unwrap().clone();
+            let expected: Vec<(String, bool)> = ["REQUEST", "REQUEST", "CANCEL", "CANCEL"]
+                .iter()
+                .map(|m| (m.to_string(), true))
+                .collect();
+            assert_eq!(seen, expected);
+        });
+    }
+
     #[test]
     fn int09_core_sends_request_without_apphandle() {
         block_on(async {

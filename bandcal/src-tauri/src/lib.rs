@@ -13,6 +13,7 @@ mod logging;
 mod native_dialog;
 mod net_safety;
 pub mod recurrence;
+mod send_activity;
 
 use db::{setup_db, AppState, StartupError};
 use native_dialog::StartupChoice;
