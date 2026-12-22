@@ -476,6 +476,12 @@ export interface SelectCalendarResponse {
   syncWarning: string | null;
 }
 
+/** Eigene Sperrtermine im bisherigen Kalender: gelöscht bzw. stehen geblieben. */
+export interface BlockerCleanupResult {
+  removed: number;
+  remaining: number;
+}
+
 export interface ICloudChangeInfo {
   icloudEventId: number;
   bandcalEventId: number;
@@ -784,9 +790,12 @@ export const api = {
     calendarName: string,
   ): Promise<SelectCalendarResponse> =>
     invoke('select_caldav_calendar', { calendarPath, calendarName }),
-  selectCaldavBlockerCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
+  selectCaldavBlockerCalendar: (
+    calendarPath: string,
+    calendarName: string,
+  ): Promise<BlockerCleanupResult> =>
     invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
-  disconnectCaldav: (): Promise<void> => invoke('disconnect_caldav'),
+  disconnectCaldav: (): Promise<BlockerCleanupResult> => invoke('disconnect_caldav'),
   listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),
   forwardIcloudEvent: (icloudEventId: number, bandcalEventId: number): Promise<void> =>
     invoke('forward_icloud_event', { icloudEventId, bandcalEventId }),
