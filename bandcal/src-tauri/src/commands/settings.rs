@@ -1636,6 +1636,30 @@ pub(crate) fn promote_part_file(
     })
 }
 
+/// Wie `promote_part_file`, räumt nach einem Fehler aber auch die gerade
+/// angelegte Sicherung `backup` von `target` weg. Ist `target` unverändert, ist
+/// sie überflüssig, und jeder Fehlversuch verdrängte sonst eine ältere.
+///
+/// Nur wenn `part` nach dem Fehler noch da ist: sonst kann der Austausch auf
+/// einem Netzlaufwerk trotz Fehlermeldung stattgefunden haben, und `backup`
+/// wäre die einzige Kopie des alten Stands.
+fn promote_or_drop_backup(
+    part: &std::path::Path,
+    target: &std::path::Path,
+    backup: Option<&std::path::Path>,
+) -> std::result::Result<(), PostCloseError> {
+    std::fs::rename(part, target).map_err(|source| {
+        if let Some(backup) = backup.filter(|_| part.exists() && target.exists()) {
+            let _ = std::fs::remove_file(backup);
+        }
+        let _ = std::fs::remove_file(part);
+        PostCloseError::RenameFailed {
+            path: target.to_path_buf(),
+            source,
+        }
+    })
+}
+
 /// D-07: schreibt den Stand der GESCHLOSSENEN Datenbank `source` per
 /// `VACUUM INTO` in die `.part` neben `target` und gibt deren Pfad zurück.
 ///
@@ -1735,14 +1759,7 @@ pub(crate) async fn close_backup_and_promote(
     }
     log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
 
-    if let Err(e) = promote_part_file(staged_part, db_path) {
-        // `db_path` ist unverändert, die neue Sicherung also überflüssig. Bliebe
-        // sie liegen, verdrängte jeder Fehlversuch eine ältere Sicherung.
-        if db_path.exists() {
-            let _ = std::fs::remove_file(&backup_path);
-        }
-        return Err(e);
-    }
+    promote_or_drop_backup(staged_part, db_path, Some(&backup_path))?;
     remove_wal_shm_siblings(db_path);
 
     // D-24: nach der neuen Sicherung rotieren, so bleiben genau BACKUP_KEEP.
@@ -2029,7 +2046,7 @@ pub(crate) async fn backup_overwrite_target(
 }
 
 /// CR-01/D-08: sichert eine am Standardort liegende Datenbank als
-/// `bandcal.sqlite.bak-<ts>` und rotiert die Sicherungen. Läuft in
+/// `bandcal.sqlite.bak-<ts>`. Läuft in
 /// `reset_db_path`, BEVOR der Pool schließt: ein Fehlschlag ist ein sauberes
 /// `Err`, nichts wurde verändert.
 ///
@@ -2040,12 +2057,17 @@ pub(crate) async fn backup_overwrite_target(
 /// `list_backups`/`restore_backup` wiederherstellbar und wird rotiert. Sie
 /// schließt ein heißes WAL der Standard-DB ein (BEFUND-02,
 /// `copy_db_file_with_wal`).
-pub(crate) async fn backup_existing_default_db(data_dir: &std::path::Path) -> Result<()> {
+///
+/// Gibt den Pfad der Sicherung zurück. Rotiert wird erst beim Aufrufer nach dem
+/// Austausch, sonst kostete jeder Fehlversuch eine ältere Sicherung.
+pub(crate) async fn backup_existing_default_db(
+    data_dir: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>> {
     let default_db = data_dir.join("bandcal.sqlite");
     // Best-effort: der Datenordner kann in der Zwischenzeit verschwunden sein.
     let _ = std::fs::create_dir_all(data_dir);
     if !default_db.exists() {
-        return Ok(());
+        return Ok(None);
     }
 
     let backup_path = data_dir.join(format!(
@@ -2065,9 +2087,7 @@ pub(crate) async fn backup_existing_default_db(data_dir: &std::path::Path) -> Re
         "Vorhandene Standard-Datenbank vor Zurücksetzen gesichert: {}",
         backup_path.display()
     );
-    // D-24: rotieren NACH dem Anlegen, exakt wie in import_database.
-    let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
-    Ok(())
+    Ok(Some(backup_path))
 }
 
 /// Reset database path to default (app_data_dir).
@@ -2121,12 +2141,16 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
     // Custom path -- bring the current data back to the default location.
     // CR-01/D-08: eine dort liegende Datenbank wird zuerst gesichert, noch vor
     // dem Schließen; scheitert das, ist nichts verändert.
-    backup_existing_default_db(&data_dir).await?;
+    let default_backup = backup_existing_default_db(&data_dir).await?;
 
     // D-07: erst schließen, dann kopieren. Ab hier ist der Pool tot.
     let part = match close_and_copy_db(&state.db, &state.db_path, &default_db).await {
         Ok(part) => part,
         Err(post_close_err) => {
+            // `default_db` ist noch unberührt, die Sicherung also überflüssig.
+            if let Some(backup) = default_backup.filter(|_| default_db.exists()) {
+                let _ = std::fs::remove_file(backup);
+            }
             let message = match classify_path_change_result(Err(post_close_err)) {
                 PathChangeOutcome::MustRestart { message } => message,
                 PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
@@ -2135,7 +2159,9 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
         }
     };
 
-    if let Err(post_close_err) = promote_part_file(&part, &default_db) {
+    if let Err(post_close_err) =
+        promote_or_drop_backup(&part, &default_db, default_backup.as_deref())
+    {
         let message = match classify_path_change_result(Err(post_close_err)) {
             PathChangeOutcome::MustRestart { message } => message,
             PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
@@ -2152,6 +2178,9 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
     // the same DB file name must not get applied to the new file on the next
     // open.
     remove_wal_shm_siblings(&default_db);
+
+    // D-24: erst nach dem Austausch rotieren, wie in `close_backup_and_promote`.
+    let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
 
     if let Err(write_err) =
         crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
@@ -5331,8 +5360,22 @@ mod tests {
         });
     }
 
+    /// Lesen und Schreiben bleiben erlaubt, Ersetzen nicht: so wie ein
+    /// Virenscanner oder Sync-Client die Datei hält.
+    #[cfg(windows)]
+    fn lock_against_replace(path: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(path)
+            .expect("lock file")
+    }
+
     /// Scheitert erst der Austausch, darf keine Sicherung verloren sein, auch
     /// nicht die älteste, aus der gerade wiederhergestellt werden sollte.
+    #[cfg(windows)]
     #[test]
     fn int10_failed_promote_keeps_all_backups() {
         block_on(async {
@@ -5347,12 +5390,14 @@ mod tests {
             let before = collect_backup_files(&data_dir).expect("collect backups");
             int10_db_with_number(&db_path, 7).await;
             let pool = raw_file_pool(&db_path).await;
-            // Ohne vorbereitete Kopie scheitert genau das Umbenennen.
-            let missing = data_dir.join("fehlt.part");
+            let part = stage_import_source(&source, &db_path).await.expect("stage");
+            let lock = lock_against_replace(&db_path);
 
-            let error = close_backup_and_promote(&pool, &db_path, &missing, &data_dir)
+            let error = close_backup_and_promote(&pool, &db_path, &part, &data_dir)
                 .await
                 .expect_err("Austausch muss scheitern");
+            drop(lock);
+            assert!(!part.exists(), "vorbereitete Kopie übrig");
 
             assert!(
                 matches!(error, PostCloseError::RenameFailed { .. }),
@@ -5365,6 +5410,55 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&data_dir);
         });
+    }
+
+    /// War die vorbereitete Kopie nach dem Fehler schon weg, kann der Austausch
+    /// trotzdem stattgefunden haben (Netzlaufwerk). Die Sicherung ist dann
+    /// vielleicht die einzige Kopie des alten Stands.
+    #[test]
+    fn int10_unclear_promote_keeps_new_backup() {
+        block_on(async {
+            let data_dir = int10_dir("unclear_promote");
+            let db_path = data_dir.join("bandcal.sqlite");
+            int10_db_with_number(&db_path, 7).await;
+            let pool = raw_file_pool(&db_path).await;
+
+            close_backup_and_promote(&pool, &db_path, &data_dir.join("weg.part"), &data_dir)
+                .await
+                .expect_err("Austausch muss scheitern");
+
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 1, "Sicherungen: {backups:?}");
+            assert_eq!(numbers_in(&backups[0].0).await, vec![7]);
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    /// Zurücksetzen: vor dem Austausch wird nichts wegrotiert.
+    #[test]
+    fn int10_reset_backup_does_not_rotate_early() {
+        block_on(async {
+            let data_dir = int10_dir("reset_rotation");
+            std::fs::write(data_dir.join("bandcal.sqlite"), b"ALTBESTAND").expect("write default");
+            for n in 0..BACKUP_KEEP {
+                let old = data_dir.join(format!("{BACKUP_PREFIX}20200101-10000{n}"));
+                std::fs::write(old, b"alt").expect("write old backup");
+            }
+
+            backup_existing_default_db(&data_dir)
+                .await
+                .expect("Sicherung");
+
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), BACKUP_KEEP + 1, "Sicherungen: {backups:?}");
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+        let reset = compact(body_of(&functions(&production_source()), "reset_db_path"));
+        let promote = reset.find("promote_or_drop_backup(").expect("Austausch");
+        let rotate = reset.find("rotate_import_backups(").expect("Rotation");
+        assert!(promote < rotate, "Rotation vor dem Austausch");
     }
 
     /// Rumpf des ersten Blocks hinter `head`, per Klammerzählung.
@@ -5418,6 +5512,7 @@ mod tests {
             // D-08: Config zuletzt.
             let promote = after
                 .find("promote_part_file(")
+                .or_else(|| after.find("promote_or_drop_backup("))
                 .unwrap_or_else(|| panic!("{name}: Umbenennen fehlt"));
             let config = after
                 .find("write_config(")
