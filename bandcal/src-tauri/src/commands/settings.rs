@@ -1350,68 +1350,11 @@ pub async fn import_database(
         .await
         .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
 
-    // D-18/D-23/D-24/D-25: shared "snapshot the current DB via VACUUM INTO"
-    // step (also used by `restore_backup`, Plan 04-08) -- runs against the
-    // STILL OPEN pool, BEFORE state.db.close() below. A failure here
-    // returns a clean `Err` with the pool still open, so the command aborts
-    // cleanly without needing a restart. This also finally makes good on
-    // the promise BackupSection.tsx already makes to the user ("Eine
-    // Sicherung der aktuellen Datenbank wird automatisch erstellt.") -- a
-    // failed backup now aborts the import instead of silently vanishing. A
-    // failure here must not leave the already-staged `.part` copy above
-    // behind as a leftover.
-    let backup_path = match snapshot_current_db(&state.db, &data_dir).await {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_file(&import_part);
-            return Err(AppError::Other(format!("{} -- Import abgebrochen", e)));
-        }
-    };
-    log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
-
-    // D-24: rotate AFTER creating the new backup, so exactly the last
-    // BACKUP_KEEP backups (including the one just created) remain. The
-    // import source is already safely staged in import_part by this point,
-    // so it cannot be caught up in this rotation even if it was itself a
-    // rotation-managed backup file (WR-01).
-    let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
-
-    // Close current DB pool (releases WAL locks on Windows)
-    state.db.close().await;
-
-    // D-18/D-20a: from here on, only the atomic rename and best-effort
-    // WAL/SHM cleanup remain -- any failure MUST restart instead of
-    // returning Err (the pool is already dead).
-    if let Err(post_close_err) = promote_part_file(&import_part, &db_path) {
-        let message = match classify_path_change_result(Err(post_close_err)) {
-            PathChangeOutcome::MustRestart { message } => message,
-            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
-        };
+    // Ab hier ist der Pool zu: jeder Fehler führt in den Neustart (D-08).
+    let outcome = close_backup_and_promote(&state.db, &db_path, &import_part, &data_dir).await;
+    if let PathChangeOutcome::MustRestart { message } = classify_path_change_result(outcome) {
         restart_after_post_close_failure(&app_handle, &message);
     }
-
-    // Remove WAL/SHM files for clean start -- siblings of db_path (state.db_path),
-    // not hardcoded data_dir.join(...), so a custom DB location is respected.
-    let wal_path = {
-        let mut p = db_path.clone();
-        let file_name = p
-            .file_name()
-            .map(|n| format!("{}-wal", n.to_string_lossy()))
-            .unwrap_or_else(|| "bandcal.sqlite-wal".to_string());
-        p.set_file_name(file_name);
-        p
-    };
-    let shm_path = {
-        let mut p = db_path.clone();
-        let file_name = p
-            .file_name()
-            .map(|n| format!("{}-shm", n.to_string_lossy()))
-            .unwrap_or_else(|| "bandcal.sqlite-shm".to_string());
-        p.set_file_name(file_name);
-        p
-    };
-    let _ = std::fs::remove_file(&wal_path);
-    let _ = std::fs::remove_file(&shm_path);
 
     log::info!("Datenbank importiert von: {}", source.display());
 
@@ -1507,6 +1450,9 @@ pub(crate) enum PostCloseError {
         path: std::path::PathBuf,
         message: String,
     },
+    BackupFailed {
+        message: String,
+    },
 }
 
 /// D-20a: pure classification of a `PostCloseError`, extracted so the
@@ -1542,6 +1488,12 @@ pub(crate) fn classify_path_change_result(
             message: format!(
                 "Die Datenbank konnte nicht an den neuen Ort kopiert werden ({}): {}\nDie bisherige Datenbank ist unverändert.",
                 path.display(),
+                message
+            ),
+        },
+        Err(PostCloseError::BackupFailed { message }) => PathChangeOutcome::MustRestart {
+            message: format!(
+                "Die automatische Sicherung der aktuellen Datenbank ist fehlgeschlagen: {}\nDer Import bzw. die Wiederherstellung hat nicht stattgefunden, die bisherigen Daten sind unverändert.",
                 message
             ),
         },
@@ -1736,6 +1688,31 @@ pub(crate) async fn close_and_copy_db(
             path: target.to_path_buf(),
             message: e.to_string(),
         })
+}
+
+/// D-09/D-33: gemeinsamer Kern von `import_database` und `restore_backup`.
+pub(crate) async fn close_backup_and_promote(
+    pool: &sqlx::SqlitePool,
+    db_path: &std::path::Path,
+    staged_part: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> std::result::Result<(), PostCloseError> {
+    let backup_path = match snapshot_current_db(pool, data_dir).await {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(staged_part);
+            return Err(PostCloseError::BackupFailed {
+                message: e.to_string(),
+            });
+        }
+    };
+    log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
+    let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
+
+    pool.close().await;
+    promote_part_file(staged_part, db_path)?;
+    remove_wal_shm_siblings(db_path);
+    Ok(())
 }
 
 /// Shared close/copy/rename/write_config/restart flow. Used by both the
@@ -4447,15 +4424,14 @@ mod tests {
         "reset_db_path",
     ];
     /// Commands, die den App-Pool selbst schließen.
-    const APP_POOL_COMMANDS: [&str; 4] = [
-        "factory_reset",
-        "import_database",
-        "reset_db_path",
-        "restore_backup",
-    ];
+    const APP_POOL_COMMANDS: [&str; 3] = ["factory_reset", "reset_db_path", "restore_backup"];
     /// Helfer, die den App-Pool schließen, selbst oder über einen anderen
     /// gelisteten Helfer.
-    const APP_POOL_HELPERS: [&str; 2] = ["finish_db_path_change", "close_and_copy_db"];
+    const APP_POOL_HELPERS: [&str; 3] = [
+        "finish_db_path_change",
+        "close_and_copy_db",
+        "close_backup_and_promote",
+    ];
     /// Funktionen, die nur einen selbst geöffneten Pool schließen.
     const OWN_POOL: [&str; 3] = [
         "validate_import_source",
@@ -4960,6 +4936,148 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&data_dir);
         });
+    }
+
+    // --- INT-10: Sicherung bei Import und Wiederherstellen (D-09/D-33) ---
+
+    /// Geschlossene Datenbank mit Projektschema und genau der Nummer `n`.
+    async fn int10_db_with_number(path: &std::path::Path, n: i64) {
+        let pool = wal_file_pool(path).await;
+        sqlx::query("INSERT INTO int10_writes (n) VALUES (?)")
+            .bind(n)
+            .execute(&pool)
+            .await
+            .expect("insert");
+        pool.close().await;
+    }
+
+    #[test]
+    fn int10_backup_contains_last_committed_write() {
+        block_on(async {
+            let data_dir = int10_dir("backup_last_write");
+            let db_path = data_dir.join("bandcal.sqlite");
+            let import = data_dir.join("import.sqlite");
+            int10_db_with_number(&import, 42).await;
+            let pool = wal_file_pool(&db_path).await;
+            let part = stage_import_source(&import, &db_path).await.expect("stage");
+
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("INSERT INTO int10_writes (n) VALUES (-1)")
+                .execute(&mut *tx)
+                .await
+                .expect("insert");
+            let commit = tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                tx.commit().await
+            });
+
+            close_backup_and_promote(&pool, &db_path, &part, &data_dir)
+                .await
+                .expect("Import");
+            commit.await.expect("commit task").expect("commit");
+
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 1, "genau eine Sicherung: {backups:?}");
+            assert_eq!(
+                numbers_in(&backups[0].0).await,
+                vec![-1],
+                "Sicherung ohne den letzten gespeicherten Stand"
+            );
+            assert_eq!(numbers_in(&db_path).await, vec![42]);
+            assert!(!part.exists(), "vorbereitete Kopie übrig");
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    #[test]
+    fn int10_backup_failure_aborts_import() {
+        block_on(async {
+            let dir = int10_dir("backup_failure");
+            let db_path = dir.join("bandcal.sqlite");
+            let import = dir.join("import.sqlite");
+            int10_db_with_number(&import, 42).await;
+
+            // Aufbau 1: der Datenordner für die Sicherungen fehlt.
+            int10_db_with_number(&db_path, 7).await;
+            let pool = raw_file_pool(&db_path).await;
+            let part = stage_import_source(&import, &db_path).await.expect("stage");
+
+            let error =
+                close_backup_and_promote(&pool, &db_path, &part, &dir.join("gibt-es-nicht"))
+                    .await
+                    .expect_err("Sicherung muss scheitern");
+
+            assert!(
+                matches!(error, PostCloseError::BackupFailed { .. }),
+                "BackupFailed erwartet: {error:?}"
+            );
+            assert_eq!(numbers_in(&db_path).await, vec![7], "alter Stand ersetzt");
+            assert!(!part.exists(), "vorbereitete Kopie übrig");
+
+            // Aufbau 2: das Ziel der Sicherung ist blockiert, ältere Sicherungen
+            // liegen vor, eine mehr als die Rotation behält.
+            let data_dir = dir.join("daten");
+            std::fs::create_dir_all(&data_dir).expect("create data dir");
+            for n in 0..=BACKUP_KEEP {
+                let old = data_dir.join(format!("{BACKUP_PREFIX}20200101-10000{n}"));
+                std::fs::write(old, b"alt").expect("write old backup");
+            }
+            // Der Name trägt die Uhrzeit: jede Sekunde der nächsten zwei Minuten
+            // mit einem nicht leeren Ordner belegen.
+            let now = chrono::Local::now();
+            for second in -1..=120 {
+                let stamp = (now + chrono::Duration::seconds(second)).format("%Y%m%d-%H%M%S");
+                let blocked = data_dir.join(format!("{BACKUP_PREFIX}{stamp}"));
+                std::fs::create_dir_all(blocked.join("belegt")).expect("block target");
+            }
+            let pool = raw_file_pool(&db_path).await;
+            let part = stage_import_source(&import, &db_path).await.expect("stage");
+
+            let error = close_backup_and_promote(&pool, &db_path, &part, &data_dir)
+                .await
+                .expect_err("Sicherung muss scheitern");
+
+            assert!(
+                matches!(error, PostCloseError::BackupFailed { .. }),
+                "BackupFailed erwartet: {error:?}"
+            );
+            assert_eq!(numbers_in(&db_path).await, vec![7], "alter Stand ersetzt");
+            assert!(!part.exists(), "vorbereitete Kopie übrig");
+            let kept = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(
+                kept.len(),
+                BACKUP_KEEP + 1,
+                "alte Sicherungen wegrotiert: {kept:?}"
+            );
+            let halves: Vec<_> = std::fs::read_dir(&data_dir)
+                .expect("read data dir")
+                .map(|e| e.expect("dir entry").file_name())
+                .filter(|name| name.to_string_lossy().ends_with(".part"))
+                .collect();
+            assert!(halves.is_empty(), "halbe Sicherung übrig: {halves:?}");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn int10_backup_failed_classifies_as_restart() {
+        let error = PostCloseError::BackupFailed {
+            message: "Platte voll".to_string(),
+        };
+        match classify_path_change_result(Err(error)) {
+            PathChangeOutcome::MustRestart { message } => {
+                for expected in [
+                    "Platte voll",
+                    "hat nicht stattgefunden",
+                    "die bisherigen Daten sind unverändert",
+                ] {
+                    assert!(message.contains(expected), "{expected:?} fehlt: {message}");
+                }
+            }
+            PathChangeOutcome::Done => panic!("Err must never classify as Done"),
+        }
     }
 
     /// Rumpf des ersten Blocks hinter `head`, per Klammerzählung.
