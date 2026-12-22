@@ -11,6 +11,7 @@ import type { CalendarInfo } from '@/lib/api';
 
 const mockSelectCaldavCalendar = vi.fn();
 const mockDisconnectCaldav = vi.fn();
+const mockSelectCaldavBlockerCalendar = vi.fn();
 const mockTestCaldavConnection = vi.fn();
 const mockRevealPassword = vi.fn();
 const mockApplyLocalSettingsPatch = vi.fn();
@@ -24,6 +25,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
       selectCaldavCalendar: (...args: unknown[]) =>
         mockSelectCaldavCalendar(...args) as Promise<unknown>,
       disconnectCaldav: (...args: unknown[]) => mockDisconnectCaldav(...args) as Promise<unknown>,
+      selectCaldavBlockerCalendar: (...args: unknown[]) =>
+        mockSelectCaldavBlockerCalendar(...args) as Promise<unknown>,
       testCaldavConnection: (...args: unknown[]) =>
         mockTestCaldavConnection(...args) as Promise<unknown>,
       revealPassword: (...args: unknown[]) => mockRevealPassword(...args) as Promise<unknown>,
@@ -122,7 +125,7 @@ describe('CalDavSection', () => {
   });
 
   it('patches the global SettingsContext with caldav_connected: 0 after disconnecting', async () => {
-    mockDisconnectCaldav.mockResolvedValue(undefined);
+    mockDisconnectCaldav.mockResolvedValue({ removed: 0, remaining: 0 });
     const onRefresh = vi.fn();
     render(
       <CalDavSection
@@ -196,5 +199,107 @@ describe('CalDavSection', () => {
       expect.stringContaining('nicht lesbar'),
       expect.objectContaining({ duration: Infinity }),
     );
+  });
+
+  // INT-10/INT-11 (SC3): verbliebene Sperrtermine im alten Kalender melden.
+  function disconnect() {
+    render(
+      <CalDavSection
+        settings={{ ...mockSettings, caldav_connected: 1, caldav_calendar_name: 'Bandkalender' }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Verbindung trennen/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Trennen$/i }));
+  }
+
+  function openBlockerPicker() {
+    render(
+      <CalDavSection
+        settings={{
+          ...mockSettings,
+          caldav_connected: 1,
+          caldav_calendar_name: 'Bandkalender',
+          caldav_blocker_calendar_name: '',
+          caldav_password_state: 'set',
+        }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Kalender auswählen/i }));
+  }
+
+  it('warns with the number of remaining blocker entries after disconnecting', async () => {
+    mockDisconnectCaldav.mockResolvedValue({ removed: 2, remaining: 3 });
+    disconnect();
+
+    await waitFor(() => {
+      expect(toast.warning).toHaveBeenCalledWith(
+        'iCloud-Kalender getrennt',
+        expect.objectContaining({
+          description: expect.stringMatching(
+            /^3 Einträge konnten .*von Hand entfernen\.$/,
+          ) as string,
+          duration: Infinity,
+        }),
+      );
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('shows the plain success toast when nothing remained after disconnecting', async () => {
+    mockDisconnectCaldav.mockResolvedValue({ removed: 2, remaining: 0 });
+    disconnect();
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith('iCloud-Kalender getrennt', { duration: 5000 });
+    });
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('warns in the singular when one entry remains after switching the blocker calendar', async () => {
+    mockSelectCaldavBlockerCalendar.mockResolvedValue({ removed: 0, remaining: 1 });
+    openBlockerPicker();
+
+    fireEvent.click(await screen.findByRole('radio', { name: /Bandkalender/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Sperrtermin-Kalender verbinden/i }));
+
+    await waitFor(() => {
+      expect(toast.warning).toHaveBeenCalledWith(
+        expect.stringContaining('verbunden'),
+        expect.objectContaining({
+          description: expect.stringMatching(/^1 Eintrag konnte .*von Hand entfernen\.$/) as string,
+          duration: Infinity,
+        }),
+      );
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('shows the success toast when nothing remained after switching the blocker calendar', async () => {
+    mockSelectCaldavBlockerCalendar.mockResolvedValue({ removed: 4, remaining: 0 });
+    openBlockerPicker();
+
+    fireEvent.click(await screen.findByRole('radio', { name: /Bandkalender/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Sperrtermin-Kalender verbinden/i }));
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith('Sperrtermin-Kalender "Bandkalender" verbunden', {
+        duration: 5000,
+      });
+    });
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  // D-02: die Ablehnung waehrend eines Syncs erreicht den Nutzer im Wortlaut.
+  it('passes the backend sync-running message through when loading the calendar list', async () => {
+    const message =
+      'Es läuft gerade ein Sync — bitte warten oder abbrechen und dann erneut versuchen';
+    mockTestCaldavConnection.mockRejectedValue(message);
+    openBlockerPicker();
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(message, { duration: Infinity });
+    });
   });
 });
