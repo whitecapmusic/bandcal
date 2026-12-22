@@ -4615,10 +4615,11 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 /// nicht nur das Datum. Ganztägige Termine enden um 23:59:59. Spätere Änderungen
 /// erreichen iCloud nicht mehr, solange der Termin in der Vergangenheit liegt,
 /// auch nicht das Verlegen dorthin: Die Kopie behält dann den alten Zeitpunkt.
-/// Sie bleibt stehen, bis der Termin abgesagt oder gelöscht wird, dann entfernt
-/// sie [`run_event_push`] beim nächsten Push. Dafür braucht es die Zeile in
-/// `caldav_push_log`: Nach dem Trennen oder einem Kalenderwechsel fällt sie weg,
-/// und die alte Kopie bleibt dauerhaft stehen.
+/// Sie bleibt stehen, bis der Termin abgesagt oder gelöscht wird. Dann wird sie
+/// entfernt, spätestens beim nächsten Push durch [`run_event_push`]. Dafür
+/// braucht es die Zeile in `caldav_push_log`: Nach Trennen, Konto- oder
+/// Kalenderwechsel fällt sie weg, und BandCal entfernt die alte Kopie dann nicht
+/// mehr.
 const PUSH_EVENT_SELECT_SQL: &str =
     "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
      all_day, event_type, status, sequence, created_at, updated_at \
