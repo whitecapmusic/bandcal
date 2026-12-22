@@ -1061,6 +1061,105 @@ mod tests {
         });
     }
 
+    /// Oeffnet `path` ohne jede Freigabe -- so haelt ein fremder Prozess
+    /// (Virenscanner, Suchindex) eine Datei, die sich dann nicht umbenennen laesst.
+    #[cfg(windows)]
+    fn open_exclusive(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .expect("Datei exklusiv oeffnen")
+    }
+
+    /// INT-14 / D-34: eine 300 ms lange Fremdsperre darf das Umbenennen nicht
+    /// verhindern.
+    #[cfg(windows)]
+    #[test]
+    fn int14_rename_survives_short_exclusive_lock() {
+        let from = temp_db_path("int14_short_lock");
+        let to = from.with_extension("renamed.sqlite");
+        std::fs::write(&from, b"x").expect("Quelle anlegen");
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let locked = from.clone();
+        let holder = std::thread::spawn(move || {
+            let handle = open_exclusive(&locked);
+            held_tx.send(()).expect("Sperre melden");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(handle);
+        });
+        held_rx.recv().expect("Sperre wird gehalten");
+
+        let result = rename_with_retry(&from, &to);
+        holder.join().expect("Halter-Thread");
+        let (to_exists, from_exists) = (to.exists(), from.exists());
+        let _ = std::fs::remove_file(&from);
+        let _ = std::fs::remove_file(&to);
+
+        result.unwrap_or_else(|e| {
+            panic!(
+                "kurze Sperre nicht ueberstanden (raw_os_error={:?}): {}",
+                e.raw_os_error(),
+                e
+            )
+        });
+        assert!(to_exists, "Ziel muss existieren");
+        assert!(!from_exists, "Quelle darf nicht mehr existieren");
+    }
+
+    /// INT-14 / T-10-09: bleibt die Datei gesperrt, endet der Versuch mit dem
+    /// Fehler -- der App-Start haengt nicht.
+    #[cfg(windows)]
+    #[test]
+    fn int14_rename_gives_up_on_permanent_lock() {
+        let from = temp_db_path("int14_permanent_lock");
+        let to = from.with_extension("renamed.sqlite");
+        std::fs::write(&from, b"x").expect("Quelle anlegen");
+        let handle = open_exclusive(&from);
+
+        let started = std::time::Instant::now();
+        let result = rename_with_retry(&from, &to);
+        let elapsed = started.elapsed();
+        drop(handle);
+        let from_exists = from.exists();
+        let _ = std::fs::remove_file(&from);
+        let _ = std::fs::remove_file(&to);
+
+        let error = result.expect_err("dauerhaft gesperrte Datei muss einen Fehler liefern");
+        assert!(
+            matches!(error.raw_os_error(), Some(32) | Some(5)),
+            "erwartet Sharing Violation (32) oder Access Denied (5), war {:?}",
+            error.raw_os_error()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "Obergrenze ueberschritten: {:?}",
+            elapsed
+        );
+        assert!(from_exists, "die Quelle muss erhalten bleiben");
+    }
+
+    /// INT-14: eine fehlende Quelle heilt durch Warten nicht -- sofort zurueck.
+    #[test]
+    fn int14_rename_missing_source_fails_fast() {
+        let from = temp_db_path("int14_missing_source");
+        let to = from.with_extension("renamed.sqlite");
+
+        let started = std::time::Instant::now();
+        let result = rename_with_retry(&from, &to);
+        let elapsed = started.elapsed();
+
+        let error = result.expect_err("fehlende Quelle muss einen Fehler liefern");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "NotFound darf nicht wiederholt werden: {:?}",
+            elapsed
+        );
+    }
+
     /// PERS-03: ein Migrationsfehler (hier: inkonsistente `_sqlx_migrations`-
     /// Historie -- eine applizierte Version, die im `migrations/`-Verzeichnis
     /// nicht existiert) darf `open_and_migrate` nicht paniken lassen, sondern
