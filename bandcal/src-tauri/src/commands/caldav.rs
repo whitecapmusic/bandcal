@@ -519,7 +519,9 @@ async fn blocker_members_fingerprint(db: &sqlx::SqlitePool) -> Result<String> {
 /// CTag-Zustand den Schluessel der Vorversion, umgeht damit den CTag-Kurzschluss
 /// und leitet die Zeilen sofort neu ab, statt erst am Folgetag. Das Altformat ohne
 /// Versions-Segment (`ctag|fingerprint`) gilt implizit als Version 1.
-const BLOCKER_PULL_ALGO_VERSION: &str = "algo2";
+/// `algo3` (D-13/D-35): eigene Segmente werden jetzt an der UID-Endung erkannt;
+/// der einmalige volle Pull raeumt frueher zurueckgekehrte Segmente ab.
+const BLOCKER_PULL_ALGO_VERSION: &str = "algo3";
 
 /// Pull-Schluessel des Blocker-Kalenders: `ctag|fingerprint|version`. Der CTag
 /// meldet Aenderungen am Kalender, der Mitglieder-Fingerprint Aenderungen der
@@ -2097,13 +2099,16 @@ pub(crate) const CALDAV_BLOCKER_UPSERT_SQL: &str = "INSERT INTO blockers \
 /// iCloud-Zeile, die dieser Lauf nicht gestempelt hat (`last_seen_sync` anders
 /// oder NULL: Altzeilen vor Phase 7 fallen beim ersten sauberen Lauf) -- ersetzt
 /// das alte `feed_uid NOT IN raw_uids`, das jede `uid#start`-Zeile geloescht
-/// haette. Nur `source = 'caldav'`; eigene Push-Blocker bleiben ausgenommen.
-/// Einziger Parameter: die Generation dieses Laufs.
+/// haette. Nur `source = 'caldav'`; Zeilen mit UID im Push-Log bleiben
+/// ausgenommen, ausser sie enden auf `@bandcal.app`: eine iCloud-Zeile mit
+/// eigener Endung ist seit D-35 nie gewollt (D-13). `substr` statt LIKE, siehe
+/// [`CALDAV_BLOCKER_PROTECT_SQL`]. Einziger Parameter: die Generation dieses Laufs.
 pub(crate) const CALDAV_BLOCKER_STALE_DELETE_SQL: &str = "DELETE FROM blockers \
      WHERE source = 'caldav' \
      AND (last_seen_sync IS NULL OR last_seen_sync <> ?) \
-     AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log \
-                          WHERE item_type IN ('blocker', 'blocker_segment'))";
+     AND (substr(feed_uid, -12) = '@bandcal.app' \
+          OR feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log \
+                              WHERE item_type IN ('blocker', 'blocker_segment')))";
 
 /// 07-04 (D-06/D-11, F1a): Schutz-Stempel des Blocker-Pulls. Haelt die Zeilen
 /// einer UID, die der Lauf nicht lesen oder abbilden konnte (uebersprungener
@@ -2202,6 +2207,11 @@ struct MergedBlockerEntries {
 /// Synchroner Teil des Pulls (laeuft in `spawn_blocking`): Vorpruefung + Parse je
 /// Eintrag (SEC-02/D-09), eigene Push-Blocker auf der nackten UID verwerfen
 /// (D-04) und die uebrigen VEVENTs in EINEN Calendar sammeln (Q1).
+///
+/// Eigen ist eine UID, die das Push-Log kennt ODER die auf `@bandcal.app` endet
+/// (D-13/D-35): nach A->B->A oder Trennen und Neuverbinden kennt das Log
+/// zurueckgebliebene Segmente nicht mehr. Annahme: keine zweite Installation mit
+/// eigener Datenbank am selben Blocker-Kalender.
 fn merge_blocker_entries(
     entries: Vec<crate::caldav::client::RawEntry>,
     pushed_uids: &std::collections::HashSet<String>,
@@ -2251,7 +2261,7 @@ fn merge_blocker_entries(
                 continue;
             };
             has_uid_event = true;
-            if pushed_uids.contains(uid) {
+            if pushed_uids.contains(uid) || uid.ends_with("@bandcal.app") {
                 log::debug!(
                     "CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}",
                     uid
@@ -3544,7 +3554,7 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
 /// Zeilen werden beim Kalenderwechsel geloescht und vom Orphan-Cleanup
 /// entfernt; ausserdem deckt er `item_type='event'` nicht ab) -- deshalb
 /// ZUSAETZLICH das zustandsfreie Suffix-Praedikat `NOT LIKE '%@bandcal.app'`
-/// (dasselbe Kriterium wie an den drei `ends_with("@bandcal.app")`-Stellen im
+/// (dasselbe Kriterium wie an den `ends_with("@bandcal.app")`-Stellen im
 /// Bestandscode; die gepushten Segment-UIDs entstehen als
 /// `format!("bandcal-segment-{}@bandcal.app", seg_hash)`). ABWEICHUNG: SQLite
 /// `LIKE` ist fuer ASCII case-INsensitiv, Rusts `ends_with` case-sensitiv --
