@@ -2173,7 +2173,7 @@ fn href_is_below(href: &str, base: &str) -> bool {
 
 /// Disconnect CalDAV: clear all cached data and reset settings.
 #[tauri::command]
-pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
+pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<BlockerCleanupResponse> {
     // D-01: kein Trennen mitten in einem Sync.
     let _guard = state
         .try_begin_cancellable()
@@ -2182,7 +2182,9 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
 }
 
 /// Body of `disconnect_caldav` (without the Tauri State wrapper, testable).
-pub(crate) async fn disconnect_caldav_inner(db: &sqlx::SqlitePool) -> Result<()> {
+pub(crate) async fn disconnect_caldav_inner(
+    db: &sqlx::SqlitePool,
+) -> Result<BlockerCleanupResponse> {
     log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
 
     // Clear cached events and forwards
@@ -2235,7 +2237,7 @@ pub(crate) async fn disconnect_caldav_inner(db: &sqlx::SqlitePool) -> Result<()>
     .execute(db)
     .await?;
 
-    Ok(())
+    Ok(BlockerCleanupResponse::default())
 }
 
 /// Sync CalDAV events from the connected calendar.
@@ -14275,6 +14277,93 @@ mod tests {
                     "{failing:?}"
                 );
             }
+        });
+    }
+
+    async fn int11_connected(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT caldav_connected FROM settings WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Verbundene DB mit zwei Segmenten unter `/block/`.
+    async fn int11_seed_two_segments(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        seed_caldav_settings(pool, fake).await;
+        let base = fake.base_url();
+        int11_seed_log_row(pool, "blocker_segment", 11, &format!("{base}/block/a.ics")).await;
+        int11_seed_log_row(pool, "blocker_segment", 12, &format!("{base}/block/b.ics")).await;
+    }
+
+    #[test]
+    fn int11_disconnect_deletes_segments_first() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            int11_seed_two_segments(&pool, &fake).await;
+
+            let result = disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert_eq!(int11_delete_requests(&fake), 2);
+            assert_eq!((result.removed, result.remaining), (2, 0));
+            assert_eq!(int11_connected(&pool).await, 0);
+            assert_eq!(count_table(&pool, "caldav_push_log").await, 0);
+        });
+    }
+
+    #[test]
+    fn int11_disconnect_counts_remaining() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(500);
+            int11_seed_two_segments(&pool, &fake).await;
+
+            let result = disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert_eq!(int11_delete_requests(&fake), 2);
+            assert_eq!((result.removed, result.remaining), (0, 2));
+            assert_eq!(int11_connected(&pool).await, 0);
+            assert_eq!(count_table(&pool, "caldav_push_log").await, 0);
+        });
+    }
+
+    #[test]
+    fn int11_disconnect_without_blocker_calendar() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query("UPDATE settings SET caldav_blocker_calendar_path = '' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let result = disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert!(fake.requests.lock().unwrap().is_empty());
+            assert_eq!((result.removed, result.remaining), (0, 0));
+            assert_eq!(int11_connected(&pool).await, 0);
+        });
+    }
+
+    /// D-14: Kopien von Terminen bleiben im Event-Kalender liegen.
+    #[test]
+    fn int11_disconnect_keeps_event_copies_remote() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            let base = fake.base_url();
+            int11_seed_log_row(&pool, "event", 1, &format!("{base}/cal/e.ics")).await;
+            int11_seed_log_row(&pool, "blocker_segment", 11, &format!("{base}/block/a.ics")).await;
+
+            let result = disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert_eq!(int11_delete_requests(&fake), 1);
+            assert_eq!((result.removed, result.remaining), (1, 0));
         });
     }
 }
