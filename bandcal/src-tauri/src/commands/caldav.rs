@@ -784,7 +784,8 @@ fn ctag_today(now: chrono::DateTime<chrono::Utc>) -> String {
 pub(crate) async fn load_ctag(db: &sqlx::SqlitePool, kind: CtagKind) -> Result<Option<StoredCtag>> {
     let (c_ctag, c_cal, c_day) = kind.columns();
     let sql = format!(
-        "SELECT {c_ctag} AS ctag, {c_cal} AS calendar, {c_day} AS day          FROM caldav_sync_state WHERE id = 1"
+        "SELECT {c_ctag} AS ctag, {c_cal} AS calendar, {c_day} AS day \
+         FROM caldav_sync_state WHERE id = 1"
     );
     // AssertSqlSafe: Spaltennamen kommen nur aus CtagKind::columns() (statische Literale); Werte werden gebunden.
     let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -4608,6 +4609,17 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 /// or if the current account is unknown. `IS` / `IS NOT` are required: with `=`
 /// or `!=` a NULL column makes the condition neither true nor false, the row
 /// drops out of the exclusion list and an unanswered event gets pushed.
+///
+/// Beendete Termine werden nicht mehr übertragen (D-29), auch nicht am selben
+/// Tag und auch nicht über den manuellen Knopf: `?1` ist die Berliner Uhrzeit,
+/// nicht nur das Datum. Ganztägige Termine enden um 23:59:59. Spätere Änderungen
+/// erreichen iCloud nicht mehr, solange der Termin in der Vergangenheit liegt,
+/// auch nicht das Verlegen dorthin: Die Kopie behält dann den alten Zeitpunkt.
+/// Sie bleibt stehen, bis der Termin abgesagt oder gelöscht wird. Dann wird sie
+/// entfernt, spätestens beim nächsten Push durch [`run_event_push`]. Dafür
+/// braucht es die Zeile in `caldav_push_log`: Nach Trennen, Konto- oder
+/// Kalenderwechsel fällt sie weg, und BandCal entfernt die alte Kopie dann nicht
+/// mehr.
 const PUSH_EVENT_SELECT_SQL: &str =
     "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
      all_day, event_type, status, sequence, created_at, updated_at \
