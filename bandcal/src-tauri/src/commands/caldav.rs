@@ -13851,4 +13851,37 @@ mod tests {
             );
         });
     }
+
+    // ----- 10-02 (INT-10, D-01): Sync-Guard in den Verbindungs-Commands -----
+
+    /// Die Commands brauchen `State`, deshalb Quelltext-Scan statt Aufruf: der
+    /// Guard wird vor dem ersten `.await` genommen und an einen Namen gebunden
+    /// (`let _ = ...` gaebe ihn sofort wieder frei).
+    #[test]
+    fn int10_caldav_commands_take_sync_guard_first() {
+        let src = include_str!("caldav.rs").replace("\r\n", "\n");
+        // Zusammengesetzt, damit ein grep nach dem Aufruf nur Produktivstellen zaehlt.
+        let call = concat!("=state.try_begin_", "cancellable()");
+        for name in [
+            "select_caldav_calendar",
+            "select_caldav_blocker_calendar",
+            "disconnect_caldav",
+        ] {
+            let start = src.find(&format!("pub async fn {name}(")).unwrap();
+            let end = start + src[start..].find("\n}\n").unwrap();
+            let body: String = src[start..end].split_whitespace().collect();
+            let guard = body
+                .find(call)
+                .unwrap_or_else(|| panic!("{name}: kein Sync-Guard"));
+            let first_await = body.find(".await").unwrap();
+            assert!(guard < first_await, "{name}: Guard erst nach einem .await");
+            let binding = &body[body[..guard].rfind("let").unwrap() + 3..guard];
+            assert!(
+                binding != "_"
+                    && !binding.is_empty()
+                    && binding.chars().all(|c| c.is_alphanumeric() || c == '_'),
+                "{name}: Guard nicht an einen Namen gebunden ({binding})"
+            );
+        }
+    }
 }
