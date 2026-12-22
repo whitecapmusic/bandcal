@@ -562,7 +562,6 @@ async fn clear_import_block_conn(conn: &mut sqlx::SqliteConnection, uid: &str) -
 
 /// D-32: offene Rueckfrage nach einem Kontowechsel. `account` ist das Konto der
 /// bestehenden Verbindung, fuer das die Antwort gelten soll.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IcloudTransferQuestion {
@@ -595,7 +594,6 @@ async fn transfer_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<Opti
 /// Antwort fuer das aktuelle. Gezaehlt wird nur, was die Push-Auswahl nach einem
 /// "Ja" auch uebertragen wuerde: nicht abgesagt, noch nicht beendet, keine
 /// aktive Weiterleitung.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn icloud_transfer_question_at(
     db: &sqlx::SqlitePool,
     now_canonical: &str,
@@ -626,7 +624,6 @@ pub(crate) async fn icloud_transfer_question_at(
 /// Antwort bleibt. `account` stammt aus der Frage; ist es nicht mehr das der
 /// Verbindung, aendert sich nichts. Gibt die Zahl der beantworteten Zeilen
 /// zurueck.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn answer_icloud_transfer_inner(
     db: &sqlx::SqlitePool,
     account: &str,
@@ -654,6 +651,24 @@ pub(crate) async fn answer_icloud_transfer_inner(
     .rows_affected();
     tx.commit().await?;
     Ok(answered)
+}
+
+/// D-32: die offene Rueckfrage nach einem Kontowechsel, sonst `null`.
+#[tauri::command]
+pub async fn get_icloud_transfer_question(
+    state: State<'_, AppState>,
+) -> Result<Option<IcloudTransferQuestion>> {
+    icloud_transfer_question_at(&state.db, &crate::dateutil::now_berlin_canonical()).await
+}
+
+/// D-32: Antwort auf die Rueckfrage. Uebertragen wird erst beim naechsten Push.
+#[tauri::command]
+pub async fn answer_icloud_transfer(
+    state: State<'_, AppState>,
+    account: String,
+    allow: bool,
+) -> Result<u64> {
+    answer_icloud_transfer_inner(&state.db, &account, allow).await
 }
 
 /// D-08 (CAL-03): true when more than 10% of this run's raw REPORT entries
