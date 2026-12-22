@@ -302,4 +302,31 @@ describe('CalDavSection', () => {
       expect(toast.error).toHaveBeenCalledWith(message, { duration: Infinity });
     });
   });
+
+  // Eine Liste des alten Kontos darf sich nicht mit neuen Zugangsdaten verbinden lassen.
+  it.each([
+    ['https://caldav.icloud.com', 'https://caldav.example.com'],
+    ['name@icloud.com', 'anderes-konto@example.com'],
+  ])(
+    'drops the loaded calendar list when a login field changes (%s)',
+    async (placeholder, value) => {
+      render(
+        <CalDavSection
+          settings={{
+            ...mockSettings,
+            caldav_connected: 0,
+            caldav_username: 'test@icloud.com',
+            caldav_password_state: 'set',
+          }}
+          onRefresh={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: /Verbindung testen/i }));
+      await screen.findByRole('button', { name: /Bandkalender verbinden/i });
+
+      fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } });
+
+      expect(screen.queryByRole('button', { name: /Bandkalender verbinden/i })).toBeNull();
+    },
+  );
 });

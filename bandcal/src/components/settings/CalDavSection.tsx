@@ -634,7 +634,11 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             settingsKey="caldav_url"
             value={caldavUrl}
             placeholder="https://caldav.icloud.com"
-            onValueChange={setCaldavUrl}
+            onValueChange={(value) => {
+              setCaldavUrl(value);
+              // Die geladene Liste gehört zum bisherigen Konto.
+              setCalendars(null);
+            }}
           />
 
           {/* Username */}
@@ -643,7 +647,11 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             settingsKey="caldav_username"
             value={username}
             placeholder="name@icloud.com"
-            onValueChange={setUsername}
+            onValueChange={(value) => {
+              setUsername(value);
+              // Die geladene Liste gehört zum bisherigen Konto.
+              setCalendars(null);
+            }}
           />
 
           {/* App-specific password */}
