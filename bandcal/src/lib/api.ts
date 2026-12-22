@@ -803,8 +803,6 @@ export const api = {
     invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
   disconnectCaldav: (): Promise<BlockerCleanupResult> => invoke('disconnect_caldav'),
   listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),
-  forwardIcloudEvent: (icloudEventId: number, bandcalEventId: number): Promise<void> =>
-    invoke('forward_icloud_event', { icloudEventId, bandcalEventId }),
   /** D-23: legt den Termin an (Status Option) und verknüpft ihn in einem Schritt. */
   createEventFromIcloud: (
     icloudEventId: number,

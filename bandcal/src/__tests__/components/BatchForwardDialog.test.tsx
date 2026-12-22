@@ -1,0 +1,168 @@
+import type { ChangeEvent, ReactNode } from 'react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { BatchForwardDialog } from '@/components/icloud/BatchForwardDialog';
+import type { ICloudEvent } from '@/lib/api';
+
+const mocks = vi.hoisted(() => ({
+  listMembers: vi.fn(),
+  createEvent: vi.fn(),
+  createEventFromIcloud: vi.fn(),
+  sendEventInvitation: vi.fn(),
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
+}));
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      listMembers: mocks.listMembers,
+      createEvent: mocks.createEvent,
+      createEventFromIcloud: mocks.createEventFromIcloud,
+      sendEventInvitation: mocks.sendEventInvitation,
+    },
+  };
+});
+
+vi.mock('sonner', () => ({ toast: mocks.toast }));
+vi.mock('@/hooks/useConflicts', () => ({ useConflicts: () => [] }));
+vi.mock('@/components/events/RecipientPicker', () => ({ RecipientPicker: () => null }));
+
+// Radix-Select ist in jsdom nicht stabil bedienbar: native Elemente stattdessen.
+vi.mock('@/components/ui/select', () => ({
+  Select: ({
+    value,
+    onValueChange,
+    children,
+  }: {
+    value: string;
+    onValueChange: (v: string) => void;
+    children: ReactNode;
+  }) => (
+    <select
+      aria-label="Typ"
+      value={value}
+      onChange={(e: ChangeEvent<HTMLSelectElement>) => onValueChange(e.target.value)}
+    >
+      <option value="" />
+      {children}
+    </select>
+  ),
+  SelectContent: ({ children }: { children: ReactNode }) => <>{children}</>,
+  SelectItem: ({ value, children }: { value: string; children: ReactNode }) => (
+    <option value={value}>{children}</option>
+  ),
+  SelectTrigger: () => null,
+  SelectValue: () => null,
+}));
+
+function icloudEvent(id: number, title: string): ICloudEvent {
+  return {
+    id,
+    uid: `uid-${id}`,
+    etag: null,
+    href: null,
+    title,
+    startAt: '2026-04-10T20:00:00.000Z',
+    endAt: '2026-04-10T23:00:00.000Z',
+    location: 'Club XYZ',
+    description: null,
+    allDay: 0,
+    rawIcs: null,
+    lastSyncedAt: '2026-04-01T10:00:00.000Z',
+    createdAt: '2026-04-01T10:00:00.000Z',
+    forwardedEventId: null,
+  };
+}
+
+// Stabile Referenz: der Dialog setzt seinen Zustand bei jedem neuen Array zurueck.
+const events = [icloudEvent(11, 'Stadtfest'), icloudEvent(12, 'Clubabend')];
+
+async function forwardAll({ sendImmediately = false } = {}) {
+  const onForwarded = vi.fn();
+  render(
+    <BatchForwardDialog open onOpenChange={vi.fn()} events={events} onForwarded={onForwarded} />,
+  );
+  await screen.findByText('Alle');
+  for (const select of screen.getAllByRole('combobox')) {
+    fireEvent.change(select, { target: { value: 'Gig' } });
+  }
+  if (sendImmediately) {
+    fireEvent.click(screen.getByLabelText('E-Mails sofort senden'));
+  }
+  fireEvent.click(screen.getByRole('button', { name: 'Weiterleiten' }));
+  await waitFor(() => {
+    expect(onForwarded).toHaveBeenCalled();
+  });
+  return { onForwarded };
+}
+
+describe('BatchForwardDialog', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.listMembers.mockResolvedValue([
+      { id: 1, active: 1 },
+      { id: 2, active: 1 },
+      { id: 3, active: 0 },
+    ]);
+    mocks.createEvent.mockResolvedValue(7);
+    mocks.createEventFromIcloud.mockResolvedValueOnce(101).mockResolvedValueOnce(102);
+    mocks.sendEventInvitation.mockResolvedValue(undefined);
+  });
+
+  it('legt jeden Termin mit genau einem Command an (D-23)', async () => {
+    const { onForwarded } = await forwardAll();
+
+    expect(mocks.createEventFromIcloud).toHaveBeenCalledTimes(2);
+    expect(mocks.createEventFromIcloud).toHaveBeenNthCalledWith(
+      1,
+      11,
+      'Stadtfest',
+      '2026-04-10T20:00:00.000Z',
+      '2026-04-10T23:00:00.000Z',
+      'Club XYZ',
+      null,
+      null,
+      false,
+      'Gig',
+      [1, 2],
+    );
+    expect(mocks.createEvent).not.toHaveBeenCalled();
+    expect(mocks.toast.success).toHaveBeenCalledWith('2 Termine weitergeleitet', {
+      duration: 4000,
+    });
+    expect(onForwarded).toHaveBeenCalledTimes(1);
+  });
+
+  it('laeuft nach einer Ablehnung weiter und zeigt die Meldung des Backends', async () => {
+    // AppError kommt ueber die IPC-Bruecke als reiner String an.
+    mocks.createEventFromIcloud
+      .mockReset()
+      .mockRejectedValueOnce('Dieser iCloud-Termin wurde bereits in BandCal übernommen')
+      .mockResolvedValueOnce(102);
+
+    await forwardAll();
+
+    expect(mocks.createEventFromIcloud).toHaveBeenCalledTimes(2);
+    expect(mocks.createEventFromIcloud.mock.calls[1]?.[0]).toBe(12);
+    expect(mocks.createEvent).not.toHaveBeenCalled();
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      '1 von 2 Termine weitergeleitet — "Stadtfest": Dieser iCloud-Termin wurde bereits in BandCal übernommen',
+      { duration: Infinity },
+    );
+  });
+
+  it('zaehlt einen Termin auch bei gescheitertem Versand als weitergeleitet', async () => {
+    mocks.sendEventInvitation.mockRejectedValueOnce('SMTP error: Verbindung abgelehnt');
+
+    await forwardAll({ sendImmediately: true });
+
+    expect(mocks.sendEventInvitation.mock.calls).toEqual([[101], [102]]);
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      '2 von 2 Termine weitergeleitet — Versand für "Stadtfest" fehlgeschlagen: SMTP error: Verbindung abgelehnt',
+      { duration: Infinity },
+    );
+  });
+});

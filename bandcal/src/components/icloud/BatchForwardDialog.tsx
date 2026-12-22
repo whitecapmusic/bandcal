@@ -156,8 +156,9 @@ export function BatchForwardDialog({
       if (!row?.eventType) continue;
 
       try {
-        // Create BandCal event with mapped fields
-        const newEventId = await api.createEvent(
+        // [D-23] Anlegen und Verknuepfen in einer Transaktion (Status Option).
+        const newEventId = await api.createEventFromIcloud(
+          ev.id,
           ev.title,
           ev.startAt,
           ev.endAt,
@@ -166,12 +167,8 @@ export function BatchForwardDialog({
           null,
           ev.allDay === 1,
           row.eventType,
-          'TENTATIVE',
           recipientIds,
         );
-
-        // Track the forward
-        await api.forwardIcloudEvent(ev.id, newEventId);
 
         // Send invitation if checkbox is checked. A send failure does not undo
         // the (already committed) forward, so it is recorded as an error detail

@@ -244,8 +244,23 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           event.status,
           recipientIds,
         );
+      } else if (icloudEventId !== null) {
+        // [D-23] Weiterleiten: Anlegen und Verknuepfen in einer Transaktion,
+        // der Status (Option) kommt aus dem Backend.
+        await api.createEventFromIcloud(
+          icloudEventId,
+          title.trim(),
+          startAt,
+          endAt,
+          location.trim() || null,
+          description.trim() || null,
+          managerNotes.trim() || null,
+          allDay,
+          eventType,
+          recipientIds,
+        );
       } else {
-        const newEventId = await api.createEvent(
+        await api.createEvent(
           title.trim(),
           startAt,
           endAt,
@@ -257,11 +272,6 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           'TENTATIVE' as EventStatus,
           recipientIds,
         );
-
-        // Track the forward if this was an iCloud event forwarding
-        if (icloudEventId) {
-          await api.forwardIcloudEvent(icloudEventId, newEventId);
-        }
       }
     },
     onSuccess: () => {

@@ -15,7 +15,7 @@ vi.mock('@/lib/errors', () => ({
 const mockGetEventMembers = vi.fn();
 const mockUpdateEvent = vi.fn();
 const mockCreateEvent = vi.fn();
-const mockForwardIcloudEvent = vi.fn();
+const mockCreateEventFromIcloud = vi.fn();
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -26,8 +26,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
       getEventMembers: (...args: unknown[]) => mockGetEventMembers(...args) as Promise<unknown>,
       updateEvent: (...args: unknown[]) => mockUpdateEvent(...args) as Promise<unknown>,
       createEvent: (...args: unknown[]) => mockCreateEvent(...args) as Promise<unknown>,
-      forwardIcloudEvent: (...args: unknown[]) =>
-        mockForwardIcloudEvent(...args) as Promise<unknown>,
+      createEventFromIcloud: (...args: unknown[]) =>
+        mockCreateEventFromIcloud(...args) as Promise<unknown>,
     },
   };
 });
@@ -50,7 +50,7 @@ describe('useEventForm', () => {
     vi.clearAllMocks();
     mockUpdateEvent.mockResolvedValue(undefined);
     mockCreateEvent.mockResolvedValue(99);
-    mockForwardIcloudEvent.mockResolvedValue(undefined);
+    mockCreateEventFromIcloud.mockResolvedValue(99);
   });
 
   describe('create mode', () => {
@@ -341,7 +341,7 @@ describe('useEventForm', () => {
         icloudEventId: 42,
       };
 
-      it('forward with start == end saves and forwards the iCloud event', async () => {
+      it('forward with start == end creates the event from the iCloud source', async () => {
         const { result } = renderHook(() => useEventForm(makeParams({ prefill: zeroDuration })));
         await waitFor(() => {
           expect(result.current.title).toBe('iCloud Gig');
@@ -356,10 +356,14 @@ describe('useEventForm', () => {
         });
 
         expect(result.current.saveError).toBeNull();
-        expect(mockCreateEvent).toHaveBeenCalledTimes(1);
-        const [, startAt, endAt] = mockCreateEvent.mock.calls[0] as [string, string, string];
+        expect(mockCreateEventFromIcloud).toHaveBeenCalledTimes(1);
+        const [, , startAt, endAt] = mockCreateEventFromIcloud.mock.calls[0] as [
+          number,
+          string,
+          string,
+          string,
+        ];
         expect(endAt).toBe(startAt);
-        expect(mockForwardIcloudEvent).toHaveBeenCalledWith(42, 99);
       });
 
       it('forward with end before start is still rejected', async () => {
@@ -379,7 +383,7 @@ describe('useEventForm', () => {
 
         expect(result.current.saveError).toBe('Ende darf nicht vor dem Beginn liegen');
         expect(mockCreateEvent).not.toHaveBeenCalled();
-        expect(mockForwardIcloudEvent).not.toHaveBeenCalled();
+        expect(mockCreateEventFromIcloud).not.toHaveBeenCalled();
       });
 
       it('own event (no prefill) with start == end stays rejected', async () => {
@@ -401,6 +405,102 @@ describe('useEventForm', () => {
         expect(result.current.saveError).toBe('Enddatum muss nach dem Startdatum liegen');
         expect(mockCreateEvent).not.toHaveBeenCalled();
       });
+    });
+  });
+
+  describe('Weiterleiten (D-23)', () => {
+    const prefill = {
+      title: 'iCloud Gig',
+      startAt: '2026-04-10T20:00:00.000Z',
+      endAt: '2026-04-10T23:00:00.000Z',
+      location: 'Club XYZ',
+      description: 'Support act',
+      icloudEventId: 42,
+    };
+
+    async function saveForward(params: UseEventFormParams) {
+      const rendered = renderHook(() => useEventForm(params));
+      await waitFor(() => {
+        expect(rendered.result.current.title).toBe('iCloud Gig');
+      });
+      act(() => {
+        rendered.result.current.setEventType('Probe');
+        rendered.result.current.setManagerNotes('Gage offen');
+        rendered.result.current.setRecipientIds([3, 4]);
+      });
+      await act(async () => {
+        await rendered.result.current.handleSave();
+      });
+      return rendered;
+    }
+
+    it('mit iCloud-Vorbelegung legt genau ein Command den Termin an', async () => {
+      const params = makeParams({ prefill });
+
+      const { result } = await saveForward(params);
+
+      expect(result.current.saveError).toBeNull();
+      expect(mockCreateEventFromIcloud).toHaveBeenCalledTimes(1);
+      expect(mockCreateEventFromIcloud).toHaveBeenCalledWith(
+        42,
+        'iCloud Gig',
+        '2026-04-10T20:00:00.000Z',
+        '2026-04-10T23:00:00.000Z',
+        'Club XYZ',
+        'Support act',
+        'Gage offen',
+        false,
+        'Probe',
+        [3, 4],
+      );
+      expect(mockCreateEvent).not.toHaveBeenCalled();
+      expect(params.onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    it('ohne Vorbelegung bleibt es bei createEvent', async () => {
+      const initialDate = new Date(2026, 5, 20, 14, 30);
+      const params = makeParams({ initialDate });
+      const { result } = renderHook(() => useEventForm(params));
+      await waitFor(() => {
+        expect(result.current.startDate).not.toBeNull();
+      });
+      act(() => {
+        result.current.setTitle('Eigener Gig');
+        result.current.setRecipientIds([1]);
+      });
+
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      expect(mockCreateEvent).toHaveBeenCalledTimes(1);
+      expect(mockCreateEvent).toHaveBeenCalledWith(
+        'Eigener Gig',
+        '2026-06-20T00:00:00.000Z',
+        '2026-06-20T23:59:59.000Z',
+        null,
+        null,
+        null,
+        true,
+        'Gig',
+        'TENTATIVE',
+        [1],
+      );
+      expect(mockCreateEventFromIcloud).not.toHaveBeenCalled();
+    });
+
+    it('Ablehnung legt keinen Termin an', async () => {
+      // AppError kommt ueber die IPC-Bruecke als reiner String an.
+      const reason = 'Dieser iCloud-Termin wurde bereits in BandCal übernommen';
+      mockCreateEventFromIcloud.mockRejectedValue(reason);
+      const params = makeParams({ prefill });
+
+      const { result } = await saveForward(params);
+
+      expect(result.current.saveError).toBe(reason);
+      expect(params.onSaved).not.toHaveBeenCalled();
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockCreateEvent).not.toHaveBeenCalled();
     });
   });
 
