@@ -550,6 +550,37 @@ struct EventPullOutcome {
     incomplete: bool,
 }
 
+/// Upsert eines gepullten iCloud-Events in den Cache `icloud_events`. Liefert
+/// die Zahl der betroffenen Zeilen.
+async fn upsert_icloud_event(
+    db: &sqlx::SqlitePool,
+    event: &crate::caldav::types::ICloudEvent,
+) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "INSERT INTO icloud_events (uid, etag, href, title, start_at, end_at, location, description, all_day, raw_ics, last_synced_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) \
+         ON CONFLICT(uid) DO UPDATE SET \
+           etag=excluded.etag, href=excluded.href, title=excluded.title, \
+           start_at=excluded.start_at, end_at=excluded.end_at, \
+           location=excluded.location, description=excluded.description, \
+           all_day=excluded.all_day, raw_ics=excluded.raw_ics, \
+           last_synced_at=datetime('now')"
+    )
+    .bind(&event.uid)
+    .bind(&event.etag)
+    .bind(&event.href)
+    .bind(&event.title)
+    .bind(&event.start_at)
+    .bind(&event.end_at)
+    .bind(&event.location)
+    .bind(&event.description)
+    .bind(if event.all_day { 1i64 } else { 0i64 })
+    .bind(&event.raw_ics)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 /// REPORT + Upsert + Zombie-Reconciliation des Event-Kalenders. Unveraenderter
 /// Code-Abschnitt aus `sync_caldav_inner`, herausgeloest (CAL-05), damit der
 /// CTag-Kurzschluss ihn als Ganzes ueberspringen kann.
@@ -696,28 +727,7 @@ async fn pull_and_reconcile_events(
             continue;
         }
 
-        let result = sqlx::query(
-            "INSERT INTO icloud_events (uid, etag, href, title, start_at, end_at, location, description, all_day, raw_ics, last_synced_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) \
-             ON CONFLICT(uid) DO UPDATE SET \
-               etag=excluded.etag, href=excluded.href, title=excluded.title, \
-               start_at=excluded.start_at, end_at=excluded.end_at, \
-               location=excluded.location, description=excluded.description, \
-               all_day=excluded.all_day, raw_ics=excluded.raw_ics, \
-               last_synced_at=datetime('now')"
-        )
-        .bind(&event.uid)
-        .bind(&event.etag)
-        .bind(&event.href)
-        .bind(&event.title)
-        .bind(&event.start_at)
-        .bind(&event.end_at)
-        .bind(&event.location)
-        .bind(&event.description)
-        .bind(if event.all_day { 1i64 } else { 0i64 })
-        .bind(&event.raw_ics)
-        .execute(db)
-        .await;
+        let result = upsert_icloud_event(db, event).await;
 
         match result {
             Ok(_) => synced += 1,
@@ -13734,6 +13744,103 @@ mod tests {
             assert_eq!(fake.counts(), (2, 2), "alte Kennung erzwingt den REPORT");
             assert_eq!(caldav_uids(&pool).await, vec!["P1"]);
             assert_eq!(count_table(&pool, "caldav_push_log").await, 2, "Log bleibt");
+        });
+    }
+
+    // ----- 10-02 (INT-10, D-18): Tombstone-Pruefung und Upsert sind ein Statement -----
+
+    fn int10_event(uid: &str, title: &str) -> crate::caldav::types::ICloudEvent {
+        crate::caldav::types::ICloudEvent {
+            uid: uid.to_string(),
+            etag: Some("e1".to_string()),
+            href: Some(format!("/cal/{uid}.ics")),
+            title: title.to_string(),
+            start_at: "2099-01-01T10:00:00.000Z".to_string(),
+            end_at: "2099-01-01T11:00:00.000Z".to_string(),
+            location: None,
+            description: None,
+            all_day: false,
+            raw_ics: None,
+        }
+    }
+
+    #[test]
+    fn int10_upsert_respects_tombstone_written_after_load() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // Zustand nach dem einmaligen Laden: der Tombstone kommt erst jetzt.
+            sqlx::query(
+                "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
+                 VALUES ('ic-late', '/cal/ic-late.ics', 'e1')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let rows = upsert_icloud_event(&pool, &int10_event("ic-late", "Spaet"))
+                .await
+                .unwrap();
+
+            assert_eq!(rows, 0);
+            assert_eq!(count_table(&pool, "icloud_events").await, 0);
+        });
+    }
+
+    #[test]
+    fn int10_upsert_without_tombstone_inserts_and_updates() {
+        block_on(async {
+            let pool = setup_pool().await;
+            for title in ["Alt", "Neu"] {
+                let rows = upsert_icloud_event(&pool, &int10_event("ic-1", title))
+                    .await
+                    .unwrap();
+                assert_eq!(rows, 1, "{title}");
+            }
+            let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM icloud_events")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(titles, vec!["Neu"]);
+        });
+    }
+
+    #[test]
+    fn int10_pull_uses_atomic_upsert() {
+        let src = include_str!("caldav.rs").replace("\r\n", "\n");
+        let start = src.find("async fn pull_and_reconcile_events(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        assert!(body.contains("upsert_icloud_event(db, event)"));
+        assert!(!body.contains("INSERT INTO icloud_events"));
+    }
+
+    /// Produktivpfad: ein Trigger schreibt den Tombstone fuer `ev-b`, waehrend die
+    /// Upsert-Schleife laeuft (nach dem einmaligen Laden der Tombstones).
+    #[test]
+    fn int10_pull_tombstone_written_mid_loop_is_not_reimported() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query(
+                "CREATE TRIGGER int10_late_tombstone AFTER INSERT ON icloud_events \
+                 WHEN NEW.uid = 'ev-a' BEGIN \
+                 INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
+                 VALUES ('ev-b', '/cal/ev-b.ics', 'e1'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            fake.set_report(&[("ev-a", "A"), ("ev-b", "B")]);
+
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(icloud_uids(&pool).await, vec!["ev-a"]);
+            assert_eq!(
+                r.synced, 1,
+                "gesperrte Quelle zaehlt nicht als synchronisiert"
+            );
         });
     }
 }
