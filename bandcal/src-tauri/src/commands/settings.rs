@@ -537,7 +537,16 @@ pub(crate) fn is_valid_email(email: &str) -> bool {
 /// are checked before persisting and return German error messages on failure.
 #[tauri::command]
 pub async fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<()> {
-    update_setting_inner(&state.db, &key, value).await
+    update_setting_guarded(&state, &key, value).await
+}
+
+/// Durchreicher ohne Sperren (roter Lauf).
+pub(crate) async fn update_setting_guarded(
+    state: &AppState,
+    key: &str,
+    value: String,
+) -> Result<()> {
+    update_setting_inner(&state.db, key, value).await
 }
 
 /// `_inner` variant (project convention, see `get_settings_inner`,
@@ -4231,6 +4240,145 @@ mod tests {
                 .execute(&state.db)
                 .await
                 .expect("der Pool muss nach der Ablehnung weiter arbeiten");
+        });
+    }
+
+    async fn settings_text(state: &AppState, column: &'static str) -> String {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COALESCE({column}, '') FROM settings WHERE id = 1"
+        )))
+        .fetch_one(&state.db)
+        .await
+        .expect("settings column")
+    }
+
+    fn ready<T>(poll: std::task::Poll<T>) -> Option<T> {
+        match poll {
+            std::task::Poll::Ready(value) => Some(value),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    /// Wie `tokio::join!` (das `macros`-Feature ist nicht aktiv): die drei
+    /// Futures werden reihum in derselben Task gepollt.
+    async fn join3<A, B, C>(a: A, b: B, c: C) -> (A::Output, B::Output, C::Output)
+    where
+        A: std::future::Future,
+        B: std::future::Future,
+        C: std::future::Future,
+    {
+        let mut a = std::pin::pin!(a);
+        let mut b = std::pin::pin!(b);
+        let mut c = std::pin::pin!(c);
+        let (mut done_a, mut done_b, mut done_c) = (None, None, None);
+        std::future::poll_fn(|cx| {
+            if done_a.is_none() {
+                done_a = ready(a.as_mut().poll(cx));
+            }
+            if done_b.is_none() {
+                done_b = ready(b.as_mut().poll(cx));
+            }
+            if done_c.is_none() {
+                done_c = ready(c.as_mut().poll(cx));
+            }
+            if done_a.is_some() && done_b.is_some() && done_c.is_some() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        (
+            done_a.expect("erste Future fertig"),
+            done_b.expect("zweite Future fertig"),
+            done_c.expect("dritte Future fertig"),
+        )
+    }
+
+    #[test]
+    fn int10_update_setting_caldav_rejected_during_sync() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let before = settings_text(&state, "caldav_username").await;
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            let err =
+                update_setting_guarded(&state, "caldav_username", "neu@example.com".to_string())
+                    .await
+                    .expect_err("während eines Syncs muss abgelehnt werden");
+
+            assert!(err.to_string().contains("Sync"), "Meldung: {err}");
+            assert_eq!(settings_text(&state, "caldav_username").await, before);
+        });
+    }
+
+    #[test]
+    fn int10_update_setting_other_keys_allowed_during_sync() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let wanted = if settings_text(&state, "theme").await == "dark" {
+                "light"
+            } else {
+                "dark"
+            };
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            update_setting_guarded(&state, "theme", wanted.to_string())
+                .await
+                .expect("andere Schlüssel bleiben speicherbar");
+
+            assert_eq!(settings_text(&state, "theme").await, wanted);
+        });
+    }
+
+    #[test]
+    fn int10_update_setting_caldav_ok_without_sync() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+
+            update_setting_guarded(&state, "caldav_username", "neu@example.com".to_string())
+                .await
+                .expect("ohne Sync speicherbar");
+
+            assert_eq!(
+                settings_text(&state, "caldav_username").await,
+                "neu@example.com"
+            );
+            assert!(
+                state.try_begin_cancellable().is_some(),
+                "der Sync-Lock muss danach wieder frei sein"
+            );
+        });
+    }
+
+    #[test]
+    fn int10_update_setting_parallel_caldav_fields_all_saved() {
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+
+            let (url, user, password) = join3(
+                update_setting_guarded(&state, "caldav_url", "https://dav.example.com".to_string()),
+                update_setting_guarded(&state, "caldav_username", "band@example.com".to_string()),
+                update_setting_guarded(&state, "caldav_password", "geheim".to_string()),
+            )
+            .await;
+
+            url.expect("caldav_url");
+            user.expect("caldav_username");
+            password.expect("caldav_password");
+            assert_eq!(
+                settings_text(&state, "caldav_url").await,
+                "https://dav.example.com"
+            );
+            assert_eq!(
+                settings_text(&state, "caldav_username").await,
+                "band@example.com"
+            );
+            let stored = settings_text(&state, "caldav_password").await;
+            assert_eq!(
+                crate::crypto::decrypt_secret(&stored).expect("decrypt"),
+                "geheim"
+            );
         });
     }
 
