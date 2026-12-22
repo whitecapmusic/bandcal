@@ -1,43 +1,31 @@
-import { useState, useEffect } from 'react';
-import { api } from '../lib/api';
-import { showApiError } from '@/lib/errors';
+import { useEffect } from 'react';
 import { useSettings } from './useSettings';
 
 type Theme = 'dark' | 'light';
 
 export function useTheme() {
-  const [theme, setTheme] = useState<Theme>('dark');
-  const { settings, applyLocalSettingsPatch } = useSettings();
+  const { settings, pendingSettings, saveSettingOptimistic } = useSettings();
+  // Vor dem ersten Laden steht ein Klick nur in `pendingSettings`.
+  const stored = (settings ?? pendingSettings)?.theme;
+  const theme: Theme = stored === 'light' ? 'light' : 'dark';
 
   useEffect(() => {
-    if (!settings) return;
-    const dbTheme = settings.theme === 'light' ? 'light' : 'dark';
-    setTheme(dbTheme);
-    applyTheme(dbTheme);
+    // Solange nichts bekannt ist, bleibt der Stand aus index.html stehen.
+    if (stored === undefined) return;
+    document.documentElement.classList.toggle('dark', theme === 'dark');
     try {
-      localStorage.setItem('bandcal-theme', dbTheme);
+      localStorage.setItem('bandcal-theme', theme);
     } catch {
       /* ignore */
     }
-  }, [settings]);
-
-  function applyTheme(t: Theme) {
-    document.documentElement.classList.toggle('dark', t === 'dark');
-  }
+  }, [stored, theme]);
 
   function toggle() {
-    const newTheme: Theme = theme === 'dark' ? 'light' : 'dark';
-    setTheme(newTheme);
-    applyTheme(newTheme);
-    try {
-      localStorage.setItem('bandcal-theme', newTheme);
-    } catch {
-      /* ignore */
-    }
-    api
-      .updateSetting('theme', newTheme)
-      .then(() => applyLocalSettingsPatch({ theme: newTheme }))
-      .catch((err) => showApiError(err, 'Theme konnte nicht gespeichert werden'));
+    saveSettingOptimistic(
+      'theme',
+      theme === 'dark' ? 'light' : 'dark',
+      'Theme konnte nicht gespeichert werden',
+    );
   }
 
   return { theme, toggle };

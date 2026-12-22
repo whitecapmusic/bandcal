@@ -476,18 +476,6 @@ export interface SelectCalendarResponse {
   syncWarning: string | null;
 }
 
-export interface SyncCaldavResult {
-  synced: number;
-  deleted: number;
-  errors: string[];
-  cancelled?: boolean; // D-14 (Phase 14): true if aborted by user
-  // D-09 (CAL-03): set when this run's deletion-detection was suspended
-  // because too many raw REPORT entries failed to parse.
-  syncWarning?: string | null;
-  // CAL-08: nicht-fatale Blocker-Pull-Skip-Warnungen, Plan 03-04
-  warnings: string[];
-}
-
 export interface ICloudChangeInfo {
   icloudEventId: number;
   bandcalEventId: number;
@@ -650,7 +638,6 @@ export const api = {
     invoke('update_member_feed_filter', { feedId, filterMode }),
 
   // Sync commands
-  syncAllFeeds: (): Promise<SyncResult> => invoke('sync_all_feeds'),
   syncSingleMemberFeed: (memberId: number): Promise<SyncResult> =>
     invoke('sync_single_member_feed', { memberId }),
   cancelSync: (): Promise<void> => invoke('cancel_sync'),
@@ -800,14 +787,12 @@ export const api = {
   selectCaldavBlockerCalendar: (calendarPath: string, calendarName: string): Promise<void> =>
     invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
   disconnectCaldav: (): Promise<void> => invoke('disconnect_caldav'),
-  syncCaldav: (): Promise<SyncCaldavResult> => invoke('sync_caldav'),
   listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),
   forwardIcloudEvent: (icloudEventId: number, bandcalEventId: number): Promise<void> =>
     invoke('forward_icloud_event', { icloudEventId, bandcalEventId }),
   checkIcloudChanges: (): Promise<ICloudChangeInfo[]> => invoke('check_icloud_changes'),
   pushBlockersToCaldav: (): Promise<PushCaldavResult> => invoke('push_blockers_to_caldav'),
   pushEventsToCaldav: (): Promise<PushCaldavResult> => invoke('push_events_to_caldav'),
-  syncCaldavBlockers: (): Promise<SyncCaldavResult> => invoke('sync_caldav_blockers'),
   /** SYNC-01/D-13: alleiniger Voll-Sync-Einstieg -- ersetzt die vormalige
    *  5-Command-Kette im Frontend restlos. notify=true sendet auch die drei
    *  Mail-Loops (NEW/UPDATED/CANCELLED). */

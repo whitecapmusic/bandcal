@@ -2,97 +2,61 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useSidebar } from '@/hooks/useSidebar';
 
-const mockUpdateSetting = vi.fn();
-const mockShowApiError = vi.fn();
-const mockApplyLocalSettingsPatch = vi.fn();
+// Speichern, Rollback und Toast liegen im SettingsProvider und werden in
+// useSettingsOptimistic.test.tsx mit dem echten Provider geprüft. Hier nur:
+// woher der Hook seinen Wert liest und was er beim Klick übergibt.
 
-vi.mock('@/lib/api', async (importOriginal) => {
-  const original = await importOriginal<typeof import('@/lib/api')>();
-  return {
-    ...original,
-    api: {
-      ...original.api,
-      updateSetting: (...args: unknown[]) => mockUpdateSetting(...args) as Promise<unknown>,
-    },
-  };
-});
+const mockSaveSettingOptimistic = vi.fn();
+let mockContext: {
+  settings: { sidebar_collapsed: number } | null;
+  pendingSettings: { sidebar_collapsed?: number };
+};
 
-vi.mock('@/lib/errors', () => ({
-  showApiError: (...args: unknown[]) => mockShowApiError(...args) as unknown,
-}));
-
-// useSidebar only reads `settings` from the settings context; a stable object
-// keeps the sync effect from re-running on every render.
-const stableSettings = { sidebar_collapsed: 0 };
 vi.mock('@/hooks/useSettings', () => ({
-  useSettings: () => ({
-    settings: stableSettings,
-    applyLocalSettingsPatch: mockApplyLocalSettingsPatch,
-  }),
+  useSettings: () => ({ ...mockContext, saveSettingOptimistic: mockSaveSettingOptimistic }),
 }));
 
-describe('useSidebar (UI-03)', () => {
+describe('useSidebar (UI-03, D-26)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockContext = { settings: { sidebar_collapsed: 0 }, pendingSettings: {} };
   });
 
-  it('shows a German error toast when saving fails and keeps the toggled state', async () => {
-    const err = 'DB gesperrt';
-    mockUpdateSetting.mockRejectedValue(err);
-    const { result } = renderHook(() => useSidebar());
+  it('übergibt beim Klick den umgekehrten Wert mit deutschem Fehlerkontext', () => {
+    const { result, rerender } = renderHook(() => useSidebar());
     expect(result.current.collapsed).toBe(false);
 
-    await act(async () => {
-      result.current.toggle();
-      await Promise.resolve();
-    });
-
-    expect(mockUpdateSetting).toHaveBeenCalledWith('sidebar_collapsed', '1');
-    expect(mockShowApiError).toHaveBeenCalledTimes(1);
-    expect(mockShowApiError).toHaveBeenCalledWith(
-      err,
+    act(() => result.current.toggle());
+    expect(mockSaveSettingOptimistic).toHaveBeenLastCalledWith(
+      'sidebar_collapsed',
+      '1',
       'Seitenleiste konnte nicht gespeichert werden',
     );
-    // optimistic state stays (no rollback)
+
+    mockContext.settings = { sidebar_collapsed: 1 };
+    rerender();
     expect(result.current.collapsed).toBe(true);
-    // G-05-2: ein fehlgeschlagener Save patcht den Context nicht
-    expect(mockApplyLocalSettingsPatch).not.toHaveBeenCalled();
+
+    act(() => result.current.toggle());
+    expect(mockSaveSettingOptimistic).toHaveBeenLastCalledWith(
+      'sidebar_collapsed',
+      '0',
+      'Seitenleiste konnte nicht gespeichert werden',
+    );
   });
 
-  it('patches the SettingsContext with sidebar_collapsed after a successful toggle', async () => {
-    mockUpdateSetting.mockResolvedValue(undefined);
+  it('liest vor dem ersten Laden den ausstehenden Wert', () => {
+    mockContext = { settings: null, pendingSettings: { sidebar_collapsed: 1 } };
     const { result } = renderHook(() => useSidebar());
-
-    await act(async () => {
-      result.current.toggle();
-      await Promise.resolve();
-    });
-    expect(mockApplyLocalSettingsPatch).toHaveBeenLastCalledWith({ sidebar_collapsed: 1 });
-
-    await act(async () => {
-      result.current.toggle();
-      await Promise.resolve();
-    });
-    expect(mockApplyLocalSettingsPatch).toHaveBeenLastCalledWith({ sidebar_collapsed: 0 });
-    expect(mockShowApiError).not.toHaveBeenCalled();
+    expect(result.current.collapsed).toBe(true);
   });
 
-  it('two rapid failing toggles end in the last toggle state, one toast per failure', async () => {
-    mockUpdateSetting.mockRejectedValue('Fehler');
+  it('bevorzugt nach dem Laden den Stand aus settings', () => {
+    mockContext = {
+      settings: { sidebar_collapsed: 0 },
+      pendingSettings: { sidebar_collapsed: 1 },
+    };
     const { result } = renderHook(() => useSidebar());
-
-    await act(async () => {
-      result.current.toggle();
-      await Promise.resolve();
-    });
-    await act(async () => {
-      result.current.toggle();
-      await Promise.resolve();
-    });
-
-    expect(mockUpdateSetting).toHaveBeenNthCalledWith(1, 'sidebar_collapsed', '1');
-    expect(mockUpdateSetting).toHaveBeenNthCalledWith(2, 'sidebar_collapsed', '0');
-    expect(mockShowApiError).toHaveBeenCalledTimes(2);
     expect(result.current.collapsed).toBe(false);
   });
 });
