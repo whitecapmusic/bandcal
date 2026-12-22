@@ -494,12 +494,23 @@ pub(crate) async fn store_ctag(
 /// CTag-Zustand eines Kalenders verwerfen (Trennen, Kalenderwechsel, neue
 /// Verbindungsdaten): der naechste Lauf macht zwingend einen vollen REPORT.
 pub(crate) async fn clear_ctag(db: &sqlx::SqlitePool, kind: CtagKind) -> Result<()> {
+    let mut conn = db.acquire().await?;
+    clear_ctag_conn(&mut conn, kind).await
+}
+
+/// Kern von [`clear_ctag`] fuer Aufrufer mit eigener Transaktion.
+pub(crate) async fn clear_ctag_conn(
+    conn: &mut sqlx::SqliteConnection,
+    kind: CtagKind,
+) -> Result<()> {
     let (c_ctag, c_cal, c_day) = kind.columns();
     let sql = format!(
         "UPDATE caldav_sync_state SET {c_ctag} = NULL, {c_cal} = NULL, {c_day} = NULL WHERE id = 1"
     );
     // AssertSqlSafe: Spaltennamen kommen nur aus CtagKind::columns() (statische Literale); Werte werden gebunden.
-    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(db).await?;
+    sqlx::query(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -2204,29 +2215,41 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<BlockerClea
 pub(crate) async fn disconnect_caldav_inner(
     db: &sqlx::SqlitePool,
 ) -> Result<BlockerCleanupResponse> {
-    log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
-
     // SC3 / D-11: zuerst die eigenen Segmente remote loeschen -- danach sind
     // Push-Log und Zugangsdaten leer. Siehe `delete_own_blocker_segments`.
+    // Bewusst VOR der Transaktion: dabei laeuft HTTP, und jedes erfolgreiche
+    // DELETE schreibt ueber den Pool.
     let cleanup = cleanup_blocker_segments(db).await?;
 
+    // D-22: alles Lokale ganz oder gar nicht.
+    let mut tx = db.begin().await?;
+    reset_caldav_connection_conn(&mut tx).await?;
+    tx.commit().await?;
+
+    log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
+    Ok(cleanup)
+}
+
+/// Alle lokalen Schritte des Trennens. Der Aufrufer stellt die Transaktion;
+/// die Funktion nimmt nichts vom Pool und sendet nichts.
+async fn reset_caldav_connection_conn(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
     // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
-    // neu. Jede Zeile traegt ihr Konto; der Cache wird dabei geleert.
-    detach_forwards_for_calendar_switch(db).await?;
+    // neu. Jede Zeile traegt ihr Konto, deshalb VOR dem Leeren der Einstellungen.
+    detach_forwards_conn(conn).await?;
     // Clear push log entries
     sqlx::query("DELETE FROM caldav_push_log")
-        .execute(db)
+        .execute(&mut *conn)
         .await?;
     // D-13 (INT-03): Tombstones gehoeren zum getrennten Konto/Kalender; ein Retry
     // wuerde ohnehin an der geleerten Verbindung scheitern. Ohne Remote-DELETE
     // verwerfen (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
     sqlx::query("DELETE FROM caldav_source_tombstones")
-        .execute(db)
+        .execute(&mut *conn)
         .await?;
     // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
-    clear_ctag(db, CtagKind::Events).await?;
-    clear_ctag(db, CtagKind::Blockers).await?;
+    clear_ctag_conn(conn, CtagKind::Events).await?;
+    clear_ctag_conn(conn, CtagKind::Blockers).await?;
 
     // Reset all CalDAV settings to defaults
     // D-11a: bewusst kein encrypt_secret -- caldav_password bleibt ein reiner
@@ -2249,10 +2272,10 @@ pub(crate) async fn disconnect_caldav_inner(
          caldav_connected = 0 \
          WHERE id = 1",
     )
-    .execute(db)
+    .execute(&mut *conn)
     .await?;
 
-    Ok(cleanup)
+    Ok(())
 }
 
 /// Sync CalDAV events from the connected calendar.
