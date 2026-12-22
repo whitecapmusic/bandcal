@@ -311,6 +311,55 @@ mod tests {
             .expect("delete event_members link");
     }
 
+    /// INT-11 / D-16: while a send holds the send lock, the delete does not
+    /// run. The "sender" then logs its REQUEST (as `insert_send_log` would after
+    /// the SMTP send) and releases the lock -- the delete now sees the open
+    /// obligation and rejects, member and log row stay.
+    #[test]
+    fn int11_delete_member_waits_for_send_and_sees_request() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_member(&pool, 1).await;
+            insert_event(&pool, 1).await;
+            link(&pool, 1, 1).await;
+
+            let send_guard = crate::commands::mail::acquire_send_lock().await;
+            let mut delete = Box::pin(delete_member_inner(&pool, 1));
+            let early =
+                tokio::time::timeout(std::time::Duration::from_millis(300), &mut delete).await;
+            assert!(
+                early.is_err(),
+                "member delete must block while a send holds the lock"
+            );
+            let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            assert_eq!(members, 1, "nothing deleted while the lock is held");
+
+            insert_sent_request(&pool, 1, 1).await;
+            drop(send_guard);
+
+            let err = delete
+                .await
+                .expect_err("delete must see the REQUEST once the send settled");
+            assert!(
+                err.to_string().contains("offene Einladungen oder Absagen"),
+                "message: {err}"
+            );
+            let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("count members");
+            let log: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM event_send_log WHERE member_id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count log");
+            assert_eq!((members, log), (1, 1), "member and log row stay");
+        });
+    }
+
     /// INT-07 / Pflichtszenario (d) / D-08: a member who was removed from an
     /// event after a sent REQUEST (CANCEL still owed) must NOT be deletable —
     /// the delete would cascade the REQUEST row away and the CANCEL would

@@ -3253,17 +3253,18 @@ mod tests {
         }
     }
 
-    /// Q1 / T-q1hw-03: EVERY production `acquire_send_lock().await` in mail.rs and
-    /// events.rs binds the guard to a real name. The scan is cut before the test
-    /// module (`#[cfg(test)]` + `mod tests`), so it never matches its own literals
-    /// or the lock probes in the tests. The count floor keeps the test from going
-    /// vacuous (today: mail.rs x2, events.rs x1).
+    /// Q1 / T-q1hw-03: EVERY production `acquire_send_lock().await` in mail.rs,
+    /// events.rs and members.rs binds the guard to a real name. The scan is cut
+    /// before the test module (`#[cfg(test)]` + `mod tests`), so it never matches
+    /// its own literals or the lock probes in the tests. The count floor keeps the
+    /// test from going vacuous (today: mail.rs x2, events.rs x1, members.rs x1).
     #[test]
     fn q1hw_send_lock_guards_are_held() {
         let mut total = 0;
         for (file, src) in [
             ("mail.rs", include_str!("mail.rs")),
             ("events.rs", include_str!("events.rs")),
+            ("members.rs", include_str!("members.rs")),
         ] {
             let src = src.replace("\r\n", "\n");
             let prod = src
@@ -3281,9 +3282,60 @@ mod tests {
             }
         }
         assert!(
-            total >= 3,
-            "expected >= 3 production lock sites, found {total} (test would be vacuous)"
+            total >= 4,
+            "expected >= 4 production lock sites, found {total} (test would be vacuous)"
         );
+    }
+
+    /// D-04: in every production function that takes the send lock, no
+    /// transaction or connection is opened before it -- a lock holder waiting for
+    /// a connection and a connection holder waiting for the lock would deadlock
+    /// (and `close()` waits for every connection without a timeout). Looks at the
+    /// lines between the enclosing column-0 `fn` and the lock. It does not follow
+    /// calls: a caller that already holds a transaction is not seen.
+    #[test]
+    fn int10_send_lock_before_begin() {
+        for (file, src) in [
+            ("mail.rs", include_str!("mail.rs")),
+            ("events.rs", include_str!("events.rs")),
+            ("members.rs", include_str!("members.rs")),
+        ] {
+            let src = src.replace("\r\n", "\n");
+            let prod = src
+                .split("#[cfg(test)]\nmod tests")
+                .next()
+                .expect("production part");
+            let mut sites = 0;
+            let mut body: Vec<&str> = Vec::new();
+            for (i, line) in prod.lines().enumerate() {
+                let code = line.trim_start();
+                if code.starts_with("//") {
+                    continue;
+                }
+                if !line.starts_with(char::is_whitespace) && line.contains("fn ") {
+                    body.clear();
+                }
+                if line.contains("acquire_send_lock().await") {
+                    sites += 1;
+                    let early = body.iter().find(|l| {
+                        [".begin()", ".begin_with(", ".acquire()", ".try_acquire()"]
+                            .iter()
+                            .any(|needle| l.contains(needle))
+                    });
+                    assert!(
+                        early.is_none(),
+                        "{file}:{}: send lock must be taken before `{}`",
+                        i + 1,
+                        early.map(|l| l.trim()).unwrap_or_default()
+                    );
+                }
+                body.push(line);
+            }
+            assert!(
+                sites >= 1,
+                "{file}: no production send-lock site (scan would be vacuous)"
+            );
+        }
     }
 
     /// Seam guard for MAIL-04: the protocol test above uses a stand-in flow, so
