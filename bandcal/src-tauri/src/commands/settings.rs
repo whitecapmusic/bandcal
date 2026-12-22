@@ -1,4 +1,8 @@
 use crate::{
+    commands::caldav::{
+        log_account_change, normalize_principal, normalize_stored_account_conn,
+        reset_for_account_change_conn,
+    },
     db::AppState,
     error::{AppError, Result},
     guards::{
@@ -567,6 +571,63 @@ pub(crate) async fn update_setting_guarded(
     update_setting_inner(&state.db, key, value).await
 }
 
+/// D-12/D-36: schreibt einen Schlüssel, der das CalDAV-Konto kennzeichnet.
+/// Ändert sich sein Wert bei bestehender Verbindung, wird diese in derselben
+/// Transaktion zurückgesetzt, sonst liefe der nächste Sync mit den Adressen und
+/// dem Push-Log des alten Kontos. `key` muss aus den Identitäts-Armen von
+/// [`update_setting_inner`] stammen; Prüfungen wie HTTPS laufen davor.
+async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) -> Result<()> {
+    let is_principal = key == "caldav_principal_path";
+    let value = if is_principal {
+        normalize_principal(&value)
+    } else {
+        value
+    };
+
+    let mut tx = db.begin().await?;
+    // Der erste Zugriff schreibt, damit die Transaktion nicht zwischen Lesen und
+    // Schreiben an einem anderen Schreiber scheitert.
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *tx)
+        .await?;
+    // AssertSqlSafe: `key` ist auf die Literale der Identitäts-Arme beschränkt.
+    let (current, principal, connected): (String, String, i64) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {}, caldav_principal_path, caldav_connected FROM settings WHERE id = 1",
+            key
+        )))
+        .fetch_one(&mut *tx)
+        .await?;
+    normalize_stored_account_conn(&mut tx, &principal).await?;
+
+    let changed = if is_principal {
+        normalize_principal(&current) != value
+    } else {
+        current != value
+    };
+    let connected = connected == 1 || !principal.is_empty();
+    let discarded = if changed && connected {
+        Some(reset_for_account_change_conn(&mut tx).await?)
+    } else {
+        None
+    };
+
+    // AssertSqlSafe: wie oben; der Wert wird gebunden.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE settings SET {} = ? WHERE id = 1",
+        key
+    )))
+    .bind(&value)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    if let Some(segments) = discarded {
+        log_account_change(segments);
+    }
+    Ok(())
+}
+
 /// `_inner` variant (project convention, see `get_settings_inner`,
 /// `sync_caldav_inner`, `full_sync_inner`) so the write path is testable
 /// without a Tauri `State`.
@@ -661,10 +722,12 @@ pub(crate) async fn update_setting_inner(
                     value
                 )));
             }
-            sqlx::query("UPDATE settings SET caldav_url = ? WHERE id = 1")
-                .bind(&value)
-                .execute(db)
-                .await?;
+            write_caldav_identity(db, key, value).await?;
+        }
+
+        // Diese Schlüssel kennzeichnen wie `caldav_url` das Konto.
+        "caldav_username" | "caldav_server_url" | "caldav_principal_path" => {
+            write_caldav_identity(db, key, value).await?;
         }
 
         // Unvalidated text fields — value is stored as-is. The two SMTP/
@@ -675,11 +738,8 @@ pub(crate) async fn update_setting_inner(
         | "band_name"
         | "band_logo"
         | "smtp_user"
-        | "caldav_username"
         | "caldav_calendar_path"
         | "caldav_calendar_name"
-        | "caldav_server_url"
-        | "caldav_principal_path"
         | "enabled_event_types" => {
             // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
             sqlx::query(sqlx::AssertSqlSafe(format!(
