@@ -323,3 +323,51 @@ pub fn run() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// SC6 / D-24: Fensterereignis und nativer Dialog laufen ohne echte App
+    /// nicht, deshalb ein Quelltext-Scan. Er sichert: nie blockieren, das
+    /// Schließen wird vor dem Dialog verhindert, und nur „Trotzdem schließen“
+    /// (Ok, ESC und X zählen als Abbrechen) zerstört das Fenster.
+    #[test]
+    fn sc6_close_handler_never_blocks() {
+        // core.autocrlf=true: der Arbeitsbaum kann CRLF sein.
+        let src = include_str!("lib.rs").replace("\r\n", "\n");
+        // Ohne die Testhälfte, sonst träfen die Suchmuster sich selbst.
+        let prod = src
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production part");
+        assert!(
+            prod.contains(".on_window_event(on_window_event)"),
+            "Handler ist am Builder registriert"
+        );
+        let start = prod.find("\nfn on_window_event(").expect("handler present");
+        let body = &prod[start..];
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("handler must contain {needle}"))
+        };
+
+        assert!(at("send_activity::close_decision()") < at("api.prevent_close()"));
+        assert!(
+            at("api.prevent_close()") < at(".show("),
+            "erst das Schließen verhindern, dann fragen"
+        );
+        assert!(!body.contains("blocking_"), "keine blockierende Variante");
+        assert!(at(".show(") < at("send_activity::dialog_closed()"));
+        assert!(at("send_activity::dialog_closed()") < at(".destroy()"));
+
+        let compact: String = body.split_whitespace().collect();
+        assert!(
+            compact.contains("OkCancelCustom(\"Trotzdemschließen\".into(),\"Weitersenden\".into()"),
+            "Ok ist „Trotzdem schließen“, Abbrechen ist „Weiter senden“"
+        );
+        assert!(
+            compact.contains("if!confirmed{return;}"),
+            "ohne Bestätigung läuft der Versand weiter"
+        );
+    }
+}
