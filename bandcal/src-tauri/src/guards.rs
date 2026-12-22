@@ -25,7 +25,7 @@ pub(crate) const DB_REPLACE_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 /// Schreiber: ein DB-Wechsel. Leser: mehrstufige Abläufe, die währenddessen
 /// denselben Pool brauchen (`enter_db_use`).
-static DB_REPLACE_GATE: RwLock<()> = RwLock::const_new(());
+pub(crate) static DB_REPLACE_GATE: RwLock<()> = RwLock::const_new(());
 
 /// Kurze Sperre für alles, was CalDAV-Einstellungen schreibt.
 static CALDAV_CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
@@ -79,9 +79,6 @@ pub(crate) async fn acquire_db_replace(
 
 /// Lese-Guard für mehrstufige Abläufe, die kein DB-Wechsel unterbrechen darf.
 /// Nie verschachteln: ein wartender Schreiber blockiert den zweiten Leser.
-// Erster Aufrufer außerhalb der Tests kommt mit Plan 10-10; dort entfällt das
-// `allow` wieder.
-#[allow(dead_code)]
 pub(crate) async fn enter_db_use() -> RwLockReadGuard<'static, ()> {
     DB_REPLACE_GATE.read().await
 }
