@@ -172,7 +172,7 @@ pub async fn create_event(
 
 /// Inner impl callable without Tauri `State` (for tests).
 #[allow(clippy::too_many_arguments)]
-async fn create_event_inner(
+pub(crate) async fn create_event_inner(
     db: &sqlx::SqlitePool,
     title: String,
     start_at: String,
