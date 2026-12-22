@@ -551,14 +551,18 @@ struct EventPullOutcome {
 }
 
 /// Upsert eines gepullten iCloud-Events in den Cache `icloud_events`. Liefert
-/// die Zahl der betroffenen Zeilen.
+/// die Zahl der betroffenen Zeilen; 0 heisst: fuer die UID liegt ein
+/// Quell-Tombstone vor. Pruefung und Schreiben sind EIN Statement (D-18), ein
+/// Hard-Delete nach dem Laden der Tombstones kann die Quelle also nicht
+/// zurueckholen.
 async fn upsert_icloud_event(
     db: &sqlx::SqlitePool,
     event: &crate::caldav::types::ICloudEvent,
 ) -> sqlx::Result<u64> {
     let done = sqlx::query(
         "INSERT INTO icloud_events (uid, etag, href, title, start_at, end_at, location, description, all_day, raw_ics, last_synced_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now') \
+         WHERE NOT EXISTS (SELECT 1 FROM caldav_source_tombstones WHERE icloud_uid = ?1) \
          ON CONFLICT(uid) DO UPDATE SET \
            etag=excluded.etag, href=excluded.href, title=excluded.title, \
            start_at=excluded.start_at, end_at=excluded.end_at, \
@@ -730,6 +734,10 @@ async fn pull_and_reconcile_events(
         let result = upsert_icloud_event(db, event).await;
 
         match result {
+            Ok(0) => log::info!(
+                "CalDAV Sync: Quelle {} durch Tombstone gesperrt, nicht gespeichert",
+                event.uid
+            ),
             Ok(_) => synced += 1,
             Err(e) => errors.push(format!("DB-Fehler für {}: {}", event.uid, e)),
         }
