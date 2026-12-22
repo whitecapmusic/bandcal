@@ -560,7 +560,8 @@ async fn clear_import_block_conn(conn: &mut sqlx::SqliteConnection, uid: &str) -
     Ok(())
 }
 
-/// D-32: offene Rueckfrage nach einem Kontowechsel.
+/// D-32: offene Rueckfrage nach einem Kontowechsel. `account` ist das Konto der
+/// bestehenden Verbindung, fuer das die Antwort gelten soll.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -569,23 +570,90 @@ pub struct IcloudTransferQuestion {
     pub count: i64,
 }
 
+/// Konto, fuer das gefragt und geantwortet wird: das normalisierte der
+/// bestehenden Verbindung, `None` = nicht verbunden oder unbekannt.
+///
+/// Gehoert an den Anfang der Transaktion des Aufrufers: nimmt zuerst die
+/// Schreibsperre, damit sich die Verbindung zwischen Pruefung und Schreiben
+/// nicht aendert, und zieht Bestandszeilen in aelterer Schreibweise nach.
+async fn transfer_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<Option<String>> {
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *conn)
+        .await?;
+    let row =
+        sqlx::query("SELECT caldav_principal_path, caldav_connected FROM settings WHERE id = 1")
+            .fetch_one(&mut *conn)
+            .await?;
+    if row.get::<i64, _>("caldav_connected") != 1 {
+        return Ok(None);
+    }
+    normalize_stored_account_conn(conn, &row.get::<String, _>("caldav_principal_path")).await?;
+    Ok(Some(current_account_conn(conn).await?).filter(|account| !account.is_empty()))
+}
+
+/// D-32: abgetrennte Termine eines anderen (oder unbekannten) Kontos ohne
+/// Antwort fuer das aktuelle. Gezaehlt wird nur, was die Push-Auswahl nach einem
+/// "Ja" auch uebertragen wuerde: nicht abgesagt, noch nicht beendet, keine
+/// aktive Weiterleitung.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn icloud_transfer_question_at(
     db: &sqlx::SqlitePool,
     now_canonical: &str,
 ) -> Result<Option<IcloudTransferQuestion>> {
-    let _ = (db, now_canonical);
-    Ok(None)
+    let mut tx = db.begin().await?;
+    let Some(account) = transfer_account_conn(&mut tx).await? else {
+        return Ok(None);
+    };
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM icloud_event_forwards_detached d \
+         JOIN events e ON e.id = d.bandcal_event_id \
+         WHERE d.account IS NOT ?1 \
+         AND (d.transfer_account IS NOT ?1 OR d.transfer_allowed IS NULL) \
+         AND e.status != 'CANCELLED' AND e.end_at >= ?2 \
+         AND e.id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)",
+    )
+    .bind(&account)
+    .bind(now_canonical)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((count > 0).then_some(IcloudTransferQuestion { account, count }))
 }
 
+/// D-32: merkt "Ja" oder "Nein" fuer alle abgetrennten Zeilen anderer Konten,
+/// die noch keine Antwort fuer `account` haben -- auch fuer gerade vergangene
+/// Termine, damit eine Verschiebung nicht erneut fragt. Eine schon gegebene
+/// Antwort bleibt. `account` stammt aus der Frage; ist es nicht mehr das der
+/// Verbindung, aendert sich nichts. Gibt die Zahl der beantworteten Zeilen
+/// zurueck.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn answer_icloud_transfer_inner(
     db: &sqlx::SqlitePool,
     account: &str,
     allow: bool,
 ) -> Result<u64> {
-    let _ = (db, account, allow);
-    Ok(0)
+    let mut tx = db.begin().await?;
+    let current = transfer_account_conn(&mut tx)
+        .await?
+        .filter(|current| *current == normalize_principal(account))
+        .ok_or_else(|| {
+            AppError::Other(
+                "Die iCloud-Verbindung hat sich geändert — bitte erneut entscheiden".to_string(),
+            )
+        })?;
+    let answered = sqlx::query(
+        "UPDATE icloud_event_forwards_detached \
+         SET transfer_account = ?1, transfer_allowed = ?2 \
+         WHERE account IS NOT ?1 \
+         AND (transfer_account IS NOT ?1 OR transfer_allowed IS NULL)",
+    )
+    .bind(&current)
+    .bind(i64::from(allow))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(answered)
 }
 
 /// D-08 (CAL-03): true when more than 10% of this run's raw REPORT entries
@@ -4324,13 +4392,27 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 
 /// Push SELECT of the event push: non-cancelled future events that are not
 /// forwarded iCloud events (those live in the user's own calendar already).
-/// CAL-09: forwards detached by a calendar switch count as forwarded too --
-/// their source lives in the previous calendar and must not be pushed as a copy.
+///
+/// CAL-09/D-32: a detached forward (`?2` = normalised account of the current
+/// connection, NULL = unknown) stays excluded if at least one of these holds:
+/// * it was not allowed (`transfer_allowed IS NOT 1`: unanswered or "no"),
+/// * the answer was given for another account (`transfer_account IS NOT ?2`),
+/// * its source lives in the current account (`account IS ?2`), a copy would
+///   duplicate it,
+///
+/// or if the current account is unknown. `IS` / `IS NOT` are required: with `=`
+/// or `!=` a NULL column makes the condition neither true nor false, the row
+/// drops out of the exclusion list and an unanswered event gets pushed.
 const PUSH_EVENT_SELECT_SQL: &str =
     "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
      all_day, event_type, status, sequence, created_at, updated_at \
-     FROM events WHERE status != 'CANCELLED' AND end_at >= ? \
-     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards)      AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards_detached)";
+     FROM events WHERE status != 'CANCELLED' AND end_at >= ?1 \
+     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards) \
+     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards_detached \
+         WHERE ?2 IS NULL \
+         OR transfer_allowed IS NOT 1 \
+         OR transfer_account IS NOT ?2 \
+         OR account IS ?2)";
 
 /// Loads the events to push together with their participant names.
 ///
@@ -4349,10 +4431,16 @@ async fn load_events_for_push_at(
     db: &sqlx::SqlitePool,
     now_canonical: &str,
 ) -> Result<Vec<(Event, Vec<String>)>> {
+    // Konto und Auswahl aus demselben Lesestand. Das Konto wird hier statt per
+    // Unterabfrage gelesen, weil die gespeicherte Schreibweise aelter sein kann.
+    let mut tx = db.begin().await?;
+    let account = Some(current_account_conn(&mut tx).await?).filter(|account| !account.is_empty());
     let events = sqlx::query_as::<_, Event>(PUSH_EVENT_SELECT_SQL)
         .bind(now_canonical)
-        .fetch_all(db)
+        .bind(&account)
+        .fetch_all(&mut *tx)
         .await?;
+    tx.commit().await?;
 
     let event_ids: Vec<i64> = events.iter().map(|e| e.id).collect();
     let mut members_by_event: HashMap<i64, Vec<String>> = HashMap::new();
@@ -16455,7 +16543,6 @@ mod tests {
             for allow in [true, false] {
                 let pool = setup_pool().await;
                 let fake = FakeCaldav::start();
-                fake.set_report(&[("ic-a", "Gig")]);
                 sc6q_forwarded_then_disconnected(&pool, &fake).await;
                 sc6_block_reconnect(&pool, &fake, SC6_SECOND).await;
                 assert_eq!(sc6q_answer(&pool, SC6_SECOND, allow).await, 1);
@@ -16465,7 +16552,11 @@ mod tests {
                 assert_eq!(second.event_put_ids(), pushed, "allow={allow}");
 
                 disconnect_caldav_inner(&pool).await.expect("disconnect");
-                sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+                // Ohne Sync verbinden, um den Stand vor dem Wiederanhaengen zu sehen.
+                sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+                switch_event_calendar_inner(&pool, "/cal/", "Band")
+                    .await
+                    .expect("select calendar");
                 assert_eq!(sc6q_question(&pool).await, None, "allow={allow}");
                 assert_eq!(
                     sc6q_pushable(&pool).await,
@@ -16473,6 +16564,8 @@ mod tests {
                     "schon vor dem Wiederanhaengen, allow={allow}"
                 );
 
+                // Erst der Kalender des alten Kontos listet die Quelle wieder.
+                fake.set_report(&[("ic-a", "Gig")]);
                 sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
                 assert_eq!(count_table(&pool, "events").await, 1, "allow={allow}");
                 let forwarded: Vec<i64> =
