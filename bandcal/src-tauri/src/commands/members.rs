@@ -73,7 +73,20 @@ pub async fn update_member(
     instrument: Option<String>,
     tags: Option<String>,
 ) -> Result<()> {
-    if !is_valid_email(&email) {
+    update_member_inner(&state.db, id, &name, &email, &role, instrument, tags).await
+}
+
+/// Inner implementation for `update_member` — testable via in-memory SQLite.
+async fn update_member_inner(
+    db: &sqlx::SqlitePool,
+    id: i64,
+    name: &str,
+    email: &str,
+    role: &str,
+    instrument: Option<String>,
+    tags: Option<String>,
+) -> Result<()> {
+    if !is_valid_email(email) {
         return Err(AppError::Other(
             "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format".to_string(),
         ));
@@ -82,13 +95,13 @@ pub async fn update_member(
         "UPDATE members SET name = ?, email = ?, role = ?, instrument = ?, tags = ?, \
          updated_at = datetime('now') WHERE id = ?",
     )
-    .bind(&name)
-    .bind(&email)
-    .bind(&role)
+    .bind(name)
+    .bind(email)
+    .bind(role)
     .bind(&instrument)
     .bind(&tags)
     .bind(id)
-    .execute(&state.db)
+    .execute(db)
     .await?;
 
     Ok(())
@@ -314,6 +327,191 @@ mod tests {
             .execute(pool)
             .await
             .expect("delete event_members link");
+    }
+
+    // --- INT-12 / D-25: rename rewrites fallback titles and feed validators ---
+
+    /// Member 1 "Anna Meier" and member 2 "Arne Moll" (both "AM"), each with
+    /// feeds carrying validators, plus feed and manual blockers.
+    async fn seed_rename(pool: &sqlx::SqlitePool) {
+        for (mid, name) in [(1_i64, "Anna Meier"), (2, "Arne Moll")] {
+            sqlx::query(
+                "INSERT INTO members (id, name, email, role, active) \
+                 VALUES (?, ?, ?, 'member', 1)",
+            )
+            .bind(mid)
+            .bind(name)
+            .bind(format!("m{mid}@test.local"))
+            .execute(pool)
+            .await
+            .expect("insert member");
+        }
+        for (fid, mid) in [(1_i64, 1_i64), (2, 1), (3, 2)] {
+            sqlx::query(
+                "INSERT INTO member_feeds (id, member_id, url, etag, last_modified) \
+                 VALUES (?, ?, ?, '\"v1\"', 'Mon, 01 Jan 2029 00:00:00 GMT')",
+            )
+            .bind(fid)
+            .bind(mid)
+            .bind(format!("https://feed.test/{fid}.ics"))
+            .execute(pool)
+            .await
+            .expect("insert feed");
+        }
+        for (bid, mid, title, source) in [
+            (1_i64, 1_i64, "AM", "feed"),
+            (2, 1, "Urlaub", "feed"),
+            (3, 1, "AM", "manual"),
+            (4, 2, "AM", "feed"),
+        ] {
+            sqlx::query(
+                "INSERT INTO blockers (id, member_id, start_at, end_at, title, source) \
+                 VALUES (?, ?, '2029-01-01T00:00:00Z', '2029-01-02T00:00:00Z', ?, ?)",
+            )
+            .bind(bid)
+            .bind(mid)
+            .bind(title)
+            .bind(source)
+            .execute(pool)
+            .await
+            .expect("insert blocker");
+        }
+    }
+
+    async fn blocker_titles(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT title FROM blockers ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("titles")
+    }
+
+    /// (etag set, last_modified set) per feed, ordered by feed id.
+    async fn feed_validators(pool: &sqlx::SqlitePool) -> Vec<(bool, bool)> {
+        sqlx::query_as(
+            "SELECT etag IS NOT NULL, last_modified IS NOT NULL FROM member_feeds ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("validators")
+    }
+
+    async fn member_name_email_role(pool: &sqlx::SqlitePool) -> (String, String, String) {
+        sqlx::query_as("SELECT name, email, role FROM members WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .expect("member")
+    }
+
+    async fn update_1(pool: &sqlx::SqlitePool, name: &str, email: &str, role: &str) -> Result<()> {
+        update_member_inner(pool, 1, name, email, role, None, None).await
+    }
+
+    #[test]
+    fn int12_rename_updates_fallback_titles() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            update_1(&pool, "Anna Schulz", "m1@test.local", "member")
+                .await
+                .expect("rename");
+
+            assert_eq!(blocker_titles(&pool).await, ["AS", "Urlaub", "AM", "AM"]);
+            assert_eq!(
+                feed_validators(&pool).await,
+                [(false, false), (false, false), (true, true)]
+            );
+        });
+    }
+
+    /// Same initials, different name: titles stay, validators are reset anyway.
+    #[test]
+    fn int12_rename_with_same_initials_still_resets_feeds() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            update_1(&pool, "Anne Meier", "m1@test.local", "member")
+                .await
+                .expect("rename");
+
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+            assert_eq!(
+                feed_validators(&pool).await,
+                [(false, false), (false, false), (true, true)]
+            );
+        });
+    }
+
+    #[test]
+    fn int12_other_fields_do_not_reset_feeds() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            update_1(&pool, "Anna Meier", "neu@test.local", "tech")
+                .await
+                .expect("update");
+
+            assert_eq!(
+                member_name_email_role(&pool).await,
+                (
+                    "Anna Meier".to_string(),
+                    "neu@test.local".to_string(),
+                    "tech".to_string()
+                )
+            );
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+            assert_eq!(
+                feed_validators(&pool).await,
+                [(true, true), (true, true), (true, true)]
+            );
+        });
+    }
+
+    #[test]
+    fn int12_rename_is_all_or_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+            sqlx::query(
+                "CREATE TRIGGER fail_feed_update BEFORE UPDATE ON member_feeds \
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let err = update_1(&pool, "Anna Schulz", "m1@test.local", "member")
+                .await
+                .expect_err("feed reset fails");
+            assert!(err.to_string().contains("boom"), "message: {err}");
+
+            assert_eq!(member_name_email_role(&pool).await.0, "Anna Meier");
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+        });
+    }
+
+    #[test]
+    fn int12_invalid_email_rejected_and_unknown_id_ok() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_rename(&pool).await;
+
+            let err = update_1(&pool, "Anna Schulz", "kaputt", "member")
+                .await
+                .expect_err("invalid email");
+            assert_eq!(
+                err.to_string(),
+                "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format"
+            );
+            assert_eq!(member_name_email_role(&pool).await.0, "Anna Meier");
+
+            update_member_inner(&pool, 99, "Nie Da", "x@test.local", "member", None, None)
+                .await
+                .expect("unknown id stays Ok");
+            assert_eq!(blocker_titles(&pool).await, ["AM", "Urlaub", "AM", "AM"]);
+        });
     }
 
     /// INT-11 / D-16: while a send holds the send lock, the delete does not
