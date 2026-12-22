@@ -1,6 +1,7 @@
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    guards::{acquire_db_replace, DbReplaceGuards, DB_REPLACE_LOCK_WAIT},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use tauri::State;
@@ -227,8 +228,8 @@ impl FactoryResetError {
 async fn factory_reset_guards(
     state: &AppState,
     wait: std::time::Duration,
-) -> std::result::Result<crate::guards::DbReplaceGuards, FactoryResetError> {
-    crate::guards::acquire_db_replace(state, wait)
+) -> std::result::Result<DbReplaceGuards, FactoryResetError> {
+    acquire_db_replace(state, wait)
         .await
         .map_err(|e| FactoryResetError::pool_alive(e.to_string()))
 }
@@ -271,7 +272,7 @@ pub async fn factory_reset(
     };
 
     // D-01/D-03: nicht gegen einen laufenden Sync oder Versand zurücksetzen.
-    let guards = factory_reset_guards(&state, crate::guards::DB_REPLACE_LOCK_WAIT).await?;
+    let guards = factory_reset_guards(&state, DB_REPLACE_LOCK_WAIT).await?;
 
     // Close the SQLite pool FIRST -- releases WAL file locks on Windows.
     // Everything from here on runs with a dead pool (D-18).
@@ -1287,6 +1288,10 @@ pub async fn import_database(
         None => return Err(AppError::Other("Abgebrochen".to_string())),
     };
 
+    // D-05: erst nach dem Dialog, sonst hingen Versand und Löschen, solange er
+    // offen ist. Ab hier bis zum Neustart gehalten.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+
     if !source.exists() {
         return Err(AppError::Other("Datei nicht gefunden".to_string()));
     }
@@ -1788,6 +1793,10 @@ pub async fn change_db_path(
         return Ok(None);
     }
 
+    // D-05: nach dem Dialog; bei einem Konflikt unten gibt die Rückkehr die
+    // Sperren wieder frei, `apply_db_path_change` nimmt sie neu.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+
     // D-03: an existing bandcal.sqlite at the target must never be silently
     // overwritten (NAS-sharing scenario). Return a structured conflict result
     // instead of mutating anything -- the frontend must re-call with an
@@ -1836,6 +1845,14 @@ pub async fn apply_db_path_change(
     use tauri::Manager;
 
     let new_db_path = std::path::PathBuf::from(&folder).join("bandcal.sqlite");
+
+    // Eine unbekannte Aktion wird abgelehnt, ohne Sperren zu nehmen.
+    if !matches!(action.as_str(), "adopt" | "overwrite") {
+        return Err(AppError::Other("Ungültige Aktion".to_string()));
+    }
+
+    // D-01/D-05: vor beiden Zweigen, auch `adopt` startet ohne `close()` neu.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
 
     match action.as_str() {
         "adopt" => {
@@ -2018,6 +2035,9 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
     let default_db = data_dir.join("bandcal.sqlite");
 
+    // D-01/D-03: gilt für beide Zweige, beide enden mit close() und Neustart.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+
     if !is_custom_db_path(&state.db_path, &data_dir) {
         // Already at the default location -- nothing to copy back, same
         // behaviour as before this plan.
@@ -2176,6 +2196,9 @@ pub async fn restore_backup(
     if !source.exists() {
         return Err(AppError::Other("Sicherung nicht gefunden".to_string()));
     }
+
+    // D-01/D-03: vor dem ersten schreibenden Schritt, bis zum Neustart.
+    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
 
     // H-7 pattern (see import_database): read the running DB's migration
     // version BEFORE closing it, so the mandatory schema check below can
