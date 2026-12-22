@@ -2023,6 +2023,41 @@ pub(crate) async fn persist_caldav_connection(
     Ok(())
 }
 
+/// Vorab-Check des Verbindungstests.
+pub(crate) async fn ensure_no_sync_for_connection_test(_state: &AppState) -> Result<()> {
+    Ok(())
+}
+
+/// Speicherteil des Verbindungstests: Verbindung und Zeitpunkt des Tests.
+pub(crate) async fn persist_connection_guarded(
+    state: &AppState,
+    calendar_home_url: &str,
+    principal_path: &str,
+    caldav_url: &str,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    persist_caldav_connection(
+        &state.db,
+        calendar_home_url,
+        principal_path,
+        caldav_url,
+        username,
+        password,
+    )
+    .await?;
+
+    // Zeitbasis-Ausnahme (D-07): `caldav_last_test_at` ist nur eine Anzeige "zuletzt getestet" (echtes UTC gewollt, weil nie gegen start_at/end_at/pushed_* verglichen).
+    let now = format_utc_canonical(chrono::Utc::now());
+    sqlx::query(
+        "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1",
+    )
+    .bind(&now)
+    .execute(&state.db)
+    .await?;
+    Ok(())
+}
+
 /// Test CalDAV connection: save credentials, discover calendars, return calendar list.
 #[tauri::command]
 pub async fn test_caldav_connection(
@@ -2032,6 +2067,7 @@ pub async fn test_caldav_connection(
     password: String,
 ) -> Result<Vec<CalendarInfoResponse>> {
     log::info!("CalDAV Verbindungstest gestartet");
+    ensure_no_sync_for_connection_test(&state).await?;
 
     // NOTE: credentials are persisted only AFTER a successful test (see below).
     // discover()/list_calendars() use the in-memory params directly, so the test
@@ -2055,24 +2091,14 @@ pub async fn test_caldav_connection(
     // a failed test never leaves a half-written settings row behind (L09 — discovery
     // metadata was previously persisted before list_calendars(), which violated the
     // M04 all-or-nothing contract on the credential triple).
-    persist_caldav_connection(
-        &state.db,
+    persist_connection_guarded(
+        &state,
         &discovery.calendar_home_url,
         &discovery.principal_path,
         &caldav_url,
         &username,
         &password,
     )
-    .await?;
-
-    // Update test metadata
-    // Zeitbasis-Ausnahme (D-07): `caldav_last_test_at` ist nur eine Anzeige "zuletzt getestet" (echtes UTC gewollt, weil nie gegen start_at/end_at/pushed_* verglichen).
-    let now = format_utc_canonical(chrono::Utc::now());
-    sqlx::query(
-        "UPDATE settings SET caldav_last_test_at = ?, caldav_last_test_ok = 1 WHERE id = 1",
-    )
-    .bind(&now)
-    .execute(&state.db)
     .await?;
 
     // Convert to response type (note: server_url here is actually calendar_home_url
@@ -11470,6 +11496,159 @@ mod tests {
             // Herkunft unbekannt: nicht dem neuen Konto zuschreiben.
             assert_eq!(sc6_origins(&pool).await, vec![(10, None, None, None)]);
         });
+    }
+
+    // ----- INT-10 / D-02: Verbindungstest gegen laufenden Sync -----
+
+    fn int10_app_state(pool: sqlx::SqlitePool) -> AppState {
+        AppState {
+            db: pool,
+            db_path: std::path::PathBuf::from("test.sqlite"),
+            sync_cancel: no_cancel(),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+            startup_fallback_from: None,
+            startup_fallback_reason: None,
+            credentials_unreadable: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn int10_save_connection(state: &AppState) -> Result<()> {
+        persist_connection_guarded(
+            state,
+            "https://p01-caldav.icloud.com/1/calendars/",
+            SC6_PRINCIPAL,
+            "https://caldav.icloud.com",
+            "user",
+            "neues-pw",
+        )
+        .await
+    }
+
+    #[test]
+    fn int10_connection_test_rejected_during_sync() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "UPDATE settings SET caldav_username = 'alt', caldav_password = 'altes' \
+                 WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed");
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                store_ctag(&pool, kind, "c", "cal", "2026-01-01")
+                    .await
+                    .expect("store ctag");
+            }
+            let state = int10_app_state(pool);
+            let _sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+
+            let err = ensure_no_sync_for_connection_test(&state)
+                .await
+                .expect_err("Vorab-Check");
+            assert!(err.to_string().contains("Sync"), "Meldung: {err}");
+            let err = int10_save_connection(&state)
+                .await
+                .expect_err("Speicherteil");
+            assert!(err.to_string().contains("Sync"), "Meldung: {err}");
+
+            assert_eq!(sc6_setting(&state.db, "caldav_username").await, "alt");
+            assert_eq!(sc6_setting(&state.db, "caldav_password").await, "altes");
+            assert_eq!(sc6_setting(&state.db, "caldav_last_test_ok").await, "0");
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                assert!(load_ctag(&state.db, kind).await.unwrap().is_some());
+            }
+        });
+    }
+
+    /// Eine Feldspeicherung haelt Config-Sperre und Sync-Guard kurz, wie
+    /// `update_setting_guarded` -- kein Sync.
+    async fn int10_hold_like_field_save(state: &AppState) -> tauri::async_runtime::JoinHandle<()> {
+        let config = crate::guards::lock_caldav_config().await;
+        let sync = crate::guards::try_sync_guard(state).expect("kein Sync");
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(sync);
+            drop(config);
+        })
+    }
+
+    #[test]
+    fn int10_connection_test_waits_for_field_save() {
+        block_on(async {
+            let state = int10_app_state(setup_pool().await);
+
+            let field_save = int10_hold_like_field_save(&state).await;
+            ensure_no_sync_for_connection_test(&state)
+                .await
+                .expect("Vorab-Check wartet auf die Feldspeicherung");
+            field_save.await.expect("field save");
+
+            let field_save = int10_hold_like_field_save(&state).await;
+            int10_save_connection(&state)
+                .await
+                .expect("Speicherteil wartet auf die Feldspeicherung");
+            field_save.await.expect("field save");
+        });
+    }
+
+    #[test]
+    fn int10_field_save_during_network_phase() {
+        block_on(async {
+            let state = int10_app_state(setup_pool().await);
+
+            ensure_no_sync_for_connection_test(&state)
+                .await
+                .expect("Vorab-Check");
+            // Die Zeitgrenze macht aus einer weiter gehaltenen Sperre einen
+            // Fehlschlag statt eines haengenden Tests.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::commands::settings::update_setting_guarded(
+                    &state,
+                    "caldav_username",
+                    "neu@example.com".to_string(),
+                ),
+            )
+            .await
+            .expect("keine Sperre ueber der Netzwerkphase")
+            .expect("Feldspeicherung");
+            int10_save_connection(&state).await.expect("Speicherteil");
+
+            assert_eq!(sc6_setting(&state.db, "caldav_username").await, "user");
+            assert_eq!(sc6_setting(&state.db, "caldav_last_test_ok").await, "1");
+            assert_eq!(sc6_password(&state.db).await, "neues-pw");
+        });
+    }
+
+    /// Das Kommando braucht einen Tauri-`State` und das Netz: Reihenfolge per
+    /// Quelltext-Scan.
+    #[test]
+    fn int10_connection_test_guard_order() {
+        let src = include_str!("caldav.rs").replace("\r\n", "\n");
+        let start = src.find("pub async fn test_caldav_connection(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body: String = src[start..end].split_whitespace().collect();
+        let at = |call: &str| {
+            body.find(call)
+                .unwrap_or_else(|| panic!("{call} fehlt im Kommando"))
+        };
+
+        let check = at("ensure_no_sync_for_connection_test(&state).await?");
+        let discover = at("client::discover(");
+        let list = at("client::list_calendars(");
+        let save = at("persist_connection_guarded(");
+        assert!(check < discover && discover < list && list < save);
+        // Keine eigene Sperre und kein Schreiben am Helfer vorbei.
+        for forbidden in [
+            "lock_caldav_config",
+            "try_sync_guard",
+            "try_begin",
+            "persist_caldav_connection(",
+            "UPDATEsettings",
+        ] {
+            assert!(!body.contains(forbidden), "{forbidden}");
+        }
     }
 
     // ----- IN-01: Berlin-kanonisches "jetzt" im CalDAV-Push -----
