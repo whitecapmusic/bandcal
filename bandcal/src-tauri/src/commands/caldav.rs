@@ -57,6 +57,15 @@ pub struct SelectCalendarResponse {
     pub sync_warning: Option<String>,
 }
 
+/// Ergebnis des Aufraeumens eigener Blocker-Segmente im bisherigen Kalender
+/// (Kalenderwechsel und Trennen, D-10).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockerCleanupResponse {
+    pub removed: usize,
+    pub remaining: usize,
+}
+
 /// Result of a CalDAV sync operation (camelCase for frontend).
 #[derive(Debug, serde::Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1994,7 +2003,7 @@ pub async fn select_caldav_blocker_calendar(
     state: State<'_, AppState>,
     calendar_path: String,
     calendar_name: String,
-) -> Result<()> {
+) -> Result<BlockerCleanupResponse> {
     // D-01: bis zum Funktionsende halten; lehnt sofort ab, statt zu warten.
     let _guard = state
         .try_begin_cancellable()
@@ -2005,17 +2014,36 @@ pub async fn select_caldav_blocker_calendar(
         calendar_path
     );
 
+    select_caldav_blocker_calendar_inner(&state.db, &calendar_path, &calendar_name).await
+}
+
+/// Body of `select_caldav_blocker_calendar` (without the Tauri State wrapper,
+/// testable).
+pub(crate) async fn select_caldav_blocker_calendar_inner(
+    db: &sqlx::SqlitePool,
+    calendar_path: &str,
+    calendar_name: &str,
+) -> Result<BlockerCleanupResponse> {
     sqlx::query(
         "UPDATE settings SET caldav_blocker_calendar_path = ?, caldav_blocker_calendar_name = ? WHERE id = 1",
     )
-    .bind(&calendar_path)
-    .bind(&calendar_name)
-    .execute(&state.db)
+    .bind(calendar_path)
+    .bind(calendar_name)
+    .execute(db)
     .await?;
     // D-14: anderer Blocker-Kalender -> der gespeicherte Blocker-CTag ist ungueltig.
-    clear_ctag(&state.db, CtagKind::Blockers).await?;
+    clear_ctag(db, CtagKind::Blockers).await?;
 
-    Ok(())
+    Ok(BlockerCleanupResponse::default())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn delete_own_blocker_segments<R: caldav::push::PushRemote>(
+    _db: &sqlx::SqlitePool,
+    _remote: &R,
+    _base: &str,
+) -> Result<BlockerCleanupResponse> {
+    Ok(BlockerCleanupResponse::default())
 }
 
 /// Disconnect CalDAV: clear all cached data and reset settings.
@@ -5648,6 +5676,8 @@ mod tests {
     struct FakeRemote {
         calls: std::sync::Mutex<Vec<FakeCall>>,
         fail_puts: std::collections::HashSet<i64>,
+        /// item_ids whose DELETE fails (call recorded, log row stays).
+        fail_deletes: std::collections::HashSet<i64>,
         /// Sets the cancel flag after the n-th successful PUT.
         cancel_after_puts: Option<(usize, Arc<AtomicBool>)>,
         /// Sets the cancel flag after the n-th DELETE (orphan phase).
@@ -5659,6 +5689,7 @@ mod tests {
             Self {
                 calls: std::sync::Mutex::new(Vec::new()),
                 fail_puts: std::collections::HashSet::new(),
+                fail_deletes: std::collections::HashSet::new(),
                 cancel_after_puts: None,
                 cancel_after_deletes: None,
             }
@@ -5780,6 +5811,9 @@ mod tests {
                     .filter(|c| matches!(c, FakeCall::Delete(..)))
                     .count()
             };
+            if self.fail_deletes.contains(&item_id) {
+                return Err("fake: DELETE abgelehnt".to_string());
+            }
             caldav::push::remove_push_log_entry(db, item_type, item_id).await?;
             if let Some((n, flag)) = &self.cancel_after_deletes {
                 if deletes_so_far >= *n {
@@ -13895,5 +13929,227 @@ mod tests {
                 "{name}: Guard nicht an einen Namen gebunden ({binding})"
             );
         }
+    }
+
+    // ----- 10-09 (INT-10/INT-11, SC3): eigene Segmente im alten Blocker-Kalender -----
+
+    async fn int11_seed_log_row(
+        pool: &sqlx::SqlitePool,
+        item_type: &str,
+        item_id: i64,
+        href: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(item_type)
+        .bind(item_id)
+        .bind(format!("uid-{item_type}-{item_id}@bandcal.app"))
+        .bind(href)
+        .execute(pool)
+        .await
+        .expect("insert push_log");
+    }
+
+    /// Push-Log-Zeilen als "typ:id", sortiert.
+    async fn int11_log_rows(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT item_type || ':' || item_id FROM caldav_push_log ORDER BY 1")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn int11_blocker_path(pool: &sqlx::SqlitePool) -> String {
+        sqlx::query_scalar("SELECT caldav_blocker_calendar_path FROM settings WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn int11_seed_blocker_ctag(pool: &sqlx::SqlitePool) {
+        store_ctag(pool, CtagKind::Blockers, "b1|x", "cal", "2026-01-01")
+            .await
+            .expect("store ctag");
+    }
+
+    fn int11_delete_requests(fake: &FakeCaldav) -> usize {
+        let requests = fake.requests.lock().unwrap();
+        requests.iter().filter(|m| *m == "DELETE").count()
+    }
+
+    /// Zwei `blocker_segment`- und eine `blocker`-Zeile unter `/block/`, eine
+    /// `event`-Zeile unter `/cal/`.
+    async fn int11_seed_own_rows(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        let base = fake.base_url();
+        int11_seed_log_row(pool, "blocker_segment", 11, &format!("{base}/block/a.ics")).await;
+        int11_seed_log_row(pool, "blocker_segment", 12, &format!("{base}/block/b.ics")).await;
+        int11_seed_log_row(pool, "blocker", 3, &format!("{base}/block/c.ics")).await;
+        int11_seed_log_row(pool, "event", 1, &format!("{base}/cal/e.ics")).await;
+    }
+
+    #[test]
+    fn int11_switch_deletes_only_logged_segments() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            int11_seed_own_rows(&pool, &fake).await;
+            int11_seed_blocker_ctag(&pool).await;
+
+            let result = select_caldav_blocker_calendar_inner(&pool, "/block2/", "Neu")
+                .await
+                .expect("switch");
+
+            assert_eq!(int11_delete_requests(&fake), 3);
+            assert_eq!((result.removed, result.remaining), (3, 0));
+            assert_eq!(int11_log_rows(&pool).await, vec!["event:1"]);
+            assert_eq!(int11_blocker_path(&pool).await, "/block2/");
+            assert!(load_ctag(&pool, CtagKind::Blockers)
+                .await
+                .unwrap()
+                .is_none());
+        });
+    }
+
+    #[test]
+    fn int11_same_calendar_is_noop() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            int11_seed_own_rows(&pool, &fake).await;
+            int11_seed_blocker_ctag(&pool).await;
+            let before = int11_log_rows(&pool).await;
+
+            let result = select_caldav_blocker_calendar_inner(&pool, "/block/", "Sperren")
+                .await
+                .expect("same calendar");
+
+            assert!(fake.requests.lock().unwrap().is_empty());
+            assert_eq!((result.removed, result.remaining), (0, 0));
+            assert_eq!(int11_log_rows(&pool).await, before);
+            assert!(load_ctag(&pool, CtagKind::Blockers)
+                .await
+                .unwrap()
+                .is_some());
+        });
+    }
+
+    /// D-12: kein credentialed Request an eine Adresse ausserhalb des bisherigen
+    /// Blocker-Kalenders. Der zweite Server wuerde einen Request mitzaehlen.
+    #[test]
+    fn int11_foreign_href_is_never_requested() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let other = FakeCaldav::start();
+            fake.set_delete_status(204);
+            other.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            let other_host = format!("{}/block/a.ics", other.base_url());
+            let other_path = format!("{}/cal/b.ics", fake.base_url());
+            int11_seed_log_row(&pool, "blocker_segment", 11, &other_host).await;
+            int11_seed_log_row(&pool, "blocker_segment", 12, &other_path).await;
+
+            let result = select_caldav_blocker_calendar_inner(&pool, "/block2/", "Neu")
+                .await
+                .expect("switch");
+
+            assert_eq!(int11_delete_requests(&fake), 0);
+            assert_eq!(int11_delete_requests(&other), 0);
+            assert_eq!((result.removed, result.remaining), (0, 2));
+        });
+    }
+
+    /// T-10-34: `..` wird vor dem Versand aufgeloest, ein reiner Praefixvergleich
+    /// liesse damit Adressen ausserhalb des Kalenders durch.
+    #[test]
+    fn int11_dot_segments_are_never_requested() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            let base = fake.base_url();
+            int11_seed_log_row(
+                &pool,
+                "blocker_segment",
+                11,
+                &format!("{base}/block/../cal/a.ics"),
+            )
+            .await;
+            int11_seed_log_row(
+                &pool,
+                "blocker_segment",
+                12,
+                &format!("{base}/block/%2e%2e/cal/b.ics"),
+            )
+            .await;
+
+            let result = select_caldav_blocker_calendar_inner(&pool, "/block2/", "Neu")
+                .await
+                .expect("switch");
+
+            assert_eq!(int11_delete_requests(&fake), 0);
+            assert_eq!((result.removed, result.remaining), (0, 2));
+        });
+    }
+
+    /// Nicht lesbares Passwort: nichts loeschbar, der Wechsel laeuft trotzdem.
+    #[test]
+    fn int11_unreadable_password_counts_all_and_switches() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query("UPDATE settings SET caldav_password = 'enc:v1:kaputt!' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            int11_seed_own_rows(&pool, &fake).await;
+
+            let result = select_caldav_blocker_calendar_inner(&pool, "/block2/", "Neu")
+                .await
+                .expect("switch");
+
+            assert!(fake.requests.lock().unwrap().is_empty());
+            assert_eq!((result.removed, result.remaining), (0, 3));
+            assert_eq!(int11_log_rows(&pool).await, vec!["event:1"]);
+            assert_eq!(int11_blocker_path(&pool).await, "/block2/");
+        });
+    }
+
+    #[test]
+    fn int11_three_errors_in_a_row_stop_the_loop() {
+        block_on(async {
+            let base = "https://fake/block/";
+            // (scheiternde item_ids, erwartete Aufrufe, removed, remaining)
+            let cases: [(&[i64], usize, usize, usize); 2] =
+                [(&[1, 2, 3, 4, 5], 3, 0, 5), (&[1, 2, 4, 5], 5, 1, 4)];
+            for (failing, calls, removed, remaining) in cases {
+                let pool = setup_pool().await;
+                for id in 1..=5 {
+                    int11_seed_log_row(&pool, "blocker_segment", id, &format!("{base}{id}.ics"))
+                        .await;
+                }
+                let mut remote = FakeRemote::new();
+                remote.fail_deletes = failing.iter().copied().collect();
+
+                let result = delete_own_blocker_segments(&pool, &remote, base)
+                    .await
+                    .expect("cleanup");
+
+                assert_eq!(remote.delete_count(), calls, "{failing:?}");
+                assert_eq!(
+                    (result.removed, result.remaining),
+                    (removed, remaining),
+                    "{failing:?}"
+                );
+            }
+        });
     }
 }
