@@ -99,6 +99,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   async function handleTest() {
     // M-15: if the user didn't type a new password but one is stored, fetch the
     // stored secret on demand rather than requiring a re-type.
+    // Die Sperre der Felder muss schon vor dem ersten await greifen.
+    setIsTestingEventCal(true);
     let pw = password;
     if (!pw.trim() && settings.caldav_password_state === 'set') {
       try {
@@ -107,8 +109,10 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         // fall through to the empty-field guard below
       }
     }
-    if (!caldavUrl.trim() || !username.trim() || !pw.trim()) return;
-    setIsTestingEventCal(true);
+    if (!caldavUrl.trim() || !username.trim() || !pw.trim()) {
+      setIsTestingEventCal(false);
+      return;
+    }
     setCalendars(null);
     setSelectedCalendar(null);
 
@@ -345,6 +349,10 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     caldavUrl.trim() !== '' &&
     username.trim() !== '' &&
     (password.trim() !== '' || settings.caldav_password_state === 'set');
+
+  // Der Verbindungstest speichert die Zugangsdaten, mit denen er gestartet wurde.
+  // Bis er fertig ist, dürfen sie weder geändert noch durch Trennen gelöscht werden.
+  const isTestingConnection = isTestingEventCal || isTestingBlockerCal;
 
   const hasEventCalendar = settings.caldav_calendar_name !== '';
   const hasBlockerCalendar = settings.caldav_blocker_calendar_name !== '';
@@ -617,6 +625,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
           <Button
             variant="outline"
             onClick={() => setDisconnectOpen(true)}
+            disabled={isTestingConnection}
             className="w-full border-red-600/30 text-red-400 hover:bg-red-600/10 hover:text-red-400"
           >
             <Unplug size={15} className="mr-2" />
@@ -634,6 +643,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             settingsKey="caldav_url"
             value={caldavUrl}
             placeholder="https://caldav.icloud.com"
+            readOnly={isTestingConnection}
             onValueChange={(value) => {
               setCaldavUrl(value);
               // Die geladene Liste gehört zum bisherigen Konto.
@@ -647,6 +657,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             settingsKey="caldav_username"
             value={username}
             placeholder="name@icloud.com"
+            readOnly={isTestingConnection}
             onValueChange={(value) => {
               setUsername(value);
               // Die geladene Liste gehört zum bisherigen Konto.
@@ -659,6 +670,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             <SettingsField
               label="App-Passwort"
               settingsKey="caldav_password"
+              readOnly={isTestingConnection}
               value={password}
               type="password"
               placeholder="xxxx-xxxx-xxxx-xxxx"
@@ -764,7 +776,13 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       {/* ================================================================ */}
       {/* Disconnect Confirmation AlertDialog                               */}
       {/* ================================================================ */}
-      <AlertDialog.Root open={disconnectOpen} onOpenChange={setDisconnectOpen}>
+      <AlertDialog.Root
+        open={disconnectOpen}
+        onOpenChange={(open) => {
+          // Während des Trennens bleibt der Dialog offen (auch bei Escape).
+          if (!isDisconnecting) setDisconnectOpen(open);
+        }}
+      >
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
           <AlertDialog.Content
@@ -797,12 +815,18 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               <AlertDialog.Action asChild>
                 <button
                   type="button"
-                  onClick={() => void handleDisconnect()}
+                  onClick={(e) => {
+                    // Radix schließt sonst sofort. Das Trennen löscht die Sperrtermine
+                    // einzeln in iCloud und kann dauern; nach einem Fehler bleibt der
+                    // Dialog für einen neuen Versuch offen.
+                    e.preventDefault();
+                    void handleDisconnect();
+                  }}
                   disabled={isDisconnecting}
                   className="px-4 py-2 rounded-md bg-red-600 text-white text-sm font-medium hover:bg-red-700 transition-colors flex items-center gap-2 disabled:opacity-50"
                 >
                   {isDisconnecting && <Loader2 size={14} className="animate-spin" />}
-                  Trennen
+                  {isDisconnecting ? 'Wird getrennt...' : 'Trennen'}
                 </button>
               </AlertDialog.Action>
             </div>

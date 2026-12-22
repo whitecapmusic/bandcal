@@ -28,6 +28,8 @@ interface SettingsFieldProps {
    * `'unset'` — plain text fields that never use this prop are unaffected.
    */
   state?: PasswordState;
+  /** Sperrt nur die Eingabe. Kein `disabled`: das kann den Blur-Save verschlucken. */
+  readOnly?: boolean;
 }
 
 export function SettingsField({
@@ -40,6 +42,7 @@ export function SettingsField({
   onValueChange,
   revealKey,
   state = 'unset',
+  readOnly = false,
 }: SettingsFieldProps) {
   const [localValue, setLocalValue] = useState(value);
   const [showPassword, setShowPassword] = useState(false);
@@ -164,6 +167,7 @@ export function SettingsField({
           type={inputType}
           value={localValue}
           placeholder={effectivePlaceholder}
+          readOnly={readOnly}
           onChange={handleChange}
           onBlur={handleBlur}
           aria-describedby={
@@ -171,6 +175,7 @@ export function SettingsField({
           }
           className={[
             'pr-8',
+            readOnly ? 'opacity-60 cursor-not-allowed' : '',
             type === 'password' ? 'pr-16' : '',
             'focus-visible:ring-[var(--color-mint)] focus-visible:ring-offset-0',
             error ? 'border-red-500' : '',

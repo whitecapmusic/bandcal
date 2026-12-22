@@ -329,4 +329,126 @@ describe('CalDavSection', () => {
       expect(screen.queryByRole('button', { name: /Bandkalender verbinden/i })).toBeNull();
     },
   );
+
+  // Der Test speichert die Zugangsdaten, mit denen er gestartet wurde: bis er fertig
+  // ist, darf niemand sie ändern (auch nicht, während das Passwort geholt wird).
+  it('locks the login fields from the click until the connection test has finished', async () => {
+    let finishReveal!: (secret: string) => void;
+    let finishTest!: (calendars: CalendarInfo[]) => void;
+    mockRevealPassword.mockReturnValue(new Promise((resolve) => (finishReveal = resolve)));
+    mockTestCaldavConnection.mockReturnValue(new Promise((resolve) => (finishTest = resolve)));
+    render(
+      <CalDavSection
+        settings={{
+          ...mockSettings,
+          caldav_connected: 0,
+          caldav_username: 'test@icloud.com',
+          caldav_password_state: 'set',
+        }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    const fields = () => [
+      screen.getByLabelText('CalDAV-URL'),
+      screen.getByLabelText('Benutzername (Apple-ID E-Mail)'),
+      screen.getByLabelText('App-Passwort'),
+    ];
+    fields().forEach((field) => expect(field).not.toHaveAttribute('readonly'));
+
+    fireEvent.click(screen.getByRole('button', { name: /Verbindung testen/i }));
+    fields().forEach((field) => expect(field).toHaveAttribute('readonly'));
+
+    finishReveal('app-specific-password');
+    await waitFor(() => expect(mockTestCaldavConnection).toHaveBeenCalled());
+    fields().forEach((field) => expect(field).toHaveAttribute('readonly'));
+
+    finishTest([testCalendar]);
+    await screen.findByRole('button', { name: /Bandkalender verbinden/i });
+    fields().forEach((field) => expect(field).not.toHaveAttribute('readonly'));
+  });
+
+  it('unlocks the login fields when the stored password cannot be fetched', async () => {
+    mockRevealPassword.mockRejectedValue('kaputt');
+    render(
+      <CalDavSection
+        settings={{
+          ...mockSettings,
+          caldav_connected: 0,
+          caldav_username: 'test@icloud.com',
+          caldav_password_state: 'set',
+        }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Verbindung testen/i }));
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Verbindung testen/i })).toBeEnabled(),
+    );
+    expect(screen.getByLabelText('CalDAV-URL')).not.toHaveAttribute('readonly');
+    expect(mockTestCaldavConnection).not.toHaveBeenCalled();
+  });
+
+  describe('while connected', () => {
+    function renderConnected() {
+      render(
+        <CalDavSection
+          settings={{
+            ...mockSettings,
+            caldav_connected: 1,
+            caldav_calendar_name: 'Bandkalender',
+            caldav_username: 'test@icloud.com',
+            caldav_password_state: 'set',
+          }}
+          onRefresh={vi.fn()}
+        />,
+      );
+    }
+    const disconnectButton = () => screen.getByRole('button', { name: 'Verbindung trennen' });
+
+    it.each([/Kalender wechseln/i, /Kalender auswählen/i])(
+      'does not allow disconnecting while calendars are loading (%s)',
+      async (name) => {
+        let finishTest!: (calendars: CalendarInfo[]) => void;
+        mockTestCaldavConnection.mockReturnValue(new Promise((resolve) => (finishTest = resolve)));
+        renderConnected();
+        expect(disconnectButton()).toBeEnabled();
+
+        fireEvent.click(screen.getAllByRole('button', { name })[0]);
+        expect(disconnectButton()).toBeDisabled();
+
+        await waitFor(() => expect(mockTestCaldavConnection).toHaveBeenCalled());
+        finishTest([testCalendar]);
+        await waitFor(() => expect(disconnectButton()).toBeEnabled());
+      },
+    );
+
+    // Das Trennen löscht die Sperrtermine einzeln in iCloud und kann dauern.
+    it('keeps the dialog open while disconnecting and closes it on success', async () => {
+      let finish!: (result: { remaining: number }) => void;
+      mockDisconnectCaldav.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+      renderConnected();
+      fireEvent.click(disconnectButton());
+      fireEvent.click(screen.getByRole('button', { name: 'Trennen' }));
+
+      expect(await screen.findByRole('button', { name: 'Wird getrennt...' })).toBeDisabled();
+      fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' });
+      expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+      finish({ remaining: 0 });
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    });
+
+    it('keeps the dialog open for another try when disconnecting fails', async () => {
+      mockDisconnectCaldav.mockRejectedValue('Datenbank gesperrt');
+      renderConnected();
+      fireEvent.click(disconnectButton());
+      fireEvent.click(screen.getByRole('button', { name: 'Trennen' }));
+
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith('Datenbank gesperrt', { duration: Infinity }),
+      );
+      expect(screen.getByRole('button', { name: 'Trennen' })).toBeEnabled();
+    });
+  });
 });
