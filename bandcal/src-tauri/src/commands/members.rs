@@ -87,7 +87,7 @@ pub async fn update_member(
 ///   sync fetches them in full.
 ///
 /// An unknown `id` is `Ok` without effect.
-async fn update_member_inner(
+pub(crate) async fn update_member_inner(
     db: &sqlx::SqlitePool,
     id: i64,
     name: &str,

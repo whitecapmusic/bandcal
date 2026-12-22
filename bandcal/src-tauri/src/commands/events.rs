@@ -281,7 +281,7 @@ pub async fn update_event(
 
 /// Inner impl callable without Tauri `State` (for tests).
 #[allow(clippy::too_many_arguments)]
-async fn update_event_inner(
+pub(crate) async fn update_event_inner(
     db: &sqlx::SqlitePool,
     id: i64,
     title: String,
