@@ -10990,6 +10990,305 @@ mod tests {
         });
     }
 
+    // ----- INT-11 / D-36: Kontowechsel beim Verbindungstest -----
+
+    const SC6_OTHER_PRINCIPAL: &str = "/2/principal/";
+
+    async fn sc6_set_principal(pool: &sqlx::SqlitePool, principal: &str) {
+        sqlx::query("UPDATE settings SET caldav_principal_path = ? WHERE id = 1")
+            .bind(principal)
+            .execute(pool)
+            .await
+            .expect("principal");
+    }
+
+    /// Verbunden am Fake mit Konto `principal`: eine Weiterleitung (Termin 10),
+    /// ein gepushter Termin (20), ein Sperrtermin-Segment und ein Tombstone.
+    async fn sc6_seed_account(pool: &sqlx::SqlitePool, fake: &FakeCaldav, principal: &str) {
+        seed_caldav_settings(pool, fake).await;
+        sc6_set_principal(pool, principal).await;
+        sqlx::query(
+            "UPDATE settings SET caldav_calendar_name = 'Band', \
+             caldav_blocker_calendar_name = 'Sperren' WHERE id = 1",
+        )
+        .execute(pool)
+        .await
+        .expect("calendar names");
+        let base = fake.base_url();
+        sc6_seed_forward(pool, 1, "ic-a", 10).await;
+        seed_pushed_event(pool, 20, &format!("{base}/cal/uid-20.ics")).await;
+        int11_seed_log_row(pool, "blocker_segment", 11, &format!("{base}/block/a.ics")).await;
+        int03_seed_tombstone(pool, "ic-weg", &format!("{base}/cal/weg.ics")).await;
+        for kind in [CtagKind::Events, CtagKind::Blockers] {
+            store_ctag(pool, kind, "c", "cal", "2026-01-01")
+                .await
+                .expect("store ctag");
+        }
+    }
+
+    /// Verbindungstest gegen den Fake, so wie ihn das Kommando speichert.
+    async fn sc6_persist(
+        pool: &sqlx::SqlitePool,
+        fake: &FakeCaldav,
+        principal: &str,
+        username: &str,
+        password: &str,
+    ) {
+        persist_caldav_connection(
+            pool,
+            &fake.base_url(),
+            principal,
+            "https://caldav.icloud.com",
+            username,
+            password,
+        )
+        .await
+        .expect("persist");
+    }
+
+    async fn sc6_setting(pool: &sqlx::SqlitePool, column: &'static str) -> String {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(COALESCE({column}, '') AS TEXT) FROM settings WHERE id = 1"
+        )))
+        .fetch_one(pool)
+        .await
+        .expect("settings column")
+    }
+
+    async fn sc6_password(pool: &sqlx::SqlitePool) -> String {
+        crate::crypto::decrypt_secret(&sc6_setting(pool, "caldav_password").await).expect("decrypt")
+    }
+
+    const SC6_SELECTION: [&str; 4] = [
+        "caldav_calendar_path",
+        "caldav_calendar_name",
+        "caldav_blocker_calendar_path",
+        "caldav_blocker_calendar_name",
+    ];
+
+    /// Die alte Verbindung steht unveraendert: Weiterleitung, Log, Tombstone,
+    /// Kalenderwahl.
+    async fn sc6_assert_untouched(pool: &sqlx::SqlitePool) {
+        assert_eq!(count_table(pool, "icloud_event_forwards").await, 1);
+        assert_eq!(count_table(pool, "icloud_event_forwards_detached").await, 0);
+        assert_eq!(
+            int11_log_rows(pool).await,
+            vec!["blocker_segment:11", "event:20"]
+        );
+        assert_eq!(count_table(pool, "caldav_source_tombstones").await, 1);
+        assert_eq!(sc6_setting(pool, "caldav_connected").await, "1");
+        for (column, value) in SC6_SELECTION
+            .iter()
+            .zip(["/cal/", "Band", "/block/", "Sperren"])
+        {
+            assert_eq!(sc6_setting(pool, column).await, value, "{column}");
+        }
+    }
+
+    /// D-12/D-36: ein anderer Principal setzt die alte Verbindung zurueck, ohne
+    /// einen einzigen Request an irgendeinen Server.
+    #[test]
+    fn sc6_account_change_resets_without_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_seed_account(&pool, &fake, SC6_PRINCIPAL).await;
+
+            sc6_persist(&pool, &fake, SC6_OTHER_PRINCIPAL, "neu", "neues-pw").await;
+
+            assert_eq!(*fake.requests.lock().unwrap(), Vec::<String>::new());
+            assert_eq!(int11_log_rows(&pool).await, Vec::<String>::new());
+            assert_eq!(count_table(&pool, "caldav_source_tombstones").await, 0);
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(10, Some(SC6_PRINCIPAL.to_string()), None, None)]
+            );
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 0);
+            assert_eq!(sc6_setting(&pool, "caldav_connected").await, "0");
+            for column in SC6_SELECTION {
+                assert_eq!(sc6_setting(&pool, column).await, "", "{column}");
+            }
+            for kind in [CtagKind::Events, CtagKind::Blockers] {
+                assert_eq!(load_ctag(&pool, kind).await.unwrap(), None, "{kind:?}");
+            }
+            assert_eq!(
+                sc6_setting(&pool, "caldav_principal_path").await,
+                SC6_OTHER_PRINCIPAL
+            );
+            assert_eq!(sc6_setting(&pool, "caldav_username").await, "neu");
+            assert_eq!(
+                sc6_setting(&pool, "caldav_server_url").await,
+                fake.base_url()
+            );
+            assert_eq!(sc6_password(&pool).await, "neues-pw");
+        });
+    }
+
+    /// Naht (D-12): nach dem Wechsel gilt der frueher gepushte Termin nicht als
+    /// "in iCloud geloescht". Der neue Kalender liegt unter demselben Pfad wie
+    /// der alte und liefert nur einen fremden Termin -- so waere eine
+    /// liegengebliebene Log-Zeile fuer die Loesch-Erkennung sichtbar.
+    #[test]
+    fn sc6_account_change_never_cancels_events() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+
+            sc6_persist(&pool, &fake, SC6_OTHER_PRINCIPAL, "neu", "neues-pw").await;
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("select calendar");
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+        });
+    }
+
+    /// D-36: "Kalender laden" oder ein neues App-Passwort ist kein Wechsel.
+    #[test]
+    fn sc6_same_account_retest_keeps_everything() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_seed_account(&pool, &fake, SC6_PRINCIPAL).await;
+
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "neues-pw").await;
+
+            sc6_assert_untouched(&pool).await;
+            assert_eq!(sc6_password(&pool).await, "neues-pw");
+        });
+    }
+
+    /// D-36: volle URL, fehlender Schraegstrich und Prozentkodierung sind
+    /// dasselbe Konto; Einstellung und `account` werden vereinheitlicht.
+    #[test]
+    fn sc6_same_principal_other_spelling() {
+        block_on(async {
+            for (stored, new, expected) in [
+                (
+                    SC6_PRINCIPAL,
+                    "https://p01-caldav.icloud.com/1/principal",
+                    SC6_PRINCIPAL,
+                ),
+                (
+                    "/1/a@b/principal/",
+                    "/1/a%40b/principal/",
+                    "/1/a@b/principal/",
+                ),
+                ("/1/principal", SC6_PRINCIPAL, SC6_PRINCIPAL),
+                (
+                    "https://p01-caldav.icloud.com/1/principal",
+                    SC6_PRINCIPAL,
+                    SC6_PRINCIPAL,
+                ),
+            ] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                sc6_seed_account(&pool, &fake, stored).await;
+                insert_event(&pool, 11, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+                sqlx::query(
+                    "INSERT INTO icloud_event_forwards_detached \
+                     (bandcal_event_id, icloud_uid, detached_at, account, transfer_account, \
+                      transfer_allowed) \
+                     VALUES (11, 'ic-b', '2026-05-01T00:00:00.000Z', ?, ?, 1)",
+                )
+                .bind(stored)
+                .bind(stored)
+                .execute(&pool)
+                .await
+                .expect("seed detached row");
+
+                sc6_persist(&pool, &fake, new, "user", "secret").await;
+
+                assert_eq!(
+                    sc6_setting(&pool, "caldav_connected").await,
+                    "1",
+                    "{stored} -> {new}"
+                );
+                assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+                assert_eq!(int11_log_rows(&pool).await.len(), 2);
+                assert_eq!(sc6_setting(&pool, "caldav_principal_path").await, expected);
+                let own = Some(expected.to_string());
+                assert_eq!(
+                    sc6_origins(&pool).await,
+                    vec![(11, own.clone(), own, Some(1))],
+                    "{stored} -> {new}"
+                );
+            }
+        });
+    }
+
+    /// Ohne gespeicherten Principal und ohne Verbindung gibt es nichts zu
+    /// wechseln -- auch nicht fuer frueher abgetrennte Zeilen.
+    #[test]
+    fn sc6_first_connection_is_no_change() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            insert_event(&pool, 11, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at, account) \
+                 VALUES (11, 'ic-b', '2026-05-01T00:00:00.000Z', '/9/principal/')",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed detached row");
+            // Markierung: ein Zuruecksetzen wuerde Zeile und Pfad entfernen.
+            int11_seed_log_row(&pool, "event", 11, "https://x/cal/a.ics").await;
+            sqlx::query("UPDATE settings SET caldav_calendar_path = '/cal/' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("marker");
+
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+
+            assert_eq!(int11_log_rows(&pool).await, vec!["event:11"]);
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_path").await, "/cal/");
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(11, Some("/9/principal/".to_string()), None, None)]
+            );
+            assert_eq!(
+                sc6_setting(&pool, "caldav_principal_path").await,
+                SC6_PRINCIPAL
+            );
+        });
+    }
+
+    /// Verbunden ohne Principal (nur durch direktes Schreiben moeglich): dann
+    /// entscheidet der Benutzername.
+    #[test]
+    fn sc6_connected_without_principal_uses_username() {
+        block_on(async {
+            let fake = FakeCaldav::start();
+
+            let pool = setup_pool().await;
+            sc6_seed_account(&pool, &fake, "").await;
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+            sc6_assert_untouched(&pool).await;
+            assert_eq!(
+                sc6_setting(&pool, "caldav_principal_path").await,
+                SC6_PRINCIPAL
+            );
+
+            let pool = setup_pool().await;
+            sc6_seed_account(&pool, &fake, "").await;
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "anderer", "secret").await;
+            assert_eq!(sc6_setting(&pool, "caldav_connected").await, "0");
+            assert_eq!(int11_log_rows(&pool).await, Vec::<String>::new());
+            // Herkunft unbekannt: nicht dem neuen Konto zuschreiben.
+            assert_eq!(sc6_origins(&pool).await, vec![(10, None, None, None)]);
+        });
+    }
+
     // ----- IN-01: Berlin-kanonisches "jetzt" im CalDAV-Push -----
 
     async fn q1hw_seed_member(pool: &sqlx::SqlitePool) {
