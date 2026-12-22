@@ -4211,6 +4211,257 @@ mod tests {
         });
     }
 
+    // Die DB-Commands brauchen ein AppHandle und sind nicht direkt aufrufbar.
+    // Reihenfolge und Vollständigkeit belegen zwei Quelltext-Scans.
+
+    /// Commands, die die Datenbank ersetzen oder umziehen (D-01).
+    const DB_REPLACE_COMMANDS: [&str; 6] = [
+        "factory_reset",
+        "import_database",
+        "restore_backup",
+        "change_db_path",
+        "apply_db_path_change",
+        "reset_db_path",
+    ];
+    /// Commands, die den App-Pool selbst schließen.
+    const APP_POOL_COMMANDS: [&str; 4] = [
+        "factory_reset",
+        "import_database",
+        "reset_db_path",
+        "restore_backup",
+    ];
+    /// Helfer, die den App-Pool schließen.
+    const APP_POOL_HELPERS: [&str; 1] = ["finish_db_path_change"];
+    /// Funktionen, die nur einen selbst geöffneten Pool schließen.
+    const OWN_POOL: [&str; 2] = ["validate_import_source", "copy_db_file_with_wal"];
+
+    /// Aufrufe, die etwas auf der Platte verändern: keiner vor dem Guard.
+    const WRITE_STEPS: [&str; 7] = [
+        "write_config(",
+        "stage_import_source(",
+        "snapshot_current_db(",
+        "snapshot_db_to_part(",
+        "rotate_import_backups(",
+        "prepare_default_db_restore(",
+        "backup_overwrite_target(",
+    ];
+
+    /// Produktionsteil von settings.rs ohne Kommentarzeilen.
+    fn production_source() -> String {
+        let src = include_str!("settings.rs").replace("\r\n", "\n");
+        let end = src
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("test module marker");
+        src[..end]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    /// (Name, Text von der Kopfzeile bis zur schließenden Klammer in Spalte 0).
+    fn functions(src: &str) -> Vec<(&str, &str)> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for line in src.split_inclusive('\n') {
+            let header = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            let header = header.strip_prefix("async ").unwrap_or(header);
+            if let Some(rest) = header.strip_prefix("fn ") {
+                let name = &rest[..rest.find(['(', '<']).expect("fn name")];
+                let body = &src[offset..];
+                let body = &body[..body.find("\n}\n").expect("end of function")];
+                out.push((name, body));
+            }
+            offset += line.len();
+        }
+        out
+    }
+
+    fn body_of<'a>(fns: &[(&str, &'a str)], name: &str) -> &'a str {
+        fns.iter()
+            .find(|(n, _)| *n == name)
+            .unwrap_or_else(|| panic!("{name}: Funktion nicht gefunden"))
+            .1
+    }
+
+    /// Ohne Leerraum, damit rustfmt-Umbrüche die Suche nicht aushebeln.
+    fn compact(s: &str) -> String {
+        s.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// `factory_reset` geht über den Helfer, der `pool_closed = false` setzt.
+    fn guard_call(command: &str) -> &'static str {
+        if command == "factory_reset" {
+            "factory_reset_guards("
+        } else {
+            "acquire_db_replace("
+        }
+    }
+
+    #[test]
+    fn int10_db_commands_take_guard_in_order() {
+        let src = production_source();
+        let fns = functions(&src);
+
+        for command in DB_REPLACE_COMMANDS {
+            let body = body_of(&fns, command);
+            let call = guard_call(command);
+
+            // Gebunden an einen Namen und auf oberster Ebene des Rumpfs, sonst
+            // fällt der Guard sofort oder mit dem Block.
+            let pos = body
+                .find(call)
+                .unwrap_or_else(|| panic!("{command}: Guard fehlt"));
+            let start = body[..pos].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+            let statement = body[start..pos].trim_start_matches('\n');
+            let binding = statement
+                .strip_prefix("    let ")
+                .and_then(|s| s.split_once('='))
+                .map(|(name, _)| name.trim());
+            assert!(
+                binding.is_some_and(|name| !name.is_empty() && name != "_"),
+                "{command}: Guard muss bis Funktionsende gebunden sein: {statement:?}"
+            );
+
+            let flat = compact(body);
+            let guard = flat.find(call).expect("guard in compacted body");
+
+            // D-05: Dialog vor dem Guard, keiner darunter.
+            if matches!(command, "import_database" | "change_db_path") {
+                assert!(
+                    flat[..guard].contains("blocking_pick"),
+                    "{command}: Dateidialog muss vor dem Guard liegen"
+                );
+            }
+            assert!(
+                !flat[guard..].contains("blocking_"),
+                "{command}: kein Dialog unter dem Guard"
+            );
+
+            // D-03: nichts schließen oder schreiben, bevor der Guard steht.
+            let mut closing = vec![".close().await".to_string()];
+            closing.extend(APP_POOL_HELPERS.iter().map(|h| format!("{h}(")));
+            assert!(
+                closing.iter().any(|c| flat.contains(c.as_str())),
+                "{command}: keine Schließstelle gefunden"
+            );
+            for site in closing.iter().map(String::as_str).chain(WRITE_STEPS) {
+                assert!(
+                    !flat[..guard].contains(site),
+                    "{command}: {site} vor dem Guard"
+                );
+            }
+        }
+
+        // D-05: nach dem Schließen bleibt der Guard bis zum Prozessende belegt.
+        let factory = compact(body_of(&fns, "factory_reset"));
+        let close = factory.find(".close().await").expect("close");
+        let forget = factory
+            .find("std::mem::forget(")
+            .expect("factory_reset muss die Guards belegt lassen");
+        assert!(close < forget, "forget erst nach close()");
+
+        // Der Helfer selbst muss wirklich sperren.
+        assert!(body_of(&fns, "factory_reset_guards").contains("acquire_db_replace("));
+    }
+
+    #[test]
+    fn int10_every_pool_close_is_classified() {
+        let src = production_source();
+        let fns = functions(&src);
+        let mut listed: Vec<&str> = APP_POOL_COMMANDS
+            .iter()
+            .chain(&APP_POOL_HELPERS)
+            .chain(&OWN_POOL)
+            .copied()
+            .collect();
+
+        let mut found = Vec::new();
+        let mut closes_in_functions = 0;
+        for (name, body) in &fns {
+            let closes = compact(body).matches(".close().await").count();
+            if closes == 0 {
+                continue;
+            }
+            closes_in_functions += closes;
+            assert_eq!(
+                listed.iter().filter(|l| *l == name).count(),
+                1,
+                "{name}: schließt einen Pool und muss in genau einer Liste stehen"
+            );
+            found.push(*name);
+        }
+        // Nichts darf an der Funktionserkennung vorbeilaufen, keine Liste veralten.
+        assert_eq!(
+            compact(&src).matches(".close().await").count(),
+            closes_in_functions,
+            "close() außerhalb der erkannten Funktionen"
+        );
+        found.sort_unstable();
+        listed.sort_unstable();
+        assert_eq!(found, listed);
+
+        for command in APP_POOL_COMMANDS {
+            assert!(
+                DB_REPLACE_COMMANDS.contains(&command),
+                "{command}: wird vom Reihenfolge-Scan nicht geprüft"
+            );
+        }
+
+        // Jeder Aufruf eines Helfers liegt hinter einem Guard.
+        for helper in APP_POOL_HELPERS {
+            let call = format!("{helper}(");
+            let mut calls_in_functions = 0;
+            for (name, body) in &fns {
+                let flat = compact(body);
+                let own_header = usize::from(*name == helper);
+                let calls = flat.matches(&call).count() - own_header;
+                if calls == 0 {
+                    continue;
+                }
+                calls_in_functions += calls;
+                if APP_POOL_HELPERS.contains(name) {
+                    continue;
+                }
+                assert!(
+                    DB_REPLACE_COMMANDS.contains(name),
+                    "{name}: ruft {helper} ohne gelisteter DB-Command zu sein"
+                );
+                assert!(
+                    flat.find(guard_call(name))
+                        .is_some_and(|guard| guard < flat.find(&call).expect("call")),
+                    "{name}: ruft {helper} ohne Guard davor"
+                );
+            }
+            let definitions = compact(&src).matches(&format!("fn{helper}(")).count();
+            assert_eq!(
+                compact(&src).matches(&call).count() - definitions,
+                calls_in_functions,
+                "{helper}: Aufruf außerhalb der erkannten Funktionen"
+            );
+        }
+
+        // Eigene Pools: im selben Rumpf angelegt, nie der App-Pool.
+        for name in OWN_POOL {
+            let body = body_of(&fns, name);
+            let flat = compact(body);
+            for (at, _) in flat.match_indices(".close().await") {
+                let receiver = flat[..at]
+                    .rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+                    .next()
+                    .unwrap_or_default();
+                assert_ne!(receiver, "state.db", "{name}: schließt den App-Pool");
+                assert!(
+                    body.contains(&format!("let {receiver} ")),
+                    "{name}: {receiver} ist nicht im Rumpf angelegt"
+                );
+            }
+        }
+    }
+
     #[test]
     fn list_backups_returns_at_most_three_newest_first() {
         let dir = std::env::temp_dir().join(format!(
