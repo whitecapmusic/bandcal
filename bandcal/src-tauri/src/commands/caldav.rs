@@ -222,10 +222,11 @@ async fn delete_forwards_older_than(db: &sqlx::SqlitePool, cutoff: &str) -> Resu
     Ok(result.rows_affected())
 }
 
-/// CAL-09: Kalenderwechsel -- verschiebt alle Forward-Links nach
-/// `icloud_event_forwards_detached` (UID + Snapshot + `suppressed_at`) und leert
-/// danach `icloud_events` / `icloud_event_forwards`, alles in EINER Transaktion:
-/// schlaegt ein Statement fehl, bleiben Forwards und Cache unveraendert.
+/// CAL-09 / D-22: Kalenderwechsel und Trennen -- verschiebt alle Forward-Links
+/// nach `icloud_event_forwards_detached` (UID + Snapshot + `suppressed_at`) und
+/// leert danach `icloud_events` / `icloud_event_forwards`, alles in EINER
+/// Transaktion: schlaegt ein Statement fehl, bleiben Forwards und Cache
+/// unveraendert.
 ///
 /// Ohne diesen Schritt cascadiert das `DELETE FROM icloud_events` die Forwards
 /// weg, und die weitergeleiteten Events werden als Duplikate neu importiert bzw.
@@ -237,18 +238,34 @@ async fn delete_forwards_older_than(db: &sqlx::SqlitePool, cutoff: &str) -> Resu
 /// aktualisiert die Zeile statt eine zweite anzulegen. Gibt die Zahl der
 /// abgetrennten Forwards zurueck.
 pub(crate) async fn detach_forwards_for_calendar_switch(db: &sqlx::SqlitePool) -> Result<usize> {
+    let mut tx = db.begin().await?;
+    let moved = detach_forwards_conn(&mut tx).await?;
+    tx.commit().await?;
+    Ok(moved)
+}
+
+/// Kern von [`detach_forwards_for_calendar_switch`] fuer Aufrufer mit eigener
+/// Transaktion.
+///
+/// `account` ist der Principal der gerade eingestellten Verbindung (leer =
+/// unbekannt, NULL). Eine frisch abgetrennte Zeile ist eine neue Frage (D-32):
+/// die gemerkte Antwort faellt weg. Zeilen, die nicht aus einer aktiven
+/// Weiterleitung stammen, bleiben unberuehrt -- der aktuelle Principal belegt
+/// deren Herkunft nicht.
+pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> Result<usize> {
     // Zeitbasis-Ausnahme (D-07): `detached_at` ist ein reiner Protokoll-Zeitstempel (echtes UTC gewollt, weil er nie gegen start_at/end_at/pushed_* verglichen wird).
     let detached_at = format_utc_canonical(chrono::Utc::now());
-    let mut tx = db.begin().await?;
 
     // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
     // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
     let moved = sqlx::query(
         "INSERT INTO icloud_event_forwards_detached \
          (bandcal_event_id, icloud_uid, suppressed_at, source_etag, source_title, \
-          source_start_at, source_end_at, source_location, source_description, detached_at) \
+          source_start_at, source_end_at, source_location, source_description, detached_at, \
+          account) \
          SELECT f.bandcal_event_id, ie.uid, f.suppressed_at, f.source_etag, f.source_title, \
-                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ? \
+                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, \
+                (SELECT NULLIF(caldav_principal_path, '') FROM settings WHERE id = 1) \
          FROM icloud_event_forwards f \
          JOIN icloud_events ie ON ie.id = f.icloud_event_id \
          WHERE 1 \
@@ -261,21 +278,23 @@ pub(crate) async fn detach_forwards_for_calendar_switch(db: &sqlx::SqlitePool) -
            source_end_at = excluded.source_end_at, \
            source_location = excluded.source_location, \
            source_description = excluded.source_description, \
-           detached_at = excluded.detached_at",
+           detached_at = excluded.detached_at, \
+           account = excluded.account, \
+           transfer_account = NULL, \
+           transfer_allowed = NULL",
     )
     .bind(&detached_at)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?
     .rows_affected() as usize;
 
     sqlx::query("DELETE FROM icloud_events")
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM icloud_event_forwards")
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
-    tx.commit().await?;
     Ok(moved)
 }
 
@@ -2191,18 +2210,10 @@ pub(crate) async fn disconnect_caldav_inner(
     // Push-Log und Zugangsdaten leer. Siehe `delete_own_blocker_segments`.
     let cleanup = cleanup_blocker_segments(db).await?;
 
-    // Clear cached events and forwards
-    sqlx::query("DELETE FROM icloud_events").execute(db).await?;
-    sqlx::query("DELETE FROM icloud_event_forwards")
-        .execute(db)
-        .await?;
-    // Review WR-02: auch die durch einen Kalenderwechsel abgetrennten Forward-Links
-    // (CAL-09) gehoeren zum alten Konto. Bleiben sie stehen, schliesst
-    // PUSH_EVENT_SELECT_SQL diese Events nach einer neuen Verbindung dauerhaft vom
-    // Push aus und der Auto-Import blockiert die UID.
-    sqlx::query("DELETE FROM icloud_event_forwards_detached")
-        .execute(db)
-        .await?;
+    // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
+    // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
+    // neu. Jede Zeile traegt ihr Konto; der Cache wird dabei geleert.
+    detach_forwards_for_calendar_switch(db).await?;
     // Clear push log entries
     sqlx::query("DELETE FROM caldav_push_log")
         .execute(db)
