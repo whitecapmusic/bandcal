@@ -1493,12 +1493,18 @@ fn is_self_copy(new_path: &std::path::Path, current_path: &std::path::Path) -> b
 /// back to an `Err` return value of the command -- see
 /// `classify_path_change_result`, which forces a restart instead.
 #[derive(Debug)]
+// Jede Variante benennt den Schritt, der nach `close()` gescheitert ist.
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum PostCloseError {
     RenameFailed {
         path: std::path::PathBuf,
         source: std::io::Error,
     },
     ConfigWriteFailed {
+        message: String,
+    },
+    CopyFailed {
+        path: std::path::PathBuf,
         message: String,
     },
 }
@@ -1529,6 +1535,13 @@ pub(crate) fn classify_path_change_result(
         Err(PostCloseError::ConfigWriteFailed { message }) => PathChangeOutcome::MustRestart {
             message: format!(
                 "Die Konfiguration konnte nach dem Schließen des Datenbank-Pools nicht gespeichert werden: {}",
+                message
+            ),
+        },
+        Err(PostCloseError::CopyFailed { path, message }) => PathChangeOutcome::MustRestart {
+            message: format!(
+                "Die Datenbank konnte nicht an den neuen Ort kopiert werden ({}): {}\nDie bisherige Datenbank ist unverändert.",
+                path.display(),
                 message
             ),
         },
@@ -1697,6 +1710,23 @@ pub(crate) async fn snapshot_db_to_part(
     Ok(part)
 }
 
+/// Zwischenstand (RED): Kopie bei offenem Pool, dann schließen.
+pub(crate) async fn close_and_copy_db(
+    pool: &sqlx::SqlitePool,
+    source: &std::path::Path,
+    target: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, PostCloseError> {
+    let _ = source;
+    let part = snapshot_db_to_part(pool, target)
+        .await
+        .map_err(|e| PostCloseError::CopyFailed {
+            path: target.to_path_buf(),
+            message: e.to_string(),
+        })?;
+    pool.close().await;
+    Ok(part)
+}
+
 /// Shared checkpoint/close/copy/write_config/restart flow. Used by both the
 /// non-conflict branch of `change_db_path` and the "overwrite" branch of
 /// `apply_db_path_change`, so the flow is implemented exactly once (no
@@ -1721,14 +1751,16 @@ async fn finish_db_path_change(
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
-    let part = snapshot_db_to_part(&state.db, &new_db_path)
-        .await
-        .map_err(|e| AppError::Other(format!("Kopieren fehlgeschlagen: {}", e)))?;
-
-    // Close pool (release locks). Everything from here on runs with a dead
-    // pool (D-18) -- only atomic renames, write_config and the restart
-    // remain.
-    state.db.close().await;
+    let part = match close_and_copy_db(&state.db, &state.db_path, &new_db_path).await {
+        Ok(part) => part,
+        Err(post_close_err) => {
+            let message = match classify_path_change_result(Err(post_close_err)) {
+                PathChangeOutcome::MustRestart { message } => message,
+                PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
+            };
+            restart_after_post_close_failure(app_handle, &message);
+        }
+    };
 
     // The config is NOT written yet at this point -- a rename failure here
     // means the app restarts with the OLD config, still pointing at the
@@ -3056,6 +3088,17 @@ mod tests {
         }
 
         // Core assertion: there is no input that silently classifies as Done.
+        let copy_err = PostCloseError::CopyFailed {
+            path: std::path::PathBuf::from("C:/does/not/matter.sqlite"),
+            message: "Platte voll".to_string(),
+        };
+        match classify_path_change_result(Err(copy_err)) {
+            PathChangeOutcome::MustRestart { message } => {
+                assert!(!message.is_empty(), "restart message must not be empty");
+            }
+            PathChangeOutcome::Done => panic!("Err must never classify as Done"),
+        }
+
         match classify_path_change_result(Ok(())) {
             PathChangeOutcome::Done => {}
             other => panic!("Ok(()) must classify as Done, got {:?}", other),
@@ -4419,8 +4462,9 @@ mod tests {
         "reset_db_path",
         "restore_backup",
     ];
-    /// Helfer, die den App-Pool schließen.
-    const APP_POOL_HELPERS: [&str; 1] = ["finish_db_path_change"];
+    /// Helfer, die den App-Pool schließen, selbst oder über einen anderen
+    /// gelisteten Helfer.
+    const APP_POOL_HELPERS: [&str; 2] = ["finish_db_path_change", "close_and_copy_db"];
     /// Funktionen, die nur einen selbst geöffneten Pool schließen.
     const OWN_POOL: [&str; 2] = ["validate_import_source", "copy_db_file_with_wal"];
 
@@ -4571,8 +4615,13 @@ mod tests {
         let mut found = Vec::new();
         let mut closes_in_functions = 0;
         for (name, body) in &fns {
-            let closes = compact(body).matches(".close().await").count();
-            if closes == 0 {
+            let flat = compact(body);
+            let closes = flat.matches(".close().await").count();
+            let indirect = APP_POOL_HELPERS.contains(name)
+                && APP_POOL_HELPERS
+                    .iter()
+                    .any(|h| h != name && flat.contains(&format!("{h}(")));
+            if closes == 0 && !indirect {
                 continue;
             }
             closes_in_functions += closes;
@@ -4649,6 +4698,219 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- INT-10: Umzug ohne verlorene Writes (D-07/D-08) ---
+
+    fn int10_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bandcal_test_int10_{tag}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        dir
+    }
+
+    /// Datei-Pool mit den Einstellungen des App-Pools (`db.rs`: WAL,
+    /// `foreign_keys`, mehrere Verbindungen) und dem Schema der Migrationen,
+    /// dazu eine Nummerntabelle und rund 8 MB Ballast, damit eine Kopie
+    /// messbar lange läuft.
+    async fn wal_file_pool(path: &std::path::Path) -> sqlx::SqlitePool {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .foreign_keys(true)
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+            )
+            .await
+            .expect("create WAL file pool");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrations");
+        for statement in [
+            "CREATE TABLE int10_writes (n INTEGER PRIMARY KEY)",
+            "CREATE TABLE int10_ballast (data BLOB NOT NULL)",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2048) \
+             INSERT INTO int10_ballast (data) SELECT randomblob(4096) FROM c",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect("prepare int10 tables");
+        }
+        pool
+    }
+
+    struct ContinuousWriter {
+        confirmed: std::sync::Arc<std::sync::Mutex<Vec<i64>>>,
+        task: tauri::async_runtime::JoinHandle<sqlx::Error>,
+    }
+
+    impl ContinuousWriter {
+        fn count(&self) -> usize {
+            self.confirmed.lock().expect("writer log").len()
+        }
+
+        /// Wartet, bis mindestens `count` Nummern bestätigt sind.
+        async fn wait_for(&self, count: usize) {
+            for _ in 0..10_000 {
+                if self.count() >= count {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            panic!(
+                "Schreiber kommt nicht voran: {} bestätigte Nummern",
+                self.count()
+            );
+        }
+
+        /// Wartet auf das Ende des Schreibers: alle bestätigten Nummern und der
+        /// Fehler, an dem er endete.
+        async fn finish(self) -> (Vec<i64>, sqlx::Error) {
+            let error = self.task.await.expect("writer task");
+            let confirmed = self.confirmed.lock().expect("writer log").clone();
+            (confirmed, error)
+        }
+    }
+
+    /// Fügt Zeilen mit fortlaufender Nummer ein, merkt sich jede mit `Ok`
+    /// bestätigte Nummer und endet beim ersten Fehler.
+    fn spawn_continuous_writer(pool: &sqlx::SqlitePool) -> ContinuousWriter {
+        let pool = pool.clone();
+        let confirmed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = confirmed.clone();
+        let task = tauri::async_runtime::spawn(async move {
+            let mut n: i64 = 0;
+            loop {
+                n += 1;
+                let insert = sqlx::query("INSERT INTO int10_writes (n) VALUES (?)")
+                    .bind(n)
+                    .execute(&pool)
+                    .await;
+                match insert {
+                    Ok(_) => log.lock().expect("writer log").push(n),
+                    Err(e) => break e,
+                }
+            }
+        });
+        ContinuousWriter { confirmed, task }
+    }
+
+    async fn numbers_in(db: &std::path::Path) -> Vec<i64> {
+        let pool = raw_file_pool(db).await;
+        let numbers: Vec<i64> = sqlx::query_scalar("SELECT n FROM int10_writes ORDER BY n")
+            .fetch_all(&pool)
+            .await
+            .expect("read int10_writes");
+        pool.close().await;
+        numbers
+    }
+
+    /// Jede bestätigte Nummer steht in `db`.
+    async fn assert_all_confirmed_in(db: &std::path::Path, confirmed: &[i64]) {
+        let copied: std::collections::HashSet<i64> = numbers_in(db).await.into_iter().collect();
+        let missing = confirmed.iter().filter(|n| !copied.contains(n)).count();
+        assert_eq!(
+            missing,
+            0,
+            "{missing} von {} bestätigten Nummern fehlen in der Kopie",
+            confirmed.len()
+        );
+    }
+
+    #[test]
+    fn int10_move_keeps_write_committed_during_move() {
+        block_on(async {
+            let dir = int10_dir("move");
+
+            let source = dir.join("alt.sqlite");
+            let pool = wal_file_pool(&source).await;
+            let writer = spawn_continuous_writer(&pool);
+            writer.wait_for(20).await;
+
+            let part = close_and_copy_db(&pool, &source, &dir.join("neu.sqlite"))
+                .await
+                .expect("Kopie");
+
+            let (confirmed, error) = writer.finish().await;
+            assert!(
+                matches!(error, sqlx::Error::PoolClosed),
+                "der Schreiber muss am geschlossenen Pool enden: {error}"
+            );
+            assert_all_confirmed_in(&part, &confirmed).await;
+
+            // Zusatzfall: eine offene Transaktion wird noch abgeschlossen.
+            let source = dir.join("offen.sqlite");
+            let pool = wal_file_pool(&source).await;
+            let mut tx = pool.begin().await.expect("begin");
+            sqlx::query("INSERT INTO int10_writes (n) VALUES (-1)")
+                .execute(&mut *tx)
+                .await
+                .expect("insert");
+            let commit = tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                tx.commit().await
+            });
+
+            let part = close_and_copy_db(&pool, &source, &dir.join("offen-neu.sqlite"))
+                .await
+                .expect("Kopie");
+
+            commit.await.expect("commit task").expect("commit");
+            assert_eq!(numbers_in(&part).await, vec![-1]);
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn int10_copy_failure_restarts_on_old_db() {
+        block_on(async {
+            let dir = int10_dir("copy_failure");
+            let source = dir.join("alt.sqlite");
+            let target = dir.join("gibt-es-nicht").join("bandcal.sqlite");
+            let pool = wal_file_pool(&source).await;
+            sqlx::query("INSERT INTO int10_writes (n) VALUES (7)")
+                .execute(&pool)
+                .await
+                .expect("insert");
+
+            let error = close_and_copy_db(&pool, &source, &target)
+                .await
+                .expect_err("Zielordner fehlt");
+
+            let PostCloseError::CopyFailed {
+                message: ref cause, ..
+            } = error
+            else {
+                panic!("CopyFailed erwartet: {error:?}");
+            };
+            let cause = cause.clone();
+            match classify_path_change_result(Err(error)) {
+                PathChangeOutcome::MustRestart { message } => {
+                    assert!(
+                        message.contains(&target.display().to_string()),
+                        "Meldung ohne Pfad: {message}"
+                    );
+                    assert!(
+                        !cause.is_empty() && message.contains(&cause),
+                        "Meldung ohne Fehlertext: {message}"
+                    );
+                    assert!(
+                        message.contains("Die bisherige Datenbank ist unverändert."),
+                        "Meldung: {message}"
+                    );
+                }
+                PathChangeOutcome::Done => panic!("Err must never classify as Done"),
+            }
+            assert_eq!(numbers_in(&source).await, vec![7]);
+            assert!(!part_path_for(&target).exists(), "keine .part übrig");
+
+            pool.close().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
