@@ -21,7 +21,6 @@ use send_activity::CloseDecision;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::Manager;
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// BEFUND-01: Zeigt das beim Start versteckte Hauptfenster `main`.
 ///
@@ -61,9 +60,23 @@ fn reveal_main_window(app: &tauri::AppHandle, reload: bool) -> Result<(), String
     Ok(())
 }
 
+const KEEP_SENDING: &str = "Weiter senden";
+const CLOSE_ANYWAY: &str = "Trotzdem schließen";
+
+/// Nur der ausdrückliche Klick schließt; ESC, X und jeder Fehler nicht.
+fn closes_window(answer: &rfd::MessageDialogResult) -> bool {
+    matches!(answer, rfd::MessageDialogResult::Custom(label) if label == CLOSE_ANYWAY)
+}
+
 /// D-24 / SC6: Fragt nach, bevor das Fenster während eines Mailversands
 /// schließt (X, Alt+F4). Läuft in der Ereignisschleife und darf deshalb nie
-/// blockieren. ESC und X im Dialog zählen als „Weiter senden“.
+/// blockieren.
+///
+/// Windows wählt den ersten Knopf vor, Enter löst ihn aus. Deshalb steht
+/// „Weiter senden“ vorn, und nur der Klick auf „Trotzdem schließen“ schließt.
+/// ESC und X im Dialog liefern `Cancel`, senden also ebenfalls weiter. Über das
+/// Dialog-Plugin geht das nicht: Es meldet nur Ja oder Nein und könnte ESC bei
+/// dieser Reihenfolge nicht vom zweiten Knopf unterscheiden.
 ///
 /// `destroy()` löst kein weiteres `CloseRequested` aus. Größe und Position
 /// sichert das Window-State-Plugin trotzdem: Es merkt sie sich beim ersten
@@ -81,29 +94,30 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         return;
     }
     let target = window.clone();
-    window
-        .dialog()
-        .message(
+    let dialog = rfd::AsyncMessageDialog::new()
+        .set_title("E-Mails werden noch versendet")
+        .set_description(
             "BandCal verschickt gerade E-Mails. Wenn du jetzt schließt, bekommen manche \
              Mitglieder ihre Mail vielleicht nicht oder später doppelt.",
         )
-        .title("E-Mails werden noch versendet")
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(
-            "Trotzdem schließen".into(),
-            "Weiter senden".into(),
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            KEEP_SENDING.into(),
+            CLOSE_ANYWAY.into(),
         ))
-        .parent(window)
-        .show(move |confirmed| {
-            send_activity::dialog_closed();
-            if !confirmed {
-                return;
-            }
-            if let Err(e) = target.destroy() {
-                log::error!("Fenster konnte nicht geschlossen werden: {}", e);
-                target.app_handle().exit(0);
-            }
-        });
+        .set_parent(window)
+        .show();
+    tauri::async_runtime::spawn(async move {
+        let answer = dialog.await;
+        send_activity::dialog_closed();
+        if !closes_window(&answer) {
+            return;
+        }
+        if let Err(e) = target.destroy() {
+            log::error!("Fenster konnte nicht geschlossen werden: {}", e);
+            target.app_handle().exit(0);
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -376,8 +390,8 @@ pub fn run() {
 mod tests {
     /// SC6 / D-24: Fensterereignis und nativer Dialog laufen ohne echte App
     /// nicht, deshalb ein Quelltext-Scan. Er sichert: nie blockieren, das
-    /// Schließen wird vor dem Dialog verhindert, und nur „Trotzdem schließen“
-    /// (Ok, ESC und X zählen als Abbrechen) zerstört das Fenster.
+    /// Schließen wird vor dem Dialog verhindert (auch beim zweiten Wunsch), der
+    /// Dialog wird immer abgemeldet, und „Weiter senden“ ist vorausgewählt.
     #[test]
     fn sc6_close_handler_never_blocks() {
         // core.autocrlf=true: der Arbeitsbaum kann CRLF sein.
@@ -406,16 +420,36 @@ mod tests {
         );
         assert!(!body.contains("blocking_"), "keine blockierende Variante");
         assert!(at(".show(") < at("send_activity::dialog_closed()"));
-        assert!(at("send_activity::dialog_closed()") < at(".destroy()"));
+        assert!(at("api.prevent_close()") < at("CloseDecision::Ignore"));
+        assert!(at("send_activity::dialog_closed()") < at("if !closes_window("));
+        assert!(at("if !closes_window(") < at(".destroy()"));
 
         let compact: String = body.split_whitespace().collect();
         assert!(
-            compact.contains("OkCancelCustom(\"Trotzdemschließen\".into(),\"Weitersenden\".into()"),
-            "Ok ist „Trotzdem schließen“, Abbrechen ist „Weiter senden“"
+            compact.contains("OkCancelCustom(KEEP_SENDING.into(),CLOSE_ANYWAY.into()"),
+            "der vorausgewählte erste Knopf ist „Weiter senden“"
         );
         assert!(
-            compact.contains("if!confirmed{return;}"),
+            compact.contains("if!closes_window(&answer){return;}"),
             "ohne Bestätigung läuft der Versand weiter"
         );
+    }
+
+    /// SC6: Enter („Weiter senden“) und ESC (`Cancel`) lassen den Versand laufen.
+    #[test]
+    fn sc6_only_explicit_button_closes_window() {
+        use rfd::MessageDialogResult as Answer;
+        assert!(super::closes_window(&Answer::Custom(
+            super::CLOSE_ANYWAY.into()
+        )));
+        for keep in [
+            Answer::Custom(super::KEEP_SENDING.into()),
+            Answer::Cancel,
+            Answer::Ok,
+            Answer::Yes,
+            Answer::No,
+        ] {
+            assert!(!super::closes_window(&keep), "{keep:?}");
+        }
     }
 }
