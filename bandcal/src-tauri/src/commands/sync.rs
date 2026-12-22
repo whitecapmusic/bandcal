@@ -165,6 +165,16 @@ pub(crate) fn compute_success(r: &FullSyncResult) -> bool {
         && r.icloud_sync_warning.is_none()
 }
 
+/// Eintrag fuer `email_errors`, wenn eine Einladung im Sync-Lauf mit `error`
+/// gescheitert ist. `None` heisst ueberspringen: Der Termin wurde zwischen
+/// Auswahl und Versand abgesagt (INT-11 / D-17), das ist kein Fehler des Laufs.
+fn invitation_error_entry(event_id: i64, error: &AppError) -> Option<String> {
+    match error {
+        AppError::EventCancelled => None,
+        other => Some(format!("Event {}: {}", event_id, other)),
+    }
+}
+
 /// D-01: uebernimmt ein Event-Push-Ergebnis (abgebrochen ODER abgeschlossen)
 /// in `result` -- EINE Stelle fuer beide Zweige, damit der Nenner (`total`)
 /// auf dem Abbruchpfad nicht verloren gehen kann. Liefert `r.cancelled`.
@@ -621,11 +631,13 @@ pub(crate) async fn full_sync_inner(
                 result.new_emails_sent += r.succeeded as i64;
                 result.email_errors.extend(r.errors);
             }
-            Err(e) => {
-                result
-                    .email_errors
-                    .push(format!("Event {}: {}", event_id, e));
-            }
+            Err(e) => match invitation_error_entry(*event_id, &e) {
+                Some(entry) => result.email_errors.push(entry),
+                None => log::info!(
+                    "full_sync: Event {} ist abgesagt, Einladung übersprungen",
+                    event_id
+                ),
+            },
         }
         mail_done += 1;
         emit_progress(
@@ -655,11 +667,13 @@ pub(crate) async fn full_sync_inner(
                 result.update_emails_sent += r.succeeded as i64;
                 result.email_errors.extend(r.errors);
             }
-            Err(e) => {
-                result
-                    .email_errors
-                    .push(format!("Event {}: {}", event_id, e));
-            }
+            Err(e) => match invitation_error_entry(*event_id, &e) {
+                Some(entry) => result.email_errors.push(entry),
+                None => log::info!(
+                    "full_sync: Event {} ist abgesagt, Einladung übersprungen",
+                    event_id
+                ),
+            },
         }
         mail_done += 1;
         emit_progress(
@@ -995,6 +1009,34 @@ mod tests {
             assert!(result.feeds_failed.is_empty());
             assert!(!result.cancelled);
         });
+    }
+
+    // ----- INT-11 / D-17: abgesagte Termine in den Einladungsschleifen -----
+    #[test]
+    fn int11_sync_skips_only_cancelled_error() {
+        assert_eq!(invitation_error_entry(7, &AppError::EventCancelled), None);
+        assert_eq!(
+            invitation_error_entry(7, &AppError::Other("SMTP kaputt".to_string())),
+            Some("Event 7: SMTP kaputt".to_string())
+        );
+    }
+
+    /// Die Mail-Phase laeuft ohne AppHandle nicht, deshalb ein Quelltext-Scan:
+    /// NEW- und UPDATED-Schleife ordnen ihren Fehler ueber den Helfer ein.
+    #[test]
+    fn int11_both_invitation_loops_use_helper() {
+        // core.autocrlf=true: der Arbeitsbaum kann CRLF sein.
+        let src = include_str!("sync.rs").replace("\r\n", "\n");
+        let start = src
+            .find("pub(crate) async fn full_sync_inner(")
+            .expect("full_sync_inner present");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        assert_eq!(
+            body.matches("invitation_error_entry(").count(),
+            2,
+            "beide Einladungsschleifen muessen den Helfer benutzen"
+        );
     }
 
     // ----- Test 4: D-12/B6 -- compute_success -----

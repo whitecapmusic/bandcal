@@ -1524,6 +1524,13 @@ pub(crate) async fn send_invitation_core(
         _ => "CONFIRMED",
     };
 
+    // INT-11 / D-17: a cancelled event gets no invitation. Checked under the
+    // send lock and keyed on the ICS status, so no REQUEST carrying
+    // STATUS:CANCELLED can leave; open CANCEL mails are `send_cancel_core`'s job.
+    if ics_status == "CANCELLED" {
+        return Err(AppError::EventCancelled);
+    }
+
     // Load all non-Manager active event members
     let members = sqlx::query(
         "SELECT m.id, m.name, m.email, m.role \
@@ -3759,6 +3766,132 @@ mod tests {
                     (2, "REQUEST".to_string(), "sent".to_string(), 1),
                 ]
             );
+        });
+    }
+
+    /// INT-11 / D-17: a cancelled event (stale "Erneut senden" toast, or a
+    /// cancel between selection and send) gets no invitation any more.
+    #[test]
+    fn int11_invitation_rejects_cancelled_event() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            validate_and_flip_cancel(&pool, 1).await.expect("cancel");
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings)).await;
+
+            assert!(
+                matches!(r, Err(AppError::EventCancelled)),
+                "cancelled event must be refused, sent: {}",
+                rec.sent().len()
+            );
+            assert!(rec.sent().is_empty());
+            assert!(send_log_rows(&pool, 1).await.is_empty());
+
+            // Refused before a mailer is built: without a shared one, the
+            // unreachable SMTP server is never contacted.
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&settings)).await;
+            assert!(matches!(r, Err(AppError::EventCancelled)));
+        });
+    }
+
+    /// Records like `RecordingSender` and cancels event 1 right after the first
+    /// accepted message, the way the status command does it (no send lock).
+    struct CancelAfterFirstSender {
+        pool: sqlx::SqlitePool,
+        rec: RecordingSender,
+        accepted: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MailSender for CancelAfterFirstSender {
+        fn send<'a>(
+            &'a self,
+            msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                self.rec.send(msg).await?;
+                let order = std::sync::atomic::Ordering::SeqCst;
+                if self.accepted.fetch_add(1, order) == 0 {
+                    validate_and_flip_cancel(&self.pool, 1)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// INT-11 / D-17: a cancel that lands inside the recipient loop heals. The
+    /// running send still finishes its REQUESTs; the open CANCEL obligation
+    /// then reaches everyone who got one, exactly once.
+    #[test]
+    fn int11_cancel_during_recipient_loop_heals() {
+        block_on(async {
+            let flow = async {
+                let pool = mem_pool().await;
+                invitation_fixture(&pool).await;
+                sqlx::query("UPDATE events SET event_type = 'Gig' WHERE id = 1")
+                    .execute(&pool)
+                    .await
+                    .expect("event type");
+                let settings = unreachable_smtp_settings();
+                let sender = CancelAfterFirstSender {
+                    pool: pool.clone(),
+                    rec: RecordingSender::new(),
+                    accepted: Default::default(),
+                };
+                let emit = |_: &SendProgress| {};
+                let both = vec!["anna@band.de".to_string(), "bert@band.de".to_string()];
+                let recipients = |method: &str| -> Vec<String> {
+                    let mut to: Vec<String> = sender
+                        .rec
+                        .sent()
+                        .into_iter()
+                        .filter(|m| m.method == method)
+                        .flat_map(|m| m.to)
+                        .collect();
+                    to.sort();
+                    to
+                };
+
+                send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+                    .await
+                    .expect("running send finishes");
+                assert_eq!(recipients("REQUEST"), both);
+                let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("status");
+                assert_eq!(status, "CANCELLED");
+
+                let gig = ["gig".to_string()];
+                let owed = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &gig)
+                    .await
+                    .expect("selector");
+                assert_eq!(owed, vec![1]);
+                send_cancel_core(&pool, &emit, 1, None, false, Some(&sender), Some(&settings))
+                    .await
+                    .expect("cancel send");
+                assert_eq!(recipients("CANCEL"), both, "one CANCEL per invited member");
+
+                // Second pass: nothing is owed any more and nothing goes out.
+                let owed = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &gig)
+                    .await
+                    .expect("selector");
+                assert!(owed.is_empty());
+                send_cancel_core(&pool, &emit, 1, None, false, Some(&sender), Some(&settings))
+                    .await
+                    .expect("second cancel pass");
+                assert_eq!(recipients("CANCEL"), both);
+            };
+            // The sender takes a pool connection inside `send`: fail fast instead
+            // of hanging if the send loop ever holds one across the call.
+            tokio::time::timeout(std::time::Duration::from_secs(10), flow)
+                .await
+                .expect("send loop must not block the cancel");
         });
     }
 
