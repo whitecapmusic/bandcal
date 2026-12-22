@@ -4009,6 +4009,194 @@ mod tests {
         });
     }
 
+    // ----- INT-11 / D-21: changes saved while a send is running -----
+
+    /// What the user saves in BandCal while a send is running.
+    enum MidSend {
+        /// The edit dialog with only the location changed.
+        NewLocation,
+        /// New name and address for Bert, who is still waiting for his mail.
+        RenameBert,
+    }
+
+    /// Records like `RecordingSender` and saves one change right after the first
+    /// accepted message, through the functions the commands use.
+    struct ChangeAfterFirstSender {
+        pool: sqlx::SqlitePool,
+        rec: RecordingSender,
+        change: std::sync::Mutex<Option<MidSend>>,
+    }
+
+    impl MailSender for ChangeAfterFirstSender {
+        fn send<'a>(
+            &'a self,
+            msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                self.rec.send(msg).await?;
+                let change = self.change.lock().unwrap().take();
+                let saved = match change {
+                    None => Ok(()),
+                    Some(MidSend::NewLocation) => {
+                        crate::commands::events::update_event_inner(
+                            &self.pool,
+                            1,
+                            "Testevent".to_string(),
+                            "2026-08-01T18:00:00.000Z".to_string(),
+                            "2026-08-01T20:00:00.000Z".to_string(),
+                            Some("Halle 7".to_string()),
+                            None,
+                            None,
+                            false,
+                            "Gig".to_string(),
+                            "CONFIRMED".to_string(),
+                            vec![1, 2, 3, 4],
+                        )
+                        .await
+                    }
+                    Some(MidSend::RenameBert) => {
+                        crate::commands::members::update_member_inner(
+                            &self.pool,
+                            2,
+                            "Berta Neu",
+                            "berta.neu@band.de",
+                            "Musiker",
+                            None,
+                            None,
+                        )
+                        .await
+                    }
+                };
+                saved.map_err(|e| e.to_string())
+            })
+        }
+    }
+
+    /// `invitation_fixture` as a Gig, plus a sender that applies `change`.
+    async fn d21_send_fixture(change: MidSend) -> ChangeAfterFirstSender {
+        let pool = mem_pool().await;
+        invitation_fixture(&pool).await;
+        sqlx::query("UPDATE events SET event_type = 'Gig' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .expect("event type");
+        ChangeAfterFirstSender {
+            pool,
+            rec: RecordingSender::new(),
+            change: std::sync::Mutex::new(Some(change)),
+        }
+    }
+
+    async fn d21_updated_ids(pool: &sqlx::SqlitePool) -> Vec<i64> {
+        crate::commands::sync::select_updated_mail_event_ids_at(
+            pool,
+            &["gig".to_string()],
+            "2026-07-01T00:00:00.000Z",
+        )
+        .await
+        .expect("selector")
+    }
+
+    fn d21_recipients(sent: &[Recorded]) -> Vec<String> {
+        sent.iter().flat_map(|m| m.to.clone()).collect()
+    }
+
+    /// The sender writes to the database inside `send`: fail instead of hanging
+    /// if the send loop ever holds a connection or the send lock against it.
+    /// Generous, because other tests hold the process-wide lock for a while.
+    fn d21_bounded<F: std::future::Future<Output = ()>>(flow: F) {
+        block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), flow)
+                .await
+                .expect("send loop must not block the change");
+        });
+    }
+
+    /// INT-11 / D-21: the event is edited inside the recipient loop. The running
+    /// send finishes with the old content, the next run sends everyone exactly
+    /// one update.
+    #[test]
+    fn d21_update_event_during_send_triggers_update() {
+        d21_bounded(async {
+            let sender = d21_send_fixture(MidSend::NewLocation).await;
+            let pool = sender.pool.clone();
+            let settings = unreachable_smtp_settings();
+            let emit = |_: &SendProgress| {};
+            let both = vec!["anna@band.de".to_string(), "bert@band.de".to_string()];
+
+            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+                .await
+                .expect("running send finishes");
+            assert_eq!(d21_recipients(&sender.rec.sent()), both);
+            let saved: (Option<String>, i64) =
+                sqlx::query_as("SELECT location, sequence FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("event");
+            assert_eq!(saved, (Some("Halle 7".to_string()), 2));
+
+            assert_eq!(d21_updated_ids(&pool).await, vec![1]);
+            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+                .await
+                .expect("update send");
+            assert_eq!(
+                d21_recipients(&sender.rec.sent()[2..]),
+                both,
+                "exactly one update each"
+            );
+            let request =
+                |member: i64, seq: i64| (member, "REQUEST".to_string(), "sent".to_string(), seq);
+            assert_eq!(
+                send_log_rows(&pool, 1).await,
+                vec![request(1, 1), request(1, 2), request(2, 1), request(2, 2)]
+            );
+
+            // Third run: nothing is owed and nothing goes out.
+            assert!(d21_updated_ids(&pool).await.is_empty());
+            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+                .await
+                .expect("third send");
+            assert_eq!(sender.rec.sent().len(), 4);
+        });
+    }
+
+    /// INT-11 / D-21: a member is renamed inside the recipient loop. The running
+    /// send still uses the address it loaded (a change right after the send
+    /// looks the same), logs under the member ID and nothing goes out twice.
+    #[test]
+    fn d21_update_member_during_send_no_duplicate() {
+        d21_bounded(async {
+            let sender = d21_send_fixture(MidSend::RenameBert).await;
+            let pool = sender.pool.clone();
+            let settings = unreachable_smtp_settings();
+            let emit = |_: &SendProgress| {};
+            let both = vec!["anna@band.de".to_string(), "bert@band.de".to_string()];
+
+            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+                .await
+                .expect("running send finishes");
+            assert_eq!(d21_recipients(&sender.rec.sent()), both);
+            let email: String = sqlx::query_scalar("SELECT email FROM members WHERE id = 2")
+                .fetch_one(&pool)
+                .await
+                .expect("member");
+            assert_eq!(email, "berta.neu@band.de", "the change was saved mid-send");
+            let rows = vec![
+                (1, "REQUEST".to_string(), "sent".to_string(), 1),
+                (2, "REQUEST".to_string(), "sent".to_string(), 1),
+            ];
+            assert_eq!(send_log_rows(&pool, 1).await, rows);
+
+            assert!(d21_updated_ids(&pool).await.is_empty());
+            let second = send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+                .await
+                .expect("second send");
+            assert_eq!((second.succeeded, second.failed, second.skipped), (0, 0, 2));
+            assert_eq!(sender.rec.sent().len(), 2);
+            assert_eq!(send_log_rows(&pool, 1).await, rows);
+        });
+    }
+
     #[test]
     fn int09_core_sends_cancel_to_removed_member() {
         block_on(async {
