@@ -1277,9 +1277,11 @@ pub(crate) async fn snapshot_current_db(
 
 /// Import a SQLite database backup from a user-chosen file, replacing the current database.
 ///
-/// Validates the import file is a valid BandCal database, backs up the current DB
-/// with a timestamp suffix, copies the import file over the current DB, removes
-/// WAL/SHM files for a clean start, and restarts the app.
+/// Validates the import file is a valid BandCal database and stages a copy of it.
+/// `close_backup_and_promote` then closes the pool, backs up the current DB with
+/// a timestamp suffix, moves the staged copy over it and removes WAL/SHM files;
+/// the app restarts afterwards. BackupSection.tsx promises the user that backup:
+/// if it cannot be created, the import does not happen (D-33).
 #[tauri::command]
 pub async fn import_database(
     app_handle: tauri::AppHandle,
@@ -1338,14 +1340,11 @@ pub async fn import_database(
     validate_import_source(&source, expected_version).await?;
 
     // T-04-32/WR-01: copy the EXTERNAL import source into a `.part` sibling
-    // of db_path BEFORE the snapshot/rotation below runs -- a plain
-    // filesystem copy of a foreign file onto a sibling path of the still-
-    // running DB does not need the pool closed, so a failure here still
-    // returns a clean `Err` (nothing has been changed at db_path itself).
-    // Staging first, not after rotation, matters because rotation could
-    // otherwise delete the source itself if the user picked exactly the
-    // 4th-newest managed backup as their import source (mirrors
-    // `restore_backup`).
+    // of db_path while the pool is still open -- this does not need it closed,
+    // so a failure here still returns a clean `Err` (nothing has been changed
+    // at db_path itself). Staging first also keeps the source safe from the
+    // rotation inside `close_backup_and_promote`, in case the user picked
+    // exactly the 4th-newest managed backup (mirrors `restore_backup`).
     let import_part = stage_import_source(&source, &db_path)
         .await
         .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
@@ -1529,9 +1528,9 @@ pub(crate) fn part_path_for(target: &std::path::Path) -> std::path::PathBuf {
 /// T-04-32/WR-01: copies `source` into the `.part` sibling of `db_path`,
 /// removing any stale `.part` leftover first. Shared by `import_database`
 /// and `restore_backup` so both stage their external source file BEFORE
-/// `snapshot_current_db`/`rotate_import_backups` run -- rotation could
-/// otherwise delete the source itself if it happens to be exactly the
-/// 4th-newest managed backup. Returns `Result<_, sqlx::Error>` (not the crate
+/// `close_backup_and_promote` runs -- its rotation could otherwise delete
+/// the source itself if it happens to be exactly the 4th-newest managed
+/// backup. Returns `Result<_, sqlx::Error>` (not the crate
 /// `Result`) so each call site keeps its own German error wording. A source
 /// with a hot WAL is taken over completely (BEFUND-02,
 /// `copy_db_file_with_wal`); the source itself stays unchanged.
@@ -1691,25 +1690,48 @@ pub(crate) async fn close_and_copy_db(
 }
 
 /// D-09/D-33: gemeinsamer Kern von `import_database` und `restore_backup`.
+///
+/// Erst den App-Pool schließen, dann die geschlossene Datenbank sichern: die
+/// Sicherung enthält so auch alles, was bis zum Schließen gespeichert wurde.
+/// Danach Rotation, Umbenennen der vorbereiteten Kopie `staged_part` auf
+/// `db_path` und Aufräumen von WAL/SHM. Scheitert die Sicherung, bleibt
+/// `db_path` unberührt und `staged_part` verschwindet; rotiert wird dann nicht.
+/// Jeder Fehler endet beim Aufrufer im Neustart (D-08).
 pub(crate) async fn close_backup_and_promote(
     pool: &sqlx::SqlitePool,
     db_path: &std::path::Path,
     staged_part: &std::path::Path,
     data_dir: &std::path::Path,
 ) -> std::result::Result<(), PostCloseError> {
-    let backup_path = match snapshot_current_db(pool, data_dir).await {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_file(staged_part);
-            return Err(PostCloseError::BackupFailed {
-                message: e.to_string(),
-            });
-        }
+    pool.close().await;
+
+    // D-23: immer im Datenordner, nie neben einem eigenen `db_path`: lokal
+    // erreichbar, und der geteilte Bandordner füllt sich nicht mit Kopien
+    // samt Mitgliederadressen und Zugangsdaten.
+    let backup_path = data_dir.join(format!(
+        "{}{}",
+        BACKUP_PREFIX,
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    // Erst die fertige Kopie bekommt den endgültigen Namen. Eine Sicherung aus
+    // derselben Sekunde ersetzt das Umbenennen, also nie vor dem Erfolg.
+    let backup = match snapshot_closed_db_to_part(db_path, &backup_path).await {
+        Ok(part) => std::fs::rename(&part, &backup_path).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            e.to_string()
+        }),
+        Err(e) => Err(e.to_string()),
     };
+    if let Err(message) = backup {
+        let _ = std::fs::remove_file(staged_part);
+        return Err(PostCloseError::BackupFailed { message });
+    }
     log::info!("Aktuelle Datenbank gesichert: {}", backup_path.display());
+
+    // D-24: nach der neuen Sicherung rotieren, so bleiben genau BACKUP_KEEP.
+    // Die Quelle liegt schon in `staged_part` und kann hier nicht verloren gehen.
     let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
 
-    pool.close().await;
     promote_part_file(staged_part, db_path)?;
     remove_wal_shm_siblings(db_path);
     Ok(())
