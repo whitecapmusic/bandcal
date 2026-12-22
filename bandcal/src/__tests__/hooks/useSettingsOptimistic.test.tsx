@@ -3,6 +3,7 @@ import { renderHook, act } from '@testing-library/react';
 import { toast } from 'sonner';
 import { SettingsProvider, useSettings } from '@/hooks/useSettings';
 import { useSidebar } from '@/hooks/useSidebar';
+import { useTheme } from '@/hooks/useTheme';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { Settings } from '@/lib/api';
 
@@ -227,5 +228,87 @@ describe('Optimistisches Speichern: Seitenleiste', () => {
 
     await act(() => view.result.current.ctx.refreshSettings());
     expect(view.result.current.sidebar.collapsed).toBe(false);
+  });
+});
+
+describe('Optimistisches Speichern: Theme', () => {
+  beforeEach(() => {
+    document.documentElement.classList.add('dark');
+    localStorage.clear();
+  });
+
+  async function renderThemes() {
+    const view = renderHook(() => ({ first: useTheme(), second: useTheme(), ctx: useSettings() }), {
+      wrapper: SettingsProvider,
+    });
+    await flush();
+    return view;
+  }
+
+  type View = Awaited<ReturnType<typeof renderThemes>>;
+
+  async function click(view: View) {
+    act(() => view.result.current.first.toggle());
+    await flush();
+  }
+
+  /** Hook-Wert, Klasse am Dokument und localStorage müssen übereinstimmen. */
+  function expectTheme(view: View, theme: 'dark' | 'light') {
+    expect(view.result.current.first.theme).toBe(theme);
+    expect(document.documentElement.classList.contains('dark')).toBe(theme === 'dark');
+    expect(localStorage.getItem('bandcal-theme')).toBe(theme);
+  }
+
+  it('folgt bei einem fremden Patch dem Klick, nicht dem alten DB-Stand', async () => {
+    const view = await renderThemes();
+    expectTheme(view, 'dark');
+    await click(view);
+
+    act(() => view.result.current.ctx.applyLocalSettingsPatch({ sidebar_collapsed: 1 }));
+    await flush();
+    expectTheme(view, 'light');
+
+    await resolveSave(0);
+    expectTheme(view, 'light');
+  });
+
+  it('steht bei Speicherfehler wieder auf dem bestätigten Wert', async () => {
+    const view = await renderThemes();
+    await click(view);
+    expectTheme(view, 'light');
+
+    await rejectSave(0);
+
+    expectTheme(view, 'dark');
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(
+      'Theme konnte nicht gespeichert werden: DB gesperrt',
+      expect.anything(),
+    );
+  });
+
+  it('zeigt den Klick in allen Komponenten, ohne auf den Save zu warten', async () => {
+    const view = await renderThemes();
+    await click(view);
+
+    expect(view.result.current.second.theme).toBe('light');
+    expect(mockUpdateSetting).toHaveBeenCalledWith('theme', 'light');
+  });
+
+  it('fasst vor dem Laden Klasse und localStorage nicht an', async () => {
+    // Stand, den index.html beim Start aus localStorage gesetzt hat.
+    document.documentElement.classList.remove('dark');
+    localStorage.setItem('bandcal-theme', 'light');
+    const load = deferred<Settings>();
+    mockGetSettings.mockReturnValueOnce(load.promise);
+
+    const view = await renderThemes();
+    expect(view.result.current.first.theme).toBe('dark');
+    expect(document.documentElement.classList.contains('dark')).toBe(false);
+    expect(localStorage.getItem('bandcal-theme')).toBe('light');
+
+    load.resolve({ ...mockSettings, theme: 'light' });
+    await flush();
+    expectTheme(view, 'light');
   });
 });
