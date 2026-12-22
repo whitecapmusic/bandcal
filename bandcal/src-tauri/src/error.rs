@@ -23,6 +23,11 @@ pub enum AppError {
     #[error("Termin ist abgesagt — es wird keine Einladung mehr verschickt")]
     EventCancelled,
 
+    /// An invitation was requested for an event that no longer exists. Deleting
+    /// is allowed while a sync sends mails, so `full_sync` skips this one too.
+    #[error("Termin wurde gelöscht — es wird keine Einladung mehr verschickt")]
+    EventGone,
+
     #[error("{0}")]
     Other(String),
 }

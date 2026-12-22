@@ -1495,14 +1495,16 @@ pub(crate) async fn send_invitation_core(
         ));
     }
 
-    // Load event
+    // Load event. Under the send lock: a delete waits for that lock, so the row
+    // cannot vanish any more once it has been read here.
     let event = sqlx::query(
         "SELECT id, uid, title, start_at, end_at, location, description, \
          all_day, event_type, status, sequence FROM events WHERE id = ?",
     )
     .bind(event_id)
-    .fetch_one(db)
-    .await?;
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::EventGone)?;
 
     let event_uid: String = event.get("uid");
     let event_title: String = event.get("title");
@@ -3909,6 +3911,27 @@ mod tests {
             // unreachable SMTP server is never contacted.
             let r = send_invitation_core(&pool, &emit, 1, None, Some(&settings)).await;
             assert!(matches!(r, Err(AppError::EventCancelled)));
+        });
+    }
+
+    /// A new event deleted between selection and send ends in the variant that
+    /// `full_sync` skips, not in a raw database error.
+    #[test]
+    fn int11_invitation_for_deleted_event_is_event_gone() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            crate::commands::events::finish_hard_delete(&pool, 1)
+                .await
+                .expect("delete");
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings)).await;
+
+            assert!(matches!(r, Err(AppError::EventGone)));
+            assert!(rec.sent().is_empty());
         });
     }
 

@@ -167,10 +167,11 @@ pub(crate) fn compute_success(r: &FullSyncResult) -> bool {
 
 /// Eintrag fuer `email_errors`, wenn eine Einladung im Sync-Lauf mit `error`
 /// gescheitert ist. `None` heisst ueberspringen: Der Termin wurde zwischen
-/// Auswahl und Versand abgesagt (INT-11 / D-17), das ist kein Fehler des Laufs.
+/// Auswahl und Versand abgesagt (INT-11 / D-17) oder geloescht, das ist kein
+/// Fehler des Laufs.
 fn invitation_error_entry(event_id: i64, error: &AppError) -> Option<String> {
     match error {
-        AppError::EventCancelled => None,
+        AppError::EventCancelled | AppError::EventGone => None,
         other => Some(format!("Event {}: {}", event_id, other)),
     }
 }
@@ -638,7 +639,7 @@ pub(crate) async fn full_sync_inner(
             Err(e) => match invitation_error_entry(*event_id, &e) {
                 Some(entry) => result.email_errors.push(entry),
                 None => log::info!(
-                    "full_sync: Event {} ist abgesagt, Einladung übersprungen",
+                    "full_sync: Event {} ist abgesagt oder gelöscht, Einladung übersprungen",
                     event_id
                 ),
             },
@@ -674,7 +675,7 @@ pub(crate) async fn full_sync_inner(
             Err(e) => match invitation_error_entry(*event_id, &e) {
                 Some(entry) => result.email_errors.push(entry),
                 None => log::info!(
-                    "full_sync: Event {} ist abgesagt, Einladung übersprungen",
+                    "full_sync: Event {} ist abgesagt oder gelöscht, Einladung übersprungen",
                     event_id
                 ),
             },
@@ -1017,8 +1018,9 @@ mod tests {
 
     // ----- INT-11 / D-17: abgesagte Termine in den Einladungsschleifen -----
     #[test]
-    fn int11_sync_skips_only_cancelled_error() {
+    fn int11_sync_skips_only_cancelled_or_deleted() {
         assert_eq!(invitation_error_entry(7, &AppError::EventCancelled), None);
+        assert_eq!(invitation_error_entry(7, &AppError::EventGone), None);
         assert_eq!(
             invitation_error_entry(7, &AppError::Other("SMTP kaputt".to_string())),
             Some("Event 7: SMTP kaputt".to_string())
