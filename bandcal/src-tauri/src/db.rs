@@ -977,8 +977,14 @@ mod tests {
 
             // 3. Handle freigegeben: der Aufrufer benennt die Datei anschliessend um.
             let renamed = path.with_extension("renamed.sqlite");
-            rename_with_retry(&path, &renamed)
-                .expect("Datei muss nach dem Bereinigen umbenennbar sein (kein offenes Handle)");
+            rename_with_retry(&path, &renamed).unwrap_or_else(|e| {
+                panic!(
+                    "Datei muss nach dem Bereinigen umbenennbar sein (kein offenes Handle), \
+                     raw_os_error={:?}: {}",
+                    e.raw_os_error(),
+                    e
+                )
+            });
 
             let _ = std::fs::remove_file(&renamed);
         });
@@ -1076,8 +1082,13 @@ mod tests {
 
             // Auch im Fehlerfall darf kein Handle offen bleiben.
             let renamed = path.with_extension("renamed.sqlite");
-            rename_with_retry(&path, &renamed)
-                .expect("auch im Fehlerfall muss der Pool geschlossen sein");
+            rename_with_retry(&path, &renamed).unwrap_or_else(|e| {
+                panic!(
+                    "auch im Fehlerfall muss der Pool geschlossen sein, raw_os_error={:?}: {}",
+                    e.raw_os_error(),
+                    e
+                )
+            });
             let _ = std::fs::remove_file(&renamed);
         });
     }
