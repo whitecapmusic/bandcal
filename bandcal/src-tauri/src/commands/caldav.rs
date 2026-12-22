@@ -15642,6 +15642,11 @@ mod tests {
             assert_eq!(count_table(&pool, "events").await, 0, "kein neuer Termin");
             assert_eq!(fake_delete_count(&fake), 0);
             sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)],
+                "zweimal gemerkt, eine Zeile"
+            );
         });
     }
 
@@ -15847,5 +15852,267 @@ mod tests {
                 1
             );
         });
+    }
+
+    /// Verbunden importiert und geloescht, der Server lehnt das DELETE ab: ein
+    /// unbestaetigter Tombstone bleibt.
+    async fn sc6_block_pending_delete(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        let event_id = sc6_block_import(pool, fake).await;
+        crate::commands::events::delete_event_hard_inner(pool, event_id)
+            .await
+            .expect("delete");
+        assert_eq!(int03_unconfirmed_tombstones(pool).await, 1);
+        assert_eq!(fake_delete_count(fake), 1);
+    }
+
+    /// Naht: Trennen, bevor die Loeschung bestaetigt ist.
+    #[test]
+    fn sc6_block_after_disconnect_with_pending_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_block_pending_delete(&pool, &fake).await;
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
+            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)]
+            );
+        });
+    }
+
+    /// Naht: Kontowechsel ohne Trennen, dann zurueck zum ersten Konto.
+    #[test]
+    fn sc6_block_after_account_change_with_pending_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_block_pending_delete(&pool, &fake).await;
+
+            sc6_persist(&pool, &fake, SC6_OTHER_PRINCIPAL, "neu", "neues-pw").await;
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)],
+                "die Sperre traegt das alte Konto"
+            );
+
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
+            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            sc6_block_only_guard_left(&pool).await;
+        });
+    }
+
+    /// Kalenderwechsel im selben Konto und zurueck: auch dort bleibt er weg.
+    #[test]
+    fn sc6_block_after_calendar_switch() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_block_pending_delete(&pool, &fake).await;
+
+            switch_event_calendar_inner(&pool, "/other/", "Anderer")
+                .await
+                .expect("switch");
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)]
+            );
+
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("switch back");
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
+            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            sc6_block_only_guard_left(&pool).await;
+        });
+    }
+
+    /// Eine Sperre loest nie einen Loesch-Request aus.
+    #[test]
+    fn sc6_block_never_deletes_remote() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_report(&[("ic-a", "Gig")]);
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            sqlx::query("INSERT INTO icloud_import_blocks (icloud_uid, account) VALUES (?, ?)")
+                .bind("ic-a")
+                .bind(SC6_PRINCIPAL)
+                .execute(&pool)
+                .await
+                .expect("block");
+
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(retry_source_tombstones(&pool).await.expect("retry"), 0);
+            sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 2");
+
+            assert_eq!(icloud_uids(&pool).await, vec!["ic-a".to_string()]);
+            assert_eq!(count_table(&pool, "events").await, 0);
+            assert_eq!(fake_delete_count(&fake), 0);
+        });
+    }
+
+    /// Quelle 1 (`ic-a`), Termin 10 und Sperren fuer `ic-a` (zwei Konten) und
+    /// `ic-b`.
+    async fn sc6_block_seed_manual_forward(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+        insert_icloud(pool, 1, "ic-a", "Gig", CAL13_START, CAL13_END, "e1").await;
+        sqlx::query(
+            "INSERT INTO icloud_import_blocks (icloud_uid, account) \
+             VALUES ('ic-a', ?1), ('ic-a', ''), ('ic-b', ?1)",
+        )
+        .bind(SC6_PRINCIPAL)
+        .execute(pool)
+        .await
+        .expect("blocks");
+    }
+
+    /// Wer eine gesperrte Quelle selbst weiterleitet, hebt ihre Sperren auf.
+    #[test]
+    fn sc6_block_manual_forward_clears() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_block_seed_manual_forward(&pool).await;
+
+            forward_icloud_event_inner(&pool, 1, 10)
+                .await
+                .expect("forward");
+
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-b", SC6_PRINCIPAL)]
+            );
+        });
+    }
+
+    /// Weiterleitung und Aufheben der Sperre nur gemeinsam.
+    #[test]
+    fn sc6_block_manual_forward_is_atomic() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_block_seed_manual_forward(&pool).await;
+            sqlx::query(
+                "CREATE TRIGGER t_fail BEFORE DELETE ON icloud_import_blocks \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            assert!(forward_icloud_event_inner(&pool, 1, 10).await.is_err());
+
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 0);
+            assert_eq!(sc6_blocks(&pool).await.len(), 3);
+        });
+    }
+
+    /// Loeschen bei Verbindung und aktiver Weiterleitung: Weg ueber den
+    /// Tombstone, keine Sperre.
+    #[test]
+    fn sc6_block_connected_delete_unchanged() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let event_id = sc6_block_import(&pool, &fake).await;
+            fake.set_delete_status(204);
+
+            crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                .await
+                .expect("delete");
+
+            assert_eq!(fake_delete_count(&fake), 1);
+            assert_eq!(int03_tombstones(&pool).await, 1);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+            assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
+        });
+    }
+
+    /// Eine andere Schreibweise desselben Kontos zieht die Sperren mit.
+    #[test]
+    fn sc6_block_other_spelling_moves_blocks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let raw = "https://p01-caldav.icloud.com/1/principal";
+            sqlx::query(
+                "INSERT INTO icloud_import_blocks (icloud_uid, account) \
+                 VALUES ('ic-a', ?1), ('ic-a', ?2), ('ic-b', ?1)",
+            )
+            .bind(raw)
+            .bind(SC6_PRINCIPAL)
+            .execute(&pool)
+            .await
+            .expect("blocks");
+
+            let mut conn = pool.acquire().await.expect("conn");
+            normalize_stored_account_conn(&mut conn, raw)
+                .await
+                .expect("normalize");
+            drop(conn);
+
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![
+                    sc6_block("ic-a", SC6_PRINCIPAL),
+                    sc6_block("ic-b", SC6_PRINCIPAL)
+                ]
+            );
+        });
+    }
+
+    /// Tombstones werden nur ueber den Helfer bedingungslos verworfen, der ihre
+    /// UIDs als Sperren uebernimmt.
+    #[test]
+    fn sc6_tombstones_only_dropped_via_block_helper() {
+        fn production(src: &str) -> String {
+            let src = src.replace("\r\n", "\n");
+            match src.find("#[cfg(test)]\nmod tests") {
+                Some(i) => src[..i].to_string(),
+                None => src,
+            }
+        }
+        const DELETE: &str = "DELETE FROM caldav_source_tombstones";
+        fn unconditional(src: &str) -> Vec<usize> {
+            src.match_indices(DELETE)
+                .filter(|(i, _)| {
+                    !src[i + DELETE.len()..]
+                        .trim_start_matches([' ', '\\', '\n'])
+                        .starts_with("WHERE")
+                })
+                .map(|(i, _)| i)
+                .collect()
+        }
+
+        let caldav_src = production(include_str!("caldav.rs"));
+        for (name, src) in [
+            ("events.rs", production(include_str!("events.rs"))),
+            ("settings.rs", production(include_str!("settings.rs"))),
+            ("sync.rs", production(include_str!("sync.rs"))),
+        ] {
+            assert!(unconditional(&src).is_empty(), "{name}");
+        }
+
+        let hits = unconditional(&caldav_src);
+        assert_eq!(hits.len(), 1, "genau eine Stelle in caldav.rs");
+        let helper = caldav_src
+            .find("async fn convert_tombstones_to_blocks_conn(")
+            .expect("helper present");
+        let end = helper + caldav_src[helper..].find("\n}\n").expect("end of helper");
+        assert!(
+            (helper..end).contains(&hits[0]),
+            "das Leeren gehoert in den Helfer"
+        );
     }
 }
