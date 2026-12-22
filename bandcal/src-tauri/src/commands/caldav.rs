@@ -245,6 +245,15 @@ pub(crate) async fn detach_forwards_for_calendar_switch(db: &sqlx::SqlitePool) -
     Ok(moved)
 }
 
+/// Normalisierter Principal der eingestellten Verbindung, leer = unbekannt.
+async fn current_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<String> {
+    let principal: Option<String> =
+        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
+            .fetch_optional(conn)
+            .await?;
+    Ok(normalize_principal(&principal.unwrap_or_default()))
+}
+
 /// Kern von [`detach_forwards_for_calendar_switch`] fuer Aufrufer mit eigener
 /// Transaktion.
 ///
@@ -257,12 +266,7 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
     // Zeitbasis-Ausnahme (D-07): `detached_at` ist ein reiner Protokoll-Zeitstempel (echtes UTC gewollt, weil er nie gegen start_at/end_at/pushed_* verglichen wird).
     let detached_at = format_utc_canonical(chrono::Utc::now());
 
-    let principal: Option<String> =
-        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
-            .fetch_optional(&mut *conn)
-            .await?;
-    let account = Some(normalize_principal(&principal.unwrap_or_default()))
-        .filter(|account| !account.is_empty());
+    let account = Some(current_account_conn(conn).await?).filter(|account| !account.is_empty());
 
     // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
     // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
@@ -373,12 +377,22 @@ pub(crate) async fn normalize_stored_account_conn(
     .bind(stored)
     .execute(&mut *conn)
     .await?;
+    // D-37: besteht die Sperre in der neuen Form schon, faellt die alte Zeile weg.
+    sqlx::query("UPDATE OR IGNORE icloud_import_blocks SET account = ? WHERE account = ?")
+        .bind(&normalized)
+        .bind(stored)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM icloud_import_blocks WHERE account = ?")
+        .bind(stored)
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
 /// Verwirft lokal alles, was an das bisherige Konto gebunden ist: Weiterleitungen
-/// werden abgetrennt (mit Konto, deshalb vor dem Leeren der Einstellungen), Push-
-/// Log, Tombstones und CTags fallen weg. Sendet nichts.
+/// werden abgetrennt, Tombstones zu Import-Sperren (beides mit Konto, deshalb vor
+/// dem Leeren der Einstellungen), Push-Log und CTags fallen weg. Sendet nichts.
 async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     // D-22/D-32: Forward-Links werden abgetrennt, nicht vergessen -- sonst haelt
     // der Auto-Import nach dem Neuverbinden jeden weitergeleiteten Termin fuer
@@ -391,10 +405,10 @@ async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Res
         .await?;
     // D-13 (INT-03): Tombstones gehoeren zum bisherigen Konto/Kalender; ein Retry
     // wuerde an der geleerten Verbindung scheitern. Ohne Remote-DELETE verwerfen
-    // (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen.
-    sqlx::query("DELETE FROM caldav_source_tombstones")
-        .execute(&mut *conn)
-        .await?;
+    // (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen. D-37: die
+    // UIDs bleiben als Sperre.
+    let account = current_account_conn(conn).await?;
+    convert_tombstones_to_blocks_conn(conn, &account).await?;
     // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
     clear_ctag_conn(conn, CtagKind::Events).await?;
     clear_ctag_conn(conn, CtagKind::Blockers).await?;
@@ -482,6 +496,68 @@ pub(crate) async fn reattach_detached_forwards(db: &sqlx::SqlitePool) -> Result<
 
     tx.commit().await?;
     Ok(attached)
+}
+
+/// D-37: merkt die UID der abgetrennten Weiterleitung dieses Termins samt Konto
+/// als Import-Sperre (leeres Konto = unbekannt). Ohne abgetrennte Zeile passiert
+/// nichts. Eine Sperre loest nie einen Request aus.
+pub(crate) async fn block_detached_source_conn(
+    conn: &mut sqlx::SqliteConnection,
+    bandcal_event_id: i64,
+) -> Result<()> {
+    let row = sqlx::query(
+        "SELECT icloud_uid, account FROM icloud_event_forwards_detached \
+         WHERE bandcal_event_id = ?",
+    )
+    .bind(bandcal_event_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let uid: String = row.get("icloud_uid");
+    let account: Option<String> = row.get("account");
+    sqlx::query(
+        "INSERT INTO icloud_import_blocks (icloud_uid, account) VALUES (?, ?) \
+         ON CONFLICT(icloud_uid, account) DO NOTHING",
+    )
+    .bind(&uid)
+    .bind(normalize_principal(&account.unwrap_or_default()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// D-37: Tombstones, die ohne Remote-Zugriff verworfen werden (Trennen, Konto-
+/// und Kalenderwechsel), werden zu Import-Sperren des bisherigen Kontos --
+/// bestaetigte wie unbestaetigte, denn iCloud kann die Quelle noch listen. Danach
+/// ist die Tombstone-Tabelle leer. Der Aufrufer stellt die Transaktion.
+async fn convert_tombstones_to_blocks_conn(
+    conn: &mut sqlx::SqliteConnection,
+    account: &str,
+) -> Result<()> {
+    // `WHERE 1`: siehe `detach_forwards_conn`.
+    sqlx::query(
+        "INSERT INTO icloud_import_blocks (icloud_uid, account) \
+         SELECT icloud_uid, ? FROM caldav_source_tombstones WHERE 1 \
+         ON CONFLICT(icloud_uid, account) DO NOTHING",
+    )
+    .bind(account)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM caldav_source_tombstones")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// D-37: hebt alle Sperren einer UID auf -- der Nutzer will den Termin wieder.
+async fn clear_import_block_conn(conn: &mut sqlx::SqliteConnection, uid: &str) -> Result<()> {
+    sqlx::query("DELETE FROM icloud_import_blocks WHERE icloud_uid = ?")
+        .bind(uid)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// D-08 (CAL-03): true when more than 10% of this run's raw REPORT entries
@@ -1804,11 +1880,20 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     // suppression case: a suppressed forward link (suppressed_at IS NOT NULL)
     // still has a row in icloud_event_forwards, so the broader filter already
     // blocks re-import while iCloud propagates the deletion.
+    // D-37: auch gesperrte UIDs (geloeschte weitergeleitete Termine) werden nicht
+    // neu angelegt. Anders als ein Tombstone loest die Sperre nie einen
+    // Loesch-Request aus, und die Quelle bleibt in der Importansicht. Sie gilt je
+    // Konto; ist eine der beiden Seiten unbekannt (leer), sperrt sie immer.
+    let account = current_account_conn(&mut *db.acquire().await?).await?;
     let rows = sqlx::query(
         "SELECT id, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
-         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)          AND uid NOT IN (SELECT icloud_uid FROM icloud_event_forwards_detached)",
+         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)          AND uid NOT IN (SELECT icloud_uid FROM icloud_event_forwards_detached) \
+         AND NOT EXISTS (SELECT 1 FROM icloud_import_blocks b \
+             WHERE b.icloud_uid = icloud_events.uid \
+             AND (?1 = '' OR b.account = '' OR b.account = ?1))",
     )
+    .bind(&account)
     .fetch_all(db)
     .await?;
 
@@ -2141,10 +2226,12 @@ pub(crate) async fn switch_event_calendar_inner(
     calendar_name: &str,
 ) -> Result<()> {
     // Check if a different calendar was previously connected
-    let prev =
-        sqlx::query("SELECT caldav_calendar_path, caldav_connected FROM settings WHERE id = 1")
-            .fetch_one(db)
-            .await?;
+    let prev = sqlx::query(
+        "SELECT caldav_calendar_path, caldav_connected, caldav_principal_path \
+         FROM settings WHERE id = 1",
+    )
+    .fetch_one(db)
+    .await?;
 
     let prev_path: String = prev.get("caldav_calendar_path");
     let prev_connected: i64 = prev.get("caldav_connected");
@@ -2175,10 +2262,12 @@ pub(crate) async fn switch_event_calendar_inner(
         // D-13 (INT-03): die Tombstones der Quell-Kopien zeigen auf den ALTEN Kalender;
         // ihr href ist im neuen nicht erreichbar. Ohne Remote-DELETE verwerfen (wie die
         // push_log-Zeilen oben, D-15) -- sonst wuerde jeder Sync einen DELETE gegen
-        // einen href des falschen Kalenders versuchen und dauerhaft warnen.
-        sqlx::query("DELETE FROM caldav_source_tombstones")
-            .execute(db)
-            .await?;
+        // einen href des falschen Kalenders versuchen und dauerhaft warnen. D-37: die
+        // UIDs bleiben als Sperre, sonst kaemen die Termine bei der Rueckkehr wieder.
+        let account = normalize_principal(&prev.get::<String, _>("caldav_principal_path"));
+        let mut tx = db.begin().await?;
+        convert_tombstones_to_blocks_conn(&mut tx, &account).await?;
+        tx.commit().await?;
     }
     // CAL-05: auch bei erneuter Auswahl desselben Kalenders -- der initiale Sync
     // unten muss immer ein voller Pull sein.
@@ -3369,6 +3458,7 @@ async fn forward_icloud_event_inner(
     let location: Option<String> = row.get("location");
     let description: Option<String> = row.get("description");
 
+    let mut tx = db.begin().await?;
     sqlx::query(
         "INSERT INTO icloud_event_forwards \
          (icloud_event_id, bandcal_event_id, source_etag, source_title, source_start_at, source_end_at, source_location, source_description) \
@@ -3387,8 +3477,11 @@ async fn forward_icloud_event_inner(
     .bind(&end_at)
     .bind(&location)
     .bind(&description)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    // D-37: wer die Quelle selbst weiterleitet, will den Termin -- Sperre faellt.
+    clear_import_block_conn(&mut tx, &uid).await?;
+    tx.commit().await?;
 
     Ok(())
 }
@@ -15432,5 +15525,644 @@ mod tests {
                 "{foreign:?}"
             );
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // INT-11 / D-37: Import-Sperre fuer geloeschte weitergeleitete Termine
+    // ---------------------------------------------------------------------
+
+    const SC6_BLOCK_MIGRATION_VERSION: i64 = 20261221130000;
+
+    struct Sc6BlockSender;
+
+    impl crate::commands::mail::MailSender for Sc6BlockSender {
+        fn send<'a>(
+            &'a self,
+            _msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// (icloud_uid, account) aller Import-Sperren.
+    async fn sc6_blocks(pool: &sqlx::SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT icloud_uid, account FROM icloud_import_blocks ORDER BY icloud_uid, account",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("import blocks")
+    }
+
+    fn sc6_block(uid: &str, account: &str) -> (String, String) {
+        (uid.to_string(), account.to_string())
+    }
+
+    /// Weder abgetrennte Zeile noch Tombstone: was jetzt noch sperrt, ist die
+    /// Import-Sperre.
+    async fn sc6_block_only_guard_left(pool: &sqlx::SqlitePool) {
+        assert_eq!(count_table(pool, "icloud_event_forwards_detached").await, 0);
+        assert_eq!(count_table(pool, "caldav_source_tombstones").await, 0);
+    }
+
+    /// Verbunden am Fake mit `SC6_PRINCIPAL`, der Kalender liefert `ic-a`, ein
+    /// Sync hat ihn importiert. Gibt die Termin-id zurueck.
+    async fn sc6_block_import(pool: &sqlx::SqlitePool, fake: &FakeCaldav) -> i64 {
+        fake.set_report(&[("ic-a", "Gig")]);
+        seed_caldav_settings(pool, fake).await;
+        sc6_set_principal(pool, SC6_PRINCIPAL).await;
+        sync_caldav_inner(pool, &no_cancel())
+            .await
+            .expect("first sync");
+        assert_eq!(count_table(pool, "events").await, 1, "Auto-Import");
+        sqlx::query_scalar("SELECT id FROM events")
+            .fetch_one(pool)
+            .await
+            .expect("event id")
+    }
+
+    /// Neu verbinden wie im Produktivweg, Kalender waehlen, Sync.
+    async fn sc6_block_reconnect(pool: &sqlx::SqlitePool, fake: &FakeCaldav, principal: &str) {
+        sc6_persist(pool, fake, principal, "user", "secret").await;
+        switch_event_calendar_inner(pool, "/cal/", "Band")
+            .await
+            .expect("select calendar");
+        sync_caldav_inner(pool, &no_cancel()).await.expect("sync");
+    }
+
+    /// Termin 10 mit abgetrennter Weiterleitung zur UID `ic-a`.
+    async fn sc6_block_seed_detached(pool: &sqlx::SqlitePool, account: Option<&str>) {
+        insert_event(pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+        sqlx::query(
+            "INSERT INTO icloud_event_forwards_detached \
+             (bandcal_event_id, icloud_uid, detached_at, account) \
+             VALUES (10, 'ic-a', '2026-05-01T00:00:00.000Z', ?)",
+        )
+        .bind(account)
+        .execute(pool)
+        .await
+        .expect("seed detached");
+    }
+
+    /// Naht: ohne Verbindung geloescht, neu verbunden -- der Termin bleibt weg,
+    /// die Quelle bleibt in iCloud und in der Importansicht.
+    #[test]
+    fn sc6_block_after_delete_while_disconnected() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let event_id = sc6_block_import(&pool, &fake).await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                .await
+                .expect("delete");
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
+            assert_eq!(fake_delete_count(&fake), 0);
+            assert_eq!(icloud_uids(&pool).await, vec!["ic-a".to_string()]);
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)]
+            );
+        });
+    }
+
+    /// Naht: "Absagen und loeschen" ohne Verbindung merkt die Sperre sofort; ein
+    /// spaeteres Loeschen des abgesagten Termins bringt ihn nicht zurueck.
+    #[test]
+    fn sc6_block_after_cancel_while_disconnected() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let event_id = sc6_block_import(&pool, &fake).await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sqlx::query(
+                "UPDATE settings SET smtp_host = '127.0.0.1', smtp_port = 1, \
+                 organizer_email = 'band@example.com' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("smtp settings");
+
+            crate::commands::events::cancel_and_delete_core(
+                &pool,
+                &|_| {},
+                Some(&Sc6BlockSender),
+                None,
+                event_id,
+                None,
+            )
+            .await
+            .expect("cancel and delete");
+
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)],
+                "Sperre schon beim Absagen"
+            );
+            let suppressed: Option<String> = sqlx::query_scalar(
+                "SELECT suppressed_at FROM icloud_event_forwards_detached \
+                 WHERE bandcal_event_id = ?",
+            )
+            .bind(event_id)
+            .fetch_one(&pool)
+            .await
+            .expect("detached row");
+            assert!(
+                suppressed.is_some(),
+                "Suppression an der abgetrennten Zeile"
+            );
+
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+            let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM events")
+                .fetch_all(&pool)
+                .await
+                .expect("status");
+            assert_eq!(statuses, vec!["CANCELLED".to_string()]);
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect 2");
+            crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                .await
+                .expect("delete");
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+
+            assert_eq!(count_table(&pool, "events").await, 0, "kein neuer Termin");
+            assert_eq!(fake_delete_count(&fake), 0);
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)],
+                "zweimal gemerkt, eine Zeile"
+            );
+        });
+    }
+
+    /// Die Sperre gilt je Konto.
+    #[test]
+    fn sc6_block_is_per_account() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let event_id = sc6_block_import(&pool, &fake).await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                .await
+                .expect("delete");
+
+            sc6_block_reconnect(&pool, &fake, SC6_OTHER_PRINCIPAL).await;
+            assert_eq!(
+                count_table(&pool, "events").await,
+                1,
+                "anderes Konto: normaler Import"
+            );
+
+            // Den Termin aus Konto 2 ohne Spur entfernen: am Ende darf weder eine
+            // abgetrennte Zeile noch eine eigene Sperre die UID halten.
+            disconnect_caldav_inner(&pool).await.expect("disconnect 2");
+            sqlx::query("DELETE FROM events")
+                .execute(&pool)
+                .await
+                .expect("remove event");
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)]
+            );
+
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt gesperrt");
+            assert_eq!(icloud_uids(&pool).await, vec!["ic-a".to_string()]);
+        });
+    }
+
+    /// Unbekannte Herkunft sperrt jedes Konto; ein unbekanntes aktuelles Konto
+    /// wird von jeder Sperre getroffen.
+    #[test]
+    fn sc6_block_unknown_account_blocks_everywhere() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let event_id = sc6_block_import(&pool, &fake).await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sqlx::query("UPDATE icloud_event_forwards_detached SET account = NULL")
+                .execute(&pool)
+                .await
+                .expect("unknown origin");
+
+            crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                .await
+                .expect("delete");
+            assert_eq!(sc6_blocks(&pool).await, vec![sc6_block("ic-a", "")]);
+
+            for principal in [SC6_PRINCIPAL, SC6_OTHER_PRINCIPAL] {
+                sc6_block_reconnect(&pool, &fake, principal).await;
+                assert_eq!(count_table(&pool, "events").await, 0, "{principal}");
+                assert_eq!(icloud_uids(&pool).await, vec!["ic-a".to_string()]);
+                disconnect_caldav_inner(&pool).await.expect("disconnect");
+            }
+
+            sqlx::query("UPDATE icloud_import_blocks SET account = ?")
+                .bind(SC6_PRINCIPAL)
+                .execute(&pool)
+                .await
+                .expect("known origin");
+            insert_icloud(&pool, 1, "ic-a", "Gig", CAL13_START, CAL13_END, "e1").await;
+            sc6_set_principal(&pool, "").await;
+            assert_eq!(auto_import_icloud_events(&pool).await.expect("import"), 0);
+        });
+    }
+
+    /// Die Migration ist rein additiv. Gebaut mit dem echten Migrator auf einer
+    /// DB im alten Stand.
+    #[test]
+    fn sc6_block_migration_keeps_data() {
+        block_on(async {
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .expect("in-memory sqlite");
+            let mut migrator = sqlx::migrate!("./migrations");
+            let older: Vec<_> = migrator
+                .migrations
+                .iter()
+                .filter(|m| m.version < SC6_BLOCK_MIGRATION_VERSION)
+                .cloned()
+                .collect();
+            assert!(
+                older.len() < migrator.migrations.len(),
+                "the block migration must exist in ./migrations"
+            );
+            migrator.migrations = std::borrow::Cow::Owned(older);
+            migrator.run(&pool).await.expect("old migrations");
+
+            sc6_seed_forward(&pool, 1, "ic-a", 10).await;
+            insert_event(&pool, 11, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at, account) \
+                 VALUES (11, 'ic-b', '2026-05-01T00:00:00.000Z', ?)",
+            )
+            .bind(SC6_PRINCIPAL)
+            .execute(&pool)
+            .await
+            .expect("seed detached");
+            int03_seed_tombstone(&pool, "ic-weg", "/cal/weg.ics").await;
+
+            const TABLES: [&str; 5] = [
+                "events",
+                "icloud_events",
+                "icloud_event_forwards",
+                "icloud_event_forwards_detached",
+                "caldav_source_tombstones",
+            ];
+            let mut before = Vec::new();
+            for table in TABLES {
+                before.push(count_table(&pool, table).await);
+            }
+            assert_eq!(before, vec![2, 1, 1, 1, 1]);
+
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("all migrations");
+
+            let mut after = Vec::new();
+            for table in TABLES {
+                after.push(count_table(&pool, table).await);
+            }
+            assert_eq!(after, before);
+            assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
+        });
+    }
+
+    /// Haengt ein Sync die abgetrennte Weiterleitung kurz vor dem Loeschen wieder
+    /// an, sieht die Loesch-Transaktion die aktive Weiterleitung: Tombstone.
+    #[test]
+    fn sc6_block_reattach_before_delete_leaves_tombstone() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_report(&[("ic-a", "Gig")]);
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            sc6_block_seed_detached(&pool, Some(SC6_PRINCIPAL)).await;
+            insert_icloud(&pool, 1, "ic-a", "Gig", CAL13_START, CAL13_END, "e1").await;
+            sqlx::query("UPDATE icloud_events SET href = '/cal/ic-a.ics' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("source href");
+            assert_eq!(
+                reattach_detached_forwards(&pool).await.expect("reattach"),
+                1
+            );
+
+            crate::commands::events::finish_hard_delete(&pool, 10)
+                .await
+                .expect("delete");
+
+            let tombstones: Vec<String> =
+                sqlx::query_scalar("SELECT icloud_uid FROM caldav_source_tombstones")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("tombstones");
+            assert_eq!(tombstones, vec!["ic-a".to_string()]);
+            assert_eq!(count_table(&pool, "icloud_events").await, 0);
+
+            // Die Quelle ist noch gelistet (DELETE abgelehnt): kein neuer Termin.
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(count_table(&pool, "events").await, 0);
+        });
+    }
+
+    /// Scheitert das Loeschen, bleibt auch keine Sperre stehen.
+    #[test]
+    fn sc6_block_rolls_back_with_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_block_seed_detached(&pool, Some(SC6_PRINCIPAL)).await;
+            sqlx::query(
+                "CREATE TRIGGER t_fail BEFORE DELETE ON events \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let result = crate::commands::events::finish_hard_delete(&pool, 10).await;
+
+            assert!(result.is_err());
+            assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
+            assert_eq!(count_table(&pool, "events").await, 1);
+            assert_eq!(
+                count_table(&pool, "icloud_event_forwards_detached").await,
+                1
+            );
+        });
+    }
+
+    /// Verbunden importiert und geloescht, der Server lehnt das DELETE ab: ein
+    /// unbestaetigter Tombstone bleibt.
+    async fn sc6_block_pending_delete(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        let event_id = sc6_block_import(pool, fake).await;
+        crate::commands::events::delete_event_hard_inner(pool, event_id)
+            .await
+            .expect("delete");
+        assert_eq!(int03_unconfirmed_tombstones(pool).await, 1);
+        assert_eq!(fake_delete_count(fake), 1);
+    }
+
+    /// Naht: Trennen, bevor die Loeschung bestaetigt ist.
+    #[test]
+    fn sc6_block_after_disconnect_with_pending_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_block_pending_delete(&pool, &fake).await;
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
+            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)]
+            );
+        });
+    }
+
+    /// Naht: Kontowechsel ohne Trennen, dann zurueck zum ersten Konto.
+    #[test]
+    fn sc6_block_after_account_change_with_pending_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_block_pending_delete(&pool, &fake).await;
+
+            sc6_persist(&pool, &fake, SC6_OTHER_PRINCIPAL, "neu", "neues-pw").await;
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)],
+                "die Sperre traegt das alte Konto"
+            );
+
+            sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
+            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            sc6_block_only_guard_left(&pool).await;
+        });
+    }
+
+    /// Kalenderwechsel im selben Konto und zurueck: auch dort bleibt er weg.
+    #[test]
+    fn sc6_block_after_calendar_switch() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            sc6_block_pending_delete(&pool, &fake).await;
+
+            switch_event_calendar_inner(&pool, "/other/", "Anderer")
+                .await
+                .expect("switch");
+            sc6_block_only_guard_left(&pool).await;
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-a", SC6_PRINCIPAL)]
+            );
+
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("switch back");
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
+            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            sc6_block_only_guard_left(&pool).await;
+        });
+    }
+
+    /// Eine Sperre loest nie einen Loesch-Request aus.
+    #[test]
+    fn sc6_block_never_deletes_remote() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_report(&[("ic-a", "Gig")]);
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            sqlx::query("INSERT INTO icloud_import_blocks (icloud_uid, account) VALUES (?, ?)")
+                .bind("ic-a")
+                .bind(SC6_PRINCIPAL)
+                .execute(&pool)
+                .await
+                .expect("block");
+
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert_eq!(retry_source_tombstones(&pool).await.expect("retry"), 0);
+            sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("sync 2");
+
+            assert_eq!(icloud_uids(&pool).await, vec!["ic-a".to_string()]);
+            assert_eq!(count_table(&pool, "events").await, 0);
+            assert_eq!(fake_delete_count(&fake), 0);
+        });
+    }
+
+    /// Quelle 1 (`ic-a`), Termin 10 und Sperren fuer `ic-a` (zwei Konten) und
+    /// `ic-b`.
+    async fn sc6_block_seed_manual_forward(pool: &sqlx::SqlitePool) {
+        insert_event(pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+        insert_icloud(pool, 1, "ic-a", "Gig", CAL13_START, CAL13_END, "e1").await;
+        sqlx::query(
+            "INSERT INTO icloud_import_blocks (icloud_uid, account) \
+             VALUES ('ic-a', ?1), ('ic-a', ''), ('ic-b', ?1)",
+        )
+        .bind(SC6_PRINCIPAL)
+        .execute(pool)
+        .await
+        .expect("blocks");
+    }
+
+    /// Wer eine gesperrte Quelle selbst weiterleitet, hebt ihre Sperren auf.
+    #[test]
+    fn sc6_block_manual_forward_clears() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_block_seed_manual_forward(&pool).await;
+
+            forward_icloud_event_inner(&pool, 1, 10)
+                .await
+                .expect("forward");
+
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("ic-b", SC6_PRINCIPAL)]
+            );
+        });
+    }
+
+    /// Weiterleitung und Aufheben der Sperre nur gemeinsam.
+    #[test]
+    fn sc6_block_manual_forward_is_atomic() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_block_seed_manual_forward(&pool).await;
+            sqlx::query(
+                "CREATE TRIGGER t_fail BEFORE DELETE ON icloud_import_blocks \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            assert!(forward_icloud_event_inner(&pool, 1, 10).await.is_err());
+
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 0);
+            assert_eq!(sc6_blocks(&pool).await.len(), 3);
+        });
+    }
+
+    /// Loeschen bei Verbindung und aktiver Weiterleitung: Weg ueber den
+    /// Tombstone, keine Sperre.
+    #[test]
+    fn sc6_block_connected_delete_unchanged() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let event_id = sc6_block_import(&pool, &fake).await;
+            fake.set_delete_status(204);
+
+            crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                .await
+                .expect("delete");
+
+            assert_eq!(fake_delete_count(&fake), 1);
+            assert_eq!(int03_tombstones(&pool).await, 1);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+            assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
+        });
+    }
+
+    /// Eine andere Schreibweise desselben Kontos zieht die Sperren mit.
+    #[test]
+    fn sc6_block_other_spelling_moves_blocks() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let raw = "https://p01-caldav.icloud.com/1/principal";
+            sqlx::query(
+                "INSERT INTO icloud_import_blocks (icloud_uid, account) \
+                 VALUES ('ic-a', ?1), ('ic-a', ?2), ('ic-b', ?1)",
+            )
+            .bind(raw)
+            .bind(SC6_PRINCIPAL)
+            .execute(&pool)
+            .await
+            .expect("blocks");
+
+            let mut conn = pool.acquire().await.expect("conn");
+            normalize_stored_account_conn(&mut conn, raw)
+                .await
+                .expect("normalize");
+            drop(conn);
+
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![
+                    sc6_block("ic-a", SC6_PRINCIPAL),
+                    sc6_block("ic-b", SC6_PRINCIPAL)
+                ]
+            );
+        });
+    }
+
+    /// Tombstones werden nur ueber den Helfer bedingungslos verworfen, der ihre
+    /// UIDs als Sperren uebernimmt.
+    #[test]
+    fn sc6_tombstones_only_dropped_via_block_helper() {
+        fn production(src: &str) -> String {
+            let src = src.replace("\r\n", "\n");
+            match src.find("#[cfg(test)]\nmod tests") {
+                Some(i) => src[..i].to_string(),
+                None => src,
+            }
+        }
+        const DELETE: &str = "DELETE FROM caldav_source_tombstones";
+        fn unconditional(src: &str) -> Vec<usize> {
+            src.match_indices(DELETE)
+                .filter(|(i, _)| {
+                    !src[i + DELETE.len()..]
+                        .trim_start_matches([' ', '\\', '\n'])
+                        .starts_with("WHERE")
+                })
+                .map(|(i, _)| i)
+                .collect()
+        }
+
+        let caldav_src = production(include_str!("caldav.rs"));
+        for (name, src) in [
+            ("events.rs", production(include_str!("events.rs"))),
+            ("settings.rs", production(include_str!("settings.rs"))),
+            ("sync.rs", production(include_str!("sync.rs"))),
+        ] {
+            assert!(unconditional(&src).is_empty(), "{name}");
+        }
+
+        let hits = unconditional(&caldav_src);
+        assert_eq!(hits.len(), 1, "genau eine Stelle in caldav.rs");
+        let helper = caldav_src
+            .find("async fn convert_tombstones_to_blocks_conn(")
+            .expect("helper present");
+        let end = helper + caldav_src[helper..].find("\n}\n").expect("end of helper");
+        assert!(
+            (helper..end).contains(&hits[0]),
+            "das Leeren gehoert in den Helfer"
+        );
     }
 }
