@@ -4,6 +4,7 @@ use crate::dateutil::{format_utc_canonical, SyncWindow};
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    guards::{lock_caldav_config, try_sync_guard},
 };
 use sqlx::Row;
 use std::collections::HashMap;
@@ -2023,12 +2024,18 @@ pub(crate) async fn persist_caldav_connection(
     Ok(())
 }
 
-/// Vorab-Check des Verbindungstests.
-pub(crate) async fn ensure_no_sync_for_connection_test(_state: &AppState) -> Result<()> {
+/// D-02: Vorab-Check des Verbindungstests, damit er bei laufendem Sync scheitert,
+/// bevor ein Request rausgeht. Wartet auf andere Speichervorgaenge (beim ersten
+/// Einrichten speichert das verlassene Feld fast gleichzeitig) und gibt beide
+/// Sperren sofort wieder frei -- ueber den Netzwerkaufruf wird nichts gehalten.
+pub(crate) async fn ensure_no_sync_for_connection_test(state: &AppState) -> Result<()> {
+    let _config = lock_caldav_config().await;
+    let _sync = try_sync_guard(state)?;
     Ok(())
 }
 
-/// Speicherteil des Verbindungstests: Verbindung und Zeitpunkt des Tests.
+/// D-02: Speicherteil des Verbindungstests (Verbindung und Zeitpunkt des Tests).
+/// Ist inzwischen ein Sync gestartet, wird nichts gespeichert.
 pub(crate) async fn persist_connection_guarded(
     state: &AppState,
     calendar_home_url: &str,
@@ -2037,6 +2044,9 @@ pub(crate) async fn persist_connection_guarded(
     username: &str,
     password: &str,
 ) -> Result<()> {
+    // Zwei Bindungen: der Sync-Guard faellt vor der Config-Sperre.
+    let _config = lock_caldav_config().await;
+    let _sync = try_sync_guard(state)?;
     persist_caldav_connection(
         &state.db,
         calendar_home_url,
