@@ -1222,59 +1222,6 @@ pub(crate) fn rotate_import_backups(
     Ok(())
 }
 
-/// D-18/D-23/D-24/D-25: shared "snapshot the current DB via VACUUM INTO"
-/// step, used by both `import_database` and `restore_backup` instead of
-/// duplicating the block a second time. MUST run against the STILL OPEN
-/// pool (before `state.db.close()`). Returns the path of the just-created
-/// backup on success; the caller is responsible for its own log message
-/// (the two call sites want different wording) and for calling
-/// `rotate_import_backups` afterwards.
-pub(crate) async fn snapshot_current_db(
-    pool: &sqlx::SqlitePool,
-    data_dir: &std::path::Path,
-) -> Result<std::path::PathBuf> {
-    // D-23: the automatic backup always lives in data_dir, never next to a
-    // custom db_path -- it must land on a guaranteed-reachable local disk
-    // (useful precisely when a custom/network path is the problem), and the
-    // shared band folder must not fill up with DB copies containing member
-    // emails and enc:v1: credentials.
-    let backup_path = data_dir.join(format!(
-        "{}{}",
-        BACKUP_PREFIX,
-        chrono::Local::now().format("%Y%m%d-%H%M%S")
-    ));
-
-    // VACUUM INTO fails if the destination file already exists (Landmine
-    // L-5, same guard as export_database) -- two snapshots within the same
-    // second would otherwise collide.
-    if backup_path.exists() {
-        std::fs::remove_file(&backup_path).map_err(|e| {
-            AppError::Other(format!(
-                "Vorhandene Sicherungsdatei konnte nicht entfernt werden: {}",
-                e
-            ))
-        })?;
-    }
-
-    // A raw `std::fs::copy` of the live file could tear across
-    // un-checkpointed WAL frames and produce an OLDER snapshot than what is
-    // about to be replaced; `VACUUM INTO` gives a transactionally
-    // consistent snapshot instead (same PERS-01 pattern as
-    // export_database).
-    sqlx::query("VACUUM INTO ?")
-        .bind(backup_path.to_string_lossy().to_string())
-        .execute(pool)
-        .await
-        .map_err(|e| {
-            AppError::Other(format!(
-                "Sicherung der aktuellen Datenbank fehlgeschlagen: {}",
-                e
-            ))
-        })?;
-
-    Ok(backup_path)
-}
-
 /// Import a SQLite database backup from a user-chosen file, replacing the current database.
 ///
 /// Validates the import file is a valid BandCal database and stages a copy of it.
@@ -2222,13 +2169,11 @@ pub(crate) fn backup_created_at_utc(suffix: &str) -> Option<String> {
 /// path parameter itself, because it comes from the WebView
 /// (`is_managed_backup_path`, T-04-29).
 ///
-/// Before touching anything, the current DB is snapshotted the same way
-/// `import_database` does (D-18/D-24) -- a mistaken restore is therefore
-/// reversible. The source is copied to a `.part` sibling BEFORE the
-/// snapshot/rotation below runs (T-04-32): rotation could otherwise delete
-/// the source file itself if it happens to be exactly the 4th-newest
-/// backup, so the source must already be safely copied out by the time
-/// rotation runs.
+/// Before the current DB is overwritten, `close_backup_and_promote` backs it
+/// up the same way as for `import_database` (D-24/D-33) -- a mistaken restore
+/// is therefore reversible. The source is copied to a `.part` sibling BEFORE
+/// that call (T-04-32): its rotation could otherwise delete the source file
+/// itself if it happens to be exactly the 4th-newest backup.
 #[tauri::command]
 pub async fn restore_backup(
     app_handle: tauri::AppHandle,
@@ -2278,58 +2223,13 @@ pub async fn restore_backup(
         .await
         .map_err(|e| AppError::Other(format!("Wiederherstellung fehlgeschlagen: {}", e)))?;
 
-    // D-25: snapshot the CURRENT state before overwriting it -- a mistaken
-    // restore is reversible. A failure here must not leave the `.part` copy
-    // above behind as a leftover.
-    let backup_path = match snapshot_current_db(&state.db, &data_dir).await {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
-    };
-    log::info!(
-        "Aktueller Stand vor Wiederherstellung gesichert: {}",
-        backup_path.display()
-    );
-
-    let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
-
-    // Close current DB pool (releases WAL locks on Windows).
-    state.db.close().await;
-
-    // D-18/D-20a: from here on, only the atomic rename and best-effort
-    // WAL/SHM cleanup remain -- any failure MUST restart instead of
-    // returning Err (the pool is already dead).
-    if let Err(post_close_err) = promote_part_file(&part, &state.db_path) {
-        let message = match classify_path_change_result(Err(post_close_err)) {
-            PathChangeOutcome::MustRestart { message } => message,
-            PathChangeOutcome::Done => unreachable!("Err(..) must never classify as Done"),
-        };
+    // Ab hier ist der Pool zu: jeder Fehler führt in den Neustart (D-08).
+    // D-25: der Kern sichert den aktuellen Stand, ein irrtümliches
+    // Wiederherstellen lässt sich also zurücknehmen.
+    let outcome = close_backup_and_promote(&state.db, &state.db_path, &part, &data_dir).await;
+    if let PathChangeOutcome::MustRestart { message } = classify_path_change_result(outcome) {
         restart_after_post_close_failure(&app_handle, &message);
     }
-
-    // Remove WAL/SHM files for a clean start -- siblings of state.db_path.
-    let wal_path = {
-        let mut p = state.db_path.clone();
-        let file_name = p
-            .file_name()
-            .map(|n| format!("{}-wal", n.to_string_lossy()))
-            .unwrap_or_else(|| "bandcal.sqlite-wal".to_string());
-        p.set_file_name(file_name);
-        p
-    };
-    let shm_path = {
-        let mut p = state.db_path.clone();
-        let file_name = p
-            .file_name()
-            .map(|n| format!("{}-shm", n.to_string_lossy()))
-            .unwrap_or_else(|| "bandcal.sqlite-shm".to_string());
-        p.set_file_name(file_name);
-        p
-    };
-    let _ = std::fs::remove_file(&wal_path);
-    let _ = std::fs::remove_file(&shm_path);
 
     log::info!(
         "Datenbank aus Sicherung wiederhergestellt: {}",
@@ -4462,10 +4362,9 @@ mod tests {
     ];
 
     /// Aufrufe, die etwas auf der Platte verändern: keiner vor dem Guard.
-    const WRITE_STEPS: [&str; 6] = [
+    const WRITE_STEPS: [&str; 5] = [
         "write_config(",
         "stage_import_source(",
-        "snapshot_current_db(",
         "rotate_import_backups(",
         "backup_existing_default_db(",
         "backup_overwrite_target(",
