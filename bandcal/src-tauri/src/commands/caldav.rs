@@ -16684,4 +16684,21 @@ mod tests {
             serde_json::json!({ "account": "/2/principal/", "count": 2 })
         );
     }
+
+    /// Bestandszeile in aelterer Schreibweise, deren Einstellung das Trennen
+    /// schon geleert hat: nach dem Neuverbinden trotzdem dasselbe Konto.
+    #[test]
+    fn sc6_question_raw_row_after_disconnect() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            let old_raw = "https://p01-caldav.icloud.com/1/principal/";
+            sc6q_insert_detached(&pool, 10, Some(old_raw), None, None).await;
+            assert_eq!(sc6q_question(&pool).await, None, "selbes Konto");
+            assert_eq!(
+                sc6_origins(&pool).await,
+                vec![(10, Some(SC6_PRINCIPAL.to_string()), None, None)]
+            );
+        });
+    }
 }
