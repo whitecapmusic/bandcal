@@ -484,6 +484,36 @@ pub(crate) async fn reattach_detached_forwards(db: &sqlx::SqlitePool) -> Result<
     Ok(attached)
 }
 
+/// D-37: merkt die UID der abgetrennten Weiterleitung dieses Termins samt Konto
+/// als Import-Sperre (leeres Konto = unbekannt). Ohne abgetrennte Zeile passiert
+/// nichts. Eine Sperre loest nie einen Request aus.
+pub(crate) async fn block_detached_source_conn(
+    conn: &mut sqlx::SqliteConnection,
+    bandcal_event_id: i64,
+) -> Result<()> {
+    let row = sqlx::query(
+        "SELECT icloud_uid, account FROM icloud_event_forwards_detached \
+         WHERE bandcal_event_id = ?",
+    )
+    .bind(bandcal_event_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let uid: String = row.get("icloud_uid");
+    let account: Option<String> = row.get("account");
+    sqlx::query(
+        "INSERT INTO icloud_import_blocks (icloud_uid, account) VALUES (?, ?) \
+         ON CONFLICT(icloud_uid, account) DO NOTHING",
+    )
+    .bind(&uid)
+    .bind(normalize_principal(&account.unwrap_or_default()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// D-08 (CAL-03): true when more than 10% of this run's raw REPORT entries
 /// failed to parse into an `ICloudEvent`. When true, callers must suspend
 /// deletion-detection for the run (D-09: user-visible via `sync_warning` +
@@ -1804,11 +1834,24 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     // suppression case: a suppressed forward link (suppressed_at IS NOT NULL)
     // still has a row in icloud_event_forwards, so the broader filter already
     // blocks re-import while iCloud propagates the deletion.
+    // D-37: auch gesperrte UIDs (geloeschte weitergeleitete Termine) werden nicht
+    // neu angelegt. Anders als ein Tombstone loest die Sperre nie einen
+    // Loesch-Request aus, und die Quelle bleibt in der Importansicht. Sie gilt je
+    // Konto; ist eine der beiden Seiten unbekannt (leer), sperrt sie immer.
+    let principal: Option<String> =
+        sqlx::query_scalar("SELECT caldav_principal_path FROM settings WHERE id = 1")
+            .fetch_optional(db)
+            .await?;
+    let account = normalize_principal(&principal.unwrap_or_default());
     let rows = sqlx::query(
         "SELECT id, etag, title, start_at, end_at, location, description, all_day \
          FROM icloud_events \
-         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)          AND uid NOT IN (SELECT icloud_uid FROM icloud_event_forwards_detached)",
+         WHERE id NOT IN (SELECT icloud_event_id FROM icloud_event_forwards)          AND uid NOT IN (SELECT icloud_uid FROM icloud_event_forwards_detached) \
+         AND NOT EXISTS (SELECT 1 FROM icloud_import_blocks b \
+             WHERE b.icloud_uid = icloud_events.uid \
+             AND (?1 = '' OR b.account = '' OR b.account = ?1))",
     )
+    .bind(&account)
     .fetch_all(db)
     .await?;
 
@@ -15762,7 +15805,7 @@ mod tests {
                 1
             );
 
-            crate::commands::events::finish_hard_delete(&pool, 10, None)
+            crate::commands::events::finish_hard_delete(&pool, 10)
                 .await
                 .expect("delete");
 
@@ -15794,7 +15837,7 @@ mod tests {
             .await
             .expect("trigger");
 
-            let result = crate::commands::events::finish_hard_delete(&pool, 10, None).await;
+            let result = crate::commands::events::finish_hard_delete(&pool, 10).await;
 
             assert!(result.is_err());
             assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
