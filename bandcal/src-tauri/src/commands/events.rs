@@ -1,5 +1,6 @@
 use crate::caldav;
-use crate::commands::mail::send_cancel_inner;
+use crate::commands::mail::{send_cancel_core, MailSender, SendProgress};
+use crate::commands::settings::Settings;
 use crate::dateutil::normalize_datetime_to_canonical;
 use crate::{db::AppState, error::Result};
 use sqlx::Row;
@@ -932,12 +933,30 @@ pub async fn cancel_and_delete_event(
     id: i64,
     reason: Option<String>,
 ) -> Result<()> {
+    use tauri::Emitter;
+
+    let emit = |p: &SendProgress| {
+        let _ = app.emit("send_progress", p.clone());
+    };
+    cancel_and_delete_core(&state.db, &emit, None, None, id, reason).await
+}
+
+/// Ablauf von `cancel_and_delete_event` ohne `AppHandle`, damit Tests ihn mit
+/// eigenem Transport fahren können. Die Reihenfolge der Schritte steht am Command.
+pub(crate) async fn cancel_and_delete_core(
+    db: &sqlx::SqlitePool,
+    emit: &(dyn Fn(&SendProgress) + Send + Sync),
+    mailer: Option<&dyn MailSender>,
+    settings: Option<&Settings>,
+    id: i64,
+    reason: Option<String>,
+) -> Result<()> {
     log::info!("Termin absagen und loeschen: {}", id);
 
     // Step 1: Verify event exists and is not already CANCELLED.
     let row = sqlx::query("SELECT status FROM events WHERE id = ?")
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(db)
         .await?;
     let row =
         row.ok_or_else(|| crate::error::AppError::Other(format!("Termin {} existiert nicht", id)))?;
@@ -949,13 +968,13 @@ pub async fn cancel_and_delete_event(
     }
 
     // Step 2+3: Send CANCEL mails with `mutate_status_and_seq = true`.
-    // K-1: send_cancel_inner runs the SMTP connection gate (test_connection)
+    // K-1: send_cancel_core runs the SMTP connection gate (test_connection)
     // BEFORE it flips status to CANCELLED and bumps sequence. An SMTP failure
     // therefore aborts here (`?`) with the event still in its original status —
     // fully retryable — instead of leaving an unrecoverable half-cancelled event.
     // (Previously this function flipped status first and then sent, so a transient
     // SMTP outage produced a CANCELLED event with no mail out and steps 4-7 skipped.)
-    let send_result = send_cancel_inner(&state.db, &app, id, reason, true, None, None).await?;
+    let send_result = send_cancel_core(db, emit, id, reason, true, mailer, settings).await?;
     log::info!(
         "Cancel-and-delete: {} CANCEL-Mails versendet, {} fehlgeschlagen",
         send_result.succeeded,
@@ -967,7 +986,7 @@ pub async fn cancel_and_delete_event(
     // confirmed remote DELETE (or when it has no href). On failure or without a
     // connection it stays; the event is CANCELLED now, so the orphan phase of
     // `run_event_push` deletes the copy on the next sync. Only DB errors surface.
-    let copy_removed = try_delete_pushed_event_copy(&state.db, id).await?;
+    let copy_removed = try_delete_pushed_event_copy(db, id).await?;
     log::info!(
         "Cancel-and-delete: gepushte Kopie von Event {} {}",
         id,
@@ -980,7 +999,7 @@ pub async fn cancel_and_delete_event(
 
     // Step 5+6 (D-13b): Quell-Kopie der Weiterleitung -- siehe
     // `delete_source_for_cancelled`.
-    delete_source_for_cancelled(&state.db, id).await?;
+    delete_source_for_cancelled(db, id).await?;
 
     // Step 7: Intentionally do NOT hard-delete the events row.
     // The row stays as CANCELLED to preserve the audit trail (event_send_log
@@ -2201,5 +2220,143 @@ mod tests {
                 .expect("count");
             assert_eq!(events, 0);
         });
+    }
+
+    // ---------------------------------------------------------------------
+    // INT-11 / D-20: "Absagen und löschen" gegen einen DB-Wechsel
+    // ---------------------------------------------------------------------
+
+    /// Die Tests, die den Ablauf wirklich fahren, halten selbst Lese-Guard und
+    /// Sendesperre. Nacheinander, damit keiner den Assert des anderen erfüllt.
+    static INT11_FLOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Weitergeleiteter Termin 1 mit Quell-href, protokolliertem REQUEST und
+    /// SMTP-Einstellungen. CalDAV bleibt getrennt, also kein Netzzugriff.
+    async fn int11_fixture() -> sqlx::SqlitePool {
+        let pool = setup_pool().await;
+        let icloud_id = evt04_seed(&pool, 1).await;
+        sqlx::query("UPDATE icloud_events SET href = '/cal/src.ics' WHERE id = ?")
+            .bind(icloud_id)
+            .execute(&pool)
+            .await
+            .expect("set source href");
+        evt04_mark_request_sent(&pool, 1).await;
+        sqlx::query(
+            "UPDATE settings SET smtp_host = '127.0.0.1', smtp_port = 1, \
+             organizer_email = 'band@example.com' WHERE id = 1",
+        )
+        .execute(&pool)
+        .await
+        .expect("smtp settings");
+        pool
+    }
+
+    /// Status CANCELLED, ein Tombstone und gesetzte Suppression.
+    async fn int11_assert_cancelled_and_blocked(pool: &sqlx::SqlitePool) {
+        let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .expect("status");
+        assert_eq!(status, "CANCELLED");
+        assert_eq!(tombstone_count(pool).await, 1, "Tombstone der Quelle");
+        let suppressed: Option<String> = sqlx::query_scalar(
+            "SELECT suppressed_at FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("forward");
+        assert!(suppressed.is_some(), "Suppression am Forward");
+    }
+
+    /// Merkt sich je Nachricht, ob während des Versands ein Schreiber am
+    /// DB-Wechsel-Gate abgewiesen würde.
+    #[derive(Default)]
+    struct GateProbeSender {
+        /// (CANCEL-Nachricht, Gate für Schreiber belegt)
+        sent: std::sync::Mutex<Vec<(bool, bool)>>,
+    }
+
+    impl MailSender for GateProbeSender {
+        fn send<'a>(
+            &'a self,
+            msg: lettre::Message,
+        ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+            Box::pin(async move {
+                let is_cancel = String::from_utf8_lossy(&msg.formatted()).contains("method=CANCEL");
+                let blocked = crate::guards::DB_REPLACE_GATE.try_write().is_err();
+                self.sent.lock().unwrap().push((is_cancel, blocked));
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn int11_cancel_and_delete_blocks_db_replace() {
+        block_on(async {
+            let _serial = INT11_FLOW.lock().await;
+            let pool = int11_fixture().await;
+            let sender = GateProbeSender::default();
+            let emit = |_: &SendProgress| {};
+
+            cancel_and_delete_core(&pool, &emit, Some(&sender), None, 1, None)
+                .await
+                .expect("cancel and delete");
+
+            assert_eq!(
+                *sender.sent.lock().unwrap(),
+                vec![(true, true)],
+                "genau eine CANCEL-Nachricht, währenddessen kein DB-Wechsel möglich"
+            );
+            int11_assert_cancelled_and_blocked(&pool).await;
+        });
+    }
+
+    /// Rumpf der Funktion ab `signature` ohne Kommentarzeilen.
+    fn int11_body(src: &str, signature: &str) -> String {
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} fehlt"));
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("Funktionsende")];
+        let open = body.find("{\n").expect("Rumpfbeginn");
+        body[open + 2..]
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Ein zweiter Leser desselben Ablaufs verklemmt sich mit einem wartenden
+    /// Schreiber; deshalb genau einmal, ganz außen.
+    #[test]
+    fn int11_cancel_and_delete_enters_gate_once() {
+        let events = include_str!("events.rs").replace("\r\n", "\n");
+        let events = events
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production part");
+        let core = int11_body(events, "pub(crate) async fn cancel_and_delete_core(");
+        assert_eq!(
+            core.lines().next(),
+            Some("let _db_use = crate::guards::enter_db_use().await;"),
+            "erste Anweisung, benannt gebunden"
+        );
+        assert_eq!(core.matches("enter_db_use(").count(), 1);
+        assert!(!core.contains("drop(_db_use)"), "Guard bis zum Ende halten");
+
+        let mail = include_str!("mail.rs").replace("\r\n", "\n");
+        for (src, signature) in [
+            (events, "pub async fn cancel_and_delete_event("),
+            (events, "async fn delete_remote_resource("),
+            (events, "pub(crate) async fn try_delete_pushed_event_copy("),
+            (events, "pub(crate) async fn delete_source_for_cancelled("),
+            (mail.as_str(), "pub(crate) async fn send_cancel_core("),
+        ] {
+            assert!(
+                !int11_body(src, signature).contains("enter_db_use("),
+                "{signature} darf das Gate nicht selbst nehmen"
+            );
+        }
     }
 }
