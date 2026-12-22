@@ -2024,6 +2024,27 @@ pub(crate) async fn select_caldav_blocker_calendar_inner(
     calendar_path: &str,
     calendar_name: &str,
 ) -> Result<BlockerCleanupResponse> {
+    let old_path: String =
+        sqlx::query_scalar("SELECT caldav_blocker_calendar_path FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await?;
+    // D-11: derselbe Kalender -> kein Request, Push-Log und CTag bleiben. Nur
+    // der Anzeigename wird nachgezogen (in iCloud umbenannter Kalender).
+    if old_path == calendar_path {
+        sqlx::query("UPDATE settings SET caldav_blocker_calendar_name = ? WHERE id = 1")
+            .bind(calendar_name)
+            .execute(db)
+            .await?;
+        return Ok(BlockerCleanupResponse::default());
+    }
+
+    // Vor dem UPDATE: die Einstellungen muessen noch auf den alten Kalender zeigen.
+    let cleanup = cleanup_blocker_segments(db).await?;
+    // Verbliebene Zeilen gehoeren zum alten Kalender und fallen weg.
+    sqlx::query("DELETE FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')")
+        .execute(db)
+        .await?;
+
     sqlx::query(
         "UPDATE settings SET caldav_blocker_calendar_path = ?, caldav_blocker_calendar_name = ? WHERE id = 1",
     )
@@ -2034,16 +2055,120 @@ pub(crate) async fn select_caldav_blocker_calendar_inner(
     // D-14: anderer Blocker-Kalender -> der gespeicherte Blocker-CTag ist ungueltig.
     clear_ctag(db, CtagKind::Blockers).await?;
 
-    Ok(BlockerCleanupResponse::default())
+    Ok(cleanup)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// Raeumt die eigenen Segmente im noch eingestellten Blocker-Kalender ab. Ein
+/// Fehlschlag haelt den Aufrufer nicht auf (D-10): ohne nutzbare Verbindung
+/// (nicht verbunden, kein Blocker-Kalender, Passwort nicht lesbar) zaehlen alle
+/// Zeilen als verblieben. `Err` nur bei einem Fehler der lokalen Datenbank.
+async fn cleanup_blocker_segments(db: &sqlx::SqlitePool) -> Result<BlockerCleanupResponse> {
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
+    )
+    .fetch_one(db)
+    .await?;
+    // Nichts protokolliert -> Zugangsdaten gar nicht erst lesen.
+    if logged == 0 {
+        return Ok(BlockerCleanupResponse::default());
+    }
+    let all_remaining = BlockerCleanupResponse {
+        removed: 0,
+        remaining: logged as usize,
+    };
+
+    let (calendar_url, username, password) = match read_caldav_push_settings(db, "blocker").await {
+        Ok(Some(settings)) => settings,
+        Ok(None) => return Ok(all_remaining),
+        Err(e) => {
+            log::warn!("Sperrtermine nicht entfernt: {}", e);
+            return Ok(all_remaining);
+        }
+    };
+    let client = match caldav::client::build_caldav_client() {
+        Ok(client) => client,
+        Err(e) => {
+            log::warn!("Sperrtermine nicht entfernt: {}", e);
+            return Ok(all_remaining);
+        }
+    };
+    let remote = caldav::push::HttpPushRemote {
+        client: &client,
+        calendar_url: &calendar_url,
+        username: &username,
+        password: &password,
+    };
+    delete_own_blocker_segments(db, &remote, &calendar_url).await
+}
+
+/// Nach so vielen Fehlern in Folge wird nicht weiter versucht: ohne Netz wartet
+/// jeder Request bis zum Timeout des Clients (30 s).
+const MAX_DELETE_ERRORS_IN_A_ROW: usize = 3;
+
+/// SC3 (INT-10/INT-11), Entscheidung: Beim Wechsel des Blocker-Kalenders und
+/// beim Trennen werden die alten Segmente remote geloescht, Fehlschlaege werden
+/// als `remaining` gemeldet und halten den Vorgang nicht auf (D-10).
+///
+/// - Geloescht wird nur ueber `caldav_push_log`-Zeilen der Typen `blocker` und
+///   `blocker_segment`, nie nach UID-Muster oder Kalender-Listing (D-11).
+/// - Kopien von Terminen (`event`) bleiben liegen (D-14).
+/// - Zugangsdaten gehen nur an Adressen unterhalb von `base` (D-12). Zeilen mit
+///   anderer oder fehlender Adresse zaehlen als verblieben; auf die Fehlerfolge
+///   wirken sie nicht.
+/// - Verbliebene Eintraege werden spaeter nicht erneut geloescht: die Aufrufer
+///   verwerfen ihre Log-Zeilen. Als Sperrtermine kommen sie nicht zurueck
+///   (D-35, UID-Endung `@bandcal.app`).
 pub(crate) async fn delete_own_blocker_segments<R: caldav::push::PushRemote>(
-    _db: &sqlx::SqlitePool,
-    _remote: &R,
-    _base: &str,
+    db: &sqlx::SqlitePool,
+    remote: &R,
+    base: &str,
 ) -> Result<BlockerCleanupResponse> {
-    Ok(BlockerCleanupResponse::default())
+    let rows = sqlx::query(
+        "SELECT item_type, item_id, caldav_href FROM caldav_push_log \
+         WHERE item_type IN ('blocker', 'blocker_segment') ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    let base = caldav::push::normalize_calendar_base(base);
+
+    let mut removed = 0usize;
+    let mut errors_in_a_row = 0usize;
+    for row in &rows {
+        if errors_in_a_row >= MAX_DELETE_ERRORS_IN_A_ROW {
+            break;
+        }
+        let href: Option<String> = row.get("caldav_href");
+        if !href.is_some_and(|href| href_is_below(&href, &base)) {
+            continue;
+        }
+        let item_type: String = row.get("item_type");
+        let item_id: i64 = row.get("item_id");
+        match remote.delete_item(db, &item_type, item_id).await {
+            Ok(()) => {
+                removed += 1;
+                errors_in_a_row = 0;
+            }
+            Err(e) => {
+                errors_in_a_row += 1;
+                log::warn!("Sperrtermin {} nicht entfernt: {}", item_id, e);
+            }
+        }
+    }
+
+    Ok(BlockerCleanupResponse {
+        removed,
+        remaining: rows.len() - removed,
+    })
+}
+
+/// Liegt `href` unterhalb von `base`? Verglichen wird die Form, die wirklich
+/// versendet wird: `reqwest::Url` loest `..` und `%2e%2e` auf, ein reiner
+/// Praefixvergleich der Rohtexte liesse solche Adressen durch.
+fn href_is_below(href: &str, base: &str) -> bool {
+    match (reqwest::Url::parse(href), reqwest::Url::parse(base)) {
+        (Ok(href), Ok(base)) => href.as_str().starts_with(base.as_str()),
+        _ => false,
+    }
 }
 
 /// Disconnect CalDAV: clear all cached data and reset settings.
