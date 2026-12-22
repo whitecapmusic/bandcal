@@ -1992,6 +1992,37 @@ pub(crate) async fn sync_caldav_run_at(
 /// Only imports events that have no entry in icloud_event_forwards yet.
 /// Assigns all active members and creates forward tracking snapshots.
 async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
+    let (account, rows) = auto_import_candidates(db).await?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    // Fetch all active member IDs once
+    let member_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM members WHERE active = 1")
+        .fetch_all(db)
+        .await?;
+
+    let mut count = 0usize;
+
+    for row in &rows {
+        if import_one_candidate(db, &account, &member_ids, row).await {
+            count += 1;
+        }
+    }
+
+    log::info!(
+        "Auto-Import: {} neue iCloud-Events als BandCal-Gigs importiert",
+        count
+    );
+    Ok(count)
+}
+
+/// Kandidaten des Auto-Imports samt aktuellem Konto, ausserhalb jeder
+/// Transaktion gelesen.
+async fn auto_import_candidates(
+    db: &sqlx::SqlitePool,
+) -> Result<(String, Vec<sqlx::sqlite::SqliteRow>)> {
     // Find iCloud events not yet forwarded to BandCal.
     // CAL-09: UIDs of forwards detached by a calendar switch are excluded too
     // (icloud_uid is NOT NULL, so the NOT IN has no NULL trap).
@@ -2016,97 +2047,94 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
     .fetch_all(db)
     .await?;
 
-    if rows.is_empty() {
-        return Ok(0);
-    }
+    Ok((account, rows))
+}
 
-    // Fetch all active member IDs once
-    let member_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM members WHERE active = 1")
-        .fetch_all(db)
-        .await?;
+/// Legt aus einem Kandidaten den BandCal-Termin an. `true`, wenn er committet ist.
+async fn import_one_candidate(
+    db: &sqlx::SqlitePool,
+    _account: &str,
+    member_ids: &[i64],
+    row: &sqlx::sqlite::SqliteRow,
+) -> bool {
+    let icloud_id: i64 = row.get("id");
+    let etag: Option<String> = row.get("etag");
+    let title: String = row.get("title");
+    let start_at: String = row.get("start_at");
+    let end_at: String = row.get("end_at");
+    let location: Option<String> = row.get("location");
+    let description: Option<String> = row.get("description");
+    let all_day: bool = row.get("all_day");
 
-    let mut count = 0usize;
+    // Generate a new UID for the BandCal event
+    let uid = uuid::Uuid::new_v4().to_string();
 
-    for row in &rows {
-        let icloud_id: i64 = row.get("id");
-        let etag: Option<String> = row.get("etag");
-        let title: String = row.get("title");
-        let start_at: String = row.get("start_at");
-        let end_at: String = row.get("end_at");
-        let location: Option<String> = row.get("location");
-        let description: Option<String> = row.get("description");
-        let all_day: bool = row.get("all_day");
+    // Open a per-event transaction so the row is all-or-nothing:
+    // event INSERT + member assignments + forward anchor commit together.
+    // A failed begin() must not abort the whole import.
+    let mut tx = match db.begin().await {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!(
+                "Auto-Import: Transaktion fuer '{}' konnte nicht gestartet werden: {}",
+                title,
+                e
+            );
+            return false;
+        }
+    };
 
-        // Generate a new UID for the BandCal event
-        let uid = uuid::Uuid::new_v4().to_string();
-
-        // Open a per-event transaction so the row is all-or-nothing:
-        // event INSERT + member assignments + forward anchor commit together.
-        // A failed begin() must not abort the whole import.
-        let mut tx = match db.begin().await {
-            Ok(t) => t,
-            Err(e) => {
-                log::warn!(
-                    "Auto-Import: Transaktion fuer '{}' konnte nicht gestartet werden: {}",
-                    title,
-                    e
-                );
-                continue;
-            }
-        };
-
-        // Create BandCal event (Gig, TENTATIVE, preserve all_day from iCloud)
-        let insert_result = sqlx::query(
-            "INSERT INTO events (title, location, description, start_at, end_at, \
+    // Create BandCal event (Gig, TENTATIVE, preserve all_day from iCloud)
+    let insert_result = sqlx::query(
+        "INSERT INTO events (title, location, description, start_at, end_at, \
              event_type, all_day, status, sequence, uid) \
              VALUES (?, ?, ?, ?, ?, 'Gig', ?, 'TENTATIVE', 0, ?)",
-        )
-        .bind(&title)
-        .bind(&location)
-        .bind(&description)
-        .bind(&start_at)
-        .bind(&end_at)
-        .bind(all_day)
-        .bind(&uid)
-        .execute(&mut *tx)
-        .await;
+    )
+    .bind(&title)
+    .bind(&location)
+    .bind(&description)
+    .bind(&start_at)
+    .bind(&end_at)
+    .bind(all_day)
+    .bind(&uid)
+    .execute(&mut *tx)
+    .await;
 
-        let new_event_id = match insert_result {
-            Ok(r) => r.last_insert_rowid(),
-            Err(e) => {
-                log::warn!(
-                    "Auto-Import: Event '{}' konnte nicht erstellt werden: {}",
-                    title,
-                    e
-                );
-                let _ = tx.rollback().await;
-                continue;
-            }
-        };
-
-        // Assign all active members. Any failure rolls back the whole row.
-        let mut member_ok = true;
-        for member_id in &member_ids {
-            if let Err(e) = sqlx::query(
-                "INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, ?)",
-            )
-            .bind(new_event_id)
-            .bind(member_id)
-            .execute(&mut *tx)
-            .await
-            {
-                log::warn!("Auto-Import: Mitglied-Zuweisung fehlgeschlagen: {}", e);
-                member_ok = false;
-                break;
-            }
-        }
-        if !member_ok {
+    let new_event_id = match insert_result {
+        Ok(r) => r.last_insert_rowid(),
+        Err(e) => {
+            log::warn!(
+                "Auto-Import: Event '{}' konnte nicht erstellt werden: {}",
+                title,
+                e
+            );
             let _ = tx.rollback().await;
-            continue;
+            return false;
         }
+    };
 
-        // Create forward tracking snapshot (the only dedup anchor).
-        if let Err(e) = sqlx::query(
+    // Assign all active members. Any failure rolls back the whole row.
+    let mut member_ok = true;
+    for member_id in member_ids {
+        if let Err(e) =
+            sqlx::query("INSERT OR IGNORE INTO event_members (event_id, member_id) VALUES (?, ?)")
+                .bind(new_event_id)
+                .bind(member_id)
+                .execute(&mut *tx)
+                .await
+        {
+            log::warn!("Auto-Import: Mitglied-Zuweisung fehlgeschlagen: {}", e);
+            member_ok = false;
+            break;
+        }
+    }
+    if !member_ok {
+        let _ = tx.rollback().await;
+        return false;
+    }
+
+    // Create forward tracking snapshot (the only dedup anchor).
+    if let Err(e) = sqlx::query(
             "INSERT INTO icloud_event_forwards \
              (icloud_event_id, bandcal_event_id, source_etag, source_title, \
               source_start_at, source_end_at, source_location, source_description) \
@@ -2129,23 +2157,16 @@ async fn auto_import_icloud_events(db: &sqlx::SqlitePool) -> Result<usize> {
         {
             log::warn!("Auto-Import: Forward-Tracking fuer '{}' fehlgeschlagen: {}", title, e);
             let _ = tx.rollback().await;
-            continue;
+            return false;
         }
 
-        // Commit the whole row; only count fully-durable imports.
-        if let Err(e) = tx.commit().await {
-            log::warn!("Auto-Import: Commit fuer '{}' fehlgeschlagen: {}", title, e);
-            continue;
-        }
-
-        count += 1;
+    // Commit the whole row; only count fully-durable imports.
+    if let Err(e) = tx.commit().await {
+        log::warn!("Auto-Import: Commit fuer '{}' fehlgeschlagen: {}", title, e);
+        return false;
     }
 
-    log::info!(
-        "Auto-Import: {} neue iCloud-Events als BandCal-Gigs importiert",
-        count
-    );
-    Ok(count)
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -17328,5 +17349,136 @@ mod tests {
         assert!(src[start..start + len]
             .lines()
             .any(|line| line.trim() == entry));
+    }
+
+    // ----- 10-17 (D-23/D-37, SC6): Auto-Import und Weiterleiten -----
+
+    /// Fuehrt den Import schon geladener Kandidaten aus und zaehlt die Treffer.
+    macro_rules! sc6_import_loaded {
+        ($pool:expr, $account:expr, $rows:expr) => {{
+            let members: Vec<i64> = sqlx::query_scalar("SELECT id FROM members WHERE active = 1")
+                .fetch_all($pool)
+                .await
+                .expect("active members");
+            let mut imported = 0usize;
+            for row in $rows {
+                if import_one_candidate($pool, $account, &members, row).await {
+                    imported += 1;
+                }
+            }
+            imported
+        }};
+    }
+
+    #[test]
+    fn sc6_import_after_manual_forward_creates_nothing() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+            let (account, rows) = auto_import_candidates(&pool).await.expect("candidates");
+            assert_eq!(rows.len(), 1);
+
+            create_event_from_icloud_inner(&pool, 1, sc6c_fields())
+                .await
+                .expect("manual");
+
+            assert_eq!(sc6_import_loaded!(&pool, &account, &rows), 0);
+            assert_eq!(count_table(&pool, "events").await, 1);
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+        });
+    }
+
+    #[test]
+    fn sc6_manual_forward_after_import_is_rejected() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+            assert_eq!(auto_import_icloud_events(&pool).await.expect("import"), 1);
+
+            let err = create_event_from_icloud_inner(&pool, 1, sc6c_fields())
+                .await
+                .expect_err("schon importiert");
+
+            assert!(
+                err.to_string().contains("bereits in BandCal übernommen"),
+                "{err}"
+            );
+            assert_eq!(count_table(&pool, "events").await, 1);
+        });
+    }
+
+    /// Die Sperre muss im INSERT selbst greifen, auch mit bekanntem Konto.
+    #[test]
+    fn sc6_import_block_written_after_load_wins() {
+        block_on(async {
+            for (principal, blocked_for, expected) in [
+                ("", "", 0),
+                ("/1/principal/", "/1/principal/", 0),
+                ("/1/principal/", "/2/principal/", 1),
+            ] {
+                let pool = sc6c_setup().await;
+                sc6_set_principal(&pool, principal).await;
+                let (account, rows) = auto_import_candidates(&pool).await.expect("candidates");
+                assert_eq!(rows.len(), 1);
+
+                sqlx::query("INSERT INTO icloud_import_blocks (icloud_uid, account) VALUES (?, ?)")
+                    .bind("ic-a")
+                    .bind(blocked_for)
+                    .execute(&pool)
+                    .await
+                    .expect("block");
+
+                let case = format!("{principal} / {blocked_for}");
+                assert_eq!(
+                    sc6_import_loaded!(&pool, &account, &rows),
+                    expected,
+                    "{case}"
+                );
+                assert_eq!(
+                    count_table(&pool, "events").await,
+                    expected as i64,
+                    "{case}"
+                );
+            }
+        });
+    }
+
+    /// Verhalten des Imports: Gig als Option, alle aktiven Mitglieder, Werte
+    /// und Snapshot aus der iCloud-Zeile.
+    #[test]
+    fn sc6_import_creates_gig_for_all_active_members() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+
+            assert_eq!(auto_import_icloud_events(&pool).await.expect("import"), 1);
+
+            let row = sqlx::query("SELECT * FROM events")
+                .fetch_one(&pool)
+                .await
+                .expect("event");
+            let text = |column: &str| row.get::<String, _>(column);
+            assert_eq!(text("title"), "Quelle");
+            assert_eq!(text("event_type"), "Gig");
+            assert_eq!(text("status"), "TENTATIVE");
+            assert_eq!(text("start_at"), SC6C_START);
+            assert_eq!(text("end_at"), SC6C_END);
+            assert_eq!(text("location"), "Ort iCloud");
+            assert_eq!(text("description"), "Text iCloud");
+            assert_eq!(row.get::<Option<String>, _>("manager_notes"), None);
+            assert_eq!(row.get::<i64, _>("sequence"), 0);
+            assert_eq!(row.get::<i64, _>("all_day"), 0);
+            assert!(uuid::Uuid::parse_str(&text("uid")).is_ok(), "neue UUID");
+
+            let members: Vec<i64> =
+                sqlx::query_scalar("SELECT member_id FROM event_members ORDER BY member_id")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("members");
+            assert_eq!(members, vec![1, 2]);
+            let snapshot: (String, String) =
+                sqlx::query_as("SELECT source_etag, source_title FROM icloud_event_forwards")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("snapshot");
+            assert_eq!(snapshot, ("etag-1".to_string(), "Quelle".to_string()));
+        });
     }
 }
