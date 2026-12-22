@@ -17397,4 +17397,496 @@ mod tests {
             assert_eq!(snapshot, ("etag-1".to_string(), "Quelle".to_string()));
         });
     }
+
+    // ----- INT-11 / D-21: changes made while a sync is running -----
+
+    /// What the user does in BandCal while a PUT is in flight.
+    enum MidPush {
+        DeleteEvent(i64),
+        CancelEvent(i64),
+        CreateBlocker {
+            member_id: i64,
+            start: &'static str,
+            end: &'static str,
+        },
+        DeleteBlocker(i64),
+    }
+
+    /// `FakeRemote` plus one database change during the first PUT. `on_server`
+    /// is what the fake calendar holds, kept apart from `caldav_push_log`.
+    struct MidPushRemote {
+        inner: FakeRemote,
+        change: std::sync::Mutex<Option<MidPush>>,
+        on_server: std::sync::Mutex<std::collections::BTreeSet<(String, i64)>>,
+    }
+
+    impl MidPushRemote {
+        fn new(change: MidPush) -> Self {
+            Self {
+                inner: FakeRemote::new(),
+                change: std::sync::Mutex::new(Some(change)),
+                on_server: Default::default(),
+            }
+        }
+
+        fn on_server(&self, item_type: &str) -> Vec<i64> {
+            self.on_server
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| t == item_type)
+                .map(|(_, id)| *id)
+                .collect()
+        }
+
+        fn change_is_pending(&self) -> bool {
+            self.change.lock().unwrap().is_some()
+        }
+
+        /// Runs the change once, through the functions the commands use.
+        async fn apply_change(&self, db: &sqlx::SqlitePool) {
+            let change = self.change.lock().unwrap().take();
+            match change {
+                None => {}
+                Some(MidPush::DeleteEvent(id)) => {
+                    crate::commands::events::delete_event_hard_inner(db, id)
+                        .await
+                        .expect("delete event mid-push");
+                }
+                Some(MidPush::CancelEvent(id)) => {
+                    assert!(crate::commands::mail::validate_and_flip_cancel(db, id)
+                        .await
+                        .expect("cancel event mid-push"));
+                }
+                Some(MidPush::CreateBlocker {
+                    member_id,
+                    start,
+                    end,
+                }) => d21_create_blocker(db, member_id, start, end).await,
+                Some(MidPush::DeleteBlocker(id)) => {
+                    crate::commands::blockers::delete_blocker_inner(db, id, false, None)
+                        .await
+                        .expect("delete blocker mid-push");
+                }
+            }
+        }
+    }
+
+    impl caldav::push::PushRemote for MidPushRemote {
+        async fn put_segment(
+            &self,
+            db: &sqlx::SqlitePool,
+            seg_hash: i64,
+            uid: &str,
+            summary: &str,
+            start: &str,
+            end: &str,
+            all_day: bool,
+        ) -> std::result::Result<(), String> {
+            self.apply_change(db).await;
+            self.inner
+                .put_segment(db, seg_hash, uid, summary, start, end, all_day)
+                .await?;
+            self.on_server
+                .lock()
+                .unwrap()
+                .insert(("blocker_segment".to_string(), seg_hash));
+            Ok(())
+        }
+
+        async fn put_event(
+            &self,
+            db: &sqlx::SqlitePool,
+            event: &Event,
+            ics_body: &str,
+            content_hash: &str,
+        ) -> std::result::Result<(), String> {
+            self.apply_change(db).await;
+            self.inner
+                .put_event(db, event, ics_body, content_hash)
+                .await?;
+            self.on_server
+                .lock()
+                .unwrap()
+                .insert(("event".to_string(), event.id));
+            Ok(())
+        }
+
+        async fn delete_item(
+            &self,
+            db: &sqlx::SqlitePool,
+            item_type: &str,
+            item_id: i64,
+        ) -> std::result::Result<(), String> {
+            self.inner.delete_item(db, item_type, item_id).await?;
+            self.on_server
+                .lock()
+                .unwrap()
+                .remove(&(item_type.to_string(), item_id));
+            Ok(())
+        }
+    }
+
+    async fn d21_logged_ids(pool: &sqlx::SqlitePool, item_type: &str) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT item_id FROM caldav_push_log WHERE item_type = ? ORDER BY item_id",
+        )
+        .bind(item_type)
+        .fetch_all(pool)
+        .await
+        .expect("push_log ids")
+    }
+
+    /// Two events; `change` hits event 2 during the PUT of event 1, while the
+    /// run still holds event 2 in its selection and therefore PUTs it.
+    ///
+    /// The orphan phase comes after the PUT loop, so an undisturbed run already
+    /// removes that copy again. In the second variant the user cancels the sync
+    /// after the last PUT: the copy stays and the next run has to remove it.
+    async fn event_push_heals_after(change: fn(i64) -> MidPush) {
+        for stopped_before_cleanup in [false, true] {
+            let pool = setup_pool().await;
+            cal13_seed_events(&pool, 2).await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut remote = MidPushRemote::new(change(2));
+            if stopped_before_cleanup {
+                remote.inner.cancel_after_puts = Some((2, cancel.clone()));
+            }
+
+            let events = load_events_for_push(&pool).await.expect("load events");
+            let first = run_event_push(&pool, &remote, &events, CAL13_BASE, false, &cancel, None)
+                .await
+                .expect("first run");
+            assert!(!remote.change_is_pending(), "the change ran mid-push");
+            assert_eq!(
+                remote.inner.event_put_ids(),
+                vec![1, 2],
+                "the running push still sends event 2"
+            );
+            assert_eq!(first.cancelled, stopped_before_cleanup);
+            let left: Vec<i64> = if stopped_before_cleanup {
+                vec![1, 2]
+            } else {
+                vec![1]
+            };
+            assert_eq!(remote.on_server("event"), left, "after the first run");
+
+            // Next run: selection loaded anew.
+            let calls_before = remote.inner.calls().len();
+            let events = load_events_for_push(&pool).await.expect("load events");
+            let not_cancelled = Arc::new(AtomicBool::new(false));
+            let second = run_event_push(
+                &pool,
+                &remote,
+                &events,
+                CAL13_BASE,
+                false,
+                &not_cancelled,
+                None,
+            )
+            .await
+            .expect("second run");
+
+            let expected: Vec<FakeCall> = if stopped_before_cleanup {
+                vec![FakeCall::Delete("event".to_string(), 2)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(remote.inner.calls()[calls_before..], expected[..]);
+            assert!(second.errors.is_empty(), "{:?}", second.errors);
+            assert_eq!(remote.on_server("event"), vec![1]);
+            assert_eq!(d21_logged_ids(&pool, "event").await, vec![1]);
+        }
+    }
+
+    /// The hard delete takes the process-wide send lock inside the PUT: fail
+    /// instead of hanging if the push ever held that lock or a pool connection.
+    fn d21_bounded<F: std::future::Future<Output = ()>>(flow: F) {
+        block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(60), flow)
+                .await
+                .expect("the push must not block the change");
+        });
+    }
+
+    /// INT-11 / D-21: hard delete during the event push.
+    #[test]
+    fn d21_event_deleted_during_push_is_cleaned_up() {
+        d21_bounded(event_push_heals_after(MidPush::DeleteEvent));
+    }
+
+    /// INT-11 / D-21: cancel during the event push.
+    #[test]
+    fn d21_event_cancelled_during_push_is_cleaned_up() {
+        d21_bounded(event_push_heals_after(MidPush::CancelEvent));
+    }
+
+    /// INT-11 / D-21: a cancel that lands while the iCloud changes are applied.
+    /// All rows are loaded up front; a TEMP trigger cancels event 2 (the way
+    /// `apply_cancel_status_flip` writes it) as soon as event 1 is updated.
+    #[test]
+    fn d21_cancel_during_apply_changes_wins() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (start, end) = ("2026-06-01T18:00:00.000Z", "2026-06-01T22:00:00.000Z");
+            for id in [1i64, 2] {
+                insert_event(&pool, id, "CONFIRMED", "Alt", start, end, 0).await;
+                let uid = format!("extern-{id}@example.com");
+                insert_icloud(&pool, id, &uid, "Neu", start, end, "etag-2").await;
+                insert_forward(&pool, id, id, "Alt", start, end, "etag-1", false).await;
+            }
+            sqlx::query(
+                "CREATE TEMP TRIGGER d21_cancel_second AFTER UPDATE OF title ON events \
+                 WHEN NEW.id = 1 BEGIN \
+                   UPDATE events SET status = 'CANCELLED', sequence = sequence + 1, \
+                   updated_at = datetime('now') WHERE id = 2 AND status != 'CANCELLED'; \
+                 END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let now = chrono::DateTime::parse_from_rfc3339("2026-05-25T12:00:00Z")
+                .expect("now")
+                .with_timezone(&chrono::Utc);
+            let (modified, cancelled, warnings) = apply_icloud_changes_inner_at(&pool, now)
+                .await
+                .expect("apply");
+
+            let event = |id: i64| {
+                sqlx::query_as::<_, (String, String, i64)>(
+                    "SELECT title, status, sequence FROM events WHERE id = ?",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+            };
+            assert_eq!(
+                event(1).await.expect("event 1"),
+                ("Neu".to_string(), "CONFIRMED".to_string(), 1)
+            );
+            // Sequence 1 comes from the cancel alone.
+            assert_eq!(
+                event(2).await.expect("event 2"),
+                ("Alt".to_string(), "CANCELLED".to_string(), 1)
+            );
+            assert_eq!((modified, cancelled), (1, 0));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            // The loop did reach row 2: its snapshot is refreshed.
+            let snapshot: String = sqlx::query_scalar(
+                "SELECT source_title FROM icloud_event_forwards WHERE bandcal_event_id = 2",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("snapshot");
+            assert_eq!(snapshot, "Neu");
+        });
+    }
+
+    async fn d21_create_blocker(db: &sqlx::SqlitePool, member_id: i64, start: &str, end: &str) {
+        crate::commands::blockers::create_blocker_inner(
+            db,
+            vec![member_id],
+            "Urlaub".to_string(),
+            None,
+            None,
+            start.to_string(),
+            end.to_string(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("create blocker");
+    }
+
+    async fn d21_pool_with_members() -> sqlx::SqlitePool {
+        let pool = setup_pool().await;
+        sqlx::query(
+            "INSERT INTO members (id, name, email, active) VALUES \
+             (1, 'Anna Ahorn', 'm1@test.local', 1), (2, 'Bert Birke', 'm2@test.local', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("members");
+        pool
+    }
+
+    /// Selection and segments as the blocker push computes them. The mapping
+    /// from row to segment input is inline in `push_blockers_to_caldav_inner`
+    /// (no shared helper), so it is repeated here.
+    async fn d21_current_segments(pool: &sqlx::SqlitePool) -> Vec<caldav::push::Segment> {
+        let inputs: Vec<(String, String, String, bool)> = fetch_push_blocker_rows(pool)
+            .await
+            .expect("blocker rows")
+            .iter()
+            .map(|row| {
+                (
+                    row.get("start_at"),
+                    row.get("end_at"),
+                    caldav::push::derive_initials(&row.get::<String, _>("member_name")),
+                    row.get::<i64, _>("all_day") == 1,
+                )
+            })
+            .collect();
+        caldav::push::compute_segments(&inputs)
+    }
+
+    fn d21_segment_ids(segments: &[caldav::push::Segment]) -> Vec<i64> {
+        let mut ids: Vec<i64> = segments
+            .iter()
+            .map(|s| caldav::push::compute_segment_hash(&s.start, &s.end, &s.initials, s.all_day))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Recomputes the segments from the database and runs the segment push.
+    async fn d21_segment_run(
+        pool: &sqlx::SqlitePool,
+        remote: &MidPushRemote,
+    ) -> PushCaldavResponse {
+        let segments = d21_current_segments(pool).await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let response = run_segment_push(pool, remote, &segments, false, &cancel, None)
+            .await
+            .expect("run_segment_push");
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        response
+    }
+
+    /// INT-11 / D-21: a blocker created during the blocker push. It overlaps the
+    /// one being pushed, so the next run splits the old segment and drops it.
+    #[test]
+    fn d21_blocker_created_during_push_is_pushed_next_run() {
+        block_on(async {
+            let pool = d21_pool_with_members().await;
+            d21_create_blocker(&pool, 1, "2099-06-01T18:00:00Z", "2099-06-01T22:00:00Z").await;
+            let remote = MidPushRemote::new(MidPush::CreateBlocker {
+                member_id: 2,
+                start: "2099-06-01T20:00:00Z",
+                end: "2099-06-01T23:00:00Z",
+            });
+
+            d21_segment_run(&pool, &remote).await;
+            assert!(!remote.change_is_pending(), "the change ran mid-push");
+            let stale = remote.on_server("blocker_segment");
+            assert_eq!(stale.len(), 1, "only Anna's segment: {stale:?}");
+
+            let second = d21_segment_run(&pool, &remote).await;
+            let expected = d21_segment_ids(&d21_current_segments(&pool).await);
+            assert_eq!(expected.len(), 3, "Anna alone, both, Bert alone");
+            assert_eq!((second.pushed, second.deleted), (3, 1));
+            assert_eq!(remote.on_server("blocker_segment"), expected);
+            assert_eq!(d21_logged_ids(&pool, "blocker_segment").await, expected);
+        });
+    }
+
+    /// INT-11 / D-21: a blocker deleted during the blocker push. The running
+    /// push still sends its segment; the next run removes it.
+    #[test]
+    fn d21_blocker_deleted_during_push_is_removed_next_run() {
+        block_on(async {
+            let pool = d21_pool_with_members().await;
+            d21_create_blocker(&pool, 1, "2099-06-01T18:00:00Z", "2099-06-01T20:00:00Z").await;
+            d21_create_blocker(&pool, 2, "2099-06-01T21:00:00Z", "2099-06-01T23:00:00Z").await;
+            let second_blocker: i64 =
+                sqlx::query_scalar("SELECT id FROM blockers WHERE member_id = 2")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("blocker id");
+            let remote = MidPushRemote::new(MidPush::DeleteBlocker(second_blocker));
+
+            d21_segment_run(&pool, &remote).await;
+            assert!(!remote.change_is_pending(), "the change ran mid-push");
+            assert_eq!(
+                remote.on_server("blocker_segment").len(),
+                2,
+                "the running push still sends the deleted blocker's segment"
+            );
+
+            let second = d21_segment_run(&pool, &remote).await;
+            let expected = d21_segment_ids(&d21_current_segments(&pool).await);
+            assert_eq!(expected.len(), 1);
+            assert_eq!((second.pushed, second.deleted), (0, 1));
+            assert_eq!(remote.on_server("blocker_segment"), expected);
+            assert_eq!(d21_logged_ids(&pool, "blocker_segment").await, expected);
+        });
+    }
+
+    /// INT-11 / D-15: saving and deleting stay possible during a sync. Neither
+    /// the commands nor the functions they call may take the sync guard.
+    #[test]
+    fn d15_mutations_have_no_sync_guard() {
+        fn production(src: &str) -> String {
+            let src = src.replace("\r\n", "\n");
+            match src.find("#[cfg(test)]\nmod tests") {
+                Some(i) => src[..i].to_string(),
+                None => src,
+            }
+        }
+        /// The function starting at `marker`, without comment lines.
+        fn body(src: &str, marker: &str) -> String {
+            let start = src
+                .find(marker)
+                .unwrap_or_else(|| panic!("{marker} present"));
+            let rest = &src[start..];
+            rest[..rest.find("\n}\n").expect("end of function")]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        // Positive control: the same extraction finds the guard of a sync command.
+        let caldav_src = production(include_str!("caldav.rs"));
+        assert!(body(&caldav_src, "pub async fn push_events_to_caldav(")
+            .contains("try_begin_cancellable"));
+
+        let events = production(include_str!("events.rs"));
+        let members = production(include_str!("members.rs"));
+        let blockers = production(include_str!("blockers.rs"));
+        let mutations: [(&str, &[&str]); 3] = [
+            (
+                &events,
+                &[
+                    "pub async fn create_event(",
+                    "async fn create_event_inner(",
+                    "pub async fn update_event(",
+                    "async fn update_event_inner(",
+                    "pub async fn update_event_status(",
+                    "async fn update_event_status_inner(",
+                    "pub async fn delete_event(",
+                    "async fn delete_event_hard_inner(",
+                    "async fn finish_hard_delete(",
+                ],
+            ),
+            (
+                &members,
+                &[
+                    "pub async fn update_member(",
+                    "async fn update_member_inner(",
+                    "pub async fn delete_member(",
+                    "async fn delete_member_inner(",
+                ],
+            ),
+            (
+                &blockers,
+                &[
+                    "pub async fn create_blocker(",
+                    "async fn create_blocker_inner(",
+                    "pub async fn update_blocker(",
+                    "pub async fn delete_blocker(",
+                    "async fn delete_blocker_inner(",
+                ],
+            ),
+        ];
+        for (src, markers) in mutations {
+            for marker in markers {
+                assert!(
+                    !body(src, marker).contains("try_begin"),
+                    "{marker} must not take the sync guard"
+                );
+            }
+        }
+    }
 }
