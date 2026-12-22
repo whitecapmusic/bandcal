@@ -1,29 +1,83 @@
 //! INT-10: Sperren für Abläufe, die die Datenbankdatei ersetzen oder die
 //! CalDAV-Einstellungen ändern.
 
-use crate::{db::AppState, error::Result};
+//!
+//! Reihenfolge überall: Sync-Guard (try), DB-Wechsel-Gate, Sendesperre
+//! (D-03). Die Sendesperre wird nie nach einem `begin()` genommen, sonst droht
+//! ein Deadlock mit `close()`, das ohne Timeout auf alle Verbindungen wartet
+//! (D-04).
+
+use crate::{
+    commands::mail::acquire_send_lock,
+    db::AppState,
+    error::{AppError, Result},
+};
 use std::time::Duration;
+use tokio::sync::{MutexGuard, OwnedMutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+const SYNC_BUSY: &str =
+    "Es läuft gerade ein Sync — bitte warten oder abbrechen und dann erneut versuchen";
+const SEND_BUSY: &str = "Es werden gerade E-Mails versendet oder Termine gelöscht — bitte kurz warten und dann erneut versuchen";
 
 /// Wie lange ein DB-Wechsel auf Versand und laufende DB-Nutzung wartet, bevor
 /// er ablehnt (D-03).
 pub(crate) const DB_REPLACE_LOCK_WAIT: Duration = Duration::from_secs(15);
 
-/// Alles, was ein DB-ersetzender Command bis zum Neustart halten muss.
-#[derive(Debug)]
-pub(crate) struct DbReplaceGuards {}
+/// Schreiber: ein DB-Wechsel. Leser: mehrstufige Abläufe, die währenddessen
+/// denselben Pool brauchen (`enter_db_use`).
+static DB_REPLACE_GATE: RwLock<()> = RwLock::const_new(());
 
-/// Durchreicher ohne Sperren (roter Lauf).
+/// Alles, was ein DB-ersetzender Command bis zum Neustart halten muss.
+/// Feldreihenfolge = Freigabereihenfolge, also umgekehrt zum Erwerb.
+#[derive(Debug)]
+pub(crate) struct DbReplaceGuards {
+    _send: MutexGuard<'static, ()>,
+    _gate: RwLockWriteGuard<'static, ()>,
+    _sync: OwnedMutexGuard<()>,
+}
+
+/// Sync-Guard ohne Warten; lehnt während eines laufenden Syncs ab (D-01).
+pub(crate) fn try_sync_guard(state: &AppState) -> Result<OwnedMutexGuard<()>> {
+    state
+        .try_begin_cancellable()
+        .ok_or_else(|| AppError::Other(SYNC_BUSY.to_string()))
+}
+
+/// Nimmt alle Sperren für einen DB-Wechsel. Gegen einen Sync wird nicht
+/// gewartet; Gate und Sendesperre müssen zusammen innerhalb von `wait` frei
+/// werden. Bei `Err` ist nichts mehr belegt und nichts geändert.
 pub(crate) async fn acquire_db_replace(
-    _state: &AppState,
-    _wait: Duration,
+    state: &AppState,
+    wait: Duration,
 ) -> Result<DbReplaceGuards> {
-    Ok(DbReplaceGuards {})
+    let sync = try_sync_guard(state)?;
+    let (gate, send) = tokio::time::timeout(wait, async {
+        let gate = DB_REPLACE_GATE.write().await;
+        let send = acquire_send_lock().await;
+        (gate, send)
+    })
+    .await
+    .map_err(|_| AppError::Other(SEND_BUSY.to_string()))?;
+
+    Ok(DbReplaceGuards {
+        _send: send,
+        _gate: gate,
+        _sync: sync,
+    })
+}
+
+/// Lese-Guard für mehrstufige Abläufe, die kein DB-Wechsel unterbrechen darf.
+/// Nie verschachteln: ein wartender Schreiber blockiert den zweiten Leser.
+// Erster Aufrufer außerhalb der Tests kommt mit Plan 10-10; dort entfällt das
+// `allow` wieder.
+#[allow(dead_code)]
+pub(crate) async fn enter_db_use() -> RwLockReadGuard<'static, ()> {
+    DB_REPLACE_GATE.read().await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::mail::acquire_send_lock;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
@@ -112,6 +166,12 @@ mod tests {
                     .await
                     .is_err(),
                 "kein Versand während des DB-Wechsels"
+            );
+            assert!(
+                tokio::time::timeout(SHORT_WAIT, enter_db_use())
+                    .await
+                    .is_err(),
+                "kein mehrstufiger DB-Ablauf während des DB-Wechsels"
             );
         });
     }

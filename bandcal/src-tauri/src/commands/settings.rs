@@ -271,11 +271,17 @@ pub async fn factory_reset(
     };
 
     // D-01/D-03: nicht gegen einen laufenden Sync oder Versand zurücksetzen.
-    let _guards = factory_reset_guards(&state, crate::guards::DB_REPLACE_LOCK_WAIT).await?;
+    let guards = factory_reset_guards(&state, crate::guards::DB_REPLACE_LOCK_WAIT).await?;
 
     // Close the SQLite pool FIRST -- releases WAL file locks on Windows.
     // Everything from here on runs with a dead pool (D-18).
     state.db.close().await;
+
+    // D-05: der Command kehrt mit Ok zurück, den Neustart löst erst das
+    // Frontend über `restart_app` aus. Bis dahin darf nichts gegen den toten
+    // Pool starten, deshalb bleiben die Sperren bis zum Prozessende belegt.
+    // Nur hier, nie in einem Helfer: Tests würden sonst dauerhaft blockieren.
+    std::mem::forget(guards);
 
     match classify_reset_result(perform_factory_reset_fs(&data_dir, custom_db.as_deref())) {
         ResetOutcome::Done => Ok(()),
