@@ -17,9 +17,11 @@ mod send_activity;
 
 use db::{setup_db, AppState, StartupError};
 use native_dialog::StartupChoice;
+use send_activity::CloseDecision;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::Manager;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 /// BEFUND-01: Zeigt das beim Start versteckte Hauptfenster `main`.
 ///
@@ -57,6 +59,51 @@ fn reveal_main_window(app: &tauri::AppHandle, reload: bool) -> Result<(), String
         log::warn!("Hauptfenster set_focus() fehlgeschlagen: {}", e);
     }
     Ok(())
+}
+
+/// D-24 / SC6: Fragt nach, bevor das Fenster während eines Mailversands
+/// schließt (X, Alt+F4). Läuft in der Ereignisschleife und darf deshalb nie
+/// blockieren. ESC und X im Dialog zählen als „Weiter senden“.
+///
+/// `destroy()` löst kein weiteres `CloseRequested` aus. Größe und Position
+/// sichert das Window-State-Plugin trotzdem: Es merkt sie sich beim ersten
+/// `CloseRequested` und schreibt sie beim Beenden.
+fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+        return;
+    };
+    let decision = send_activity::close_decision();
+    if decision == CloseDecision::Close {
+        return;
+    }
+    api.prevent_close();
+    if decision == CloseDecision::Ignore {
+        return;
+    }
+    let target = window.clone();
+    window
+        .dialog()
+        .message(
+            "BandCal verschickt gerade E-Mails. Wenn du jetzt schließt, bekommen manche \
+             Mitglieder ihre Mail vielleicht nicht oder später doppelt.",
+        )
+        .title("E-Mails werden noch versendet")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Trotzdem schließen".into(),
+            "Weiter senden".into(),
+        ))
+        .parent(window)
+        .show(move |confirmed| {
+            send_activity::dialog_closed();
+            if !confirmed {
+                return;
+            }
+            if let Err(e) = target.destroy() {
+                log::error!("Fenster konnte nicht geschlossen werden: {}", e);
+                target.app_handle().exit(0);
+            }
+        });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -245,6 +292,7 @@ pub fn run() {
 
             Ok(())
         })
+        .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             commands::settings::get_settings,
             commands::settings::reveal_password,

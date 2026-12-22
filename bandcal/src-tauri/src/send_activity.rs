@@ -87,12 +87,10 @@ pub(crate) fn begin_if(pending: usize) -> Option<SendMarker<'static>> {
     SEND_ACTIVITY.begin_if(pending)
 }
 
-#[allow(dead_code)] // Aufrufer folgt mit dem Fensterereignis (Task 2)
 pub(crate) fn close_decision() -> CloseDecision {
     SEND_ACTIVITY.close_decision()
 }
 
-#[allow(dead_code)] // Aufrufer folgt mit dem Fensterereignis (Task 2)
 pub(crate) fn dialog_closed() {
     SEND_ACTIVITY.dialog_closed();
 }
