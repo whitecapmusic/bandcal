@@ -2046,6 +2046,48 @@ pub(crate) async fn backup_overwrite_target(
     Ok(backup_path)
 }
 
+/// CR-01/D-08: sichert eine am Standardort liegende Datenbank als
+/// `bandcal.sqlite.bak-<ts>` und rotiert die Sicherungen. Läuft in
+/// `reset_db_path`, BEVOR der Pool schließt: ein Fehlschlag ist ein sauberes
+/// `Err`, nichts wurde verändert.
+///
+/// Ohne diese Sicherung würde `promote_part_file` eine am Standardort
+/// liegende, dem laufenden Prozess unbekannte Datenbank ersatzlos
+/// überschreiben. Das `BACKUP_PREFIX`-Schema ist bewusst dasselbe wie bei
+/// `import_database`: nur so ist die Sicherung über
+/// `list_backups`/`restore_backup` wiederherstellbar und wird rotiert. Sie
+/// schließt ein heißes WAL der Standard-DB ein (BEFUND-02,
+/// `copy_db_file_with_wal`).
+pub(crate) async fn backup_existing_default_db(data_dir: &std::path::Path) -> Result<()> {
+    let default_db = data_dir.join("bandcal.sqlite");
+    // Best-effort: der Datenordner kann in der Zwischenzeit verschwunden sein.
+    let _ = std::fs::create_dir_all(data_dir);
+    if !default_db.exists() {
+        return Ok(());
+    }
+
+    let backup_path = data_dir.join(format!(
+        "{}{}",
+        BACKUP_PREFIX,
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    copy_db_file_with_wal(&default_db, &backup_path)
+        .await
+        .map_err(|e| {
+            AppError::Other(format!(
+                "Sicherung der vorhandenen Standard-Datenbank fehlgeschlagen: {} -- Zurücksetzen abgebrochen",
+                e
+            ))
+        })?;
+    log::info!(
+        "Vorhandene Standard-Datenbank vor Zurücksetzen gesichert: {}",
+        backup_path.display()
+    );
+    // D-24: rotieren NACH dem Anlegen, exakt wie in import_database.
+    let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
+    Ok(())
+}
+
 /// CR-01: bündelt alles, was in `reset_db_path` VOR `state.db.close()`
 /// fehlschlagen darf -- das Zurückkopieren des aktuellen Datenstands an den
 /// Standardort (via `snapshot_db_to_part`) UND, falls dort bereits eine
@@ -2081,25 +2123,9 @@ pub(crate) async fn prepare_default_db_restore(
         ))
     })?;
 
-    if default_db.exists() {
-        let backup_path = data_dir.join(format!(
-            "{}{}",
-            BACKUP_PREFIX,
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
-        ));
-        if let Err(e) = copy_db_file_with_wal(&default_db, &backup_path).await {
-            let _ = std::fs::remove_file(&part);
-            return Err(AppError::Other(format!(
-                "Sicherung der vorhandenen Standard-Datenbank fehlgeschlagen: {} -- Zurücksetzen abgebrochen",
-                e
-            )));
-        }
-        log::info!(
-            "Vorhandene Standard-Datenbank vor Zurücksetzen gesichert: {}",
-            backup_path.display()
-        );
-        // D-24: rotieren NACH dem Anlegen, exakt wie in import_database.
-        let _ = rotate_import_backups(data_dir, BACKUP_KEEP);
+    if let Err(e) = backup_existing_default_db(data_dir).await {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
     }
 
     Ok(part)
@@ -4972,6 +4998,126 @@ mod tests {
             pool.close().await;
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn int10_reset_keeps_write_committed_during_move() {
+        block_on(async {
+            let data_dir = int10_dir("reset");
+            let default_db = data_dir.join("bandcal.sqlite");
+            // Kein gültiges SQLite: wird nur kopiert, so ist der Byte-Vergleich
+            // aussagekräftig.
+            std::fs::write(&default_db, b"ALTBESTAND").expect("write old target");
+            let source = data_dir.join("eigener-ort.sqlite");
+            let pool = wal_file_pool(&source).await;
+            let writer = spawn_continuous_writer(&pool);
+            writer.wait_for(20).await;
+
+            backup_existing_default_db(&data_dir)
+                .await
+                .expect("Sicherung");
+            // Die Sicherung braucht keinen geschlossenen Pool.
+            assert!(!pool.is_closed());
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 1, "genau eine Sicherung: {backups:?}");
+            assert_eq!(
+                std::fs::read(&backups[0].0).expect("read backup"),
+                b"ALTBESTAND"
+            );
+
+            let part = close_and_copy_db(&pool, &source, &default_db)
+                .await
+                .expect("Kopie");
+
+            let (confirmed, error) = writer.finish().await;
+            assert!(
+                matches!(error, sqlx::Error::PoolClosed),
+                "der Schreiber muss am geschlossenen Pool enden: {error}"
+            );
+            assert_all_confirmed_in(&part, &confirmed).await;
+
+            let _ = std::fs::remove_dir_all(&data_dir);
+        });
+    }
+
+    /// Rumpf des ersten Blocks hinter `head`, per Klammerzählung.
+    fn block_after<'a>(flat: &'a str, head: &str) -> &'a str {
+        let from = flat.find(head).unwrap_or_else(|| panic!("{head} fehlt"));
+        let open = from + flat[from..].find('{').expect("block start");
+        let mut depth = 0;
+        for (i, c) in flat[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                return &flat[open..=open + i];
+            }
+        }
+        panic!("{head}: Block ohne Ende");
+    }
+
+    #[test]
+    fn int10_no_err_after_close() {
+        let src = production_source();
+        let fns = functions(&src);
+        let no_err = |place: &str, section: &str| {
+            assert!(!section.contains('?'), "{place}: `?` nach close()");
+            assert!(
+                !section.contains("returnErr"),
+                "{place}: `return Err` nach close()"
+            );
+        };
+
+        // Quelle der Kopie ist immer die Datei, die der App-Pool geöffnet hat.
+        for (name, call) in [
+            (
+                "finish_db_path_change",
+                "close_and_copy_db(&state.db,&state.db_path,&new_db_path)",
+            ),
+            (
+                "reset_db_path",
+                "close_and_copy_db(&state.db,&state.db_path,&default_db)",
+            ),
+        ] {
+            let flat = compact(body_of(&fns, name));
+            let at = flat
+                .find(call)
+                .unwrap_or_else(|| panic!("{name}: {call} fehlt"));
+            let after = &flat[at..];
+            no_err(name, after);
+
+            // D-08: Config zuletzt.
+            let promote = after
+                .find("promote_part_file(")
+                .unwrap_or_else(|| panic!("{name}: Umbenennen fehlt"));
+            let config = after
+                .find("write_config(")
+                .unwrap_or_else(|| panic!("{name}: write_config fehlt"));
+            assert!(promote < config, "{name}: Config vor dem Umbenennen");
+            assert!(
+                !flat[..at]
+                    .contains("write_config(&data_dir,&crate::config::DbConfig{db_path:Some"),
+                "{name}: neue Config vor der Kopie"
+            );
+        }
+
+        let reset = compact(body_of(&fns, "reset_db_path"));
+        // D-08: die Sicherung des Ziels bricht sauber ab, bevor geschlossen wird.
+        let backup = reset
+            .find("backup_existing_default_db(&data_dir).await?;")
+            .expect("reset_db_path: Sicherung mit Abbruch fehlt");
+        assert!(
+            backup < reset.find("close_and_copy_db(").expect("close_and_copy_db"),
+            "Sicherung erst nach dem Schließen"
+        );
+        // Zweig „liegt schon am Standardort“: nur bis zum Ende dieses Zweigs.
+        let branch = block_after(&reset, "if!is_custom_db_path(");
+        let close = branch
+            .find(".close().await")
+            .expect("close im ersten Zweig");
+        no_err("reset_db_path (Standardort)", &branch[close..]);
     }
 
     #[test]
