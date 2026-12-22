@@ -8617,6 +8617,45 @@ END:VCALENDAR
         });
     }
 
+    /// D-21: Feed loeschen, waehrend sein Sync laeuft. Der Fremdschluessel
+    /// bricht den Lauf beim ersten INSERT ab, es bleibt kein Blocker zurueck.
+    #[test]
+    fn d21_feed_deleted_during_sync_leaves_no_blockers() {
+        const SECOND: &str = "UID:G\nDTSTART;TZID=Europe/Berlin:20980602T190000\nDTEND;TZID=Europe/Berlin:20980602T210000\nSUMMARY:Zukunft 2";
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_member_and_feed(&pool).await;
+            // 'all': mit dem Default 'all_day' fielen beide Termine weg, der
+            // INSERT und damit der Fremdschluessel wuerden nie erreicht.
+            crate::commands::feeds::update_member_feed_filter_inner(&pool, 10, "all".to_string())
+                .await
+                .expect("filter");
+            let feed = load_feed_10(&pool).await;
+
+            crate::commands::feeds::delete_member_feed_inner(&pool, 10)
+                .await
+                .expect("delete");
+            let result = ingest_fetched_v1(&pool, &feed, &[FUTURE_EVENING, SECOND]).await;
+
+            let blockers: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE feed_id = 10")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("blockers zaehlen");
+            assert_eq!(blockers, 0, "keine Blocker des geloeschten Feeds");
+            let feeds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds")
+                .fetch_one(&pool)
+                .await
+                .expect("feeds zaehlen");
+            assert_eq!(feeds, 0, "der Lauf legt den Feed nicht wieder an");
+            let err = result.expect_err("der Lauf endet mit einem Feed-Fehler");
+            assert!(
+                err.contains("Feed wurde waehrend des Syncs geloescht"),
+                "{err}"
+            );
+        });
+    }
+
     /// B-WR-02: ein 304 raeumt `last_error` ab, ruehrt `last_full_fetch_at`
     /// aber nicht an (HI-02-A-Invariante).
     #[test]
