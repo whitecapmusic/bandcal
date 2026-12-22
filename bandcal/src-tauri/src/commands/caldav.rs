@@ -519,7 +519,9 @@ async fn blocker_members_fingerprint(db: &sqlx::SqlitePool) -> Result<String> {
 /// CTag-Zustand den Schluessel der Vorversion, umgeht damit den CTag-Kurzschluss
 /// und leitet die Zeilen sofort neu ab, statt erst am Folgetag. Das Altformat ohne
 /// Versions-Segment (`ctag|fingerprint`) gilt implizit als Version 1.
-const BLOCKER_PULL_ALGO_VERSION: &str = "algo2";
+/// `algo3` (D-13/D-35): eigene Segmente werden jetzt an der UID-Endung erkannt;
+/// der einmalige volle Pull raeumt frueher zurueckgekehrte Segmente ab.
+const BLOCKER_PULL_ALGO_VERSION: &str = "algo3";
 
 /// Pull-Schluessel des Blocker-Kalenders: `ctag|fingerprint|version`. Der CTag
 /// meldet Aenderungen am Kalender, der Mitglieder-Fingerprint Aenderungen der
@@ -546,6 +548,41 @@ struct EventPullOutcome {
     /// true = der Abschnitt hat nicht alles abgeglichen (Abbruch, ausgesetzte
     /// Loesch-Erkennung, weiche Kaskaden-Fehler). Dann darf kein CTag gemerkt werden.
     incomplete: bool,
+}
+
+/// Upsert eines gepullten iCloud-Events in den Cache `icloud_events`. Liefert
+/// die Zahl der betroffenen Zeilen; 0 heisst: fuer die UID liegt ein
+/// Quell-Tombstone vor. Pruefung und Schreiben sind EIN Statement (D-18), ein
+/// Hard-Delete nach dem Laden der Tombstones kann die Quelle also nicht
+/// zurueckholen.
+async fn upsert_icloud_event(
+    db: &sqlx::SqlitePool,
+    event: &crate::caldav::types::ICloudEvent,
+) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "INSERT INTO icloud_events (uid, etag, href, title, start_at, end_at, location, description, all_day, raw_ics, last_synced_at) \
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, datetime('now') \
+         WHERE NOT EXISTS (SELECT 1 FROM caldav_source_tombstones WHERE icloud_uid = ?1) \
+         ON CONFLICT(uid) DO UPDATE SET \
+           etag=excluded.etag, href=excluded.href, title=excluded.title, \
+           start_at=excluded.start_at, end_at=excluded.end_at, \
+           location=excluded.location, description=excluded.description, \
+           all_day=excluded.all_day, raw_ics=excluded.raw_ics, \
+           last_synced_at=datetime('now')"
+    )
+    .bind(&event.uid)
+    .bind(&event.etag)
+    .bind(&event.href)
+    .bind(&event.title)
+    .bind(&event.start_at)
+    .bind(&event.end_at)
+    .bind(&event.location)
+    .bind(&event.description)
+    .bind(if event.all_day { 1i64 } else { 0i64 })
+    .bind(&event.raw_ics)
+    .execute(db)
+    .await?;
+    Ok(done.rows_affected())
 }
 
 /// REPORT + Upsert + Zombie-Reconciliation des Event-Kalenders. Unveraenderter
@@ -694,30 +731,13 @@ async fn pull_and_reconcile_events(
             continue;
         }
 
-        let result = sqlx::query(
-            "INSERT INTO icloud_events (uid, etag, href, title, start_at, end_at, location, description, all_day, raw_ics, last_synced_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) \
-             ON CONFLICT(uid) DO UPDATE SET \
-               etag=excluded.etag, href=excluded.href, title=excluded.title, \
-               start_at=excluded.start_at, end_at=excluded.end_at, \
-               location=excluded.location, description=excluded.description, \
-               all_day=excluded.all_day, raw_ics=excluded.raw_ics, \
-               last_synced_at=datetime('now')"
-        )
-        .bind(&event.uid)
-        .bind(&event.etag)
-        .bind(&event.href)
-        .bind(&event.title)
-        .bind(&event.start_at)
-        .bind(&event.end_at)
-        .bind(&event.location)
-        .bind(&event.description)
-        .bind(if event.all_day { 1i64 } else { 0i64 })
-        .bind(&event.raw_ics)
-        .execute(db)
-        .await;
+        let result = upsert_icloud_event(db, event).await;
 
         match result {
+            Ok(0) => log::info!(
+                "CalDAV Sync: Quelle {} durch Tombstone gesperrt, nicht gespeichert",
+                event.uid
+            ),
             Ok(_) => synced += 1,
             Err(e) => errors.push(format!("DB-Fehler für {}: {}", event.uid, e)),
         }
@@ -1964,6 +1984,10 @@ pub async fn select_caldav_calendar(
     })
 }
 
+/// Meldung der Verbindungs-Commands, die waehrend eines Syncs sofort ablehnen (D-01).
+const SYNC_RUNNING_MSG: &str =
+    "Es läuft gerade ein Sync — bitte warten oder abbrechen und dann erneut versuchen";
+
 /// Select a CalDAV calendar for blocker push (separate from the main event calendar).
 #[tauri::command]
 pub async fn select_caldav_blocker_calendar(
@@ -1971,6 +1995,10 @@ pub async fn select_caldav_blocker_calendar(
     calendar_path: String,
     calendar_name: String,
 ) -> Result<()> {
+    // D-01: bis zum Funktionsende halten; lehnt sofort ab, statt zu warten.
+    let _guard = state
+        .try_begin_cancellable()
+        .ok_or_else(|| AppError::Other(SYNC_RUNNING_MSG.to_string()))?;
     log::info!(
         "Blocker-Kalender ausgewaehlt: {} ({})",
         calendar_name,
@@ -1993,6 +2021,10 @@ pub async fn select_caldav_blocker_calendar(
 /// Disconnect CalDAV: clear all cached data and reset settings.
 #[tauri::command]
 pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<()> {
+    // D-01: kein Trennen mitten in einem Sync.
+    let _guard = state
+        .try_begin_cancellable()
+        .ok_or_else(|| AppError::Other(SYNC_RUNNING_MSG.to_string()))?;
     disconnect_caldav_inner(&state.db).await
 }
 
@@ -2097,13 +2129,16 @@ pub(crate) const CALDAV_BLOCKER_UPSERT_SQL: &str = "INSERT INTO blockers \
 /// iCloud-Zeile, die dieser Lauf nicht gestempelt hat (`last_seen_sync` anders
 /// oder NULL: Altzeilen vor Phase 7 fallen beim ersten sauberen Lauf) -- ersetzt
 /// das alte `feed_uid NOT IN raw_uids`, das jede `uid#start`-Zeile geloescht
-/// haette. Nur `source = 'caldav'`; eigene Push-Blocker bleiben ausgenommen.
-/// Einziger Parameter: die Generation dieses Laufs.
+/// haette. Nur `source = 'caldav'`; Zeilen mit UID im Push-Log bleiben
+/// ausgenommen, ausser sie enden auf `@bandcal.app`: eine iCloud-Zeile mit
+/// eigener Endung ist seit D-35 nie gewollt (D-13). `substr` statt LIKE, siehe
+/// [`CALDAV_BLOCKER_PROTECT_SQL`]. Einziger Parameter: die Generation dieses Laufs.
 pub(crate) const CALDAV_BLOCKER_STALE_DELETE_SQL: &str = "DELETE FROM blockers \
      WHERE source = 'caldav' \
      AND (last_seen_sync IS NULL OR last_seen_sync <> ?) \
-     AND feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log \
-                          WHERE item_type IN ('blocker', 'blocker_segment'))";
+     AND (substr(feed_uid, -12) = '@bandcal.app' \
+          OR feed_uid NOT IN (SELECT caldav_uid FROM caldav_push_log \
+                              WHERE item_type IN ('blocker', 'blocker_segment')))";
 
 /// 07-04 (D-06/D-11, F1a): Schutz-Stempel des Blocker-Pulls. Haelt die Zeilen
 /// einer UID, die der Lauf nicht lesen oder abbilden konnte (uebersprungener
@@ -2202,6 +2237,11 @@ struct MergedBlockerEntries {
 /// Synchroner Teil des Pulls (laeuft in `spawn_blocking`): Vorpruefung + Parse je
 /// Eintrag (SEC-02/D-09), eigene Push-Blocker auf der nackten UID verwerfen
 /// (D-04) und die uebrigen VEVENTs in EINEN Calendar sammeln (Q1).
+///
+/// Eigen ist eine UID, die das Push-Log kennt ODER die auf `@bandcal.app` endet
+/// (D-13/D-35): nach A->B->A oder Trennen und Neuverbinden kennt das Log
+/// zurueckgebliebene Segmente nicht mehr. Annahme: keine zweite Installation mit
+/// eigener Datenbank am selben Blocker-Kalender.
 fn merge_blocker_entries(
     entries: Vec<crate::caldav::client::RawEntry>,
     pushed_uids: &std::collections::HashSet<String>,
@@ -2251,7 +2291,7 @@ fn merge_blocker_entries(
                 continue;
             };
             has_uid_event = true;
-            if pushed_uids.contains(uid) {
+            if pushed_uids.contains(uid) || uid.ends_with("@bandcal.app") {
                 log::debug!(
                     "CalDAV Blocker-Sync: Ueberspringe eigenen Push-Blocker {}",
                     uid
@@ -3544,7 +3584,7 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
 /// Zeilen werden beim Kalenderwechsel geloescht und vom Orphan-Cleanup
 /// entfernt; ausserdem deckt er `item_type='event'` nicht ab) -- deshalb
 /// ZUSAETZLICH das zustandsfreie Suffix-Praedikat `NOT LIKE '%@bandcal.app'`
-/// (dasselbe Kriterium wie an den drei `ends_with("@bandcal.app")`-Stellen im
+/// (dasselbe Kriterium wie an den `ends_with("@bandcal.app")`-Stellen im
 /// Bestandscode; die gepushten Segment-UIDs entstehen als
 /// `format!("bandcal-segment-{}@bandcal.app", seg_hash)`). ABWEICHUNG: SQLite
 /// `LIKE` ist fuer ASCII case-INsensitiv, Rusts `ends_with` case-sensitiv --
@@ -13610,5 +13650,250 @@ mod tests {
                 "kein CTag nach abgebrochenem Pull"
             );
         });
+    }
+
+    // ----- 10-02 (INT-11, D-13/D-35): eigene Segmente sind nie fremde Blocker -----
+
+    const INT11_SEGMENT: &str = "bandcal-segment-1@bandcal.app";
+
+    #[test]
+    fn int11_own_segments_never_imported() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Max Muster").await;
+            // Kein CTag: jeder Lauf zieht den vollen REPORT.
+            fake.set_report(&[
+                (INT11_SEGMENT, "MM"),
+                ("x@bandcal.app.example.org", "MM"),
+                ("blk-1", "MM"),
+            ]);
+
+            for run in 1..=2 {
+                let r = sync_caldav_blockers_inner(&pool, &no_cancel())
+                    .await
+                    .expect("run");
+                assert!(r.errors.is_empty(), "Lauf {run}: {:?}", r.errors);
+                assert_eq!(r.synced, 2, "Lauf {run}");
+                assert!(r.warnings.is_empty(), "Lauf {run}: {:?}", r.warnings);
+                assert!(r.sync_warning.is_none(), "Lauf {run}: {:?}", r.sync_warning);
+                assert_eq!(
+                    caldav_uids(&pool).await,
+                    vec!["blk-1", "x@bandcal.app.example.org"],
+                    "Lauf {run}: nur die fremden Eintraege"
+                );
+            }
+            assert_eq!(fake.counts(), (2, 2));
+        });
+    }
+
+    /// Stand vor dem Update: ein zurueckgekehrtes eigenes Segment liegt als
+    /// iCloud-Blocker in der DB, der gespeicherte Blocker-CTag traegt die
+    /// Algorithmus-Kennung `algo2` und der Server meldet denselben CTag.
+    async fn int11_seed_returned_segment(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        seed_caldav_settings(pool, fake).await;
+        insert_member(pool, 1, "Max Muster").await;
+        fake.set_ctag(Some("b1"));
+        fake.set_report(&[(INT11_SEGMENT, "MM")]);
+
+        // Ein echter Lauf liefert Kalender und Tag des gespeicherten CTags.
+        sync_caldav_blockers_inner(pool, &no_cancel())
+            .await
+            .expect("seed run");
+        let stored = load_ctag(pool, CtagKind::Blockers).await.unwrap().unwrap();
+        assert_eq!(fake.counts(), (1, 1));
+
+        sqlx::query("DELETE FROM blockers")
+            .execute(pool)
+            .await
+            .unwrap();
+        insert_caldav_row(pool, 1, INT11_SEGMENT).await;
+        let fp = blocker_members_fingerprint(pool).await.unwrap();
+        store_ctag(
+            pool,
+            CtagKind::Blockers,
+            &format!("b1|{fp}|algo2"),
+            &stored.calendar,
+            &stored.day,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn int11_returned_own_segment_is_cleaned_up() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            int11_seed_returned_segment(&pool, &fake).await;
+
+            sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("run after update");
+
+            assert_eq!(fake.counts(), (2, 2), "alte Kennung erzwingt den REPORT");
+            assert!(caldav_uids(&pool).await.is_empty(), "Segment ist weg");
+        });
+    }
+
+    #[test]
+    fn int11_returned_own_segment_in_push_log_is_cleaned_up() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            int11_seed_returned_segment(&pool, &fake).await;
+            // Fremde UID ohne Endung, ebenfalls im Log: bleibt geschuetzt.
+            insert_caldav_row(&pool, 1, "P1").await;
+            for (item_id, uid) in [(998, "P1"), (999, INT11_SEGMENT)] {
+                sqlx::query(
+                    "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid) \
+                     VALUES ('blocker_segment', ?, ?)",
+                )
+                .bind(item_id)
+                .bind(uid)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            sync_caldav_blockers_inner(&pool, &no_cancel())
+                .await
+                .expect("run after update");
+
+            assert_eq!(fake.counts(), (2, 2), "alte Kennung erzwingt den REPORT");
+            assert_eq!(caldav_uids(&pool).await, vec!["P1"]);
+            assert_eq!(count_table(&pool, "caldav_push_log").await, 2, "Log bleibt");
+        });
+    }
+
+    // ----- 10-02 (INT-10, D-18): Tombstone-Pruefung und Upsert sind ein Statement -----
+
+    fn int10_event(uid: &str, title: &str) -> crate::caldav::types::ICloudEvent {
+        crate::caldav::types::ICloudEvent {
+            uid: uid.to_string(),
+            etag: Some("e1".to_string()),
+            href: Some(format!("/cal/{uid}.ics")),
+            title: title.to_string(),
+            start_at: "2099-01-01T10:00:00.000Z".to_string(),
+            end_at: "2099-01-01T11:00:00.000Z".to_string(),
+            location: None,
+            description: None,
+            all_day: false,
+            raw_ics: None,
+        }
+    }
+
+    #[test]
+    fn int10_upsert_respects_tombstone_written_after_load() {
+        block_on(async {
+            let pool = setup_pool().await;
+            // Zustand nach dem einmaligen Laden: der Tombstone kommt erst jetzt.
+            sqlx::query(
+                "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
+                 VALUES ('ic-late', '/cal/ic-late.ics', 'e1')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let rows = upsert_icloud_event(&pool, &int10_event("ic-late", "Spaet"))
+                .await
+                .unwrap();
+
+            assert_eq!(rows, 0);
+            assert_eq!(count_table(&pool, "icloud_events").await, 0);
+        });
+    }
+
+    #[test]
+    fn int10_upsert_without_tombstone_inserts_and_updates() {
+        block_on(async {
+            let pool = setup_pool().await;
+            for title in ["Alt", "Neu"] {
+                let rows = upsert_icloud_event(&pool, &int10_event("ic-1", title))
+                    .await
+                    .unwrap();
+                assert_eq!(rows, 1, "{title}");
+            }
+            let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM icloud_events")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            assert_eq!(titles, vec!["Neu"]);
+        });
+    }
+
+    #[test]
+    fn int10_pull_uses_atomic_upsert() {
+        let src = include_str!("caldav.rs").replace("\r\n", "\n");
+        let start = src.find("async fn pull_and_reconcile_events(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        assert!(body.contains("upsert_icloud_event(db, event)"));
+        assert!(!body.contains("INSERT INTO icloud_events"));
+    }
+
+    /// Produktivpfad: ein Trigger schreibt den Tombstone fuer `ev-b`, waehrend die
+    /// Upsert-Schleife laeuft (nach dem einmaligen Laden der Tombstones).
+    #[test]
+    fn int10_pull_tombstone_written_mid_loop_is_not_reimported() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query(
+                "CREATE TRIGGER int10_late_tombstone AFTER INSERT ON icloud_events \
+                 WHEN NEW.uid = 'ev-a' BEGIN \
+                 INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
+                 VALUES ('ev-b', '/cal/ev-b.ics', 'e1'); END",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            fake.set_report(&[("ev-a", "A"), ("ev-b", "B")]);
+
+            let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(icloud_uids(&pool).await, vec!["ev-a"]);
+            assert_eq!(
+                r.synced, 1,
+                "gesperrte Quelle zaehlt nicht als synchronisiert"
+            );
+        });
+    }
+
+    // ----- 10-02 (INT-10, D-01): Sync-Guard in den Verbindungs-Commands -----
+
+    /// Die Commands brauchen `State`, deshalb Quelltext-Scan statt Aufruf: der
+    /// Guard wird vor dem ersten `.await` genommen und an einen Namen gebunden
+    /// (`let _ = ...` gaebe ihn sofort wieder frei).
+    #[test]
+    fn int10_caldav_commands_take_sync_guard_first() {
+        let src = include_str!("caldav.rs").replace("\r\n", "\n");
+        // Zusammengesetzt, damit ein grep nach dem Aufruf nur Produktivstellen zaehlt.
+        let call = concat!("=state.try_begin_", "cancellable()");
+        for name in [
+            "select_caldav_calendar",
+            "select_caldav_blocker_calendar",
+            "disconnect_caldav",
+        ] {
+            let start = src.find(&format!("pub async fn {name}(")).unwrap();
+            let end = start + src[start..].find("\n}\n").unwrap();
+            let body: String = src[start..end].split_whitespace().collect();
+            let guard = body
+                .find(call)
+                .unwrap_or_else(|| panic!("{name}: kein Sync-Guard"));
+            let first_await = body.find(".await").unwrap();
+            assert!(guard < first_await, "{name}: Guard erst nach einem .await");
+            let binding = &body[body[..guard].rfind("let").unwrap() + 3..guard];
+            assert!(
+                binding != "_"
+                    && !binding.is_empty()
+                    && binding.chars().all(|c| c.is_alphanumeric() || c == '_'),
+                "{name}: Guard nicht an einen Namen gebunden ({binding})"
+            );
+        }
     }
 }
