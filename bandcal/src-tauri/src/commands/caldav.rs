@@ -1080,7 +1080,7 @@ async fn mark_missing_sources(
 async fn pull_and_reconcile_events(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
-    client: &reqwest::Client,
+    client: &caldav::client::CalDavClient,
     calendar_url: &str,
     username: &str,
     password: &str,
@@ -1473,18 +1473,19 @@ async fn pull_and_reconcile_events(
         } else {
             None
         };
-        let caldav_client = caldav_creds.as_ref().and_then(|_| {
-            match caldav::client::build_caldav_client() {
+        let caldav_client = match &caldav_creds {
+            Some(_) => match caldav_home_client(db).await {
                 Ok(c) => Some(c),
                 Err(e) => {
                     log::warn!(
-                        "Zombie cascade: build_caldav_client fehlgeschlagen, ueberspringe Remote-DELETE: {}",
+                        "Zombie cascade: caldav_home_client fehlgeschlagen, ueberspringe Remote-DELETE: {}",
                         e
                     );
                     None
                 }
-            }
-        });
+            },
+            None => None,
+        };
 
         let mut cancelled_count = 0usize;
         // WR-01 (quick 261210-ihi): Termine, deren Preflight oder Flip an einem
@@ -1955,7 +1956,10 @@ pub(crate) async fn sync_caldav_run_at(
         caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
 
     // Build CalDAV client
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav::client::build_caldav_client(caldav::client::CredentialScope::Home {
+        server_url: server_url.clone(),
+    })
+    .map_err(AppError::Other)?;
 
     // CAL-05: ein Depth-0-PROPFIND liest den CTag. Unveraendert (und gleicher
     // Kalender, gleicher UTC-Tag) -> REPORT, Upsert und Zombie-Cleanup entfallen.
@@ -2463,7 +2467,10 @@ pub async fn test_caldav_connection(
     // runs fully without touching the settings table.
 
     // Create CalDAV client
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav::client::build_caldav_client(caldav::client::CredentialScope::Discovery {
+        entered_url: caldav_url.clone(),
+    })
+    .map_err(AppError::Other)?;
 
     // Run discovery
     let discovery = caldav::client::discover(&client, &caldav_url, &username, &password)
@@ -2732,7 +2739,7 @@ async fn cleanup_blocker_segments(db: &sqlx::SqlitePool) -> Result<BlockerCleanu
             return Ok(all_remaining);
         }
     };
-    let client = match caldav::client::build_caldav_client() {
+    let client = match caldav_home_client(db).await {
         Ok(client) => client,
         Err(e) => {
             log::warn!("Sperrtermine nicht entfernt: {}", e);
@@ -3464,7 +3471,7 @@ pub async fn sync_caldav_blockers_inner(
         .to_string();
 
     // Build CalDAV client
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(db).await.map_err(AppError::Other)?;
 
     // D-14 / CAL-05: CTag-Kurzschluss auch fuer den Blocker-Kalender. Der Pull-
     // Schluessel enthaelt zusaetzlich den Mitglieder-Fingerprint, weil die
@@ -4390,6 +4397,19 @@ pub(crate) async fn apply_icloud_changes_inner_at(
 // CalDAV Push Commands
 // ---------------------------------------------------------------------------
 
+/// Client für alle Anfragen nach der Discovery: gebunden an den gespeicherten
+/// calendar-home (`settings.caldav_server_url`), SEC-06 / D-04.
+pub(crate) async fn caldav_home_client(
+    db: &sqlx::SqlitePool,
+) -> std::result::Result<caldav::client::CalDavClient, String> {
+    let server_url: String =
+        sqlx::query_scalar("SELECT caldav_server_url FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await
+            .map_err(|e| format!("DB-Fehler: {}", e))?;
+    caldav::client::build_caldav_client(caldav::client::CredentialScope::Home { server_url })
+}
+
 /// Helper: read CalDAV push settings for a specific calendar type.
 /// `calendar_type` is "event" (uses caldav_calendar_path) or "blocker" (uses caldav_blocker_calendar_path).
 /// Returns (calendar_url, username, password) or None if not connected/configured.
@@ -4515,7 +4535,7 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
             return Ok(rows.len());
         }
     };
-    let client = match caldav::client::build_caldav_client() {
+    let client = match caldav_home_client(db).await {
         Ok(c) => c,
         Err(e) => {
             log::warn!(
@@ -4703,7 +4723,9 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(&state.db)
+        .await
+        .map_err(AppError::Other)?;
 
     // Query ALL blockers (manual + feed) with future end_at.
     // CDAV-01 / D-14 (Phase 15): nur aktive Mitglieder pushen. Hinweis: der
@@ -5123,7 +5145,9 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(&state.db)
+        .await
+        .map_err(AppError::Other)?;
 
     let events = load_events_for_push(&state.db).await?;
     log::info!("Push Events gestartet: {} Events", events.len());
@@ -5169,7 +5193,7 @@ pub(crate) async fn push_events_to_caldav_inner(
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(db).await.map_err(AppError::Other)?;
 
     let events = load_events_for_push(db).await?;
 
@@ -5203,7 +5227,7 @@ pub(crate) async fn push_blockers_to_caldav_inner(
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(db).await.map_err(AppError::Other)?;
 
     // CDAV-01 / D-14 (Phase 15): nur aktive Mitglieder pushen. Hinweis: der
     // Orphan-Cleanup weiter unten entfernt Segmente, deren Hash in diesem Lauf
@@ -19743,7 +19767,7 @@ mod tests {
                 .expect("helper");
             let via_copy = foreign.connections();
             // Direkter Aufruf, ohne resolve_url.
-            let client = caldav::client::build_caldav_client().expect("client");
+            let client = caldav_home_client(&pool).await.expect("client");
             let direct =
                 caldav::push::delete_pushed_item(&client, &pool, "user", "secret", "event", 2)
                     .await;

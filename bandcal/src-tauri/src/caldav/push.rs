@@ -10,7 +10,7 @@ use fnv::FnvHasher;
 use sqlx::Row;
 use std::hash::Hasher;
 
-use super::client;
+use super::client::{self, CalDavClient};
 
 // ---------------------------------------------------------------------------
 // Segment types and computation
@@ -311,7 +311,7 @@ pub fn build_segment_ics(
 /// Push a single merged segment to CalDAV.
 #[allow(clippy::too_many_arguments)]
 pub async fn push_single_segment(
-    http_client: &reqwest::Client,
+    http_client: &CalDavClient,
     db: &sqlx::SqlitePool,
     base_calendar_url: &str,
     username: &str,
@@ -475,7 +475,7 @@ pub(crate) trait PushRemote {
 
 /// Production `PushRemote`: real CalDAV PUT / DELETE against iCloud.
 pub(crate) struct HttpPushRemote<'a> {
-    pub client: &'a reqwest::Client,
+    pub client: &'a CalDavClient,
     pub calendar_url: &'a str,
     pub username: &'a str,
     pub password: &'a str,
@@ -699,7 +699,7 @@ pub(crate) fn normalize_calendar_base(base_calendar_url: &str) -> String {
 /// upsert the tracking record in `caldav_push_log` including `content_hash`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn push_event_ics(
-    http_client: &reqwest::Client,
+    http_client: &CalDavClient,
     db: &sqlx::SqlitePool,
     base_calendar_url: &str,
     username: &str,
@@ -822,7 +822,7 @@ pub(crate) async fn remove_push_log_entry(
 /// Removes the tracking record from `caldav_push_log`.
 /// No-op if the item was never pushed.
 pub async fn delete_pushed_item(
-    http_client: &reqwest::Client,
+    http_client: &CalDavClient,
     db: &sqlx::SqlitePool,
     username: &str,
     password: &str,
