@@ -303,12 +303,27 @@ async fn truncate_wal_after_sweep(conn: &mut sqlx::SqliteConnection) {
     );
 }
 
-/// Reine, `App`-freie Pfad-/Config-Aufloesung (PERS-03/PERS-05/PERS-09).
+/// E-1/D-02: der Pfad, den Versionen ohne Merker tatsächlich geöffnet haben.
+/// Sie haben ihn als `sqlite:`-URL gelesen, `%XX` also einmal aufgelöst.
+/// `None`, wenn das nichts ändert oder so gar nicht zu öffnen war. Bewusst
+/// sqlx selbst statt eines eigenen Decoders, damit das Ergebnis dem alten
+/// Verhalten entspricht.
+fn legacy_decoded_path(raw: &Path) -> Option<PathBuf> {
+    let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", raw.to_str()?)).ok()?;
+    let decoded = options.get_filename();
+    (decoded != raw).then(|| decoded.to_path_buf())
+}
+
+/// `App`-freie Pfad-/Config-Aufloesung (PERS-03/PERS-05/PERS-09).
 ///
 /// Liefert `(db_path, is_network, fallback_from)` oder einen der drei
-/// `StartupError`-Faelle. Enthaelt KEINE Dateisystem-/DB-Oeffnungslogik --
-/// das erledigt `open_and_migrate`. Die Trennung existiert ausschliesslich,
+/// `StartupError`-Faelle. Die Datenbank wird hier nicht geoeffnet -- das
+/// erledigt `open_and_migrate`. Die Trennung existiert ausschliesslich,
 /// damit beide Funktionen ohne `tauri::App` unit-testbar sind.
+///
+/// E-1: Die Funktion schreibt die Config in genau einem Fall. Ohne Merker
+/// `db_path_literal` und mit einer Datei am dekodierten Pfad wird dieser Pfad
+/// samt Merker gespeichert (D-02). `force_default` schreibt nie.
 pub(crate) fn resolve_db_target(
     app_data_dir: &Path,
     force_default: bool,
@@ -350,6 +365,21 @@ pub(crate) fn resolve_db_target(
         return Ok((app_data_dir.join("bandcal.sqlite"), false, fallback_from));
     }
 
+    // E-1/D-02: liegt am bisher geöffneten, dekodierten Pfad eine Datei, ist
+    // das die Datenbank dieser Installation. Die Prüfung steht vor der des
+    // Elternordners: der wörtliche Ordner muss gar nicht existieren.
+    if !cfg.db_path_literal {
+        let raw = match cfg.db_path {
+            Some(ref custom) => PathBuf::from(custom),
+            None => app_data_dir.join("bandcal.sqlite"),
+        };
+        let decoded = legacy_decoded_path(&raw)
+            .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file()));
+        if let Some(decoded) = decoded {
+            return Ok(adopt_decoded_path(app_data_dir, decoded));
+        }
+    }
+
     match cfg.db_path {
         Some(ref custom) => {
             let custom_path = PathBuf::from(custom);
@@ -379,6 +409,27 @@ pub(crate) fn resolve_db_target(
         }
         None => Ok((app_data_dir.join("bandcal.sqlite"), false, None)),
     }
+}
+
+/// E-1/D-02: merkt sich den dekodierten Pfad. Scheitert das Schreiben, wird
+/// trotzdem er geöffnet, nie der wörtliche; der nächste Start kommt zum selben
+/// Ergebnis.
+fn adopt_decoded_path(app_data_dir: &Path, decoded: PathBuf) -> (PathBuf, bool, Option<PathBuf>) {
+    let config = crate::config::DbConfig {
+        db_path: decoded.to_str().map(str::to_string),
+        db_path_literal: true,
+    };
+    if let Err(e) = crate::config::write_config(app_data_dir, &config) {
+        log::warn!("Übernommener Datenbank-Pfad konnte nicht gespeichert werden: {e}");
+    }
+    let network =
+        crate::config::is_network_path(decoded.parent().unwrap_or_else(|| Path::new(".")));
+    log::info!(
+        "Verwende den bisher geöffneten Datenbank-Pfad: {} (Netzwerk: {})",
+        decoded.display(),
+        network
+    );
+    (decoded, network, None)
 }
 
 /// WR-02a: reine Naht -- entscheidet, ob Variante A (`StartupError::Database`)
@@ -549,11 +600,10 @@ pub(crate) async fn open_and_migrate(
         db_path: db_path.to_path_buf(),
     })?;
 
-    let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", db_path_str))
-        .map_err(|e| StartupError::Database {
-            message: format!("Verbindungsstring konnte nicht geparst werden: {}", e),
-            db_path: db_path.to_path_buf(),
-        })?
+    // E-1/D-01: `.filename()` nimmt den Pfad wörtlich, eine `sqlite:`-URL
+    // würde `%XX` auflösen und `?` als Parameteranfang lesen.
+    let options = SqliteConnectOptions::new()
+        .filename(db_path_str)
         .create_if_missing(true)
         // Der sqlx-Default ist foreign_keys=ON; die Zeile macht die Abhaengigkeit
         // explizit. Die UI-02-Kaskaden (members.rs) und die ON-DELETE-CASCADE-
