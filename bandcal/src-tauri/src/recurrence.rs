@@ -77,7 +77,8 @@ pub(crate) fn cal_dt_in_source_zone(cal_dt: &icalendar::CalendarDateTime) -> Dat
 
 /// Grund, warum eine Serie nicht expandiert wird (D-06/D-08). Beide Varianten
 /// behandelt der Aufrufer gleich: Serie ueberspringen, Warnung zeigen, UID
-/// schuetzen. `Display` ist deutsch und fuer Log-Zeilen gedacht.
+/// schuetzen. `Display` ist deutsch, zitiert aber den Rohwert aus dem Feed und
+/// darf deshalb nicht ins Log (SEC-08).
 #[derive(Debug)]
 pub(crate) enum SeriesError {
     /// RRULE unparsebar oder von der Crate abgelehnt.

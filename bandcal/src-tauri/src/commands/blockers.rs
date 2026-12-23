@@ -714,7 +714,7 @@ impl MappingBudget {
 /// D-10: Obergrenze der Serien-Warnungen je Feed. Ein 25-MB-Feed mit Tausenden
 /// kaputter Serien liesse sonst den Warnungs-Vektor (und das Sync-Ergebnis an
 /// die UI) mitwachsen; das Frontend zeigt ohnehin nur 5 (06-02). Der Rest wird
-/// zu EINER Sammelzeile verdichtet, Details stehen im Log.
+/// zu EINER Sammelzeile verdichtet, das Log nennt je Serie nur die UID.
 pub(crate) const MAX_WARNINGS_PER_FEED: usize = 50;
 
 /// D-10: Obergrenze der Schutz-UIDs, ab der der Persist wie bei erschoepftem
@@ -1375,7 +1375,8 @@ pub(crate) async fn ingest_feed_body(
             window_end,
             budget,
         )
-    })?;
+    })
+    .inspect_err(|_| log::error!("Feed {}: Verarbeitung nach Panic abgebrochen", feed.id))?;
 
     // Generation-Token fuer diesen Sync-Lauf -- traegt jede upserted Zeile
     // (last_seen_sync) und ist die Grundlage sowohl fuer das Generation-Delete

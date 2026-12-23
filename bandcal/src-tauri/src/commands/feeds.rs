@@ -77,8 +77,8 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
 
 /// HTTP-freier Kern von `validate_feed` (SEC-02, D-09): Tiefen-/Groessen-
 /// Vorpruefung, Parse in `spawn_blocking`, Zaehlung der VEVENTs. Ein
-/// abgelehnter oder nicht parsbarer Body liefert `Ungultiges ICS-Format`; der
-/// Grund geht nur ins Log.
+/// abgelehnter oder nicht parsbarer Body liefert `Ungultiges ICS-Format`; ins
+/// Log geht nur die Fehlerart (SEC-08).
 pub(crate) async fn validate_feed_body(body: String) -> Result<usize> {
     use icalendar::CalendarComponent;
 
