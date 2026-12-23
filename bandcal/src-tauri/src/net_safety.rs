@@ -536,6 +536,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sec08_feed_retry_log_is_redacted() {
+        use crate::logging::log_scan;
+
+        if log_scan::child_logger() {
+            let validate = |_url: String| async move { Ok(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))) };
+            let transport = |_req: HopRequest| async move {
+                Err::<HopResponse<u16>, _>(HopError {
+                    message: "Timeout".to_string(),
+                    is_timeout: true,
+                })
+            };
+            let result = block_on(fetch_pinned_with_retry(
+                "https://nutzer:geheim@h.example/privat kalender/token123.ics?key=abc",
+                &validate,
+                &transport,
+            ));
+            assert_eq!(result, Err("Timeout".to_string()));
+            return;
+        }
+
+        let log =
+            log_scan::run_in_child("net_safety::tests::sec08_feed_retry_log_is_redacted", &[]);
+        assert!(log.contains("https://h.example/…"), "{log}");
+        for secret in ["geheim", "kalender", "token123", "key=abc"] {
+            assert!(!log.contains(secret), "{secret} steht im Log: {log}");
+        }
+    }
+
     // FEED-05: Timeout wird genau einmal retried (gesamter Ablauf), 4xx/5xx
     // dagegen nie -- der Status wird nur durchgereicht.
     #[test]

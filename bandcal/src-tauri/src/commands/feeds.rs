@@ -378,8 +378,51 @@ pub(crate) async fn update_member_feed_filter_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::log_scan;
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::Row;
+
+    /// Am Redaktor vorbei: er trennt an Leerzeichen, alles hinter dem ersten
+    /// bliebe stehen (SEC-08).
+    #[test]
+    fn sec08_feed_address_with_space_is_hidden() {
+        if log_scan::child_logger() {
+            block_on(async {
+                let pool = setup_pool().await;
+                sqlx::query(
+                    "INSERT INTO members (id, name, email, active) \
+                     VALUES (4711, 'Klarname-Probe', 'probe@test.local', 1)",
+                )
+                .execute(&pool)
+                .await
+                .expect("Mitglied");
+                add_member_feed_inner(
+                    &pool,
+                    4711,
+                    "https://h.example/privat kalender/token123.ics?key=abc".to_string(),
+                    String::new(),
+                )
+                .await
+                .expect("Feed speichern");
+                // Internes IP-Literal: abgelehnt vor DNS und Verbindung.
+                validate_feed("https://127.0.0.1/privat kalender/token123.ics?key=abc".to_string())
+                    .await
+                    .expect_err("interne Adresse");
+            });
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::feeds::tests::sec08_feed_address_with_space_is_hidden",
+            &[],
+        );
+        assert!(log.contains("Mitglied 4711"), "{log}");
+        assert!(log.contains("https://h.example/…"), "{log}");
+        assert!(log.contains("https://127.0.0.1/…"), "{log}");
+        for secret in ["kalender", "token123", "key=abc"] {
+            assert!(!log.contains(secret), "{secret} steht im Log: {log}");
+        }
+    }
 
     /// In-memory SqlitePool with all migrations applied.
     /// `max_connections(1)` so a transaction and subsequent pool reads share the

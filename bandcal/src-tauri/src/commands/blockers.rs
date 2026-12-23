@@ -2901,6 +2901,7 @@ fn days_in_month(year: i32, month: u32) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::log_scan;
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::Row;
     use std::sync::atomic::AtomicBool;
@@ -8682,5 +8683,277 @@ END:VCALENDAR
             assert_eq!(last_error, None, "304 muss last_error leeren");
             assert_eq!(full_fetch.as_deref(), Some("2026-01-01 00:00:00"));
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // SEC-08 (Phase 11): der Feed-Weg schreibt IDs ins Log, keine Namen,
+    // Titel, Rohwerte oder Adressen mit Pfad.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sec08_feed_sync_logs_only_ids() {
+        if log_scan::child_logger() {
+            block_on(async {
+                let pool = setup_pool().await;
+                sqlx::query(
+                    "INSERT INTO members (id, name, email, active) \
+                     VALUES (4711, 'Klarname-Probe', 'probe@test.local', 1)",
+                )
+                .execute(&pool)
+                .await
+                .expect("Mitglied");
+                // Direkt per SQL: `add_member_feed_inner` lehnt 127.0.0.1 ab.
+                sqlx::query(
+                    "INSERT INTO member_feeds (id, member_id, url) \
+                     VALUES (815, 4711, 'https://nutzer:geheim@127.0.0.1/token123.ics')",
+                )
+                .execute(&pool)
+                .await
+                .expect("Feed");
+
+                let result = sync_all_feeds_inner(&pool, None, &AtomicBool::new(false))
+                    .await
+                    .expect("Sync");
+
+                // Die Oberfläche nennt weiterhin den Namen.
+                assert_eq!(result.failed.len(), 1);
+                assert_eq!(result.failed[0].member_name, "Klarname-Probe");
+                let error = &result.failed[0].error;
+                assert!(error.contains("keine oeffentliche Adresse"), "{error}");
+                let last_error: Option<String> =
+                    sqlx::query_scalar("SELECT last_error FROM member_feeds WHERE id = 815")
+                        .fetch_one(&pool)
+                        .await
+                        .expect("last_error");
+                assert_eq!(last_error.as_ref(), Some(error));
+            });
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::blockers::tests::sec08_feed_sync_logs_only_ids",
+            &[],
+        );
+        for marker in ["Sync Feed", "Feed-Sync Fehler"] {
+            let line = log
+                .lines()
+                .find(|line| line.contains(marker))
+                .unwrap_or_else(|| panic!("Zeile „{marker}“ fehlt: {log}"));
+            assert!(line.contains("Feed 815"), "{line}");
+            assert!(line.contains("Mitglied 4711"), "{line}");
+        }
+        assert!(log.contains("https://127.0.0.1/…"), "{log}");
+        for secret in ["Klarname-Probe", "nutzer", "geheim", "token123"] {
+            assert!(!log.contains(secret), "{secret} steht im Log: {log}");
+        }
+    }
+
+    #[test]
+    fn sec08_feed_mapping_logs_no_titles_or_foreign_text() {
+        if log_scan::child_logger() {
+            let (window_start, window_end) = wide_window();
+            let map = |ics: String, budget: MappingBudget| {
+                let calendar: icalendar::Calendar = ics.parse().expect("ICS");
+                map_calendar_to_feed_budgeted(
+                    &calendar,
+                    "Klarname-Probe",
+                    "all",
+                    window_start,
+                    window_end,
+                    &budget,
+                )
+            };
+            let series = |uid: String, rule: &str, extra: &str| {
+                format!(
+                    "UID:{uid}\nSUMMARY:Klarname-Serie\nDTSTART:20270104T190000\n\
+                     DTEND:20270104T210000\nRRULE:{rule}\n{extra}"
+                )
+            };
+
+            // Eine kaputte Regel mehr als die Warnungsobergrenze: die letzte
+            // Warnung wird nur noch protokolliert.
+            let broken: Vec<String> = (0..=MAX_WARNINGS_PER_FEED)
+                .map(|i| series(format!("kaputt-{i}"), "FREQ=Geheimregel", ""))
+                .collect();
+            let broken: Vec<&str> = broken.iter().map(String::as_str).collect();
+            let mapped = map(ics_with(&broken), MappingBudget::production());
+            // Die Oberfläche nennt weiterhin den Titel.
+            assert!(mapped.warnings[0].contains("Klarname-Serie"));
+
+            let mut budget = MappingBudget::production();
+            budget.max_rdate_exdate_values = 0;
+            let too_many = series(
+                "zuviele".into(),
+                "FREQ=DAILY;COUNT=3",
+                "EXDATE:20270105T190000",
+            );
+            map(ics_with(&[too_many.as_str()]), budget);
+
+            let mut budget = MappingBudget::production();
+            budget.series_time = std::time::Duration::ZERO;
+            let slow = series("langsam".into(), "FREQ=DAILY;COUNT=3", "");
+            map(ics_with(&[slow.as_str()]), budget);
+
+            let panic = guard_mapping(|| -> usize { panic!("Klarname-Panik") });
+            assert!(panic.is_err());
+
+            block_on(async {
+                let body = "BEGIN:VCALENDAR\r\nKlarname-Datei".to_string();
+                crate::commands::feeds::validate_feed_body(body.clone())
+                    .await
+                    .expect_err("Prüfung muss ablehnen");
+
+                let pool = setup_pool().await;
+                let feed = FeedRow {
+                    id: 815,
+                    member_id: 4711,
+                    url: "https://h.example/k.ics".into(),
+                    filter_mode: "all".into(),
+                    member_name: "Klarname-Probe".into(),
+                    etag: None,
+                    last_modified: None,
+                    last_full_fetch_at: None,
+                    label: String::new(),
+                };
+                let fetched = FetchedFeed {
+                    body,
+                    etag: None,
+                    last_modified: None,
+                };
+                ingest_feed_body(
+                    &pool,
+                    &feed,
+                    fetched,
+                    window_start,
+                    window_end,
+                    &MappingBudget::production(),
+                )
+                .await
+                .expect_err("Sync muss ablehnen");
+            });
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::blockers::tests::sec08_feed_mapping_logs_no_titles_or_foreign_text",
+            &[],
+        );
+        for expected in [
+            "UID kaputt-0",
+            "Feed-Warnung unterdrueckt (UID kaputt-50)",
+            "UID zuviele",
+            "UID langsam",
+            "Panic beim Verarbeiten eines Feeds",
+            "Feed-Validierung: ICS abgelehnt",
+            "Feed 815: ICS abgelehnt",
+        ] {
+            assert!(log.contains(expected), "„{expected}“ fehlt: {log}");
+        }
+        let log = log.to_lowercase();
+        for secret in ["klarname", "geheimregel"] {
+            assert!(!log.contains(secret), "{secret} steht im Log: {log}");
+        }
+    }
+
+    /// Variablen, die Namen, Titel, fremden Text oder Adressen tragen.
+    const SEC08_FORBIDDEN: [&str; 11] = [
+        "member_name",
+        "title",
+        "summary",
+        "raw",
+        "detail",
+        "reason",
+        "label",
+        "message",
+        "url",
+        "normalized",
+        "normalized_url",
+    ];
+    /// Diese davon sind in einem Aufruf von `url_for_log` erlaubt.
+    const SEC08_ADDRESSES: [&str; 3] = ["url", "normalized", "normalized_url"];
+
+    /// `(Zeile, Name)` je verbotener Variable in einem Log-Aufruf.
+    fn sec08_log_violations(source: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        for call in log_scan::calls(source) {
+            for name in &call.inline {
+                if SEC08_FORBIDDEN.contains(&name.as_str()) {
+                    found.push((call.line, name.clone()));
+                }
+            }
+            for arg in &call.args {
+                // Bereiche innerhalb von `url_for_log( … )`.
+                let redacted: Vec<std::ops::Range<usize>> = arg
+                    .match_indices("url_for_log(")
+                    .map(|(at, hit)| {
+                        let mut depth = 1;
+                        let from = at + hit.len();
+                        let len = arg[from..].find(|c| {
+                            depth += match c {
+                                '(' => 1,
+                                ')' => -1,
+                                _ => 0,
+                            };
+                            depth == 0
+                        });
+                        from..from + len.unwrap_or(arg.len() - from)
+                    })
+                    .collect();
+                let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+                let mut at = 0;
+                for ident in arg.split(|c| !is_ident(c)) {
+                    let start = at;
+                    at += ident.len()
+                        + arg[at + ident.len()..]
+                            .chars()
+                            .next()
+                            .map_or(0, char::len_utf8);
+                    // `message` zählt nur allein: `e.message` ist eigener Text.
+                    let forbidden = SEC08_FORBIDDEN.contains(&ident)
+                        && (ident != "message" || arg.trim_start_matches('&') == "message");
+                    let allowed = SEC08_ADDRESSES.contains(&ident)
+                        && redacted.iter().any(|range| range.contains(&start));
+                    if forbidden && !allowed {
+                        found.push((call.line, ident.to_string()));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn sec08_feed_log_scan_flags_every_forbidden_name() {
+        let source = r#"fn a() {
+    log::info!("{member_name} {title} {summary:?} {message}");
+    log::warn!("{} {} {}", raw, feed.url, normalized);
+    log::error!("{} {} {}", detail.len(), reason, &message);
+    log::info!("{} {} {}", url, normalized_url, feed.label);
+    log::info!("{}", url_for_log(&title));
+    log::info!("{} {} {}", url_for_log(&feed.url), url_for_log(normalized), e.message);
+}
+"#;
+        let found = sec08_log_violations(source);
+        for name in SEC08_FORBIDDEN {
+            assert!(found.iter().any(|(_, n)| n == name), "{name}: {found:?}");
+        }
+        assert!(found.contains(&(6, "title".to_string())), "{found:?}");
+        assert!(found.iter().all(|(line, _)| *line != 7), "{found:?}");
+    }
+
+    #[test]
+    fn sec08_feed_log_sources_are_clean() {
+        for (file, source) in [
+            ("commands/feeds.rs", include_str!("feeds.rs")),
+            ("commands/blockers.rs", include_str!("blockers.rs")),
+            ("net_safety.rs", include_str!("../net_safety.rs")),
+        ] {
+            assert!(
+                !log_scan::calls(source).is_empty(),
+                "{file}: nichts gelesen"
+            );
+            let found = sec08_log_violations(source);
+            assert!(found.is_empty(), "{file}: {found:?}");
+        }
     }
 }
