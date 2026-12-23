@@ -254,11 +254,23 @@ async fn current_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<Strin
     Ok(normalize_principal(&principal.unwrap_or_default()))
 }
 
+/// Normalisierter Pfad des eingestellten Event-Kalenders, leer = unbekannt.
+async fn current_event_calendar_conn(conn: &mut sqlx::SqliteConnection) -> Result<String> {
+    let calendar: Option<String> =
+        sqlx::query_scalar("SELECT caldav_calendar_path FROM settings WHERE id = 1")
+            .fetch_optional(conn)
+            .await?;
+    Ok(normalize_principal(&calendar.unwrap_or_default()))
+}
+
 /// Kern von [`detach_forwards_for_calendar_switch`] fuer Aufrufer mit eigener
 /// Transaktion.
 ///
-/// `account` ist der Principal der gerade eingestellten Verbindung (leer =
-/// unbekannt, NULL). Eine frisch abgetrennte Zeile ist eine neue Frage (D-32):
+/// `account` ist der Principal und `calendar_path` der Event-Kalender der gerade
+/// eingestellten Verbindung (jeweils leer = unbekannt, NULL); die Aufrufer
+/// trennen ab, bevor sie beides ueberschreiben. Der Vergleichsstand
+/// (`source_*`) wandert unveraendert mit und gilt beim Wiederanhaengen nur bei
+/// gleicher Herkunft weiter (siehe [`reattach_detached_forwards`]). Eine frisch abgetrennte Zeile ist eine neue Frage (D-32):
 /// die gemerkte Antwort faellt weg. Zeilen, die nicht aus einer aktiven
 /// Weiterleitung stammen, bleiben unberuehrt -- der aktuelle Principal belegt
 /// deren Herkunft nicht.
@@ -267,6 +279,8 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
     let detached_at = format_utc_canonical(chrono::Utc::now());
 
     let account = Some(current_account_conn(conn).await?).filter(|account| !account.is_empty());
+    let calendar =
+        Some(current_event_calendar_conn(conn).await?).filter(|calendar| !calendar.is_empty());
 
     // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
     // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
@@ -274,9 +288,9 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
         "INSERT INTO icloud_event_forwards_detached \
          (bandcal_event_id, icloud_uid, suppressed_at, source_etag, source_title, \
           source_start_at, source_end_at, source_location, source_description, detached_at, \
-          account) \
+          account, calendar_path) \
          SELECT f.bandcal_event_id, ie.uid, f.suppressed_at, f.source_etag, f.source_title, \
-                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, ? \
+                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, ?, ? \
          FROM icloud_event_forwards f \
          JOIN icloud_events ie ON ie.id = f.icloud_event_id \
          WHERE 1 \
@@ -291,11 +305,13 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
            source_description = excluded.source_description, \
            detached_at = excluded.detached_at, \
            account = excluded.account, \
+           calendar_path = excluded.calendar_path, \
            transfer_account = NULL, \
            transfer_allowed = NULL",
     )
     .bind(&detached_at)
     .bind(&account)
+    .bind(&calendar)
     .execute(&mut *conn)
     .await?
     .rows_affected() as usize;
@@ -314,6 +330,10 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
 /// Pfad, Prozentkodierung aufgeloest, genau ein Schraegstrich am Ende, leer
 /// bleibt leer. Die uebliche iCloud-Form bleibt unveraendert. Das Backend liest
 /// den Principal nie fuer Requests.
+///
+/// Gilt ebenso fuer den Vergleich von Kalenderpfaden (D-06): gespeichert wird
+/// die normalisierte Form nur in den abgetrennten Zeilen, die Einstellung
+/// `caldav_calendar_path` bleibt, wie der Server sie geliefert hat.
 pub(crate) fn normalize_principal(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
@@ -453,32 +473,94 @@ pub(crate) fn log_account_change(segments: i64) {
     );
 }
 
+/// Spalte so, wie das Terminformular sie speichern wuerde: Leerraum am Rand
+/// gekuerzt, leer = NULL. `char(...)` deckt neben dem Leerzeichen auch Tab,
+/// Zeilenumbrueche und das geschuetzte Leerzeichen ab.
+macro_rules! form_value {
+    ($column:literal) => {
+        concat!(
+            "NULLIF(TRIM(",
+            $column,
+            ", char(9, 10, 11, 12, 13, 32, 160)), '')"
+        )
+    };
+}
+
 /// CAL-09: haengt abgetrennte Forwards wieder an, sobald ihre UID im (neuen)
-/// Event-Kalender wieder in `icloud_events` auftaucht. Als Snapshot dienen die
-/// AKTUELLEN `icloud_events`-Werte (keine scheinbare Aenderung, die
-/// `apply_icloud_changes_inner` ins BandCal-Event propagieren wuerde);
+/// Event-Kalender wieder in `icloud_events` auftaucht.
+///
+/// Vergleichsstand (D-06): Sind Konto UND Kalender der abgetrennten Zeile
+/// bekannt und stimmen sie mit der eingestellten Verbindung ueberein, bleibt
+/// der alte Stand erhalten, damit `apply_icloud_changes_inner` uebernimmt, was
+/// sich waehrend der Trennung an der Quelle geaendert hat. In allen anderen
+/// Faellen gelten die AKTUELLEN `icloud_events`-Werte (keine scheinbare
+/// Aenderung). Sie gelten auch, wenn der Termin den aktuellen Stand schon traegt
+/// (D-16): sonst ginge eine inhaltsgleiche zweite Update-Mail hinaus.
+///
 /// `suppressed_at` bleibt erhalten. Die abgetrennte Zeile wird entfernt, es
-/// entsteht weder ein zweites BandCal-Event noch eine neue Einladung -- das
-/// BandCal-Event wird gar nicht angefasst. Eine Transaktion.
+/// entsteht weder ein zweites BandCal-Event noch eine neue Einladung -- diese
+/// Funktion fasst das BandCal-Event nicht an. Eine Transaktion.
 ///
 /// Gibt die Zahl der wieder angehaengten Forwards zurueck.
 pub(crate) async fn reattach_detached_forwards(db: &sqlx::SqlitePool) -> Result<usize> {
     let mut tx = db.begin().await?;
 
+    // Erst schreiben: nimmt die Schreibsperre, bevor gelesen und dann
+    // geschrieben wird (wie `transfer_account_conn`).
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *tx)
+        .await?;
+    let account = Some(current_account_conn(&mut tx).await?).filter(|account| !account.is_empty());
+    let calendar =
+        Some(current_event_calendar_conn(&mut tx).await?).filter(|calendar| !calendar.is_empty());
+
+    // `keep_old` ist NULL oder 0, sobald eine Seite der Herkunft unbekannt oder
+    // verschieden ist; dann greifen die ELSE-Zweige. Der Vergleich "Termin traegt
+    // den iCloud-Stand schon" folgt Apply: Titel und Beschreibung zaehlen bei
+    // eigenen UIDs nicht.
     // NOT EXISTS: ein bereits bestehender Forward fuer dasselbe Paar (Unique-Index)
     // wird nie doppelt angelegt.
-    let attached = sqlx::query(
+    let attached = sqlx::query(concat!(
         "INSERT INTO icloud_event_forwards \
          (icloud_event_id, bandcal_event_id, source_etag, source_title, \
           source_start_at, source_end_at, source_location, source_description, suppressed_at) \
-         SELECT ie.id, d.bandcal_event_id, ie.etag, ie.title, ie.start_at, ie.end_at, \
-                ie.location, ie.description, d.suppressed_at \
-         FROM icloud_event_forwards_detached d \
-         JOIN icloud_events ie ON ie.uid = d.icloud_uid \
-         WHERE NOT EXISTS ( \
-             SELECT 1 FROM icloud_event_forwards f \
-             WHERE f.icloud_event_id = ie.id AND f.bandcal_event_id = d.bandcal_event_id)",
-    )
+         SELECT icloud_event_id, bandcal_event_id, \
+                CASE WHEN keep_old THEN source_etag ELSE etag END, \
+                CASE WHEN keep_old THEN source_title ELSE title END, \
+                CASE WHEN keep_old THEN source_start_at ELSE start_at END, \
+                CASE WHEN keep_old THEN source_end_at ELSE end_at END, \
+                CASE WHEN keep_old THEN source_location ELSE location END, \
+                CASE WHEN keep_old THEN source_description ELSE description END, \
+                suppressed_at \
+         FROM ( \
+             SELECT ie.id AS icloud_event_id, d.bandcal_event_id, d.suppressed_at, \
+                    d.source_etag, d.source_title, d.source_start_at, d.source_end_at, \
+                    d.source_location, d.source_description, \
+                    ie.etag, ie.title, ie.start_at, ie.end_at, ie.location, ie.description, \
+                    d.account = ?1 AND d.calendar_path = ?2 AND NOT ( \
+                        e.start_at IS ie.start_at AND e.end_at IS ie.end_at \
+                        AND ",
+        form_value!("e.location"),
+        " IS ",
+        form_value!("ie.location"),
+        " AND (substr(ie.uid, -12) = '@bandcal.app' OR (",
+        form_value!("e.title"),
+        " IS ",
+        form_value!("ie.title"),
+        " AND ",
+        form_value!("e.description"),
+        " IS ",
+        form_value!("ie.description"),
+        "))) AS keep_old \
+             FROM icloud_event_forwards_detached d \
+             JOIN icloud_events ie ON ie.uid = d.icloud_uid \
+             JOIN events e ON e.id = d.bandcal_event_id \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM icloud_event_forwards f \
+                 WHERE f.icloud_event_id = ie.id AND f.bandcal_event_id = d.bandcal_event_id))"
+    ))
+    .bind(&account)
+    .bind(&calendar)
     .execute(&mut *tx)
     .await?
     .rows_affected() as usize;
@@ -11421,6 +11503,11 @@ mod tests {
 
     /// Pool im Stand VOR der Konto-Migration, also eine installierte DB.
     async fn sc6_pool_before_migration() -> sqlx::SqlitePool {
+        pool_before_migration(SC6_MIGRATION_VERSION).await
+    }
+
+    /// Pool mit allen Migrationen, die aelter als `version` sind.
+    async fn pool_before_migration(version: i64) -> sqlx::SqlitePool {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -11430,12 +11517,12 @@ mod tests {
         let older: Vec<_> = migrator
             .migrations
             .iter()
-            .filter(|m| m.version < SC6_MIGRATION_VERSION)
+            .filter(|m| m.version < version)
             .cloned()
             .collect();
         assert!(
             older.len() < migrator.migrations.len(),
-            "the account migration must exist in ./migrations"
+            "migration {version} must exist in ./migrations"
         );
         migrator.migrations = std::borrow::Cow::Owned(older);
         migrator.run(&pool).await.expect("old migrations");
@@ -17900,5 +17987,695 @@ mod tests {
                 );
             }
         }
+    }
+
+    // --- E-2 (10.1-02): Aenderungen an der Quelle waehrend der Trennung --------
+
+    /// ICS mit festen Zeiten. Feste Werte sind noetig: `FakeCaldav::report`
+    /// rechnet mit der laufenden Uhr.
+    fn e2_ics(
+        uid: &str,
+        title: &str,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+             UID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:{}\r\nDTEND:{}\r\n\
+             SUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR",
+            start.format("%Y%m%dT%H%M%SZ"),
+            end.format("%Y%m%dT%H%M%SZ"),
+        )
+    }
+
+    /// In 30 Tagen, auf die volle Minute.
+    fn e2_start() -> chrono::DateTime<chrono::Utc> {
+        let secs = (chrono::Utc::now() + chrono::Duration::days(30)).timestamp();
+        chrono::DateTime::from_timestamp(secs - secs % 60, 0).expect("timestamp")
+    }
+
+    /// `ev-a` beginnt bei `a_start`, `ev-keep` fest fuenf Tage nach `base`.
+    fn e2_report(
+        fake: &FakeCaldav,
+        a_start: chrono::DateTime<chrono::Utc>,
+        base: chrono::DateTime<chrono::Utc>,
+    ) {
+        let two_hours = chrono::Duration::hours(2);
+        let keep_start = base + chrono::Duration::days(5);
+        let a = e2_ics("ev-a", "Gig A", a_start, a_start + two_hours);
+        let keep = e2_ics("ev-keep", "Gig K", keep_start, keep_start + two_hours);
+        fake.set_report_raw(&[("ev-a", a.as_str()), ("ev-keep", keep.as_str())]);
+    }
+
+    async fn e2_full_sync(pool: &sqlx::SqlitePool) {
+        let result = crate::commands::sync::full_sync_inner(pool, None, &no_cancel(), false)
+            .await
+            .expect("full_sync_inner");
+        // Ein gescheiterter Abruf kommt als Ok an: "Zeit bliebe alt" waere sonst
+        // ohne Aussage.
+        assert!(result.fatal_error.is_none(), "{:?}", result.fatal_error);
+    }
+
+    async fn e2_event_of(pool: &sqlx::SqlitePool, uid: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT f.bandcal_event_id FROM icloud_event_forwards f \
+             JOIN icloud_events ie ON ie.id = f.icloud_event_id WHERE ie.uid = ?",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .expect("forward")
+    }
+
+    /// (start_at, end_at, sequence)
+    async fn e2_event(pool: &sqlx::SqlitePool, id: i64) -> (String, String, i64) {
+        sqlx::query_as("SELECT start_at, end_at, sequence FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("event")
+    }
+
+    async fn e2_update_candidates(pool: &sqlx::SqlitePool) -> Vec<i64> {
+        crate::commands::sync::select_updated_mail_event_ids(pool, &["gig".to_string()])
+            .await
+            .expect("select updated mail ids")
+    }
+
+    /// Verbunden mit `/cal/` und `principal` (leer = unbekannt); `ev-a` und
+    /// `ev-keep` sind importiert. Gibt ihre BandCal-Termine zurueck. Der
+    /// Sperrkalender bleibt leer, weil der Fake auf jedem Pfad gleich antwortet.
+    async fn e2_import(
+        pool: &sqlx::SqlitePool,
+        fake: &FakeCaldav,
+        principal: &str,
+        start: chrono::DateTime<chrono::Utc>,
+    ) -> (i64, i64) {
+        seed_caldav_settings(pool, fake).await;
+        sqlx::query("UPDATE settings SET caldav_blocker_calendar_path = '' WHERE id = 1")
+            .execute(pool)
+            .await
+            .expect("no blocker calendar");
+        sc6_set_principal(pool, principal).await;
+        e2_report(fake, start, start);
+        e2_full_sync(pool).await;
+        (
+            e2_event_of(pool, "ev-a").await,
+            e2_event_of(pool, "ev-keep").await,
+        )
+    }
+
+    /// Neu verbinden und Kalender waehlen, wie es die Oberflaeche tut.
+    async fn e2_reconnect(
+        pool: &sqlx::SqlitePool,
+        fake: &FakeCaldav,
+        principal: &str,
+        calendar: &str,
+    ) {
+        sc6_persist(pool, fake, principal, "user", "secret").await;
+        switch_event_calendar_inner(pool, calendar, "Band")
+            .await
+            .expect("select calendar");
+        sync_caldav_inner(pool, &no_cancel())
+            .await
+            .expect("calendar selection sync");
+    }
+
+    /// E-2 (Naht): Trennen, Quelle verschieben, dasselbe Konto und denselben
+    /// Kalender verbinden -- der naechste Sync bringt die neue Zeit an denselben
+    /// Termin, genau einmal. Mit CTag ueberspringt dieser Sync den Abruf und
+    /// uebernimmt trotzdem.
+    #[test]
+    fn e2_source_moved_while_disconnected_is_applied() {
+        block_on(async {
+            for ctag in [None, Some("c1")] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                let start = e2_start();
+                let moved = start + chrono::Duration::days(1);
+                let (event_a, event_keep) = e2_import(&pool, &fake, SC6_PRINCIPAL, start).await;
+                seed_mail_ready(&pool, event_a).await;
+                assert!(
+                    e2_update_candidates(&pool).await.is_empty(),
+                    "Kontrolle: vor dem Trennen keine Update-Mail faellig"
+                );
+                let before = e2_event(&pool, event_a).await;
+                let keep = e2_event(&pool, event_keep).await;
+
+                disconnect_caldav_inner(&pool).await.expect("disconnect");
+                e2_report(&fake, moved, start);
+                fake.set_ctag(ctag);
+                e2_reconnect(&pool, &fake, SC6_PRINCIPAL, "/cal/").await;
+                if ctag.is_some() {
+                    assert!(load_ctag(&pool, CtagKind::Events)
+                        .await
+                        .expect("load ctag")
+                        .is_some());
+                }
+                let reports = fake.counts().1;
+
+                e2_full_sync(&pool).await;
+                if ctag.is_some() {
+                    assert_eq!(fake.counts().1, reports, "Kurzschluss: kein Abruf");
+                }
+                let after = e2_event(&pool, event_a).await;
+                assert_eq!(
+                    after,
+                    (
+                        berlin(moved),
+                        berlin(moved + chrono::Duration::hours(2)),
+                        before.2 + 1
+                    ),
+                    "ctag={ctag:?}"
+                );
+                assert_eq!(count_table(&pool, "events").await, 2, "kein Duplikat");
+                assert_eq!(e2_update_candidates(&pool).await, vec![event_a]);
+                assert_eq!(e2_event(&pool, event_keep).await, keep);
+
+                e2_full_sync(&pool).await;
+                assert_eq!(e2_event(&pool, event_a).await, after, "ctag={ctag:?}");
+                assert_eq!(e2_event(&pool, event_keep).await, keep);
+            }
+        });
+    }
+
+    const E2_MIGRATION_VERSION: i64 = 20261222120000;
+    const E2_OLD_START: &str = "2099-06-01T18:00:00.000Z";
+    const E2_OLD_END: &str = "2099-06-01T22:00:00.000Z";
+    const E2_NEW_START: &str = "2099-06-02T18:00:00.000Z";
+    const E2_NEW_END: &str = "2099-06-02T22:00:00.000Z";
+
+    /// (source_start_at der aktiven Weiterleitung von `event_id`)
+    async fn e2_source_start(pool: &sqlx::SqlitePool, event_id: i64) -> String {
+        sqlx::query_scalar(
+            "SELECT source_start_at FROM icloud_event_forwards WHERE bandcal_event_id = ?",
+        )
+        .bind(event_id)
+        .fetch_one(pool)
+        .await
+        .expect("source_start_at")
+    }
+
+    /// Der Nutzer traegt die neue Zeit selbst im Formular nach; alles andere
+    /// bleibt wie gespeichert, Empfaenger ist Mitglied 7.
+    async fn e2_move_locally(pool: &sqlx::SqlitePool, id: i64, start: &str, end: &str) {
+        let row = sqlx::query(
+            "SELECT title, location, description, manager_notes, all_day, event_type, status \
+             FROM events WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("event row");
+        crate::commands::events::update_event_inner(
+            pool,
+            id,
+            row.get("title"),
+            start.to_string(),
+            end.to_string(),
+            row.get("location"),
+            row.get("description"),
+            row.get("manager_notes"),
+            row.get("all_day"),
+            row.get("event_type"),
+            row.get("status"),
+            vec![7],
+        )
+        .await
+        .expect("update event");
+    }
+
+    /// D-16: Traegt der Termin beim Wiederverbinden den iCloud-Stand schon, geht
+    /// keine zweite Mail hinaus. Gegenprobe: ohne Nachtragen kommt die neue Zeit
+    /// an und die Update-Mail ist faellig.
+    #[test]
+    fn e2_local_update_already_matches_source() {
+        block_on(async {
+            for updated_by_hand in [true, false] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                let start = e2_start();
+                let moved = start + chrono::Duration::days(1);
+                let (new_start, new_end) =
+                    (berlin(moved), berlin(moved + chrono::Duration::hours(2)));
+                let (event_a, _) = e2_import(&pool, &fake, SC6_PRINCIPAL, start).await;
+                seed_mail_ready(&pool, event_a).await;
+
+                disconnect_caldav_inner(&pool).await.expect("disconnect");
+                e2_report(&fake, moved, start);
+                if updated_by_hand {
+                    e2_move_locally(&pool, event_a, &new_start, &new_end).await;
+                    assert_eq!(e2_event(&pool, event_a).await.2, 1);
+                    sqlx::query(
+                        "INSERT INTO event_send_log \
+                         (event_id, member_id, sequence_sent, method, status, error) \
+                         VALUES (?, 7, 1, 'REQUEST', 'sent', NULL)",
+                    )
+                    .bind(event_a)
+                    .execute(&pool)
+                    .await
+                    .expect("mail for the manual change");
+                    assert!(e2_update_candidates(&pool).await.is_empty(), "Kontrolle");
+                }
+                e2_reconnect(&pool, &fake, SC6_PRINCIPAL, "/cal/").await;
+                e2_full_sync(&pool).await;
+
+                assert_eq!(
+                    e2_event(&pool, event_a).await,
+                    (new_start.clone(), new_end, 1),
+                    "nachgetragen={updated_by_hand}"
+                );
+                let due = if updated_by_hand {
+                    vec![]
+                } else {
+                    vec![event_a]
+                };
+                assert_eq!(
+                    e2_update_candidates(&pool).await,
+                    due,
+                    "nachgetragen={updated_by_hand}"
+                );
+                assert_eq!(e2_source_start(&pool, event_a).await, new_start);
+            }
+        });
+    }
+
+    /// Titel, Beginn, Ende, Ort, Beschreibung -- je fuer Termin und Quelle.
+    #[derive(Clone, Copy)]
+    struct E2Fields {
+        title: &'static str,
+        start: &'static str,
+        end: &'static str,
+        location: Option<&'static str>,
+        description: Option<&'static str>,
+    }
+
+    /// D-16: Ob der Termin die Quelle "schon traegt", folgt den Regeln von Apply
+    /// und des Formulars. Der alte Vergleichsstand weicht in jedem Feld ab, damit
+    /// Apply ihn erkennt, sobald er erhalten bleibt.
+    #[test]
+    fn e2_match_rules_follow_apply() {
+        block_on(async {
+            let base = E2Fields {
+                title: "Gig",
+                start: E2_NEW_START,
+                end: E2_NEW_END,
+                location: Some("Halle"),
+                description: Some("Text"),
+            };
+            let with = |change: fn(&mut E2Fields)| {
+                let mut fields = base;
+                change(&mut fields);
+                fields
+            };
+            // (Fall, UID, Termin, Quelle, erwartete Sequenz)
+            let cases = [
+                (
+                    "Ort mit Leerraum",
+                    "a@example.com",
+                    base,
+                    with(|f| f.location = Some("Halle \n")),
+                    0,
+                ),
+                (
+                    "Ort leer",
+                    "b@example.com",
+                    with(|f| f.location = None),
+                    with(|f| f.location = Some("")),
+                    0,
+                ),
+                (
+                    "Beschreibung leer",
+                    "c@example.com",
+                    with(|f| f.description = None),
+                    with(|f| f.description = Some("")),
+                    0,
+                ),
+                (
+                    "eigene UID, Titel und Beschreibung anders",
+                    "x@bandcal.app",
+                    base,
+                    with(|f| {
+                        f.title = "Gig [Gig]";
+                        f.description = Some("Teilnehmer: A");
+                    }),
+                    0,
+                ),
+                (
+                    "nur Ende anders",
+                    "d@example.com",
+                    base,
+                    with(|f| f.end = "2099-06-02T23:00:00.000Z"),
+                    1,
+                ),
+                (
+                    "nur Ort anders",
+                    "e@example.com",
+                    base,
+                    with(|f| f.location = Some("Saal")),
+                    1,
+                ),
+                (
+                    "nur Titel anders",
+                    "f@example.com",
+                    base,
+                    with(|f| f.title = "Gig neu"),
+                    1,
+                ),
+                (
+                    "nur Beschreibung anders",
+                    "g@example.com",
+                    base,
+                    with(|f| f.description = Some("neu")),
+                    1,
+                ),
+                (
+                    "eigene UID, Zeit anders",
+                    "y@bandcal.app",
+                    base,
+                    with(|f| f.start = "2099-06-02T19:00:00.000Z"),
+                    1,
+                ),
+            ];
+
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            for (i, (_, uid, event, source, _)) in cases.iter().enumerate() {
+                let ic_id = i as i64 + 1;
+                let event_id = ic_id + 100;
+                insert_event(
+                    &pool,
+                    event_id,
+                    "CONFIRMED",
+                    event.title,
+                    event.start,
+                    event.end,
+                    0,
+                )
+                .await;
+                sqlx::query("UPDATE events SET location = ?, description = ? WHERE id = ?")
+                    .bind(event.location)
+                    .bind(event.description)
+                    .bind(event_id)
+                    .execute(&pool)
+                    .await
+                    .expect("event fields");
+                insert_icloud(
+                    &pool,
+                    ic_id,
+                    uid,
+                    source.title,
+                    source.start,
+                    source.end,
+                    "e1",
+                )
+                .await;
+                sqlx::query("UPDATE icloud_events SET location = ?, description = ? WHERE id = ?")
+                    .bind(source.location)
+                    .bind(source.description)
+                    .bind(ic_id)
+                    .execute(&pool)
+                    .await
+                    .expect("source fields");
+                sqlx::query(
+                    "INSERT INTO icloud_event_forwards_detached \
+                     (bandcal_event_id, icloud_uid, source_etag, source_title, source_start_at, \
+                      source_end_at, source_location, source_description, detached_at, account, \
+                      calendar_path) \
+                     VALUES (?, ?, 'e0', 'Alt', ?, ?, 'Alt', 'Alt', \
+                             '2026-05-01T00:00:00.000Z', ?, '/cal/')",
+                )
+                .bind(event_id)
+                .bind(uid)
+                .bind(E2_OLD_START)
+                .bind(E2_OLD_END)
+                .bind(SC6_PRINCIPAL)
+                .execute(&pool)
+                .await
+                .expect("detached row");
+            }
+
+            let attached = reattach_detached_forwards(&pool).await.expect("reattach");
+            assert_eq!(attached, cases.len());
+            apply_icloud_changes_inner(&pool).await.expect("apply");
+
+            for (i, (name, _, _, _, sequence)) in cases.iter().enumerate() {
+                let event_id = i as i64 + 101;
+                assert_eq!(e2_event(&pool, event_id).await.2, *sequence, "{name}");
+            }
+        });
+    }
+
+    /// D-06 / T-10.1-05: Nur bei bekannter und gleicher Herkunft wird uebernommen.
+    #[test]
+    fn e2_other_origin_keeps_event() {
+        block_on(async {
+            // (Fall, Konto vorher, Konto nachher, Kalender, Altzeile, uebernommen)
+            let cases = [
+                (
+                    "gleiche Herkunft",
+                    SC6_PRINCIPAL,
+                    SC6_PRINCIPAL,
+                    "/cal/",
+                    false,
+                    true,
+                ),
+                (
+                    "anderer Kalender",
+                    SC6_PRINCIPAL,
+                    SC6_PRINCIPAL,
+                    "/other/",
+                    false,
+                    false,
+                ),
+                (
+                    "anderes Konto",
+                    SC6_PRINCIPAL,
+                    SC6_OTHER_PRINCIPAL,
+                    "/cal/",
+                    false,
+                    false,
+                ),
+                ("kein Principal", "", "", "/cal/", false, false),
+                (
+                    "Kalender unbekannt",
+                    SC6_PRINCIPAL,
+                    SC6_PRINCIPAL,
+                    "/cal/",
+                    true,
+                    false,
+                ),
+            ];
+            for (name, account_before, account_after, calendar, unknown_calendar, adopted) in cases
+            {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                let start = e2_start();
+                let moved = start + chrono::Duration::days(1);
+                let (event_a, event_keep) = e2_import(&pool, &fake, account_before, start).await;
+                let before = e2_event(&pool, event_a).await;
+                let keep = e2_event(&pool, event_keep).await;
+
+                disconnect_caldav_inner(&pool).await.expect("disconnect");
+                if unknown_calendar {
+                    sqlx::query("UPDATE icloud_event_forwards_detached SET calendar_path = NULL")
+                        .execute(&pool)
+                        .await
+                        .expect("row from before the migration");
+                }
+                e2_report(&fake, moved, start);
+                e2_reconnect(&pool, &fake, account_after, calendar).await;
+                e2_full_sync(&pool).await;
+
+                let expected = if adopted {
+                    (
+                        berlin(moved),
+                        berlin(moved + chrono::Duration::hours(2)),
+                        before.2 + 1,
+                    )
+                } else {
+                    before
+                };
+                assert_eq!(e2_event(&pool, event_a).await, expected, "{name}");
+                assert_eq!(e2_event(&pool, event_keep).await, keep, "{name}");
+                assert_eq!(count_table(&pool, "events").await, 2, "{name}");
+                assert_eq!(e2_event_of(&pool, "ev-a").await, event_a, "{name}");
+                assert_eq!(
+                    count_table(&pool, "icloud_event_forwards_detached").await,
+                    0,
+                    "{name}"
+                );
+                assert_eq!(
+                    e2_source_start(&pool, event_a).await,
+                    berlin(moved),
+                    "{name}"
+                );
+            }
+        });
+    }
+
+    /// D-08: Ein gewollter Kalenderwechsel verhaelt sich wie bisher.
+    #[test]
+    fn e2_calendar_switch_without_disconnect_keeps_event() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let start = e2_start();
+            let moved = start + chrono::Duration::days(1);
+            let (event_a, _) = e2_import(&pool, &fake, SC6_PRINCIPAL, start).await;
+            let before = e2_event(&pool, event_a).await;
+
+            e2_report(&fake, moved, start);
+            switch_event_calendar_inner(&pool, "/other/", "Andere")
+                .await
+                .expect("switch calendar");
+            sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("calendar selection sync");
+            e2_full_sync(&pool).await;
+
+            assert_eq!(e2_event(&pool, event_a).await, before);
+            assert_eq!(count_table(&pool, "events").await, 2);
+            assert_eq!(e2_event_of(&pool, "ev-a").await, event_a);
+            assert_eq!(e2_source_start(&pool, event_a).await, berlin(moved));
+        });
+    }
+
+    /// D-06: Derselbe Kalender in anderer Schreibweise gilt als derselbe.
+    #[test]
+    fn e2_same_calendar_other_spelling() {
+        block_on(async {
+            for (spelling, same) in [
+                ("https://p01-caldav.icloud.com/cal/", true),
+                ("/cal", true),
+                ("/%63al/", true),
+                ("/cal2/", false),
+            ] {
+                let pool = setup_pool().await;
+                sc6_seed_connected(&pool).await;
+                sc6_seed_forward(&pool, 1, "ic-a", 10).await;
+                detach_forwards_for_calendar_switch(&pool)
+                    .await
+                    .expect("detach from /cal/");
+                sqlx::query("UPDATE settings SET caldav_calendar_path = ? WHERE id = 1")
+                    .bind(spelling)
+                    .execute(&pool)
+                    .await
+                    .expect("select calendar");
+                insert_icloud(&pool, 2, "ic-a", "Gig", E2_NEW_START, E2_NEW_END, "e2").await;
+
+                reattach_detached_forwards(&pool).await.expect("reattach");
+
+                let expected = if same { CAL13_START } else { E2_NEW_START };
+                assert_eq!(e2_source_start(&pool, 10).await, expected, "{spelling}");
+            }
+        });
+    }
+
+    /// D-07: Erneutes Abtrennen traegt den Kalender der neuen Trennung ein.
+    #[test]
+    fn e2_conflict_branch_updates_calendar() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            sc6_seed_forward(&pool, 1, "ic-b", 11).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, detached_at, account, calendar_path) \
+                 VALUES (11, 'ic-b', '2026-05-01T00:00:00.000Z', ?, '/alt/')",
+            )
+            .bind(SC6_PRINCIPAL)
+            .execute(&pool)
+            .await
+            .expect("older detached row");
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            let calendar: Option<String> = sqlx::query_scalar(
+                "SELECT calendar_path FROM icloud_event_forwards_detached \
+                 WHERE bandcal_event_id = 11",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("detached row");
+            assert_eq!(calendar.as_deref(), Some("/cal/"));
+        });
+    }
+
+    /// D-06: Ein vor dem Trennen leerer Ort bleibt im Vergleichsstand leer, ein
+    /// waehrend der Trennung ergaenzter Ort wird uebernommen.
+    #[test]
+    fn e2_null_location_is_kept() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sc6_seed_connected(&pool).await;
+            sc6_seed_forward(&pool, 1, "ic-a", 10).await;
+            detach_forwards_for_calendar_switch(&pool)
+                .await
+                .expect("detach");
+            insert_icloud(&pool, 2, "ic-a", "Gig", CAL13_START, CAL13_END, "e2").await;
+            sqlx::query("UPDATE icloud_events SET location = 'Halle' WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("location added");
+
+            reattach_detached_forwards(&pool).await.expect("reattach");
+            let source: Option<String> = sqlx::query_scalar(
+                "SELECT source_location FROM icloud_event_forwards WHERE bandcal_event_id = 10",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("forward");
+            assert_eq!(source, None);
+
+            apply_icloud_changes_inner(&pool).await.expect("apply");
+            let location: Option<String> =
+                sqlx::query_scalar("SELECT location FROM events WHERE id = 10")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("event");
+            assert_eq!(location.as_deref(), Some("Halle"));
+        });
+    }
+
+    /// D-07: Bei vorhandenen Zeilen bleibt der Kalender unbekannt, der Rest
+    /// unveraendert. Gebaut mit dem echten Migrator auf einer DB im alten Stand.
+    #[test]
+    fn e2_migration_leaves_calendar_unknown() {
+        block_on(async {
+            let pool = pool_before_migration(E2_MIGRATION_VERSION).await;
+            sc6_seed_connected(&pool).await;
+            insert_event(&pool, 10, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, suppressed_at, source_etag, source_title, \
+                  source_start_at, source_end_at, source_location, source_description, \
+                  detached_at, account, transfer_account, transfer_allowed) \
+                 VALUES (10, 'ic-a', '2026-05-25T00:00:00.000Z', 'e1', 'Gig', ?, ?, 'Ort', \
+                         'Text', '2026-05-26T00:00:00.000Z', ?, '/3/neu/', 1)",
+            )
+            .bind(CAL13_START)
+            .bind(CAL13_END)
+            .bind(SC6_PRINCIPAL)
+            .execute(&pool)
+            .await
+            .expect("seed detached row");
+            let columns = sc6_old_columns(&pool).await;
+            let origins = sc6_origins(&pool).await;
+
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("calendar migration on existing data");
+
+            let calendar: Option<String> =
+                sqlx::query_scalar("SELECT calendar_path FROM icloud_event_forwards_detached")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("detached row");
+            assert_eq!(calendar, None);
+            assert_eq!(sc6_old_columns(&pool).await, columns);
+            assert_eq!(sc6_origins(&pool).await, origins);
+        });
     }
 }
