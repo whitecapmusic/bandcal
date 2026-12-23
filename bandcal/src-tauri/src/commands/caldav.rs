@@ -2669,10 +2669,16 @@ pub(crate) async fn select_caldav_calendar_inner(
         // uebertragen werden.
         Ok(response) => Some(response.warnings.join("; ")).filter(|w| !w.is_empty()),
         Err(e) => {
-            log::warn!(
-                "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
-                e
-            );
+            // SEC-08: Der Text kann die Serverantwort zitieren (XML-Parser),
+            // deshalb nur Datenbankfehler ausschreiben. Status und XML-Stelle
+            // loggen client.rs und xml.rs selbst.
+            match &e {
+                AppError::Db(_) => log::warn!(
+                    "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
+                    e
+                ),
+                _ => log::warn!("Kalender ausgewaehlt -- initialer Sync fehlgeschlagen"),
+            }
             Some(format!("Initialer Sync fehlgeschlagen: {}", e))
         }
     };
@@ -20493,9 +20499,22 @@ mod tests {
         fake.set_propfind_status(500);
         assert!(sync_caldav_blockers_inner(&pool, &cancel).await.is_err());
 
-        // DELETE: Kopie eines abgesagten Termins und eine Quell-Kopie.
+        // Kaputtes XML: Der Parserfehler zitiert Elementnamen der Antwort.
         fake.set_propfind_status(207);
         fake.set_report_status(207);
+        fake.state.lock().unwrap().report_body = "<d:multistatus><d:a></d:b geheimtag>".to_string();
+        let selected = select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/drittkalender-geheim/",
+            "Drittname Geheim",
+        )
+        .await
+        .expect("Auswahl trotz kaputtem XML");
+        let warning = selected.sync_warning.expect("Warnung");
+        assert!(warning.contains("geheimtag"), "{warning}");
+
+        // DELETE: Kopie eines abgesagten Termins und eine Quell-Kopie.
         fake.set_report_raw(&[]);
         select_caldav_calendar_inner(
             &pool,
@@ -20565,7 +20584,7 @@ mod tests {
 
         // Je Abschnitt mindestens eine Zeile, mit IDs und Statuscodes.
         for expected in [
-            "Kalender ausgewaehlt",
+            "] Kalender ausgewaehlt\n",
             "Blocker-Kalender ausgewaehlt",
             "CalDAV Sync gestartet",
             "ICS-Parse fehlgeschlagen",
@@ -20582,7 +20601,10 @@ mod tests {
             "CalDAV DELETE erfolgreich (Status 204",
             "Tombstone-Retry: iCloud-Quelle geloescht",
         ] {
-            assert!(log.contains(expected), "fehlt im Log: {expected}\n{log}");
+            assert!(
+                log.replace("\r\n", "\n").contains(expected),
+                "fehlt im Log: {expected}\n{log}"
+            );
         }
     }
 
