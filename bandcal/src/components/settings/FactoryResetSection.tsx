@@ -122,6 +122,21 @@ export function FactoryResetSection() {
 
   const canReset = confirmText === 'RESET' && !isResetting;
 
+  const inDataDir = resetFiles?.customDbInDataDir ?? false;
+  // Die eigene Datenbank in Benutzung. `getDbPath` zählt nur, solange oder falls
+  // die Dateiliste fehlt.
+  const usedDbPath = resetFiles ? resetFiles.customDbPath : customDbPath;
+  const keptDbPath = inDataDir || deleteCustomDb ? null : usedDbPath;
+  // SEC-09/D-21: was nach dem Reset sicher noch da ist.
+  const preservedDbPath = resetFiles?.fallbackDbPath ?? keptDbPath;
+  // Die Zähler stammen aus der Datenbank in Benutzung; bleibt sie erhalten,
+  // werden sie nicht gelöscht.
+  const countsHeading = !keptDbPath
+    ? 'Es werden gelöscht:'
+    : resetFiles
+      ? 'Nur mit dem Häkchen werden gelöscht:'
+      : 'In deiner eigenen Datenbank bleiben erhalten:';
+
   return (
     <>
       {/* ------------------------------------------------------------------ */}
@@ -141,7 +156,7 @@ export function FactoryResetSection() {
           <div>
             <p className="text-sm font-medium text-foreground">App zurücksetzen</p>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Löscht alle Daten und setzt die App auf Werkszustand zurück.
+              Setzt die App auf den Werkszustand zurück.
             </p>
           </div>
           <button
@@ -161,7 +176,7 @@ export function FactoryResetSection() {
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
           <AlertDialog.Content
-            className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[460px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
+            className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[460px] max-w-[95vw] max-h-[90vh] overflow-y-auto rounded-lg border border-border bg-card p-6 shadow-xl"
             aria-describedby="factory-reset-description"
           >
             {fatalError ? (
@@ -235,10 +250,10 @@ export function FactoryResetSection() {
                 <Loader2 size={40} className="text-red-400 animate-spin" />
                 <p className="text-sm text-muted-foreground text-center">
                   Daten werden gelöscht...
-                  {!deleteCustomDb && customDbPath && (
+                  {preservedDbPath && (
                     <>
                       <br />
-                      Die Datenbank unter „{customDbPath}" bleibt erhalten.
+                      Die Datenbank unter „{preservedDbPath}“ bleibt erhalten.
                     </>
                   )}
                   <br />
@@ -260,13 +275,14 @@ export function FactoryResetSection() {
                 >
                   Diese Aktion ist{' '}
                   <span className="font-semibold text-red-400">nicht rückgängig zu machen</span>.
-                  Alle Daten werden unwiederbringlich gelöscht und die App startet neu.
+                  BandCal wird auf den Werkszustand zurückgesetzt und startet neu. Was erhalten
+                  bleibt, steht unten.
                 </AlertDialog.Description>
 
                 {/* Data count summary */}
                 <div className="mt-4 rounded-md border border-border bg-muted/30 px-4 py-3">
                   <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
-                    Es werden gelöscht:
+                    {countsHeading}
                   </p>
                   {countsError ? (
                     <p className="text-xs text-red-400">{countsError}</p>
@@ -309,7 +325,17 @@ export function FactoryResetSection() {
                     </p>
                   </div>
                 )}
-                {resetFiles?.customDbPath && (
+                {resetFiles?.customDbPath && inDataDir && (
+                  <p className="mt-4 text-xs text-foreground break-all">
+                    {`Deine eigene Datenbank unter „${resetFiles.customDbPath}“ liegt im App-Datenordner und wird in jedem Fall gelöscht.`}
+                  </p>
+                )}
+                {resetFiles?.fallbackDbPath && (
+                  <p className="mt-4 text-xs text-foreground break-all">
+                    {`Deine eigene Datenbank unter „${resetFiles.fallbackDbPath}“ ist gerade nicht in Benutzung und bleibt erhalten. Nach dem Zurücksetzen verwendet BandCal sie nicht mehr automatisch.`}
+                  </p>
+                )}
+                {resetFiles?.customDbPath && !inDataDir && (
                   <div className="mt-4 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3">
                     <label htmlFor="delete-custom-db-checkbox" className="flex items-start gap-3">
                       <input
@@ -349,6 +375,12 @@ export function FactoryResetSection() {
                     </p>
                   </div>
                 )}
+
+                {/* D-20: gilt immer. */}
+                <p className="mt-4 text-xs text-muted-foreground">
+                  Datenbanken in früheren Ordnern und exportierte Sicherungen bleiben erhalten.
+                  BandCal kennt ihre Speicherorte nicht.
+                </p>
 
                 {/* Typed confirmation input */}
                 <div className="mt-4 space-y-1.5">

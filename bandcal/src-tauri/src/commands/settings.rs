@@ -132,6 +132,11 @@ pub struct ResetFiles {
     pub custom_db_path: Option<String>,
     /// Namen der Sicherungen daneben, die das Häkchen mitlöscht.
     pub files: Vec<String>,
+    /// Die eigene Datenbank liegt im App-Datenordner und verschwindet mit ihm
+    /// auch ohne Häkchen.
+    pub custom_db_in_data_dir: bool,
+    /// Ausweichmodus (D-21): die konfigurierte, gerade unbenutzte Datenbank.
+    pub fallback_db_path: Option<String>,
 }
 
 /// Windows unterscheidet die Schreibweise von Dateinamen nicht.
@@ -199,17 +204,64 @@ pub(crate) fn managed_files_next_to_db(
     Ok(files)
 }
 
+/// `true`, wenn `path` dem Wortlaut nach unter `dir` liegt. Liest nichts.
+fn lies_within(path: &std::path::Path, dir: &std::path::Path) -> bool {
+    let fold = |c: std::path::Component| fold_name(&c.as_os_str().to_string_lossy());
+    let mut parts = path.components();
+    dir.components()
+        .all(|d| parts.next().is_some_and(|p| fold(p) == fold(d)))
+}
+
 /// Kern von `get_reset_files`, ohne `AppHandle`. Liest nur.
 pub(crate) fn reset_files_preview(
     db_path: &std::path::Path,
+    fallback_from: Option<&std::path::Path>,
     data_dir: &std::path::Path,
 ) -> Result<ResetFiles> {
-    if !is_custom_db_path(db_path, data_dir) {
-        return Ok(ResetFiles {
-            custom_db_path: None,
-            files: Vec::new(),
+    let text = |p: &std::path::Path| Some(p.to_string_lossy().into_owned());
+    let nothing = ResetFiles {
+        custom_db_path: None,
+        files: Vec::new(),
+        custom_db_in_data_dir: false,
+        fallback_db_path: None,
+    };
+
+    // D-21: im Ausweichmodus läuft BandCal auf der Standard-Datenbank. Den
+    // konfigurierten Pfad nicht anfassen, sein Laufwerk kann hängen.
+    if let Some(configured) = fallback_from {
+        return Ok(if lies_within(configured, data_dir) {
+            ResetFiles {
+                custom_db_path: text(configured),
+                custom_db_in_data_dir: true,
+                ..nothing
+            }
+        } else {
+            ResetFiles {
+                fallback_db_path: text(configured),
+                ..nothing
+            }
         });
     }
+    if !is_custom_db_path(db_path, data_dir) {
+        return Ok(nothing);
+    }
+
+    // Aufgelöst verglichen, damit Verknüpfungen und Kurznamen nicht täuschen.
+    let in_data_dir = match (
+        db_path.parent().map(std::fs::canonicalize),
+        std::fs::canonicalize(data_dir),
+    ) {
+        (Some(Ok(parent)), Ok(dir)) => parent.starts_with(dir),
+        _ => lies_within(db_path, data_dir),
+    };
+    if in_data_dir {
+        return Ok(ResetFiles {
+            custom_db_path: text(db_path),
+            custom_db_in_data_dir: true,
+            ..nothing
+        });
+    }
+
     let files = managed_files_next_to_db(db_path).map_err(|e| {
         AppError::Other(format!(
             "Der Ordner der Datenbank konnte nicht gelesen werden: {}",
@@ -217,12 +269,13 @@ pub(crate) fn reset_files_preview(
         ))
     })?;
     Ok(ResetFiles {
-        custom_db_path: Some(db_path.to_string_lossy().into_owned()),
+        custom_db_path: text(db_path),
         files: files
             .iter()
             .filter_map(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .collect(),
+        ..nothing
     })
 }
 
@@ -240,11 +293,14 @@ pub async fn get_reset_files(
         .app_data_dir()
         .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
     let db_path = state.db_path.clone();
+    let fallback_from = state.startup_fallback_from.clone();
 
     // Netzlaufwerke können hängen.
-    tauri::async_runtime::spawn_blocking(move || reset_files_preview(&db_path, &data_dir))
-        .await
-        .map_err(|e| AppError::Other(format!("Dateiliste konnte nicht ermittelt werden: {}", e)))?
+    tauri::async_runtime::spawn_blocking(move || {
+        reset_files_preview(&db_path, fallback_from.as_deref(), &data_dir)
+    })
+    .await
+    .map_err(|e| AppError::Other(format!("Dateiliste konnte nicht ermittelt werden: {}", e)))?
 }
 
 /// Ergebnis eines gelungenen Werksresets.
@@ -3637,7 +3693,7 @@ mod tests {
     #[test]
     fn sec09_preview_matches_deletion() {
         let dirs = filled_dirs();
-        let preview = reset_files_preview(&dirs.db, &dirs.data).expect("preview");
+        let preview = reset_files_preview(&dirs.db, None, &dirs.data).expect("preview");
         assert_eq!(
             preview.custom_db_path,
             Some(dirs.db.to_string_lossy().into_owned())
@@ -3657,8 +3713,8 @@ mod tests {
         // Sicherungen liegen.
         let dirs = ResetDirs::new();
         std::fs::write(dirs.data.join("bandcal.sqlite.bak-20260101-120000"), b"x").expect("backup");
-        let preview =
-            reset_files_preview(&dirs.data.join("bandcal.sqlite"), &dirs.data).expect("preview");
+        let preview = reset_files_preview(&dirs.data.join("bandcal.sqlite"), None, &dirs.data)
+            .expect("preview");
         assert_eq!(preview.custom_db_path, None);
         assert!(preview.files.is_empty());
     }
@@ -3811,6 +3867,58 @@ mod tests {
             serde_json::to_value(&report).expect("json"),
             serde_json::json!({ "notDeleted": ["rest"] })
         );
+    }
+
+    #[test]
+    fn sec09_fallback_mode_reports_configured_db() {
+        let dirs = filled_dirs();
+        let default_db = dirs.data.join("bandcal.sqlite");
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+
+        let preview =
+            reset_files_preview(&default_db, Some(&dirs.db), &dirs.data).expect("preview");
+        assert_eq!(preview.fallback_db_path, Some(text(&dirs.db)));
+        assert_eq!(preview.custom_db_path, None);
+        assert!(preview.files.is_empty());
+        assert!(!preview.custom_db_in_data_dir);
+
+        // Eine eigene Datenbank außerhalb ist nicht gekennzeichnet.
+        let preview = reset_files_preview(&dirs.db, None, &dirs.data).expect("preview");
+        assert!(!preview.custom_db_in_data_dir);
+        assert_eq!(preview.fallback_db_path, None);
+
+        // Im App-Datenordner: gekennzeichnet, ohne Liste.
+        let inner = dirs.data.join("eigene");
+        std::fs::create_dir_all(&inner).expect("Ordner");
+        let inner_db = inner.join("band.sqlite");
+        std::fs::write(&inner_db, b"db").expect("db");
+        std::fs::write(inner.join("band.sqlite.part"), b"x").expect("part");
+        let preview = reset_files_preview(&inner_db, None, &dirs.data).expect("preview");
+        assert_eq!(preview.custom_db_path, Some(text(&inner_db)));
+        assert!(preview.custom_db_in_data_dir);
+        assert!(preview.files.is_empty());
+
+        // Auch die unbenutzte Datenbank dort bliebe nicht erhalten.
+        let lost = dirs.data.join("fehlt").join("band.sqlite");
+        let preview = reset_files_preview(&default_db, Some(&lost), &dirs.data).expect("preview");
+        assert_eq!(preview.fallback_db_path, None);
+        assert_eq!(preview.custom_db_path, Some(text(&lost)));
+        assert!(preview.custom_db_in_data_dir);
+
+        // Ein Nachbarordner mit gleichem Namensanfang liegt nicht darin.
+        let neighbour = dirs.data.with_file_name("daten2").join("band.sqlite");
+        let preview =
+            reset_files_preview(&default_db, Some(&neighbour), &dirs.data).expect("preview");
+        assert_eq!(preview.fallback_db_path, Some(text(&neighbour)));
+
+        // Windows: andere Schreibweise, gleicher Ordner.
+        #[cfg(windows)]
+        {
+            let shouted = std::path::PathBuf::from(text(&lost).to_uppercase());
+            let preview =
+                reset_files_preview(&default_db, Some(&shouted), &dirs.data).expect("preview");
+            assert!(preview.custom_db_in_data_dir);
+        }
     }
 
     #[test]

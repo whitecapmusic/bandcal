@@ -56,10 +56,15 @@ const dbPathDefault: DbPathInfo = {
   isCustom: false,
 };
 
-const noResetFiles: ResetFiles = { customDbPath: null, files: [] };
+const noResetFiles: ResetFiles = {
+  customDbPath: null,
+  files: [],
+  customDbInDataDir: false,
+  fallbackDbPath: null,
+};
 
 function resetFilesCustom(files: string[] = []): ResetFiles {
-  return { customDbPath: dbPathCustom.path, files };
+  return { ...noResetFiles, customDbPath: dbPathCustom.path, files };
 }
 
 function useCustomDb(files: string[] = []) {
@@ -237,6 +242,90 @@ describe('FactoryResetSection', () => {
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
   });
 
+  // Bei 600 px Fensterhöhe (minHeight) müssen Eingabe und Knöpfe erreichbar sein.
+  it('begrenzt die Höhe des Dialogs und lässt ihn scrollen', async () => {
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(screen.getByRole('alertdialog')).toHaveClass('max-h-[90vh]', 'overflow-y-auto');
+  });
+
+  // SEC-09/D-20: was der Reset nicht erreicht, steht immer da.
+  it.each([
+    ['ohne eigene Datenbank', false],
+    ['mit eigener Datenbank', true],
+  ])('nennt frühere Ordner und Exporte %s', async (_name, custom) => {
+    if (custom) useCustomDb();
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      screen.getByText(
+        'Datenbanken in früheren Ordnern und exportierte Sicherungen bleiben erhalten. BandCal kennt ihre Speicherorte nicht.',
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/unwiederbringlich/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/gerade nicht in Benutzung/)).not.toBeInTheDocument();
+  });
+
+  // SEC-09/D-21
+  it('nennt im Ausweichmodus die eigene Datenbank ohne Häkchen', async () => {
+    mockGetResetFiles.mockResolvedValue({ ...noResetFiles, fallbackDbPath: dbPathCustom.path });
+    mockFactoryReset.mockReturnValue(new Promise(() => {}));
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      await screen.findByText(
+        `Deine eigene Datenbank unter „${dbPathCustom.path}“ ist gerade nicht in Benutzung und bleibt erhalten. Nach dem Zurücksetzen verwendet BandCal sie nicht mehr automatisch.`,
+      ),
+    ).toBeVisible();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText('Es werden gelöscht:')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+    expect(screen.getByText(/Daten werden gelöscht/)).toHaveTextContent(
+      `Die Datenbank unter „${dbPathCustom.path}“ bleibt erhalten.`,
+    );
+  });
+
+  it('kündigt an, dass eine Datenbank im App-Datenordner in jedem Fall gelöscht wird', async () => {
+    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    mockGetResetFiles.mockResolvedValue({ ...resetFilesCustom(), customDbInDataDir: true });
+    mockFactoryReset.mockReturnValue(new Promise(() => {}));
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      await screen.findByText(
+        `Deine eigene Datenbank unter „${dbPathCustom.path}“ liegt im App-Datenordner und wird in jedem Fall gelöscht.`,
+      ),
+    ).toBeVisible();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText('Es werden gelöscht:')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+    expect(screen.getByText(/Daten werden gelöscht/)).not.toHaveTextContent('bleibt erhalten');
+  });
+
+  // Die Zähler stammen aus der eigenen Datenbank, die ohne Häkchen bleibt.
+  it('sagt nur mit Häkchen, dass die gezählten Daten gelöscht werden', async () => {
+    useCustomDb();
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    const checkbox = await screen.findByRole('checkbox');
+    expect(screen.getByText('Nur mit dem Häkchen werden gelöscht:')).toBeInTheDocument();
+    expect(screen.queryByText('Es werden gelöscht:')).not.toBeInTheDocument();
+
+    fireEvent.click(checkbox);
+    expect(screen.getByText('Es werden gelöscht:')).toBeInTheDocument();
+  });
+
   // SEC-09/D-18: was liegen blieb, steht vor dem Neustart im Dialog.
   it('nennt nicht gelöschte Dateien und startet erst auf Klick neu', async () => {
     localStorage.setItem('bandcal:probe', 'x');
@@ -328,6 +417,7 @@ describe('FactoryResetSection', () => {
       await screen.findByText('Der Ordner der Datenbank konnte nicht gelesen werden'),
     ).toBeInTheDocument();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText('In deiner eigenen Datenbank bleiben erhalten:')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
     await waitFor(() => {

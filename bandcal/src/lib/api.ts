@@ -392,6 +392,10 @@ export interface ResetFiles {
   customDbPath: string | null;
   /** Namen der Sicherungen daneben, die das Häkchen mitlöscht. */
   files: string[];
+  /** Die eigene Datenbank liegt im App-Datenordner und wird in jedem Fall gelöscht. */
+  customDbInDataDir: boolean;
+  /** Ausweichmodus (D-21): die konfigurierte, gerade unbenutzte Datenbank. */
+  fallbackDbPath: string | null;
 }
 
 /** SEC-09: mirrors `commands::settings::FactoryResetReport`. */
