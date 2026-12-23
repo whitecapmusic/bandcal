@@ -18497,6 +18497,20 @@ mod tests {
                     1,
                 ),
                 (
+                    "Titel mit Leerraum",
+                    "h@example.com",
+                    base,
+                    with(|f| f.title = " Gig \n"),
+                    0,
+                ),
+                (
+                    "Beschreibung mit Leerraum",
+                    "i@example.com",
+                    base,
+                    with(|f| f.description = Some(" Text \n")),
+                    0,
+                ),
+                (
                     "eigene UID, Zeit anders",
                     "y@bandcal.app",
                     base,
@@ -19518,6 +19532,73 @@ mod tests {
                 [&["Übertragung erlaubt"][..], &warned[..], &["Unlesbar"]].concat()
             );
             assert!(pushed().await.is_empty());
+        });
+    }
+
+    /// Steht die Quelle beim naechsten vollen Abruf wieder im REPORT, ist die
+    /// Warnung weg. Zeile 11 wird dabei nicht wieder angehaengt (unlesbar), ihren
+    /// Merker kann also nur das UPDATE zuruecksetzen.
+    #[test]
+    fn e3_source_reappears_clears_marker() {
+        block_on(async {
+            let (pool, fake) = e3_connected().await;
+            let (start, end) = e3_slot(31);
+            e3_seed_detached(
+                &pool,
+                11,
+                "Gig Fremd",
+                "ic-b",
+                &start,
+                &end,
+                "/2/principal/",
+            )
+            .await;
+
+            // Zehn lesbare Eintraege halten den unlesbaren unter der 10-%-Schwelle.
+            let report_start = e2_start();
+            let report_end = report_start + chrono::Duration::hours(2);
+            let entry = |uid: &str| {
+                let ics = e2_ics(uid, "Fest", report_start, report_end);
+                (uid.to_string(), ics)
+            };
+            let report = |entries: &[(String, String)]| {
+                let entries: Vec<(&str, &str)> = entries
+                    .iter()
+                    .map(|(id, ics)| (id.as_str(), ics.as_str()))
+                    .collect();
+                fake.set_report_raw(&entries);
+            };
+            let mut entries: Vec<(String, String)> =
+                (0..10).map(|i| entry(&format!("fill-{i}"))).collect();
+            report(&entries);
+
+            let found = e3_run(&pool).await;
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("Gig Halle"), "{found:?}");
+            assert!(found[0].contains("Gig Fremd"), "{found:?}");
+            assert_eq!(e3_row(&pool, 10).await.1, 1);
+            assert_eq!(e3_row(&pool, 11).await.1, 1);
+
+            entries.push(entry("ic-a"));
+            entries.push((
+                "ic-b".to_string(),
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+                 UID:ic-b\r\nSUMMARY:Ohne Beginn\r\nEND:VEVENT\r\nEND:VCALENDAR"
+                    .to_string(),
+            ));
+            report(&entries);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(resp.sync_warning, None, "Loesch-Erkennung nicht ausgesetzt");
+            assert!(
+                e3_warnings(&resp.warnings).is_empty(),
+                "{:?}",
+                resp.warnings
+            );
+            assert_eq!(fake.counts().1, 2, "zwei volle Abrufe");
+            assert_eq!(e2_event_of(&pool, "ic-a").await, 10, "wieder angehaengt");
+            assert_eq!(e3_row(&pool, 11).await, ("ic-b".to_string(), 0));
         });
     }
 
