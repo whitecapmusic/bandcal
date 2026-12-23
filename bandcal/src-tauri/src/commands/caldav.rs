@@ -18897,4 +18897,376 @@ mod tests {
             );
         });
     }
+
+    /// Beginn und Ende in `days` Tagen, so wie die Spalten sie speichern.
+    fn e3_slot(days: i64) -> (String, String) {
+        let start = e2_start() + chrono::Duration::days(days - 30);
+        (berlin(start), berlin(start + chrono::Duration::hours(2)))
+    }
+
+    /// Kuenftiger Termin samt abgetrennter Zeile (leeres `account` = unbekannt).
+    async fn e3_seed_detached(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        title: &str,
+        uid: &str,
+        start: &str,
+        end: &str,
+        account: &str,
+    ) {
+        insert_event(pool, id, "CONFIRMED", title, start, end, 0).await;
+        sqlx::query(
+            "INSERT INTO icloud_event_forwards_detached \
+             (bandcal_event_id, icloud_uid, source_etag, source_title, source_start_at, \
+              source_end_at, detached_at, account) \
+             VALUES (?, ?, 'e1', ?, ?, ?, '2026-05-26T00:00:00.000Z', NULLIF(?, ''))",
+        )
+        .bind(id)
+        .bind(uid)
+        .bind(title)
+        .bind(start)
+        .bind(end)
+        .bind(account)
+        .execute(pool)
+        .await
+        .expect("seed detached row");
+    }
+
+    /// Verbunden mit `SC6_PRINCIPAL`, eine abgetrennte Zeile "Gig Halle"
+    /// (Termin 10, Quelle `ic-a`) in 30 Tagen.
+    async fn e3_connected() -> (sqlx::SqlitePool, FakeCaldav) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+        let (start, end) = e3_slot(30);
+        e3_seed_detached(&pool, 10, "Gig Halle", "ic-a", &start, &end, SC6_PRINCIPAL).await;
+        (pool, fake)
+    }
+
+    async fn e3_set_marker(pool: &sqlx::SqlitePool) {
+        sqlx::query("UPDATE icloud_event_forwards_detached SET source_missing = 1")
+            .execute(pool)
+            .await
+            .expect("set marker");
+    }
+
+    /// (icloud_uid, source_missing) der abgetrennten Zeile des Termins.
+    async fn e3_row(pool: &sqlx::SqlitePool, id: i64) -> (String, i64) {
+        sqlx::query_as(
+            "SELECT icloud_uid, source_missing FROM icloud_event_forwards_detached \
+             WHERE bandcal_event_id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("detached row")
+    }
+
+    async fn e3_run(pool: &sqlx::SqlitePool) -> Vec<String> {
+        let resp = sync_caldav_inner(pool, &no_cancel()).await.expect("sync");
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        e3_warnings(&resp.warnings)
+    }
+
+    /// D-13: Auch ein leerer REPORT belegt das Fehlen. CTag-Verhalten und der
+    /// Schutz verbundener Termine bleiben, wie sie waren.
+    #[test]
+    fn e3_empty_report_still_warns() {
+        block_on(async {
+            let (pool, fake) = e3_connected().await;
+            let (start, end) = e3_slot(40);
+            insert_event(&pool, 11, "CONFIRMED", "Probe", &start, &end, 0).await;
+            insert_icloud(&pool, 5, "ic-k", "Probe", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 11, "Probe", &start, &end, "e1", false).await;
+            let before = e2_event(&pool, 11).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[]);
+
+            for run in 1..=2 {
+                let found = e3_run(&pool).await;
+                assert_eq!(found.len(), 1, "run {run}: {found:?}");
+                assert!(found[0].contains("Gig Halle"), "{found:?}");
+                assert!(!found[0].contains("Probe"), "{found:?}");
+                assert_eq!(fake.counts().1, run, "kein Kurzschluss");
+                assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+                assert_eq!(e2_event(&pool, 11).await, before);
+                assert_eq!(event_status(&pool, 11).await, "CONFIRMED");
+            }
+        });
+    }
+
+    /// D-11: ausgesetzte Loesch-Erkennung -- auch ein frueher gesetzter Merker
+    /// bleibt stumm.
+    #[test]
+    fn e3_suspended_detection_is_silent() {
+        block_on(async {
+            let (pool, fake) = e3_connected().await;
+            e3_set_marker(&pool).await;
+            fake.set_report(&[("ev-a", "A"), ("garbage", "x")]);
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.sync_warning.is_some(), "Loesch-Erkennung ausgesetzt");
+            assert!(
+                e3_warnings(&resp.warnings).is_empty(),
+                "{:?}",
+                resp.warnings
+            );
+
+            fake.set_report(&[("ev-a", "A")]);
+            assert_eq!(e3_run(&pool).await.len(), 1, "Gegenprobe");
+        });
+    }
+
+    /// D-11: unvollstaendige Kaskade (Aufbau wie [`q1hw_cascade_run`]).
+    #[test]
+    fn e3_incomplete_cascade_is_silent() {
+        async fn run(delete_status: u16) -> Vec<String> {
+            let (pool, fake) = e3_connected().await;
+            e3_set_marker(&pool).await;
+            seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+            let (start, end) = e3_slot(30);
+            insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            fake.set_delete_status(delete_status);
+            fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+
+            let found = e3_run(&pool).await;
+            assert_eq!(fake_delete_count(&fake), 1, "Kaskade muss gelaufen sein");
+            found
+        }
+        block_on(async {
+            let found = run(405).await;
+            assert!(found.is_empty(), "{found:?}");
+            assert_eq!(run(204).await.len(), 1, "Gegenprobe");
+        });
+    }
+
+    /// D-11: gescheiterter Abruf.
+    #[test]
+    fn e3_failed_report_is_silent() {
+        block_on(async {
+            let (pool, fake) = e3_connected().await;
+            e3_set_marker(&pool).await;
+            fake.set_report(&[("ev-a", "A")]);
+            fake.set_report_status(500);
+            let mut pending = Vec::new();
+            let run =
+                sync_caldav_run_at(&pool, &no_cancel(), chrono::Utc::now(), &mut pending).await;
+            assert!(run.is_err(), "REPORT 500 muss den Lauf abbrechen");
+            assert!(e3_warnings(&pending).is_empty(), "{pending:?}");
+
+            fake.set_report_status(207);
+            assert_eq!(e3_run(&pool).await.len(), 1, "Gegenprobe");
+        });
+    }
+
+    /// D-12: Eine Quelle knapp hinter dem Fensterende fehlt nicht im REPORT, sie
+    /// wurde nur nicht abgefragt. Das gilt auch, wenn das Fenster im
+    /// Kurzschluss-Lauf weiter gerueckt ist.
+    #[test]
+    fn e3_source_behind_window_end_is_silent() {
+        block_on(async {
+            let first = int02_instant("2027-07-15T10:00:00Z");
+            let second = int02_instant("2027-07-15T14:00:00Z");
+            let (a_start, a_end) = ("2028-07-14T14:00:00.000Z", "2028-07-14T15:00:00.000Z");
+            assert!(SyncWindow::at(first).db_end.as_str() < a_start);
+            assert!(SyncWindow::at(second).db_end.as_str() > a_start);
+
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            e3_seed_detached(&pool, 10, "Gig A", "ic-a", a_start, a_end, SC6_PRINCIPAL).await;
+            e3_seed_detached(
+                &pool,
+                11,
+                "Gig B",
+                "ic-b",
+                "2027-08-01T18:00:00.000Z",
+                "2027-08-01T20:00:00.000Z",
+                SC6_PRINCIPAL,
+            )
+            .await;
+            let start = int02_instant("2027-08-10T18:00:00Z");
+            let other = e2_ics("ev-c", "Probe", start, start + chrono::Duration::hours(2));
+            fake.set_report_raw(&[("ev-c", other.as_str())]);
+            fake.set_ctag(Some("c1"));
+
+            for now in [first, second] {
+                let resp = sync_caldav_inner_at(&pool, &no_cancel(), now)
+                    .await
+                    .expect("sync");
+                assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+                let found = e3_warnings(&resp.warnings);
+                assert_eq!(found.len(), 1, "{now}: {:?}", resp.warnings);
+                assert!(found[0].contains("Gig B"), "{found:?}");
+                assert!(!found[0].contains("Gig A"), "{now}: {found:?}");
+            }
+            assert_eq!(fake.counts().1, 1, "zweiter Lauf ist ein Kurzschluss");
+        });
+    }
+
+    /// D-14: hoechstens drei Titel zu je 60 Zeichen.
+    #[test]
+    fn e3_summary_is_capped() {
+        const PREFIX: &str = "Termin wird nicht nach iCloud übertragen \
+                              (Quelle im gewählten Kalender nicht gefunden): ";
+        let warning = |count: usize| {
+            let titles: Vec<String> = (1..=count).map(|i| format!("T{i}")).collect();
+            missing_source_warning(&titles)
+        };
+        assert_eq!(warning(0), None);
+        assert_eq!(warning(1), Some(format!("{PREFIX}T1")));
+        assert_eq!(warning(3), Some(format!("{PREFIX}T1, T2, T3")));
+        assert_eq!(
+            warning(4),
+            Some(format!("{PREFIX}T1, T2, T3 und 1 weitere"))
+        );
+        assert_eq!(
+            warning(7),
+            Some(format!("{PREFIX}T1, T2, T3 und 4 weitere"))
+        );
+
+        assert_eq!(
+            missing_source_warning(&["ä".repeat(80)]),
+            Some(format!("{PREFIX}{}…", "ä".repeat(60)))
+        );
+        assert_eq!(
+            missing_source_warning(&["ö".repeat(60)]),
+            Some(format!("{PREFIX}{}", "ö".repeat(60)))
+        );
+    }
+
+    /// D-14: ein Kalenderwechsel ergibt eine Sammelmeldung, sortiert nach Beginn
+    /// und Kennung.
+    #[test]
+    fn e3_calendar_switch_gives_one_message() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            for (id, days) in [(1, 50), (2, 40), (3, 30), (4, 30), (5, 60)] {
+                let (start, end) = e3_slot(days);
+                let title = format!("T{id}");
+                let uid = format!("ic-{id}");
+                insert_event(&pool, id, "CONFIRMED", &title, &start, &end, 0).await;
+                insert_icloud(&pool, id, &uid, &title, &start, &end, "e1").await;
+                insert_forward(&pool, id, id, &title, &start, &end, "e1", false).await;
+            }
+
+            switch_event_calendar_inner(&pool, "/neu/", "Neu")
+                .await
+                .expect("switch calendar");
+            fake.set_report(&[("ev-x", "Fremd")]);
+
+            assert_eq!(
+                e3_run(&pool).await,
+                vec![
+                    "Termin wird nicht nach iCloud übertragen (Quelle im gewählten Kalender \
+                     nicht gefunden): T3, T4, T2 und 2 weitere"
+                        .to_string()
+                ]
+            );
+        });
+    }
+
+    /// Ein erneutes Abtrennen beginnt wieder ohne Merker; fremde Zeilen behalten
+    /// ihren.
+    #[test]
+    fn e3_detach_again_clears_marker() {
+        block_on(async {
+            let (pool, _fake) = e3_connected().await;
+            let (start, end) = e3_slot(30);
+            e3_seed_detached(&pool, 11, "Probe", "ic-b", &start, &end, SC6_PRINCIPAL).await;
+            e3_set_marker(&pool).await;
+            insert_icloud(&pool, 5, "ic-neu", "Gig Halle", &start, &end, "e2").await;
+            insert_forward(&pool, 5, 10, "Gig Halle", &start, &end, "e2", false).await;
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert_eq!(e3_row(&pool, 10).await, ("ic-neu".to_string(), 0));
+            assert_eq!(e3_row(&pool, 11).await, ("ic-b".to_string(), 1));
+        });
+    }
+
+    /// D-12/D-15: Gemeldet wird nur, was wirklich nie nach iCloud kommt. Jeder
+    /// Fall warnt zuerst und bekommt dann genau eine Aenderung.
+    #[test]
+    fn e3_only_blocked_future_events_are_named() {
+        block_on(async {
+            for (case, change, expected) in [
+                ("abgesagt", "UPDATE events SET status = 'CANCELLED'", 0),
+                (
+                    "beendet",
+                    "UPDATE events SET start_at = '2020-01-01T18:00:00.000Z', \
+                     end_at = '2020-01-01T20:00:00.000Z'",
+                    0,
+                ),
+                (
+                    "unterdrueckt",
+                    "UPDATE icloud_event_forwards_detached \
+                     SET suppressed_at = '2026-05-25T00:00:00.000Z'",
+                    0,
+                ),
+                (
+                    "Uebertragung erlaubt",
+                    "UPDATE icloud_event_forwards_detached SET account = '/2/principal/', \
+                     transfer_account = '/1/principal/', transfer_allowed = 1",
+                    0,
+                ),
+                (
+                    "Rueckfrage offen",
+                    "UPDATE icloud_event_forwards_detached SET account = '/2/principal/'",
+                    1,
+                ),
+                (
+                    "Rueckfrage verneint",
+                    "UPDATE icloud_event_forwards_detached SET account = '/2/principal/', \
+                     transfer_account = '/1/principal/', transfer_allowed = 0",
+                    1,
+                ),
+            ] {
+                let (pool, fake) = e3_connected().await;
+                fake.set_report(&[]);
+                assert_eq!(e3_run(&pool).await.len(), 1, "{case}: Gegenprobe");
+
+                sqlx::query(change).execute(&pool).await.expect("change");
+                assert_eq!(e3_run(&pool).await.len(), expected, "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn e3_migration_starts_unmarked() {
+        block_on(async {
+            let pool = pool_before_migration(E3_MIGRATION_VERSION).await;
+            sc6_seed_connected(&pool).await;
+            let (start, end) = e3_slot(30);
+            e3_seed_detached(&pool, 10, "Gig", "ic-a", &start, &end, SC6_PRINCIPAL).await;
+            sqlx::query("UPDATE icloud_event_forwards_detached SET calendar_path = '/cal/'")
+                .execute(&pool)
+                .await
+                .expect("calendar path");
+            let columns = sc6_old_columns(&pool).await;
+            let origins = sc6_origins(&pool).await;
+
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("marker migration on existing data");
+
+            assert_eq!(e3_row(&pool, 10).await, ("ic-a".to_string(), 0));
+            assert_eq!(sc6_old_columns(&pool).await, columns);
+            assert_eq!(sc6_origins(&pool).await, origins);
+            let calendar: Option<String> =
+                sqlx::query_scalar("SELECT calendar_path FROM icloud_event_forwards_detached")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("detached row");
+            assert_eq!(calendar.as_deref(), Some("/cal/"));
+        });
+    }
+
+    const E3_MIGRATION_VERSION: i64 = 20261222130000;
 }
