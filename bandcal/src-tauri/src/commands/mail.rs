@@ -5500,4 +5500,126 @@ mod tests {
             assert!(sent2.is_empty(), "(4) no second CANCEL after a bump");
         });
     }
+
+    // ----- SEC-13: Zeitlimits je SMTP-Vorgang -----
+
+    use crate::commands::smtp_fake::{Mode, SmtpFake};
+    use std::time::Duration;
+
+    const MAYBE_ARRIVED: &str = "möglicherweise schon angekommen";
+    const NOT_SENT_DEAD: &str = "Nicht gesendet, weil der Mailserver zuvor nicht geantwortet hat.";
+
+    fn fake_smtp_settings(server: &SmtpFake) -> crate::commands::settings::Settings {
+        let mut s = unreachable_smtp_settings();
+        s.smtp_port = i64::from(server.port());
+        s
+    }
+
+    /// Rahmen um jeden Aufruf gegen den Testserver: ein Hänger wird zum
+    /// Fehlschlag statt zum stehenden Testlauf. Grosszügig, weil die Frist auch
+    /// das Warten auf `SEND_LOCK` enthält.
+    async fn within<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), fut)
+            .await
+            .expect("SMTP-Vorgang hängt: kein Zeitlimit hat gegriffen")
+    }
+
+    /// (member_id, status, error) in der Reihenfolge des Versands.
+    async fn send_log_errors(pool: &sqlx::SqlitePool, event_id: i64) -> Vec<(i64, String, String)> {
+        sqlx::query_as::<_, (i64, String, Option<String>)>(
+            "SELECT member_id, status, error FROM event_send_log \
+             WHERE event_id = ? ORDER BY id",
+        )
+        .bind(event_id)
+        .fetch_all(pool)
+        .await
+        .expect("send log rows")
+        .into_iter()
+        .map(|(id, status, error)| (id, status, error.unwrap_or_default()))
+        .collect()
+    }
+
+    /// `invitation_fixture` plus ein dritter Empfänger.
+    async fn three_recipient_fixture(pool: &sqlx::SqlitePool) {
+        invitation_fixture(pool).await;
+        insert_member(pool, 5, "Cora", "cora@band.de", "Musiker", 1).await;
+        insert_event_member(pool, 1, 5).await;
+    }
+
+    /// UID und SEQUENCE aus dem text/calendar-Teil einer empfangenen Nachricht.
+    fn ics_uid_and_sequence(message: &str) -> (String, i64) {
+        use base64::Engine;
+        let part = message
+            .split("\r\n--")
+            .find(|p| p.contains("text/calendar"))
+            .expect("calendar part");
+        let (headers, body) = part.split_once("\r\n\r\n").expect("part headers");
+        let headers = headers.to_ascii_lowercase();
+        let ics = if headers.contains("content-transfer-encoding: base64") {
+            let packed: String = body.split_whitespace().collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(packed)
+                .expect("base64 ICS");
+            String::from_utf8(bytes).expect("utf-8 ICS")
+        } else {
+            body.replace("=\r\n", "")
+        };
+        let value = |key: &str| {
+            ics.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{key} fehlt in {ics}"))
+                .trim()
+                .to_string()
+        };
+        (value("UID:"), value("SEQUENCE:").parse().expect("sequence"))
+    }
+
+    /// D-07/D-08: Der Server liest die Nachricht und schweigt dann. Nur die
+    /// begonnene Mail darf angekommen sein, die übrigen wurden nie gesendet, und
+    /// der nächste Lauf schickt allen dieselbe UID und SEQUENCE erneut.
+    #[test]
+    fn sec13_timeout_marks_only_the_started_mail() {
+        block_on(async {
+            let pool = mem_pool().await;
+            three_recipient_fixture(&pool).await;
+            let before: (String, i64) =
+                sqlx::query_as("SELECT uid, sequence FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("event");
+            let emit = |_: &SendProgress| {};
+
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            let settings = fake_smtp_settings(&hanging);
+            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect("Ergebnis je Empfänger");
+            let elapsed = hanging.first_connection().expect("connected").elapsed();
+
+            assert_eq!((r.succeeded, r.failed), (0, 3), "{:?}", r.errors);
+            let rows = send_log_errors(&pool, 1).await;
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| row.1 == "failed"), "{rows:?}");
+            assert!(rows[0].2.contains(MAYBE_ARRIVED), "{}", rows[0].2);
+            assert_eq!(rows[1].2, NOT_SENT_DEAD);
+            assert_eq!(rows[2].2, NOT_SENT_DEAD);
+            // Unter dem Doppelten des Mail-Limits im Testbuild (3 s).
+            assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+            assert_eq!(hanging.messages().len(), 1, "genau eine Nachricht mit DATA");
+            assert_eq!(ics_uid_and_sequence(&hanging.messages()[0]), before);
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let settings = fake_smtp_settings(&healthy);
+            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect("Wiederholung");
+
+            assert_eq!((r.succeeded, r.failed), (3, 0), "{:?}", r.errors);
+            let messages = healthy.messages();
+            assert_eq!(messages.len(), 3);
+            for message in &messages {
+                assert_eq!(ics_uid_and_sequence(message), before);
+            }
+        });
+    }
 }
