@@ -1742,7 +1742,7 @@ fn a() {
 
     #[test]
     fn sec08_log_ban_flags_artificial_lines() {
-        for line in [
+        let missed = [
             r#"log::info!("{}", member.name);"#,
             r#"log::info!("{name}");"#,
             r#"log::warn!("{}", start_url);"#,
@@ -1758,17 +1758,27 @@ fn a() {
             r#"log::info!("{:?}", member);"#,
             r#"log::info!("{settings:?}");"#,
             r#"log::info!("{}", url_for_log(&feed.url) + &request);"#,
-        ] {
-            assert!(
-                !violations(&format!("fn f() {{ {line} }}")).is_empty(),
-                "{line}"
-            );
-        }
+            r#"log::info!("{}", settings.smtp_user);"#,
+            r#"log::info!("{}", settings.caldav_username);"#,
+            r#"log::info!("{}", sender_address);"#,
+            r#"log::info!("{}", to_address);"#,
+            r#"log::info!("{from_address}");"#,
+            r#"log::warn!("{}", server_response);"#,
+            r#"log::warn!("{response_text}");"#,
+            r#"log::debug!("{}", request_xml);"#,
+            r#"log::info!("{:?}", member.clone());"#,
+            r#"log::warn!("{:?}", result.errors);"#,
+        ]
+        .into_iter()
+        .filter(|line| violations(&format!("fn f() {{ {line} }}")).is_empty())
+        .collect::<Vec<_>>();
+        assert!(missed.is_empty(), "nicht erkannt:\n{}", missed.join("\n"));
         for line in [
             r#"log::info!("Mitglied {member_id} {} {}", event.id, members.len());"#,
             r#"log::info!("{}", url_for_log(&feed.url));"#,
             r#"log::info!("{}", if ok { "name" } else { "body" });"#,
             r#"log::warn!("{} ({} Bytes)", path.display(), ics_data.len());"#,
+            r#"log::info!("{} {}", result.errors.len(), member.clone().id);"#,
         ] {
             assert_eq!(
                 violations(&format!("fn f() {{ {line} }}")),
@@ -1776,6 +1786,46 @@ fn a() {
                 "{line}"
             );
         }
+    }
+
+    /// Treffer einer Datei ohne Ausnahme; `used` zählt, wie oft jede griff.
+    fn unexcused(file: &str, source: &str, used: &mut [usize]) -> Vec<String> {
+        let mut found = Vec::new();
+        for (line, name, format) in violations(source) {
+            let exception = EXCEPTIONS.iter().position(|(f, n, fragment, _)| {
+                *f == file && *n == name && format.contains(fragment)
+            });
+            match exception {
+                Some(i) => used[i] += 1,
+                None => found.push(format!("{file}:{line} {name} {format}")),
+            }
+        }
+        found
+    }
+
+    /// Die Ausnahme für `"{}"` in `settings.rs` darf nur die eine Zeile nach
+    /// dem geschlossenen Pool treffen.
+    #[test]
+    fn sec08_log_exception_hits_one_line_only() {
+        let hits = |source: &str| {
+            let mut used = vec![0; EXCEPTIONS.len()];
+            unexcused("commands/settings.rs", source, &mut used).len()
+        };
+        let known = "fn restart_after_post_close_failure() {\n    \
+                     log::error!(\"{}\", message);\n}\n";
+        assert_eq!(hits(known), 0);
+        // Dieselbe Zeile in einer anderen Funktion.
+        let other = "pub async fn send_test() {\n    log::info!(\"{}\", message);\n}\n";
+        assert_eq!(hits(other), 1, "andere Funktion");
+        // Eine zweite Zeile in derselben Funktion.
+        let second = known.replace(
+            "message);\n",
+            "message);\n    log::warn!(\"{}\", message);\n",
+        );
+        assert_eq!(hits(&second), 1, "zweite Zeile");
+        // Ein anderer Name in der bekannten Funktion.
+        let name = known.replace("message);", "email);");
+        assert_eq!(hits(&name), 1, "anderer Name");
     }
 
     fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
@@ -1797,7 +1847,7 @@ fn a() {
         files.sort();
 
         let mut calls = 0;
-        let mut used = vec![false; EXCEPTIONS.len()];
+        let mut used = vec![0; EXCEPTIONS.len()];
         let mut found = Vec::new();
         for path in &files {
             let file = path
@@ -1807,15 +1857,7 @@ fn a() {
                 .replace('\\', "/");
             let source = fs::read_to_string(path).expect("Quelltext");
             calls += log_scan::calls(&source).len();
-            for (line, name, format) in violations(&source) {
-                let exception = EXCEPTIONS.iter().position(|(f, n, fragment, _)| {
-                    *f == file && *n == name && format.contains(fragment)
-                });
-                match exception {
-                    Some(i) => used[i] = true,
-                    None => found.push(format!("{file}:{line} {name} {format}")),
-                }
-            }
+            found.extend(unexcused(&file, &source, &mut used));
         }
 
         // Fällt der Scanner aus, soll das auffallen.
@@ -1828,7 +1870,7 @@ fn a() {
             found.join("\n")
         );
         for (exception, used) in EXCEPTIONS.iter().zip(used) {
-            assert!(used, "Ausnahme ohne Treffer: {exception:?}");
+            assert!(used > 0, "Ausnahme ohne Treffer: {exception:?}");
         }
     }
 
