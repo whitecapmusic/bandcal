@@ -2,12 +2,19 @@
 //! BandCal sie übernimmt: Integrität, Probemigration und Vergleich der Struktur
 //! mit einer frisch migrierten Datenbank. Die Quelle wird nie zum Schreiben
 //! geöffnet.
+//!
+//! D-11: sqlx hasht die rohen Bytes jeder Migration, ein Build mit CRLF
+//! speichert also andere Prüfsummen als einer mit LF. Angeglichen wird das beim
+//! Import in der `.part` und nicht über die Migrationen oder `.gitattributes`:
+//! jede bestehende Installation hat die Prüfsummen ihres Builds gespeichert, eine
+//! Änderung der Dateien sperrte sie aus.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::migrate::Migration;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{AssertSqlSafe, SqlSafeStr, SqlitePool};
 
 use crate::error::{AppError, Result};
 
@@ -17,6 +24,11 @@ const PROBE_PREFIX: &str = "import-probe-";
 /// Meldung für jede Datei, die die Prüfung nicht besteht.
 const REJECTED: &str = "Diese Datei passt nicht zu BandCal und wurde nicht übernommen. \
      Deine Daten sind unverändert.";
+
+/// „Übernehmen“ ändert nie etwas, auch wenn nur die Zeilenenden abweichen.
+const OTHER_BUILD: &str = "Diese Datenbank wurde mit einer anderen Programmfassung angelegt und \
+     kann nicht direkt übernommen werden. Du kannst sie stattdessen unter „Aus Sicherung \
+     wiederherstellen“ einlesen.";
 
 /// `detail` nennt Tabelle oder Objekt, nie Zeileninhalte.
 fn rejected(detail: impl std::fmt::Display) -> AppError {
@@ -86,17 +98,133 @@ pub(crate) fn make_writable(path: &Path) -> Result<()> {
     std::fs::set_permissions(path, permissions).map_err(probe_failed)
 }
 
-/// Import und Wiederherstellen: prüft die schon vorbereitete `.part`. Sie wird
-/// nur gelesen, migriert wird sie erst beim nächsten Start.
+/// Import und Wiederherstellen: prüft die schon vorbereitete `.part`. Geschrieben
+/// wird in sie nur, wenn Prüfsummen allein wegen der Zeilenenden abweichen;
+/// migriert wird sie erst beim nächsten Start.
 pub(crate) async fn check_staged_part(
     part: &Path,
     probe_root: &Path,
     expected_version: i64,
 ) -> Result<()> {
+    // Ein Ordner für beide Kopien: ein zweites `ProbeDir::create` räumte den
+    // ersten als Rest weg.
     let probe = ProbeDir::create(probe_root)?;
-    let db = probe.db();
+    let mut db = probe.db();
     std::fs::copy(part, &db).map_err(probe_failed)?;
+
+    // Erst lesen: in eine beschädigte, neuere oder fremde Datei wird nichts
+    // geschrieben.
+    let pool = open_probe(&db).await?;
+    let outdated = async {
+        check_readable(&pool, expected_version).await?;
+        line_ending_differences(&pool).await
+    }
+    .await;
+    pool.close().await;
+
+    if !outdated?.is_empty() {
+        normalize_line_ending_checksums(part).await?;
+        // Neue Kopie: geprüft wird genau die Datei, die übernommen wird.
+        db = db.with_file_name("angeglichen.sqlite");
+        std::fs::copy(part, &db).map_err(probe_failed)?;
+    }
     check_probe(&db, expected_version).await
+}
+
+/// Angewendete Migrationen, deren Prüfsumme nur wegen CRLF oder LF abweicht:
+/// (Version, gespeicherte, eingebettete Prüfsumme). Jede andere Abweichung ist
+/// eine Ablehnung (D-09). Unbekannte Versionen lehnt die Probemigration ab.
+async fn line_ending_differences(pool: &SqlitePool) -> Result<Vec<(i64, Vec<u8>, Vec<u8>)>> {
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| rejected("Prüfsummen nicht lesbar"))?;
+    let migrator = sqlx::migrate!("./migrations");
+    let mut differences = Vec::new();
+    for (version, stored) in applied {
+        let Some(migration) = migrator.iter().find(|m| m.version == version) else {
+            continue;
+        };
+        if migration.checksum[..] == stored[..] {
+            continue;
+        }
+        if !is_line_ending_variant(migration, &stored) {
+            return Err(rejected(format!(
+                "Prüfsumme der Migration {version} weicht ab"
+            )));
+        }
+        differences.push((version, stored, migration.checksum.to_vec()));
+    }
+    Ok(differences)
+}
+
+/// Gehört `checksum` zur reinen LF- oder reinen CRLF-Fassung dieser Migration?
+fn is_line_ending_variant(migration: &Migration, checksum: &[u8]) -> bool {
+    let lf = migration.sql.as_str().replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    [lf, crlf].into_iter().any(|text| {
+        let variant = Migration::new(
+            migration.version,
+            migration.description.clone(),
+            migration.migration_type,
+            AssertSqlSafe(text).into_sql_str(),
+            migration.no_tx,
+        );
+        variant.checksum[..] == checksum[..]
+    })
+}
+
+/// D-11: setzt in der `.part` die Prüfsummen, die nur wegen der Zeilenenden
+/// abweichen, auf den Stand dieses Programms. Nie auf eine Quelldatei anwenden.
+async fn normalize_line_ending_checksums(part: &Path) -> Result<()> {
+    // Bis hierher hat SQLite die `.part` nie geöffnet. Nebendateien eines
+    // abgebrochenen Laufs würden jetzt in sie eingespielt.
+    crate::commands::settings::remove_wal_shm_siblings(part);
+    let options = SqliteConnectOptions::new()
+        .filename(part)
+        .create_if_missing(false)
+        .journal_mode(SqliteJournalMode::Delete);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(probe_failed)?;
+    let result = rewrite_checksums(&pool).await;
+    pool.close().await;
+    crate::commands::settings::remove_wal_shm_siblings(part);
+    result
+}
+
+/// Alle Zeilen in einer Transaktion. Trifft eine Änderung nicht genau eine Zeile,
+/// gilt die Datei als fremd.
+async fn rewrite_checksums(pool: &SqlitePool) -> Result<()> {
+    let differences = line_ending_differences(pool).await?;
+    if differences.is_empty() {
+        return Ok(());
+    }
+    let unchangeable = |version| {
+        rejected(format!(
+            "Prüfsumme der Migration {version} lässt sich nicht angleichen"
+        ))
+    };
+    let mut transaction = pool.begin().await.map_err(probe_failed)?;
+    for (version, stored, embedded) in differences {
+        let changed = sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = ?1 WHERE version = ?2 AND checksum = ?3",
+        )
+        .bind(embedded)
+        .bind(version)
+        .bind(stored)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unchangeable(version))?
+        .rows_affected();
+        if changed != 1 {
+            return Err(unchangeable(version));
+        }
+    }
+    transaction.commit().await.map_err(probe_failed)
 }
 
 /// „Vorhandene Datenbank übernehmen“: prüft eine Kopie von `source`
@@ -171,23 +299,38 @@ fn is_probe_name(name: &str) -> bool {
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
 }
 
-async fn check_probe(db: &Path, expected_version: i64) -> Result<()> {
+async fn open_probe(db: &Path) -> Result<SqlitePool> {
     make_writable(db)?;
     let options = SqliteConnectOptions::new()
         .filename(db)
         .create_if_missing(false)
         .foreign_keys(true);
-    let pool = SqlitePoolOptions::new()
+    SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await
-        .map_err(|_| rejected("keine lesbare Datenbank"))?;
+        .map_err(|_| rejected("keine lesbare Datenbank"))
+}
+
+async fn check_probe(db: &Path, expected_version: i64) -> Result<()> {
+    let pool = open_probe(db).await?;
     let result = check_pool(&pool, expected_version).await;
     pool.close().await;
     result
 }
 
 async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
+    check_readable(pool, expected_version).await?;
+    // Beim Import ist die `.part` hier schon angeglichen; übrig bleibt
+    // „Übernehmen“, das nichts angleicht.
+    if !line_ending_differences(pool).await?.is_empty() {
+        return Err(AppError::Other(OTHER_BUILD.to_string()));
+    }
+    check_migrated(pool).await
+}
+
+/// Integrität, die nötigen Tabellen und die Versionsgrenze. Liest nur.
+async fn check_readable(pool: &SqlitePool, expected_version: i64) -> Result<()> {
     let findings: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
         .fetch_all(pool)
         .await
@@ -222,7 +365,11 @@ async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
             expected_version, found
         )));
     }
+    Ok(())
+}
 
+/// Probemigration, Einstellungszeile, Zugangsdaten und Struktur.
+async fn check_migrated(pool: &SqlitePool) -> Result<()> {
     sqlx::migrate!("./migrations")
         .run(pool)
         .await
