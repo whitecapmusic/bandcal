@@ -547,7 +547,8 @@ fn sql_tokens(sql: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::migrate::Migrator;
+    use sqlx::migrate::{Migration, Migrator};
+    use sqlx::{AssertSqlSafe, SqlSafeStr};
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tauri::async_runtime::block_on(fut)
@@ -1458,6 +1459,170 @@ mod tests {
             assert!(foreign_dir.exists(), "fremder Ordner bleibt");
             assert!(foreign_file.exists(), "Datei bleibt");
             assert_eq!(dir.leftovers(), 2);
+        });
+    }
+
+    /// Die jeweils andere Zeilenenden-Fassung eines SQL-Texts. Je nach Checkout
+    /// ist das eingebettete SQL CRLF oder LF, die Richtung steht also nie fest.
+    fn other_line_endings(sql: &str) -> String {
+        let lf = sql.replace("\r\n", "\n");
+        if sql == lf {
+            lf.replace('\n', "\r\n")
+        } else {
+            lf
+        }
+    }
+
+    /// Prüfsumme, die ein Build mit genau diesem Text gespeichert hätte.
+    fn checksum_of(migration: &Migration, sql: String) -> Vec<u8> {
+        Migration::new(
+            migration.version,
+            migration.description.clone(),
+            migration.migration_type,
+            AssertSqlSafe(sql).into_sql_str(),
+            migration.no_tx,
+        )
+        .checksum
+        .into_owned()
+    }
+
+    async fn set_checksum(path: &Path, version: i64, checksum: Vec<u8>) {
+        let pool = open(path).await;
+        let changed = sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+            .bind(checksum)
+            .bind(version)
+            .execute(&pool)
+            .await
+            .expect("set checksum")
+            .rows_affected();
+        assert_eq!(changed, 1, "Version {version} nicht angewendet");
+        pool.close().await;
+    }
+
+    async fn stored_checksums(path: &Path) -> Vec<(i64, Vec<u8>)> {
+        let pool = open(path).await;
+        let rows =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .expect("checksums");
+        pool.close().await;
+        rows
+    }
+
+    fn embedded_checksums() -> Vec<(i64, Vec<u8>)> {
+        migrator()
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec()))
+            .collect()
+    }
+
+    /// Wie von einem Build mit anderen Zeilenenden angelegt: jede `step`-te
+    /// angewendete Migration trägt die Prüfsumme der anderen Fassung.
+    async fn flip_checksums(path: &Path, step: usize) {
+        let applied = stored_checksums(path).await;
+        let migrator = migrator();
+        for (version, checksum) in applied.into_iter().step_by(step) {
+            let migration = migrator
+                .iter()
+                .find(|m| m.version == version)
+                .expect("bekannte Version");
+            let flipped = checksum_of(migration, other_line_endings(migration.sql.as_str()));
+            assert_ne!(flipped, checksum, "Version {version}: nichts vertauscht");
+            set_checksum(path, version, flipped).await;
+        }
+    }
+
+    /// Journal-Modus der App. Sauber geschlossen liegt keine `-wal` daneben, der
+    /// Dateikopf steht aber auf WAL.
+    async fn use_wal(path: &Path) {
+        let pool = open(path).await;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&pool)
+            .await
+            .expect("wal");
+        pool.close().await;
+    }
+
+    async fn stage(dir: &Dir, source: &Path, target: &Path) -> Result<PathBuf> {
+        crate::commands::settings::stage_and_check_import(source, target, &dir.probe_root, latest())
+            .await
+    }
+
+    /// D-11: nur die Zeilenenden weichen ab. Die `.part` wird angeglichen und
+    /// startet, die Quelle bleibt wie sie ist.
+    #[test]
+    fn sec07_line_ending_checksums_are_normalized() {
+        block_on(async {
+            // Alle Zeilen und nur jede zweite (gemischt, wie ein Build aus
+            // einem Arbeitsbaum mit beiden Formen).
+            for step in [1, 2] {
+                let dir = Dir::new("pruefsummen");
+                let source = dir.file("quelle.sqlite");
+                database(&source, &[]).await;
+                flip_checksums(&source, step).await;
+                use_wal(&source).await;
+                let before = std::fs::read(&source).expect("read source");
+
+                let part = stage(&dir, &source, &dir.file("bandcal.sqlite"))
+                    .await
+                    .unwrap_or_else(|e| panic!("jede {step}. Zeile: {e}"));
+
+                assert!(
+                    std::fs::read(&source).expect("read source") == before,
+                    "Quelle verändert"
+                );
+                assert_eq!(stored_checksums(&part).await, embedded_checksums());
+                let (pool, _) = crate::db::open_and_migrate(&part, false)
+                    .await
+                    .unwrap_or_else(|e| panic!("Start: {e:?}"));
+                pool.close().await;
+                assert_eq!(dir.leftovers(), 0);
+            }
+        });
+    }
+
+    /// D-09/T-11-42: alles außer einer reinen LF- oder CRLF-Fassung desselben
+    /// Texts wird abgelehnt, auch neben Zeilen, die angeglichen werden dürften.
+    #[test]
+    fn sec07_foreign_checksum_is_rejected() {
+        block_on(async {
+            let migrator = migrator();
+            let middle = &migrator.migrations[2];
+            let last = migrator.migrations.last().expect("migrations");
+            for migration in [middle, last] {
+                let sql = migration.sql.as_str();
+                let lf = sql.replace("\r\n", "\n");
+                let cases = [
+                    ("anderer Inhalt", format!("{sql}-- geändert")),
+                    (
+                        "anderer Inhalt, andere Zeilenenden",
+                        format!("{}-- geändert", other_line_endings(sql)),
+                    ),
+                    ("gemischte Zeilenenden", lf.replacen('\n', "\r\n", 1)),
+                ];
+                for (case, text) in cases {
+                    assert!(text != lf && text != lf.replace('\n', "\r\n"), "{case}");
+                    let dir = Dir::new("fremde_pruefsumme");
+                    let source = dir.file("quelle.sqlite");
+                    database(&source, &[]).await;
+                    flip_checksums(&source, 1).await;
+                    set_checksum(&source, migration.version, checksum_of(migration, text)).await;
+                    let before = std::fs::read(&source).expect("read source");
+
+                    let error = stage(&dir, &source, &dir.file("bandcal.sqlite"))
+                        .await
+                        .expect_err(case)
+                        .to_string();
+
+                    let expected =
+                        format!("Prüfsumme der Migration {} weicht ab", migration.version);
+                    assert!(error.contains(&expected), "{case}: {error}");
+                    assert!(!dir.file("bandcal.sqlite.part").exists(), "{case}");
+                    assert!(std::fs::read(&source).expect("read source") == before);
+                    assert_eq!(dir.leftovers(), 0);
+                }
+            }
         });
     }
 }
