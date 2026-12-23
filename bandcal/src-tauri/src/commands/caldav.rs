@@ -9557,6 +9557,11 @@ mod tests {
         /// G-08-3: Status fuer REPORT-Requests. Default 207 (Erfolg); jeder andere
         /// Status liefert den Body "boom" und macht `caldav_request` zu Err.
         report_status: u16,
+        /// SEC-08: Body der PROPFIND- und REPORT-Fehler. Default "boom".
+        error_body: String,
+        /// SEC-08: Status und Body fuer PUT. Default 405 ohne Body.
+        put_status: u16,
+        put_body: String,
     }
 
     /// Minimaler HTTP/1.1-Server (nur std, keine neue Abhaengigkeit): PROPFIND ->
@@ -9582,6 +9587,9 @@ mod tests {
                 delete_status: 405,
                 cancel_on_delete: None,
                 report_status: 207,
+                error_body: "boom".to_string(),
+                put_status: 405,
+                put_body: String::new(),
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let (req2, state2, stop2) = (requests.clone(), state.clone(), stop.clone());
@@ -9644,11 +9652,12 @@ mod tests {
                                         ),
                                     )
                                 }
-                                "PROPFIND" => (st.propfind_status, "boom".to_string()),
+                                "PROPFIND" => (st.propfind_status, st.error_body.clone()),
                                 "REPORT" if st.report_status == 207 => {
                                     (207u16, st.report_body.clone())
                                 }
-                                "REPORT" => (st.report_status, "boom".to_string()),
+                                "REPORT" => (st.report_status, st.error_body.clone()),
+                                "PUT" => (st.put_status, st.put_body.clone()),
                                 "DELETE" => {
                                     if let Some(flag) = &st.cancel_on_delete {
                                         flag.store(true, Ordering::SeqCst);
@@ -9711,6 +9720,16 @@ mod tests {
 
         fn set_report_status(&self, status: u16) {
             self.state.lock().unwrap().report_status = status;
+        }
+
+        fn set_error_body(&self, body: &str) {
+            self.state.lock().unwrap().error_body = body.to_string();
+        }
+
+        fn set_put(&self, status: u16, body: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.put_status = status;
+            state.put_body = body.to_string();
         }
 
         fn set_report(&self, entries: &[(&str, &str)]) {
@@ -20300,5 +20319,396 @@ mod tests {
                 Some("Es ist kein Kalender-Konto verbunden.")
             );
         });
+    }
+
+    // ----- SEC-08 / D-14 / D-15: Der CalDAV-Weg schreibt keine Inhalte ins Log -----
+
+    /// Fehlertext eines Servers mit Titel und E-Mail-Adresse.
+    const SEC08_SERVER_TEXT: &str = "Geheimer Servertext zu Geheimer Gig an geheim@example.org";
+
+    /// VEVENT in 30 Tagen; `uid = None` ergibt einen Eintrag ohne UID.
+    fn sec08_vevent(uid: Option<&str>, summary: &str) -> String {
+        let start = chrono::Utc::now() + chrono::Duration::days(30);
+        let fmt = |d: chrono::DateTime<chrono::Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
+        let uid = uid.map(|u| format!("UID:{u}\r\n")).unwrap_or_default();
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+             {uid}DTSTAMP:20260101T000000Z\r\nDTSTART:{}\r\nDTEND:{}\r\nSUMMARY:{summary}\r\n\
+             LOCATION:Geheimer Ort\r\nDESCRIPTION:Geheime Beschreibung\r\n\
+             END:VEVENT\r\nEND:VCALENDAR",
+            fmt(start),
+            fmt(start + chrono::Duration::hours(2)),
+        )
+    }
+
+    /// Nicht lesbarer Eintrag: der Parserfehler zitiert die Zeile.
+    fn sec08_broken(uid: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nGeheimer Muell ohne Ende")
+    }
+
+    async fn sec08_count(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    /// Kalenderauswahl, Sync mit Auto-Import, Push, Sperrtermine und DELETE
+    /// gegen den Fake-Server. Prueft nebenbei, dass die Inhalte wirklich
+    /// ankommen und die Meldungen der Oberflaeche sie behalten (D-15).
+    async fn sec08_sync_flow() {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        insert_member(&pool, 7, "Zacharias Quastenflosser").await;
+        insert_member(&pool, 8, "Zora Quandt").await;
+        seed_caldav_settings(&pool, &fake).await;
+        sqlx::query("UPDATE settings SET caldav_password = 'Passwort-Geheim' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cancel = no_cancel();
+
+        // Auswahl beider Kalender samt erstem Sync und Auto-Import.
+        let gig = sec08_vevent(Some("ev-gig"), "Geheimer Gig");
+        let gig2 = sec08_vevent(Some("ev-gig2"), "Geheimer Zweitgig");
+        let broken = sec08_broken("ev-kaputt");
+        fake.set_report_raw(&[("ev-gig", &gig), ("ev-gig2", &gig2), ("ev-kaputt", &broken)]);
+        select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/privatkalender-geheim/",
+            "Kalendername Geheim",
+        )
+        .await
+        .expect("Terminkalender");
+        select_caldav_blocker_calendar_inner(&pool, "/sperrkalender-geheim/", "Sperrname Geheim")
+            .await
+            .expect("Sperrkalender");
+        assert_eq!(
+            sec08_count(
+                &pool,
+                "SELECT COUNT(*) FROM events WHERE title = 'Geheimer Gig'"
+            )
+            .await,
+            1,
+            "Auto-Import"
+        );
+
+        // Eigene Termine; die weitergeleiteten oben gehen nicht in den Push.
+        let own_start = berlin(chrono::Utc::now() + chrono::Duration::days(20));
+        let own_end = berlin(chrono::Utc::now() + chrono::Duration::days(21));
+        for (id, title) in [(101, "Geheimer Auftritt"), (102, "Geheime Probe")] {
+            insert_event(&pool, id, "CONFIRMED", title, &own_start, &own_end, 0).await;
+        }
+
+        // Push: erst 405, dann 201.
+        fake.set_put(405, SEC08_SERVER_TEXT);
+        let pushed = push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push mit 405");
+        assert!(
+            pushed
+                .errors
+                .iter()
+                .any(|e| e.contains("Geheimer Servertext")),
+            "{:?}",
+            pushed.errors
+        );
+        fake.set_put(201, "");
+        let pushed = push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push mit 201");
+        assert_eq!(pushed.pushed, 2, "{:?}", pushed.errors);
+
+        // Sperrtermin-Pull: Kuerzel, unbekannte Titel ueber der Warnungsgrenze,
+        // ein Eintrag ohne UID und ein nicht lesbarer.
+        let mut entries = vec![
+            (
+                "b-zq".to_string(),
+                sec08_vevent(Some("b-zq"), "ZQ Geheimer Urlaub"),
+            ),
+            ("b-kaputt".to_string(), sec08_broken("b-kaputt")),
+            (
+                "ohne-uid".to_string(),
+                sec08_vevent(None, "Geheim ohne Kennung"),
+            ),
+        ];
+        for i in 0..=crate::commands::blockers::MAX_WARNINGS_PER_FEED {
+            let uid = format!("b-{i}");
+            let data = sec08_vevent(Some(&uid), &format!("XY Geheime Sache {i}"));
+            entries.push((uid, data));
+        }
+        let raw: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(id, data)| (id.as_str(), data.as_str()))
+            .collect();
+        fake.set_report_raw(&raw);
+        let pulled = sync_caldav_blockers_inner(&pool, &cancel)
+            .await
+            .expect("Sperrtermin-Pull");
+        assert!(
+            pulled.warnings.iter().any(|w| w.contains("Geheime Sache")),
+            "{:?}",
+            pulled.warnings
+        );
+
+        // Sperrtermin-Push: erst 405, dann 201.
+        let start = berlin(chrono::Utc::now() + chrono::Duration::days(40));
+        let end = berlin(chrono::Utc::now() + chrono::Duration::days(41));
+        for member in [7i64, 8] {
+            sqlx::query(
+                "INSERT INTO blockers (member_id, title, start_at, end_at) \
+                 VALUES (?, 'Geheimer Sperrgrund', ?, ?)",
+            )
+            .bind(member)
+            .bind(&start)
+            .bind(&end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        fake.set_put(405, SEC08_SERVER_TEXT);
+        push_blockers_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Blocker-Push mit 405");
+        fake.set_put(201, "");
+        push_blockers_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Blocker-Push mit 201");
+
+        // Abrufe scheitern mit 500 und einem Text mit Titel und Adresse.
+        fake.set_error_body(SEC08_SERVER_TEXT);
+        fake.set_report_status(500);
+        let mut pending = Vec::new();
+        let failed = sync_caldav_run_at(&pool, &cancel, chrono::Utc::now(), &mut pending).await;
+        let message = format!("{}", failed.err().expect("REPORT 500"));
+        assert!(message.contains("Geheimer Servertext"), "{message}");
+        let selected = select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/zweitkalender-geheim/",
+            "Zweitname Geheim",
+        )
+        .await
+        .expect("Auswahl trotz 500");
+        let warning = selected.sync_warning.expect("Warnung");
+        assert!(warning.contains("Geheimer Servertext"), "{warning}");
+        fake.set_propfind_status(500);
+        assert!(sync_caldav_blockers_inner(&pool, &cancel).await.is_err());
+
+        // DELETE: Kopie eines abgesagten Termins und eine Quell-Kopie.
+        fake.set_propfind_status(207);
+        fake.set_report_status(207);
+        fake.set_report_raw(&[]);
+        select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/privatkalender-geheim/",
+            "Kalendername Geheim",
+        )
+        .await
+        .expect("zurueck zum ersten Kalender");
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push nach Wechsel");
+        sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 101")
+            .execute(&pool)
+            .await
+            .unwrap();
+        fake.set_delete_status(405);
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Orphan-DELETE mit 405");
+        fake.set_delete_status(204);
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Orphan-DELETE mit 204");
+        sqlx::query(
+            "INSERT INTO caldav_source_tombstones (icloud_uid, href) \
+             VALUES ('ev-weg', '/privatkalender-geheim/ev-weg.ics')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retry_source_tombstones(&pool).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn sec08_caldav_sync_log_is_clean() {
+        use crate::logging::log_scan;
+        if log_scan::child_logger() {
+            block_on(sec08_sync_flow());
+            return;
+        }
+        let log = log_scan::run_in_child(
+            "commands::caldav::tests::sec08_caldav_sync_log_is_clean",
+            &[],
+        );
+
+        let lower = log.to_lowercase();
+        let leaks: Vec<&str> = lower
+            .lines()
+            .filter(|line| {
+                [
+                    "geheim",
+                    "quastenflosser",
+                    "quandt",
+                    "zacharias",
+                    "zora",
+                    "zq",
+                    "kalender-",
+                    "/cal/",
+                    ".ics",
+                ]
+                .iter()
+                .any(|secret| line.contains(secret))
+            })
+            .collect();
+        assert!(leaks.is_empty(), "Inhalte im Log:\n{}", leaks.join("\n"));
+
+        // Je Abschnitt mindestens eine Zeile, mit IDs und Statuscodes.
+        for expected in [
+            "Kalender ausgewaehlt",
+            "Blocker-Kalender ausgewaehlt",
+            "CalDAV Sync gestartet",
+            "ICS-Parse fehlgeschlagen",
+            "Auto-Import: 2 neue",
+            "Push Event ",
+            "CalDAV PUT-Fehler 405",
+            "CalDAV Blocker-Sync: Eintrag b-kaputt uebersprungen",
+            "Blocker-Warnung unterdrueckt",
+            "Kuerzel-Kollision",
+            "Push Segment ",
+            "CalDAV-Fehler 500",
+            "initialer Sync fehlgeschlagen",
+            "CalDAV Loesche event ",
+            "CalDAV DELETE erfolgreich (Status 204",
+            "Tombstone-Retry: iCloud-Quelle geloescht",
+        ] {
+            assert!(log.contains(expected), "fehlt im Log: {expected}\n{log}");
+        }
+    }
+
+    /// Namen, deren Wert Inhalte traegt und die deshalb in keinem Log-Argument
+    /// stehen duerfen (ausser in `url_for_log(…)` oder als `.len()`).
+    const SEC08_FORBIDDEN: &[&str] = &[
+        "title",
+        "name",
+        "names",
+        "member_names",
+        "members",
+        "initials",
+        "initials_map",
+        "summary",
+        "location",
+        "description",
+        "calendar_name",
+        "calendar_path",
+        "body",
+        "text",
+        "data",
+        "ics",
+        "ics_body",
+        "ics_data",
+        "href",
+        "href_val",
+        "current_href",
+        "current_data",
+        "url",
+        "resource_url",
+        "absolute_url",
+        "caldav_url",
+        "calendar_url",
+        "calendar_home_url",
+        "principal_path",
+        "foreign_host",
+        "ident",
+        "skipped",
+        "msg",
+        "message",
+        "reason",
+        "r",
+    ];
+
+    /// Verbotene Bezeichner in den Argumenten eines Log-Aufrufs.
+    fn sec08_violations(source: &str) -> Vec<(usize, String)> {
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut violations = Vec::new();
+        for call in crate::logging::log_scan::calls(source) {
+            for arg in call.args.iter().chain(call.inline.iter()) {
+                // Zeichenketten und `url_for_log(…)` herausnehmen.
+                let mut code = String::new();
+                let mut chars = arg.chars();
+                while let Some(c) = chars.next() {
+                    if c != '"' {
+                        code.push(c);
+                        continue;
+                    }
+                    while let Some(inner) = chars.next() {
+                        if inner == '\\' {
+                            chars.next();
+                        } else if inner == '"' {
+                            break;
+                        }
+                    }
+                }
+                while let Some(at) = code.find("url_for_log(") {
+                    let mut depth = 0usize;
+                    let mut end = code.len();
+                    for (i, c) in code.char_indices().skip(at) {
+                        if c == '(' {
+                            depth += 1;
+                        } else if c == ')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = i + 1;
+                                break;
+                            }
+                        }
+                    }
+                    code.replace_range(at..end, " ");
+                }
+                // `x.len()` ist eine Zahl: Empfaenger und Methode zaehlen nicht.
+                while let Some(at) = code.find(".len()") {
+                    let start = code[..at]
+                        .rfind(|c: char| !is_ident(c))
+                        .map_or(0, |i| i + 1);
+                    code.replace_range(start..at + ".len()".len(), " ");
+                }
+                for token in code.split(|c: char| !is_ident(c)) {
+                    if SEC08_FORBIDDEN.contains(&token) {
+                        violations.push((call.line, token.to_string()));
+                    }
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn sec08_caldav_log_sources_are_clean() {
+        // Selbsttest: jedes Verbot schlaegt an, als Argument und im Formattext.
+        for name in SEC08_FORBIDDEN {
+            for source in [
+                format!("fn f() {{ log::info!(\"x {{}}\", {name}); }}"),
+                format!("fn f() {{ log::debug!(\"x {{{name}:?}}\"); }}"),
+                format!("fn f() {{ log::warn!(\"x {{}}\", a.{name}.clone()); }}"),
+            ] {
+                assert!(!sec08_violations(&source).is_empty(), "{source}");
+            }
+        }
+        let allowed = "fn f() { log::info!(\"{} {} {} {}\", url_for_log(&resource_url), \
+                       ics_body.len(), a.names.len(), if x { \"name\" } else { \"body\" }); }";
+        assert_eq!(sec08_violations(allowed), Vec::new());
+
+        for (file, source) in [
+            ("caldav/client.rs", include_str!("../caldav/client.rs")),
+            ("caldav/xml.rs", include_str!("../caldav/xml.rs")),
+            ("caldav/push.rs", include_str!("../caldav/push.rs")),
+            ("commands/caldav.rs", include_str!("caldav.rs")),
+        ] {
+            assert!(
+                !crate::logging::log_scan::calls(source).is_empty(),
+                "{file}: keine Log-Aufrufe gefunden"
+            );
+            assert_eq!(sec08_violations(source), Vec::new(), "{file}");
+        }
     }
 }

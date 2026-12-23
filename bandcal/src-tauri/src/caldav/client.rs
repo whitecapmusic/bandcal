@@ -1662,4 +1662,32 @@ mod tests {
             assert!(body.contains(needed), "{needed} fehlt im Builder");
         }
     }
+
+    /// SEC-08 / D-14: Die Meldungen behalten den Servertext, im Log bleibt nur
+    /// der Status.
+    #[test]
+    fn sec08_caldav_error_texts_are_cut() {
+        let body = "Geheimer Gig an geheim@example.org";
+        for (message, status) in [
+            (
+                format_request_error("500 Internal Server Error", body),
+                "CalDAV-Fehler 500",
+            ),
+            (
+                format_put_error("405 Method Not Allowed", body),
+                "CalDAV PUT-Fehler 405",
+            ),
+            (
+                format_delete_error("403 Forbidden", body),
+                "CalDAV DELETE-Fehler 403",
+            ),
+        ] {
+            assert!(message.contains(body), "{message}");
+            let logged = crate::logging::redact(&format!("Event 3: {message}"));
+            assert!(logged.starts_with("Event 3: "), "{logged}");
+            assert!(logged.contains(status), "{logged}");
+            assert!(!logged.contains("Geheim"), "{logged}");
+            assert!(!logged.contains("geheim"), "{logged}");
+        }
+    }
 }
