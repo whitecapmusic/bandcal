@@ -2,12 +2,19 @@
 //! BandCal sie übernimmt: Integrität, Probemigration und Vergleich der Struktur
 //! mit einer frisch migrierten Datenbank. Die Quelle wird nie zum Schreiben
 //! geöffnet.
+//!
+//! D-11: sqlx hasht die rohen Bytes jeder Migration, ein Build mit CRLF
+//! speichert also andere Prüfsummen als einer mit LF. Angeglichen wird das beim
+//! Import in der `.part` und nicht über die Migrationen oder `.gitattributes`:
+//! jede bestehende Installation hat die Prüfsummen ihres Builds gespeichert, eine
+//! Änderung der Dateien sperrte sie aus.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::migrate::Migration;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{AssertSqlSafe, SqlSafeStr, SqlitePool};
 
 use crate::error::{AppError, Result};
 
@@ -17,6 +24,11 @@ const PROBE_PREFIX: &str = "import-probe-";
 /// Meldung für jede Datei, die die Prüfung nicht besteht.
 const REJECTED: &str = "Diese Datei passt nicht zu BandCal und wurde nicht übernommen. \
      Deine Daten sind unverändert.";
+
+/// „Übernehmen“ ändert nie etwas, auch wenn nur die Zeilenenden abweichen.
+const OTHER_BUILD: &str = "Diese Datenbank wurde mit einer anderen Programmfassung angelegt und \
+     kann nicht direkt übernommen werden. Du kannst sie stattdessen unter „Aus Sicherung \
+     wiederherstellen“ einlesen.";
 
 /// `detail` nennt Tabelle oder Objekt, nie Zeileninhalte.
 fn rejected(detail: impl std::fmt::Display) -> AppError {
@@ -86,17 +98,133 @@ pub(crate) fn make_writable(path: &Path) -> Result<()> {
     std::fs::set_permissions(path, permissions).map_err(probe_failed)
 }
 
-/// Import und Wiederherstellen: prüft die schon vorbereitete `.part`. Sie wird
-/// nur gelesen, migriert wird sie erst beim nächsten Start.
+/// Import und Wiederherstellen: prüft die schon vorbereitete `.part`. Geschrieben
+/// wird in sie nur, wenn Prüfsummen allein wegen der Zeilenenden abweichen;
+/// migriert wird sie erst beim nächsten Start.
 pub(crate) async fn check_staged_part(
     part: &Path,
     probe_root: &Path,
     expected_version: i64,
 ) -> Result<()> {
+    // Ein Ordner für beide Kopien: ein zweites `ProbeDir::create` räumte den
+    // ersten als Rest weg.
     let probe = ProbeDir::create(probe_root)?;
-    let db = probe.db();
+    let mut db = probe.db();
     std::fs::copy(part, &db).map_err(probe_failed)?;
+
+    // Erst lesen: in eine beschädigte, neuere oder fremde Datei wird nichts
+    // geschrieben.
+    let pool = open_probe(&db).await?;
+    let outdated = async {
+        check_readable(&pool, expected_version).await?;
+        line_ending_differences(&pool).await
+    }
+    .await;
+    pool.close().await;
+
+    if !outdated?.is_empty() {
+        normalize_line_ending_checksums(part).await?;
+        // Neue Kopie: geprüft wird genau die Datei, die übernommen wird.
+        db = db.with_file_name("angeglichen.sqlite");
+        std::fs::copy(part, &db).map_err(probe_failed)?;
+    }
     check_probe(&db, expected_version).await
+}
+
+/// Angewendete Migrationen, deren Prüfsumme nur wegen CRLF oder LF abweicht:
+/// (Version, gespeicherte, eingebettete Prüfsumme). Jede andere Abweichung ist
+/// eine Ablehnung (D-09). Unbekannte Versionen lehnt die Probemigration ab.
+async fn line_ending_differences(pool: &SqlitePool) -> Result<Vec<(i64, Vec<u8>, Vec<u8>)>> {
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .map_err(|_| rejected("Prüfsummen nicht lesbar"))?;
+    let migrator = sqlx::migrate!("./migrations");
+    let mut differences = Vec::new();
+    for (version, stored) in applied {
+        let Some(migration) = migrator.iter().find(|m| m.version == version) else {
+            continue;
+        };
+        if migration.checksum[..] == stored[..] {
+            continue;
+        }
+        if !is_line_ending_variant(migration, &stored) {
+            return Err(rejected(format!(
+                "Prüfsumme der Migration {version} weicht ab"
+            )));
+        }
+        differences.push((version, stored, migration.checksum.to_vec()));
+    }
+    Ok(differences)
+}
+
+/// Gehört `checksum` zur reinen LF- oder reinen CRLF-Fassung dieser Migration?
+fn is_line_ending_variant(migration: &Migration, checksum: &[u8]) -> bool {
+    let lf = migration.sql.as_str().replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    [lf, crlf].into_iter().any(|text| {
+        let variant = Migration::new(
+            migration.version,
+            migration.description.clone(),
+            migration.migration_type,
+            AssertSqlSafe(text).into_sql_str(),
+            migration.no_tx,
+        );
+        variant.checksum[..] == checksum[..]
+    })
+}
+
+/// D-11: setzt in der `.part` die Prüfsummen, die nur wegen der Zeilenenden
+/// abweichen, auf den Stand dieses Programms. Nie auf eine Quelldatei anwenden.
+async fn normalize_line_ending_checksums(part: &Path) -> Result<()> {
+    // Bis hierher hat SQLite die `.part` nie geöffnet. Nebendateien eines
+    // abgebrochenen Laufs würden jetzt in sie eingespielt.
+    crate::commands::settings::remove_wal_shm_siblings(part);
+    let options = SqliteConnectOptions::new()
+        .filename(part)
+        .create_if_missing(false)
+        .journal_mode(SqliteJournalMode::Delete);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(probe_failed)?;
+    let result = rewrite_checksums(&pool).await;
+    pool.close().await;
+    crate::commands::settings::remove_wal_shm_siblings(part);
+    result
+}
+
+/// Alle Zeilen in einer Transaktion. Trifft eine Änderung nicht genau eine Zeile,
+/// gilt die Datei als fremd.
+async fn rewrite_checksums(pool: &SqlitePool) -> Result<()> {
+    let differences = line_ending_differences(pool).await?;
+    if differences.is_empty() {
+        return Ok(());
+    }
+    let unchangeable = |version| {
+        rejected(format!(
+            "Prüfsumme der Migration {version} lässt sich nicht angleichen"
+        ))
+    };
+    let mut transaction = pool.begin().await.map_err(probe_failed)?;
+    for (version, stored, embedded) in differences {
+        let changed = sqlx::query(
+            "UPDATE _sqlx_migrations SET checksum = ?1 WHERE version = ?2 AND checksum = ?3",
+        )
+        .bind(embedded)
+        .bind(version)
+        .bind(stored)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| unchangeable(version))?
+        .rows_affected();
+        if changed != 1 {
+            return Err(unchangeable(version));
+        }
+    }
+    transaction.commit().await.map_err(probe_failed)
 }
 
 /// „Vorhandene Datenbank übernehmen“: prüft eine Kopie von `source`
@@ -171,23 +299,38 @@ fn is_probe_name(name: &str) -> bool {
         .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
 }
 
-async fn check_probe(db: &Path, expected_version: i64) -> Result<()> {
+async fn open_probe(db: &Path) -> Result<SqlitePool> {
     make_writable(db)?;
     let options = SqliteConnectOptions::new()
         .filename(db)
         .create_if_missing(false)
         .foreign_keys(true);
-    let pool = SqlitePoolOptions::new()
+    SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(options)
         .await
-        .map_err(|_| rejected("keine lesbare Datenbank"))?;
+        .map_err(|_| rejected("keine lesbare Datenbank"))
+}
+
+async fn check_probe(db: &Path, expected_version: i64) -> Result<()> {
+    let pool = open_probe(db).await?;
     let result = check_pool(&pool, expected_version).await;
     pool.close().await;
     result
 }
 
 async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
+    check_readable(pool, expected_version).await?;
+    // Beim Import ist die `.part` hier schon angeglichen; übrig bleibt
+    // „Übernehmen“, das nichts angleicht.
+    if !line_ending_differences(pool).await?.is_empty() {
+        return Err(AppError::Other(OTHER_BUILD.to_string()));
+    }
+    check_migrated(pool).await
+}
+
+/// Integrität, die nötigen Tabellen und die Versionsgrenze. Liest nur.
+async fn check_readable(pool: &SqlitePool, expected_version: i64) -> Result<()> {
     let findings: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
         .fetch_all(pool)
         .await
@@ -222,7 +365,11 @@ async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
             expected_version, found
         )));
     }
+    Ok(())
+}
 
+/// Probemigration, Einstellungszeile, Zugangsdaten und Struktur.
+async fn check_migrated(pool: &SqlitePool) -> Result<()> {
     sqlx::migrate!("./migrations")
         .run(pool)
         .await
@@ -547,7 +694,8 @@ fn sql_tokens(sql: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::migrate::Migrator;
+    use sqlx::migrate::{Migration, Migrator};
+    use sqlx::{AssertSqlSafe, SqlSafeStr};
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tauri::async_runtime::block_on(fut)
@@ -1458,6 +1606,560 @@ mod tests {
             assert!(foreign_dir.exists(), "fremder Ordner bleibt");
             assert!(foreign_file.exists(), "Datei bleibt");
             assert_eq!(dir.leftovers(), 2);
+        });
+    }
+
+    /// Die jeweils andere Zeilenenden-Fassung eines SQL-Texts. Je nach Checkout
+    /// ist das eingebettete SQL CRLF oder LF, die Richtung steht also nie fest.
+    fn other_line_endings(sql: &str) -> String {
+        let lf = sql.replace("\r\n", "\n");
+        if sql == lf {
+            lf.replace('\n', "\r\n")
+        } else {
+            lf
+        }
+    }
+
+    /// Prüfsumme, die ein Build mit genau diesem Text gespeichert hätte.
+    fn checksum_of(migration: &Migration, sql: String) -> Vec<u8> {
+        Migration::new(
+            migration.version,
+            migration.description.clone(),
+            migration.migration_type,
+            AssertSqlSafe(sql).into_sql_str(),
+            migration.no_tx,
+        )
+        .checksum
+        .into_owned()
+    }
+
+    async fn set_checksum(path: &Path, version: i64, checksum: Vec<u8>) {
+        let pool = open(path).await;
+        let changed = sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+            .bind(checksum)
+            .bind(version)
+            .execute(&pool)
+            .await
+            .expect("set checksum")
+            .rows_affected();
+        assert_eq!(changed, 1, "Version {version} nicht angewendet");
+        pool.close().await;
+    }
+
+    async fn stored_checksums(path: &Path) -> Vec<(i64, Vec<u8>)> {
+        let pool = open(path).await;
+        let rows =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .expect("checksums");
+        pool.close().await;
+        rows
+    }
+
+    fn embedded_checksums() -> Vec<(i64, Vec<u8>)> {
+        migrator()
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec()))
+            .collect()
+    }
+
+    /// Wie von einem Build mit anderen Zeilenenden angelegt: jede `step`-te
+    /// angewendete Migration trägt die Prüfsumme der anderen Fassung.
+    async fn flip_checksums(path: &Path, step: usize) {
+        let applied = stored_checksums(path).await;
+        let migrator = migrator();
+        for (version, checksum) in applied.into_iter().step_by(step) {
+            let migration = migrator
+                .iter()
+                .find(|m| m.version == version)
+                .expect("bekannte Version");
+            let flipped = checksum_of(migration, other_line_endings(migration.sql.as_str()));
+            assert_ne!(flipped, checksum, "Version {version}: nichts vertauscht");
+            set_checksum(path, version, flipped).await;
+        }
+    }
+
+    /// Journal-Modus der App. Sauber geschlossen liegt keine `-wal` daneben, der
+    /// Dateikopf steht aber auf WAL.
+    async fn use_wal(path: &Path) {
+        let pool = open(path).await;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&pool)
+            .await
+            .expect("wal");
+        pool.close().await;
+    }
+
+    async fn stage(dir: &Dir, source: &Path, target: &Path) -> Result<PathBuf> {
+        crate::commands::settings::stage_and_check_import(source, target, &dir.probe_root, latest())
+            .await
+    }
+
+    /// D-11: nur die Zeilenenden weichen ab. Die `.part` wird angeglichen und
+    /// startet, die Quelle bleibt wie sie ist.
+    #[test]
+    fn sec07_line_ending_checksums_are_normalized() {
+        block_on(async {
+            // Alle Zeilen und nur jede zweite (gemischt, wie ein Build aus
+            // einem Arbeitsbaum mit beiden Formen).
+            for step in [1, 2] {
+                let dir = Dir::new("pruefsummen");
+                let source = dir.file("quelle.sqlite");
+                database(&source, &[]).await;
+                flip_checksums(&source, step).await;
+                use_wal(&source).await;
+                let before = std::fs::read(&source).expect("read source");
+
+                let part = stage(&dir, &source, &dir.file("bandcal.sqlite"))
+                    .await
+                    .unwrap_or_else(|e| panic!("jede {step}. Zeile: {e}"));
+
+                assert!(
+                    std::fs::read(&source).expect("read source") == before,
+                    "Quelle verändert"
+                );
+                assert_eq!(stored_checksums(&part).await, embedded_checksums());
+                let (pool, _) = crate::db::open_and_migrate(&part, false)
+                    .await
+                    .unwrap_or_else(|e| panic!("Start: {e:?}"));
+                pool.close().await;
+                assert_eq!(dir.leftovers(), 0);
+            }
+        });
+    }
+
+    /// D-09/T-11-42: alles außer einer reinen LF- oder CRLF-Fassung desselben
+    /// Texts wird abgelehnt, auch neben Zeilen, die angeglichen werden dürften.
+    #[test]
+    fn sec07_foreign_checksum_is_rejected() {
+        block_on(async {
+            let migrator = migrator();
+            let middle = &migrator.migrations[2];
+            let last = migrator.migrations.last().expect("migrations");
+            for migration in [middle, last] {
+                let sql = migration.sql.as_str();
+                let lf = sql.replace("\r\n", "\n");
+                let cases = [
+                    ("anderer Inhalt", format!("{sql}-- geändert")),
+                    (
+                        "anderer Inhalt, andere Zeilenenden",
+                        format!("{}-- geändert", other_line_endings(sql)),
+                    ),
+                    ("gemischte Zeilenenden", lf.replacen('\n', "\r\n", 1)),
+                ];
+                for (case, text) in cases {
+                    assert!(text != lf && text != lf.replace('\n', "\r\n"), "{case}");
+                    let dir = Dir::new("fremde_pruefsumme");
+                    let source = dir.file("quelle.sqlite");
+                    database(&source, &[]).await;
+                    flip_checksums(&source, 1).await;
+                    set_checksum(&source, migration.version, checksum_of(migration, text)).await;
+                    let before = std::fs::read(&source).expect("read source");
+
+                    let error = stage(&dir, &source, &dir.file("bandcal.sqlite"))
+                        .await
+                        .expect_err(case)
+                        .to_string();
+
+                    let expected =
+                        format!("Prüfsumme der Migration {} weicht ab", migration.version);
+                    assert!(error.contains(&expected), "{case}: {error}");
+                    assert!(!dir.file("bandcal.sqlite.part").exists(), "{case}");
+                    assert!(std::fs::read(&source).expect("read source") == before);
+                    assert_eq!(dir.leftovers(), 0);
+                }
+            }
+        });
+    }
+
+    /// Letzte Migration der Releases v0.3 und v0.4.
+    const RELEASES: [(&str, i64); 2] = [("v0.3", 20260506000016), ("v0.4", 20261126130000)];
+
+    /// Datenbank im Stand eines Releases, mit je einem Mitglied, Termin und Blocker.
+    async fn release_database(path: &Path, version: i64) {
+        let pool = open(path).await;
+        let mut older = migrator();
+        older.migrations = older
+            .iter()
+            .filter(|m| m.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        assert_eq!(older.migrations.last().map(|m| m.version), Some(version));
+        older.run(&pool).await.expect("migrations");
+        for statement in [
+            "INSERT INTO members (id, name, email) VALUES (1, 'Anna', 'anna@example.com')",
+            "INSERT INTO events (uid, title, start_at, end_at) \
+             VALUES ('uid-1', 'Konzert', '2026-05-01T18:00:00Z', '2026-05-01T20:00:00Z')",
+            "INSERT INTO blockers (member_id, start_at, end_at, title) \
+             VALUES (1, '2026-05-02T10:00:00Z', '2026-05-02T12:00:00Z', 'Urlaub')",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect(statement);
+        }
+        pool.close().await;
+    }
+
+    /// Kopiert `origin` samt nicht leerem WAL nach `target`; die letzte Änderung
+    /// steht nur im WAL.
+    async fn copy_with_hot_wal(origin: &Path, target: &Path) {
+        let writer = open(origin).await;
+        for statement in [
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA wal_autocheckpoint = 0",
+            "UPDATE members SET name = 'Berta' WHERE id = 1",
+        ] {
+            sqlx::query(statement)
+                .execute(&writer)
+                .await
+                .expect(statement);
+        }
+        std::fs::copy(origin, target).expect("copy db");
+        std::fs::copy(sibling(origin, "-wal"), sibling(target, "-wal")).expect("copy wal");
+        writer.close().await;
+        assert!(
+            std::fs::metadata(sibling(target, "-wal"))
+                .expect("wal")
+                .len()
+                > 0
+        );
+    }
+
+    fn sibling(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        name.into()
+    }
+
+    fn file_names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// D-10: alte Sicherungen bleiben importierbar, gleich mit welchen
+    /// Zeilenenden ihr Build die Prüfsummen gespeichert hat.
+    #[test]
+    fn sec07_v03_and_v04_backups_are_accepted() {
+        block_on(async {
+            for (release, version) in RELEASES {
+                for case in ["eigene", "vertauscht", "vertauscht mit WAL"] {
+                    let label = format!("{release}, {case}");
+                    let dir = Dir::new("releases");
+                    let origin = dir.file("ursprung.sqlite");
+                    release_database(&origin, version).await;
+                    if case != "eigene" {
+                        flip_checksums(&origin, 1).await;
+                    }
+                    let mut source = origin.clone();
+                    let mut name = "Anna";
+                    if case == "vertauscht mit WAL" {
+                        source = dir.file("quelle.sqlite");
+                        copy_with_hot_wal(&origin, &source).await;
+                        name = "Berta";
+                    } else {
+                        use_wal(&source).await;
+                    }
+                    let before = std::fs::read(&source).expect("read source");
+
+                    let part = stage(&dir, &source, &dir.file("bandcal.sqlite"))
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+
+                    assert!(
+                        std::fs::read(&source).expect("read source") == before,
+                        "{label}: Quelle verändert"
+                    );
+                    let (pool, _) = crate::db::open_and_migrate(&part, false)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: Start: {e:?}"));
+                    let (reached, rows): (i64, String) = sqlx::query_as(
+                        "SELECT (SELECT MAX(version) FROM _sqlx_migrations), \
+                         (SELECT group_concat(name) FROM members) || '|' || \
+                         (SELECT group_concat(title) FROM events) || '|' || \
+                         (SELECT group_concat(title) FROM blockers)",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .expect("rows");
+                    pool.close().await;
+                    assert_eq!(reached, latest(), "{label}");
+                    assert_eq!(rows, format!("{name}|Konzert|Urlaub"), "{label}");
+                    assert_eq!(dir.leftovers(), 0, "{label}");
+                }
+            }
+        });
+    }
+
+    /// D-11: „Übernehmen“ gleicht nichts an und ändert die Datei nie.
+    #[test]
+    fn sec07_adopt_rejects_other_line_endings() {
+        block_on(async {
+            for case in ["alle", "jede zweite", "mit WAL"] {
+                let dir = Dir::new("adopt_zeilenenden");
+                let folder = dir.file("geteilt");
+                std::fs::create_dir(&folder).expect("create dir");
+                let target = folder.join("bandcal.sqlite");
+                let origin = dir.file("ursprung.sqlite");
+                release_database(&origin, RELEASES[1].1).await;
+                flip_checksums(&origin, if case == "jede zweite" { 2 } else { 1 }).await;
+                if case == "mit WAL" {
+                    copy_with_hot_wal(&origin, &target).await;
+                } else {
+                    use_wal(&origin).await;
+                    std::fs::copy(&origin, &target).expect("copy db");
+                }
+                let names = file_names(&folder);
+                let contents = |names: &[String]| -> Vec<Vec<u8>> {
+                    names
+                        .iter()
+                        .map(|name| std::fs::read(folder.join(name)).expect("read"))
+                        .collect()
+                };
+                let before = contents(&names);
+
+                let error = rejection(&dir, &target).await;
+
+                assert!(
+                    error.contains("mit einer anderen Programmfassung angelegt"),
+                    "{case}: {error}"
+                );
+                assert!(
+                    error.contains("„Aus Sicherung wiederherstellen“"),
+                    "{case}: {error}"
+                );
+                assert!(contents(&names) == before, "{case}: Datei verändert");
+                let added: Vec<String> = file_names(&folder)
+                    .into_iter()
+                    .filter(|name| !names.contains(name) && name != "bandcal.sqlite-shm")
+                    .collect();
+                assert!(added.is_empty(), "{case}: neue Dateien {added:?}");
+                assert_eq!(dir.leftovers(), 0);
+            }
+        });
+    }
+
+    /// Eine wirklich andere Migration bekommt auch beim Übernehmen die normale
+    /// Ablehnung und keinen Verweis auf die Wiederherstellung.
+    #[test]
+    fn sec07_adopt_rejects_foreign_checksum_as_foreign() {
+        block_on(async {
+            let dir = Dir::new("adopt_fremd");
+            let path = dir.file("quelle.sqlite");
+            database(&path, &[]).await;
+            flip_checksums(&path, 1).await;
+            let migrator = migrator();
+            let last = migrator.migrations.last().expect("migrations");
+            let changed = checksum_of(last, format!("{}-- geändert", last.sql.as_str()));
+            set_checksum(&path, last.version, changed).await;
+
+            let error = rejection(&dir, &path).await;
+
+            assert!(error.contains("Prüfsumme der Migration"), "{error}");
+            assert!(!error.contains("Programmfassung"), "{error}");
+        });
+    }
+
+    /// Neben der angeglichenen `.part` bleibt nichts liegen, und Nebendateien
+    /// eines abgebrochenen Laufs wirken nicht auf sie.
+    #[test]
+    fn sec07_normalization_leaves_no_sidecars() {
+        block_on(async {
+            for stale in [false, true] {
+                let dir = Dir::new("nebendateien");
+                let folder = dir.file("ziel");
+                std::fs::create_dir(&folder).expect("create dir");
+                let part = folder.join("bandcal.sqlite.part");
+                let source = dir.file("quelle.sqlite");
+                // Gleich viele Seiten wie die Datenbank zum liegenden Journal,
+                // sonst träfe es keine.
+                database(
+                    &source,
+                    &["WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) \
+                       INSERT INTO members (name, email) \
+                       SELECT printf('fri%0300d', i), 'f' || i || '@example.com' FROM c"],
+                )
+                .await;
+                flip_checksums(&source, 1).await;
+                use_wal(&source).await;
+                if stale {
+                    let other = dir.file("anderes.sqlite");
+                    unclean_database(&dir, &other).await;
+                    std::fs::copy(journal_of(&other), journal_of(&part)).expect("stale journal");
+                    std::fs::write(sibling(&part, "-wal"), b"Rest").expect("stale wal");
+                    std::fs::write(sibling(&part, "-shm"), b"Rest").expect("stale shm");
+                }
+
+                stage(&dir, &source, &folder.join("bandcal.sqlite"))
+                    .await
+                    .unwrap_or_else(|e| panic!("Reste={stale}: {e}"));
+
+                assert_eq!(
+                    file_names(&folder),
+                    ["bandcal.sqlite.part"],
+                    "Reste={stale}"
+                );
+                assert_eq!(members_named(&part, "fri").await.expect("count"), 500);
+                assert_eq!(members_named(&part, "").await.expect("count"), 500);
+            }
+        });
+    }
+
+    /// Sicherung vor v0.4 (`bandcal.pre-0.4.bak.sqlite`) oder vor einem
+    /// Überschreiben (`bandcal.sqlite.bak-<Zeit>`), ohne ihre Nebendateien und
+    /// nie die laufende `bandcal.sqlite`.
+    fn is_old_backup(name: &str) -> bool {
+        (name.starts_with("bandcal.sqlite.bak-") || name.ends_with(".bak.sqlite"))
+            && !["-wal", "-shm", "-journal"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+    }
+
+    /// Reine Dateikopie samt `-wal` und `-journal`; das Original wird nicht mit
+    /// SQLite geöffnet.
+    fn copy_backup(original: &Path, copy: &Path) -> std::io::Result<()> {
+        std::fs::copy(original, copy)?;
+        for suffix in ["-wal", "-journal"] {
+            let source = sibling(original, suffix);
+            if source.exists() {
+                std::fs::copy(source, sibling(copy, suffix))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Nur die Art der Ablehnung: die Meldung selbst könnte Namen aus der Datei
+    /// enthalten.
+    fn rejection_kind(message: &str) -> &'static str {
+        [
+            ("nicht sauber geschlossen", "heißes Journal"),
+            ("Integritätsprüfung", "Integrität"),
+            ("Inkompatibles Datenbank-Schema", "Schema-Version"),
+            ("Prüfsumme", "Prüfsumme"),
+            ("Probemigration", "Probemigration"),
+            ("Einstellungszeile", "Einstellungszeile"),
+            ("Zugangsdaten", "Zugangsdaten"),
+            ("keine lesbare Datenbank", "nicht lesbar"),
+            ("Technisches Detail", "Struktur"),
+        ]
+        .iter()
+        .find(|(needle, _)| message.contains(needle))
+        .map_or("sonstiger Fehler", |(_, kind)| *kind)
+    }
+
+    /// Was der Start nach einem Import ohne die Importprüfung täte: Zeilenenden
+    /// angleichen (soweit erlaubt), migrieren, Zugangsdaten nachverschlüsseln.
+    /// Ohne das Angleichen scheiterte er allein an den Zeilenenden und bestätigte
+    /// jede Ablehnung.
+    async fn starts(copy: &Path, second: &Path) -> bool {
+        if crate::commands::settings::copy_db_file_with_wal(copy, second)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        // Eine fremde Prüfsumme bleibt stehen, dann scheitert die Migration.
+        let _ = normalize_line_ending_checksums(second).await;
+        let Ok((pool, _)) = crate::db::open_and_migrate(second, false).await else {
+            return false;
+        };
+        let swept = crate::db::encrypt_plaintext_credentials(&pool).await;
+        pool.close().await;
+        swept.is_ok()
+    }
+
+    /// Ergebniszeile für eine Sicherung, ohne Pfad und ohne Inhalte.
+    async fn probe_backup(original: &Path, work: &Path) -> std::result::Result<String, String> {
+        let folder_failed = |_| "FEHLER: Temp-Ordner nicht angelegt".to_string();
+        let target = work.join("ziel");
+        let probe_root = work.join("probe");
+        std::fs::create_dir_all(&target).map_err(folder_failed)?;
+        std::fs::create_dir_all(&probe_root).map_err(folder_failed)?;
+        let copy = work.join("quelle.sqlite");
+        copy_backup(original, &copy).map_err(|_| "FEHLER: Kopie nicht möglich".to_string())?;
+
+        let checked = crate::commands::settings::stage_and_check_import(
+            &copy,
+            &target.join("bandcal.sqlite"),
+            &probe_root,
+            latest(),
+        )
+        .await;
+        let Err(error) = checked else {
+            return Ok("OK".to_string());
+        };
+        let kind = rejection_kind(&error.to_string());
+        // Zweite Wegwerfkopie vom Original: `copy` hat die Prüfung schon gesehen.
+        let again = work.join("nochmal.sqlite");
+        copy_backup(original, &again).map_err(|_| "FEHLER: Kopie nicht möglich".to_string())?;
+        if starts(&again, &work.join("start.sqlite")).await {
+            Err(format!("FEHLER: zu streng ({kind})"))
+        } else {
+            Ok(format!("ABGELEHNT (Start scheitert ebenfalls): {kind}"))
+        }
+    }
+
+    /// Abnahme an echten alten Sicherungen dieses Rechners, nicht Teil der CI.
+    /// Weitere Ordner über `BANDCAL_PROBE_DBS`.
+    #[test]
+    #[ignore = "liest alte Sicherungen aus dem App-Datenordner"]
+    fn sec07_local_backups() {
+        block_on(async {
+            let mut folders: Vec<PathBuf> = dirs::data_dir()
+                .map(|dir| dir.join("com.bandcal.app"))
+                .into_iter()
+                .collect();
+            if let Some(extra) = std::env::var_os("BANDCAL_PROBE_DBS") {
+                folders.extend(std::env::split_paths(&extra));
+            }
+            let mut backups: Vec<PathBuf> = folders
+                .iter()
+                .filter_map(|folder| std::fs::read_dir(folder).ok())
+                .flat_map(|entries| entries.flatten())
+                .filter(|entry| entry.file_name().to_str().is_some_and(is_old_backup))
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect();
+            backups.sort();
+            backups.dedup();
+            if backups.is_empty() {
+                println!("SKIP: keine alten Sicherungen gefunden");
+                return;
+            }
+
+            // Die Kopien enthalten echte Zugangsdaten.
+            let dir = Dir::new("lokal");
+            let mut failures = Vec::new();
+            for (number, original) in (1..).zip(&backups) {
+                let before = std::fs::read(original).ok();
+                let result = probe_backup(original, &dir.file(&number.to_string())).await;
+                if std::fs::read(original).ok() != before {
+                    failures.push(format!("{number}: FEHLER: Original verändert"));
+                }
+                match result {
+                    Ok(line) => println!("{number}: {line}"),
+                    Err(line) => {
+                        println!("{number}: {line}");
+                        failures.push(format!("{number}: {line}"));
+                    }
+                }
+            }
+            remove_probe(&dir.root);
+            assert!(!dir.root.exists(), "Temp-Ordner mit Kopien nicht gelöscht");
+            println!("{} Datei(en) geprüft", backups.len());
+            assert!(failures.is_empty(), "{failures:?}");
         });
     }
 }
