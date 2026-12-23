@@ -185,8 +185,6 @@ pub(crate) async fn create_event_inner(
     status: String,
     recipient_ids: Vec<i64>,
 ) -> Result<i64> {
-    log::info!("Event erstellt: {} ({})", title, event_type);
-
     validate_event_status(&status, &event_type, None)?;
     // EVT-05: VOR db.begin(), damit eine abgelehnte Anfrage nichts schreibt.
     let end_at = validate_event_input(&title, &start_at, &end_at, all_day)?;
@@ -236,6 +234,8 @@ pub(crate) async fn create_event_inner(
     }
 
     tx.commit().await?;
+    // SEC-08 / D-15: ID statt Titel, deshalb erst nach dem Commit.
+    log::info!("Event erstellt: {} ({})", event_id, event_type);
 
     Ok(event_id)
 }
@@ -593,7 +593,9 @@ async fn delete_remote_resource(
             Err(e) => return Err(format!("CalDAV-Einstellungen nicht lesbar: {}", e)),
         };
     let absolute_url = caldav::client::resolve_url(&calendar_url, href)
-        .map_err(|e| format!("URL-Aufloesung fehlgeschlagen ({}): {}", href, e))?;
+        // SEC-08: Der Text geht nur ins Log; href und der Fehler von resolve_url,
+        // der ihn zitiert, bleiben weg.
+        .map_err(|_| "URL-Aufloesung fehlgeschlagen".to_string())?;
     let client = super::caldav::caldav_home_client(db)
         .await
         .map_err(|e| format!("HTTP-Client konnte nicht erstellt werden: {}", e))?;
@@ -637,7 +639,7 @@ pub(crate) async fn try_delete_pushed_event_copy(db: &sqlx::SqlitePool, id: i64)
 
     match delete_remote_resource(db, href_val, etag.as_deref()).await {
         Ok(true) => {
-            log::info!("Gepushtes Event von iCloud geloescht: {}", href_val);
+            log::info!("Gepushtes Event von iCloud geloescht (Event {})", id);
             caldav::push::remove_push_log_entry(db, "event", id)
                 .await
                 .map_err(crate::error::AppError::Other)?;

@@ -20475,7 +20475,10 @@ mod tests {
         fake.set_report_status(500);
         let mut pending = Vec::new();
         let failed = sync_caldav_run_at(&pool, &cancel, chrono::Utc::now(), &mut pending).await;
-        let message = format!("{}", failed.err().expect("REPORT 500"));
+        let Err(error) = failed else {
+            panic!("REPORT 500 muss scheitern");
+        };
+        let message = error.to_string();
         assert!(message.contains("Geheimer Servertext"), "{message}");
         let selected = select_caldav_calendar_inner(
             &pool,
