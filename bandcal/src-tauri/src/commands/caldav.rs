@@ -2594,12 +2594,29 @@ pub async fn select_caldav_calendar(
         AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
     })?;
 
-    switch_event_calendar_inner(&state.db, &calendar_path, &calendar_name).await?;
+    select_caldav_calendar_inner(
+        &state.db,
+        &state.sync_cancel,
+        &calendar_path,
+        &calendar_name,
+    )
+    .await
+}
+
+/// Kern von [`select_caldav_calendar`] hinter dem Sync-Guard: Auswahl speichern,
+/// dann der erste Sync.
+pub(crate) async fn select_caldav_calendar_inner(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+    calendar_path: &str,
+    calendar_name: &str,
+) -> Result<SelectCalendarResponse> {
+    switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
     // Der initiale Sync ist best-effort; sein Fehler wird nicht-fatal als
     // sync_warning an das Frontend zurueckgereicht (Quick-56-Pattern).
-    let sync_result = sync_caldav_inner(&state.db, &state.sync_cancel).await;
+    let sync_result = sync_caldav_inner(db, cancel).await;
     let sync_warning = match sync_result {
         Ok(_) => None,
         Err(e) => {
@@ -19276,6 +19293,60 @@ mod tests {
                 sqlx::query(change).execute(&pool).await.expect("change");
                 assert_eq!(e3_run(&pool).await.len(), expected, "{case}");
             }
+        });
+    }
+
+    /// E-3 (D-09, Naht): Die Kalenderauswahl reicht die Warnungen ihres ersten
+    /// Syncs weiter, sonst erfaehrt man beim Neuverbinden nichts.
+    #[test]
+    fn e3_calendar_selection_passes_warning() {
+        async fn select_after_reconnect(
+            source_deleted: bool,
+            report_status: u16,
+        ) -> (sqlx::SqlitePool, SelectCalendarResponse) {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let start = e2_start();
+            e2_import(&pool, &fake, SC6_PRINCIPAL, start).await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            if source_deleted {
+                let keep_start = start + chrono::Duration::days(5);
+                let keep = e2_ics(
+                    "ev-keep",
+                    "Gig K",
+                    keep_start,
+                    keep_start + chrono::Duration::hours(2),
+                );
+                fake.set_report_raw(&[("ev-keep", keep.as_str())]);
+            }
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+            fake.set_report_status(report_status);
+            let response = select_caldav_calendar_inner(&pool, &no_cancel(), "/cal/", "Band")
+                .await
+                .expect("select calendar");
+            (pool, response)
+        }
+        block_on(async {
+            let (_, response) = select_after_reconnect(true, 207).await;
+            assert!(response.ok);
+            let warning = response.sync_warning.expect("Warnung nach der Auswahl");
+            assert!(warning.contains(E3_TEXT), "{warning}");
+            assert!(warning.contains("Gig A"), "{warning}");
+            assert!(!warning.contains("Gig K"), "{warning}");
+
+            let (_, response) = select_after_reconnect(false, 207).await;
+            assert!(response.ok);
+            assert_eq!(response.sync_warning, None);
+
+            let (pool, response) = select_after_reconnect(true, 500).await;
+            assert!(response.ok);
+            let warning = response.sync_warning.expect("Fehlertext");
+            assert!(
+                warning.starts_with("Initialer Sync fehlgeschlagen: "),
+                "{warning}"
+            );
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_path").await, "/cal/");
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_name").await, "Band");
         });
     }
 
