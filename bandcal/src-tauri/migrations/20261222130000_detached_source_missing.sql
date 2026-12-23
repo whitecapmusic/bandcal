@@ -1,0 +1,11 @@
+-- INT-11 / D-09: Merker fuer abgetrennte Weiterleitungen, deren Quelle fehlt.
+--
+-- source_missing:
+--   1 = Der letzte volle Abruf hat die Quelle im gewaehlten Kalender nicht
+--   geliefert, obwohl sie im Abruffenster liegen muesste. 0 = sonst.
+--
+-- Der Merker dient nur der Warnung. Er loest nie eine Absage oder Uebertragung
+-- aus.
+--
+-- Rein additiv: eine neue Spalte, keine vorhandene Spalte wird veraendert.
+ALTER TABLE icloud_event_forwards_detached ADD COLUMN source_missing INTEGER NOT NULL DEFAULT 0;
