@@ -386,6 +386,14 @@ export function isFactoryResetError(err: unknown): err is FactoryResetError {
   );
 }
 
+/** SEC-09/D-18: mirrors `commands::settings::ResetFiles`. */
+export interface ResetFiles {
+  /** Eigene Datenbank, die gerade in Benutzung ist. */
+  customDbPath: string | null;
+  /** Namen der Sicherungen daneben, die das Häkchen mitlöscht. */
+  files: string[];
+}
+
 /**
  * PERS-10/D-23/D-25: a single automatic import backup.
  * `createdAt` is a UTC ISO string (`Z` suffix) -- use `new Date(createdAt)`,
@@ -571,6 +579,7 @@ export const api = {
   updateSetting: (key: SettingKey, value: string) => invoke<void>('update_setting', { key, value }),
   sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
+  getResetFiles: () => invoke<ResetFiles>('get_reset_files'),
   /** D-15: `deleteCustomDb` ist Default AUS; nur bei `true` wird eine
    *  Custom-DB mitgelöscht (Rust-Parameter `delete_custom_db`, camelCase
    *  Tauri-Auto-Konvertierung).

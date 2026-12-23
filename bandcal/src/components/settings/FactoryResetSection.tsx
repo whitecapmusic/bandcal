@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
-import { api, isFactoryResetError, type ResetCounts } from '@/lib/api';
+import { api, isFactoryResetError, type ResetCounts, type ResetFiles } from '@/lib/api';
 
 export function FactoryResetSection() {
   const [open, setOpen] = useState(false);
@@ -15,6 +15,10 @@ export function FactoryResetSection() {
   // (conservative: nothing extra gets deleted without a known path).
   const [customDbPath, setCustomDbPath] = useState<string | null>(null);
   const [deleteCustomDb, setDeleteCustomDb] = useState(false);
+  // SEC-09/D-18: das Häkchen erscheint erst mit geladener Liste, damit niemand
+  // Dateien löscht, die er nicht gesehen hat.
+  const [resetFiles, setResetFiles] = useState<ResetFiles | null>(null);
+  const [filesError, setFilesError] = useState<string | null>(null);
   // CR-01: set when the backend reports poolClosed === true -- the dialog
   // becomes permanently locked (Variante D), the only way out is the
   // "Neu starten"-Button below.
@@ -28,6 +32,8 @@ export function FactoryResetSection() {
       setCountsError(null);
       setDeleteCustomDb(false);
       setCustomDbPath(null);
+      setResetFiles(null);
+      setFilesError(null);
       setFatalError(null);
 
       api
@@ -43,6 +49,15 @@ export function FactoryResetSection() {
           if (info.isCustom) setCustomDbPath(info.path);
         })
         .catch(() => {});
+
+      api
+        .getResetFiles()
+        .then((f) => setResetFiles(f))
+        .catch((err) =>
+          setFilesError(
+            typeof err === 'string' ? err : 'Die Dateiliste konnte nicht geladen werden.',
+          ),
+        );
     }
   }, [open]);
 
@@ -246,7 +261,15 @@ export function FactoryResetSection() {
                     not the dangerous part, the reset is. Default AUS: ohne
                     Klick bleibt erhalten, was am Custom-Pfad liegt (siehe
                     Ladetext unten, der genau das sagt). */}
-                {customDbPath && (
+                {filesError && (
+                  <div className="mt-4 text-xs">
+                    <p className="text-red-400">{filesError}</p>
+                    <p className="text-muted-foreground">
+                      Eine eigene Datenbank und ihre Sicherungen werden deshalb nicht gelöscht.
+                    </p>
+                  </div>
+                )}
+                {resetFiles?.customDbPath && (
                   <div className="mt-4 rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3">
                     <label htmlFor="delete-custom-db-checkbox" className="flex items-start gap-3">
                       <input
@@ -259,16 +282,30 @@ export function FactoryResetSection() {
                       />
                       <span className="text-sm text-foreground">
                         Datenbank unter „
-                        <span className="font-mono text-xs break-all">{customDbPath}</span>"
-                        ebenfalls löschen
+                        <span className="font-mono text-xs break-all">
+                          {resetFiles.customDbPath}
+                        </span>
+                        “ und die Sicherungen daneben ebenfalls löschen
                       </span>
                     </label>
+                    {resetFiles.files.length > 0 && (
+                      <ul
+                        aria-label="Dateien, die mitgelöscht werden"
+                        className={`ml-7 my-1 font-mono text-xs text-foreground break-all${
+                          resetFiles.files.length >= 8 ? ' max-h-32 overflow-y-auto' : ''
+                        }`}
+                      >
+                        {resetFiles.files.map((name) => (
+                          <li key={name}>{name}</li>
+                        ))}
+                      </ul>
+                    )}
                     <p
                       id="delete-custom-db-explainer"
                       className="text-xs text-muted-foreground ml-7"
                     >
-                      Standardmäßig bleibt die Datei erhalten — sie kann auch von einem anderen
-                      Bandmitglied genutzt werden.
+                      Standardmäßig bleiben Datenbank und Sicherungen erhalten — sie können auch von
+                      einem anderen Bandmitglied genutzt werden.
                     </p>
                   </div>
                 )}

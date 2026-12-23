@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import { FactoryResetSection } from '@/components/settings/FactoryResetSection';
-import type { ResetCounts, DbPathInfo } from '@/lib/api';
+import type { ResetCounts, DbPathInfo, ResetFiles } from '@/lib/api';
 
 // PERS-11/D-15/D-16/D-17: localStorage darf erst nach einem erfolgreichen
 // Backend-Call geleert werden, der Custom-DB-Checkbox-Wert muss korrekt an
@@ -11,6 +11,7 @@ import type { ResetCounts, DbPathInfo } from '@/lib/api';
 
 const mockGetResetCounts = vi.fn();
 const mockGetDbPath = vi.fn();
+const mockGetResetFiles = vi.fn();
 const mockFactoryReset = vi.fn();
 const mockRestartApp = vi.fn();
 
@@ -22,6 +23,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       ...original.api,
       getResetCounts: (...args: unknown[]) => mockGetResetCounts(...args) as Promise<unknown>,
       getDbPath: (...args: unknown[]) => mockGetDbPath(...args) as Promise<unknown>,
+      getResetFiles: (...args: unknown[]) => mockGetResetFiles(...args) as Promise<unknown>,
       factoryReset: (...args: unknown[]) => mockFactoryReset(...args) as Promise<unknown>,
       restartApp: (...args: unknown[]) => mockRestartApp(...args) as Promise<unknown>,
     },
@@ -54,6 +56,19 @@ const dbPathDefault: DbPathInfo = {
   isCustom: false,
 };
 
+const noResetFiles: ResetFiles = { customDbPath: null, files: [] };
+
+function resetFilesCustom(files: string[] = []): ResetFiles {
+  return { customDbPath: dbPathCustom.path, files };
+}
+
+function useCustomDb(files: string[] = []) {
+  mockGetDbPath.mockResolvedValue(dbPathCustom);
+  mockGetResetFiles.mockResolvedValue(resetFilesCustom(files));
+}
+
+const fileListName = 'Dateien, die mitgelöscht werden';
+
 async function openDialogAndConfirm() {
   fireEvent.click(screen.getByRole('button', { name: 'Zurücksetzen' }));
   await waitFor(() => {
@@ -70,6 +85,7 @@ describe('FactoryResetSection', () => {
     localStorage.clear();
     mockGetResetCounts.mockResolvedValue(mockCounts);
     mockGetDbPath.mockResolvedValue(dbPathDefault);
+    mockGetResetFiles.mockResolvedValue(noResetFiles);
     mockRestartApp.mockResolvedValue(undefined);
   });
 
@@ -176,7 +192,7 @@ describe('FactoryResetSection', () => {
   });
 
   it('reicht die Checkbox an das Backend weiter', async () => {
-    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    useCustomDb();
     mockFactoryReset.mockResolvedValue(undefined);
 
     render(<FactoryResetSection />);
@@ -193,7 +209,7 @@ describe('FactoryResetSection', () => {
   });
 
   it('reicht false weiter, wenn die Checkbox nicht angeklickt wird', async () => {
-    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    useCustomDb();
     mockFactoryReset.mockResolvedValue(undefined);
 
     render(<FactoryResetSection />);
@@ -219,5 +235,64 @@ describe('FactoryResetSection', () => {
 
     expect(screen.queryByText(/ebenfalls löschen/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  });
+
+  // SEC-09/D-18: die Dateien stehen vor dem Zurücksetzen im Dialog.
+  it('zeigt die Dateinamen unter dem Häkchen', async () => {
+    const files = ['bandcal.pre-0.4.bak.sqlite', 'bandcal.sqlite.bak-20260101-120000'];
+    useCustomDb(files);
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    const list = await screen.findByRole('list', { name: fileListName });
+    expect(
+      within(list)
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual(files);
+    expect(screen.getByRole('checkbox')).toHaveAccessibleName(
+      /und die Sicherungen daneben ebenfalls löschen/,
+    );
+    expect(list).not.toHaveClass('overflow-y-auto');
+  });
+
+  it('macht die Dateiliste ab acht Einträgen scrollbar', async () => {
+    useCustomDb(Array.from({ length: 8 }, (_, i) => `bandcal.sqlite.bak-2026010${i}-120000`));
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    const list = await screen.findByRole('list', { name: fileListName });
+    expect(list).toHaveClass('overflow-y-auto');
+  });
+
+  it('zeigt ohne Dateien keine Liste', async () => {
+    useCustomDb([]);
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    await screen.findByRole('checkbox');
+    expect(screen.queryByRole('list', { name: fileListName })).not.toBeInTheDocument();
+  });
+
+  it('zeigt einen Hinweis statt des Häkchens, wenn die Liste nicht lädt', async () => {
+    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    mockGetResetFiles.mockRejectedValue('Der Ordner der Datenbank konnte nicht gelesen werden');
+    mockFactoryReset.mockResolvedValue(undefined);
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      await screen.findByText('Der Ordner der Datenbank konnte nicht gelesen werden'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+    await waitFor(() => {
+      expect(mockFactoryReset).toHaveBeenCalledWith(false);
+    });
   });
 });
