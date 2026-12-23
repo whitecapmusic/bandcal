@@ -131,9 +131,20 @@ pub(crate) async fn add_member_feed_inner(
 ) -> Result<i64> {
     let normalized = crate::feed_url::normalize_feed_url(&url);
 
-    if crate::feed_url::https_host(&normalized).is_none() {
+    let Some(host) = crate::feed_url::https_host(&normalized) else {
         return Err(AppError::Other(
             "Ungueltige Feed-URL: erwartet eine https://-URL mit gueltigem Host".to_string(),
+        ));
+    };
+    // D-02: Abgelehnt wird nur ein Ziel, das sicher intern ist, also ein
+    // IP-Literal. Kein DNS beim Speichern, Namen prueft der Abruf.
+    if host
+        .parse()
+        .is_ok_and(|ip| crate::net_safety::is_blocked_ip(&ip))
+    {
+        return Err(AppError::Other(
+            "Diese Adresse zeigt auf ein internes Netz und kann nicht als Feed verwendet werden."
+                .to_string(),
         ));
     }
 
