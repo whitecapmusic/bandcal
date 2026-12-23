@@ -3804,16 +3804,60 @@ mod tests {
         drop(handle);
     }
 
+    /// Ein weggefallenes Laufwerk meldet dasselbe `NotFound` wie eine fehlende
+    /// Datei. Dann darf nichts gelöscht werden.
     #[test]
-    fn sec09_unreadable_folder_is_reported() {
+    fn sec09_unreachable_folder_aborts_before_deleting() {
         let dirs = ResetDirs::new();
-        let gone = dirs.shared.join("fehlt");
+        let mut unreachable = vec![dirs.shared.join("fehlt").join("band.sqlite")];
+        // Echte Fehlercodes: fehlende Freigabe und fehlendes Laufwerk.
+        #[cfg(windows)]
+        {
+            let share = uuid::Uuid::new_v4();
+            unreachable.push(format!(r"\\localhost\bandcal-{share}\band.sqlite").into());
+            let letter = ('D'..='Z')
+                .rev()
+                .find(|l| std::fs::metadata(format!(r"{l}:\")).is_err())
+                .expect("freier Laufwerksbuchstabe");
+            unreachable.push(format!(r"{letter}:\band\band.sqlite").into());
+        }
+        let config = crate::config::config_path(&dirs.data);
+        std::fs::write(&config, b"{\"db_path\":\"Z:/band.sqlite\"}").expect("config");
+        let before = std::fs::read(&config).expect("config lesen");
 
-        let left =
-            perform_factory_reset_fs(&dirs.data, Some(&gone.join("band.sqlite"))).expect("reset");
+        for db in &unreachable {
+            let result = perform_factory_reset_fs(&dirs.data, Some(db)).map(|_| ());
 
-        assert_eq!(left.len(), 1, "{left:?}");
-        assert!(left[0].contains(&gone.display().to_string()), "{left:?}");
+            match classify_reset_result(result) {
+                ResetOutcome::AbortNothingDeleted { message } => {
+                    for needle in [
+                        "nicht erreichbar",
+                        "Es wurden keine Daten gelöscht",
+                        "ohne Häkchen",
+                        "Mit Standard-Datenbank arbeiten",
+                    ] {
+                        assert!(message.contains(needle), "{needle}: {message}");
+                    }
+                }
+                other => panic!("{}: {other:?}", db.display()),
+            }
+            assert_eq!(std::fs::read(&config).expect("config bleibt"), before);
+            assert!(dirs.data.join("marker.txt").exists());
+        }
+    }
+
+    /// Gegenprobe: Ordner erreichbar, nur die Datenbankdatei fehlt.
+    #[test]
+    fn sec09_missing_database_in_reachable_folder_counts_as_gone() {
+        let dirs = ResetDirs::new();
+        std::fs::remove_file(&dirs.db).expect("db entfernen");
+        dirs.write(&["band.sqlite.bak-20260101-120000"]);
+
+        let left = perform_factory_reset_fs(&dirs.data, Some(&dirs.db)).expect("reset");
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(dirs.entries().is_empty(), "{:?}", dirs.entries());
+        assert!(!dirs.data.exists());
     }
 
     /// Scheitert danach der App-Datenordner, gehen die Reste nicht verloren.
