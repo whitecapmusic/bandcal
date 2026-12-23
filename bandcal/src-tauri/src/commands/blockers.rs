@@ -8862,6 +8862,50 @@ END:VCALENDAR
         }
     }
 
+    #[test]
+    fn sec08_feed_raw_values_stay_out_of_log() {
+        // Länger als 64 Zeichen, mit Umlauten: ein Schnitt nach Bytes bräche ab.
+        let zone = "ü".repeat(64);
+        if log_scan::child_logger() {
+            for (value, default_tzid, all_day) in [
+                ("Klarname1Z", None, false),
+                ("Klarname-2", None, true),
+                ("Klarname-3", None, false),
+                ("KlarnameT4", Some("Europe/Berlin"), false),
+                ("KlarnameT5", None, false),
+            ] {
+                let mut event = icalendar::Event::new();
+                event.add_multi_property("EXDATE", value);
+                let parsed = crate::recurrence::extract_multi_datetimes_capped(
+                    &event,
+                    "EXDATE",
+                    default_tzid,
+                    all_day,
+                    100,
+                );
+                assert_eq!(parsed.map(|values| values.len()), Some(0), "{value}");
+            }
+            let naive = chrono::NaiveDate::from_ymd_opt(2027, 1, 4)
+                .and_then(|date| date.and_hms_opt(19, 0, 0))
+                .expect("Datum");
+            crate::dateutil::resolve_tzid_in_source_zone(&format!("{zone}Klarname-Zone"), naive);
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::blockers::tests::sec08_feed_raw_values_stay_out_of_log",
+            &[],
+        );
+        assert_eq!(
+            log.matches("EXDATE").count(),
+            5,
+            "je Wert eine Warnung: {log}"
+        );
+        assert_eq!(log.matches("(10 Zeichen)").count(), 5, "{log}");
+        assert!(log.contains(&format!("'{zone}'")), "{log}");
+        assert!(!log.contains("Klarname"), "{log}");
+    }
+
     /// Variablen, die Namen, Titel, fremden Text oder Adressen tragen.
     const SEC08_FORBIDDEN: [&str; 11] = [
         "member_name",
@@ -8954,6 +8998,8 @@ END:VCALENDAR
             ("commands/feeds.rs", include_str!("feeds.rs")),
             ("commands/blockers.rs", include_str!("blockers.rs")),
             ("net_safety.rs", include_str!("../net_safety.rs")),
+            ("recurrence.rs", include_str!("../recurrence.rs")),
+            ("dateutil.rs", include_str!("../dateutil.rs")),
         ] {
             assert!(
                 !log_scan::calls(source).is_empty(),
