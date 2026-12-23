@@ -19353,6 +19353,174 @@ mod tests {
         });
     }
 
+    /// D-12, D-15 (T-10.1-16): Alle Ausnahmen in einer Datenbank. Die Warnung
+    /// nennt genau die Termine, die der Push wegen ihrer Herkunft auslaesst und
+    /// deren Quelle fehlt. Jede "warnt nicht"-Zeile scheitert an genau einer
+    /// Bedingung.
+    #[test]
+    fn e3_exclusions_match_push_selection() {
+        const OTHER: &str = "/2/principal/";
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            // Eine Zeitbasis, damit gleicher Tag auch gleicher Beginn heisst.
+            let base = e2_start();
+            let at = |days: i64| {
+                let start = base + chrono::Duration::days(days - 30);
+                (berlin(start), berlin(start + chrono::Duration::hours(2)))
+            };
+            // (Termin, Titel, Quell-UID, Tage bis Beginn, Konto der Zeile).
+            // Kennungen und Beginne laufen absichtlich nicht gleich.
+            for (id, title, uid, days, account) in [
+                (21, "Eigenes Konto", "ic-own", 33, SC6_PRINCIPAL),
+                (22, "Rückfrage offen", "ic-open", 31, OTHER),
+                (23, "Rückfrage verneint", "ic-no", 32, OTHER),
+                (
+                    24,
+                    "Eigenes trotz Erlaubnis",
+                    "ic-own-yes",
+                    31,
+                    SC6_PRINCIPAL,
+                ),
+                (31, "Abgesagt", "ic-cancelled", 34, SC6_PRINCIPAL),
+                (32, "Beendet", "ic-ended", 20, SC6_PRINCIPAL),
+                (33, "Quelle vor dem Fenster", "ic-before", 34, SC6_PRINCIPAL),
+                (
+                    34,
+                    "Quelle hinter dem Fenster",
+                    "ic-behind",
+                    34,
+                    SC6_PRINCIPAL,
+                ),
+                (35, "Quelle ohne Beginn", "ic-null", 34, SC6_PRINCIPAL),
+                (36, "Unterdrückt", "ic-suppressed", 34, SC6_PRINCIPAL),
+                (
+                    37,
+                    "Anders weitergeleitet",
+                    "ic-forwarded",
+                    34,
+                    SC6_PRINCIPAL,
+                ),
+                (38, "Unlesbar", "ic-unreadable", 35, SC6_PRINCIPAL),
+                (39, "Quelle vorhanden", "ic-present", 34, SC6_PRINCIPAL),
+                (40, "Übertragung erlaubt", "ic-yes", 30, OTHER),
+            ] {
+                let (start, end) = at(days);
+                e3_seed_detached(&pool, id, title, uid, &start, &end, account).await;
+            }
+            // Transfer-Antworten: nur die Zeilen 24 und 40 duerften uebertragen,
+            // Zeile 24 ist aber vom eigenen Konto.
+            for (id, allowed) in [(23, 0), (24, 1), (40, 1)] {
+                sqlx::query(
+                    "UPDATE icloud_event_forwards_detached SET transfer_account = ?, \
+                     transfer_allowed = ? WHERE bandcal_event_id = ?",
+                )
+                .bind(SC6_PRINCIPAL)
+                .bind(allowed)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("transfer answer");
+            }
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 31")
+                .execute(&pool)
+                .await
+                .expect("cancel");
+            let (ended_start, ended_end) = at(-2);
+            sqlx::query("UPDATE events SET start_at = ?, end_at = ? WHERE id = 32")
+                .bind(ended_start)
+                .bind(ended_end)
+                .execute(&pool)
+                .await
+                .expect("end event");
+            for (id, source_start) in [(33, Some(at(-10).0)), (34, Some(at(400).0)), (35, None)] {
+                sqlx::query(
+                    "UPDATE icloud_event_forwards_detached SET source_start_at = ? \
+                     WHERE bandcal_event_id = ?",
+                )
+                .bind(source_start)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("source start");
+            }
+            sqlx::query(
+                "UPDATE icloud_event_forwards_detached \
+                 SET suppressed_at = '2026-05-25T00:00:00.000Z' WHERE bandcal_event_id = 36",
+            )
+            .execute(&pool)
+            .await
+            .expect("suppress");
+            // Die aktive Weiterleitung haengt an einer gelisteten Quelle, sonst
+            // sagte die Loesch-Erkennung den Termin ab.
+            let (start, end) = at(34);
+            insert_icloud(&pool, 5, "ic-live", "Live", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 37, "Live", &start, &end, "e1", false).await;
+
+            // REPORT: zwoelf lesbare Eintraege und einer mit UID ohne DTSTART.
+            let report_start = base + chrono::Duration::days(3);
+            let report_end = report_start + chrono::Duration::hours(2);
+            let mut entries: Vec<(String, String)> = (0..10)
+                .map(|i| format!("fill-{i}"))
+                .chain(["ic-live".to_string(), "ic-present".to_string()])
+                .map(|uid| {
+                    let ics = e2_ics(&uid, "Fest", report_start, report_end);
+                    (uid, ics)
+                })
+                .collect();
+            entries.push((
+                "ic-unreadable".to_string(),
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+                 UID:ic-unreadable\r\nSUMMARY:Ohne Beginn\r\nEND:VEVENT\r\nEND:VCALENDAR"
+                    .to_string(),
+            ));
+            let entries: Vec<(&str, &str)> = entries
+                .iter()
+                .map(|(id, ics)| (id.as_str(), ics.as_str()))
+                .collect();
+            fake.set_report_raw(&entries);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(resp.sync_warning, None, "Loesch-Erkennung nicht ausgesetzt");
+            let uids = icloud_uids(&pool).await;
+            assert!(uids.contains(&"ic-present".to_string()), "{uids:?}");
+            assert!(!uids.contains(&"ic-unreadable".to_string()), "{uids:?}");
+            assert_eq!(e3_row(&pool, 38).await.1, 0, "UID trotzdem gelesen");
+
+            let window = SyncWindow::at(chrono::Utc::now());
+            let warned = [
+                "Rückfrage offen",
+                "Eigenes trotz Erlaubnis",
+                "Rückfrage verneint",
+                "Eigenes Konto",
+            ];
+            let titles = missing_source_titles(&pool, &window).await.unwrap();
+            assert_eq!(titles, warned);
+            let pushed = || async {
+                let events = load_events_for_push(&pool).await.expect("push selection");
+                events.into_iter().map(|(e, _)| e.title).collect::<Vec<_>>()
+            };
+            assert_eq!(pushed().await, ["Übertragung erlaubt"]);
+
+            // Die Fensterbedingung der Abfrage fuer sich, ohne die im UPDATE.
+            e3_set_marker(&pool).await;
+            let titles = missing_source_titles(&pool, &window).await.unwrap();
+            assert_eq!(titles, [&warned[..], &["Unlesbar"]].concat());
+
+            // Ohne bekanntes Konto wird nichts Abgetrenntes uebertragen.
+            sc6_set_principal(&pool, "").await;
+            let titles = missing_source_titles(&pool, &window).await.unwrap();
+            assert_eq!(
+                titles,
+                [&["Übertragung erlaubt"][..], &warned[..], &["Unlesbar"]].concat()
+            );
+            assert!(pushed().await.is_empty());
+        });
+    }
+
     #[test]
     fn e3_migration_starts_unmarked() {
         block_on(async {
