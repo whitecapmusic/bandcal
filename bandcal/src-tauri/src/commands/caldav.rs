@@ -50,7 +50,8 @@ pub struct ICloudEventRow {
 /// Result of select_caldav_calendar (camelCase for frontend).
 /// BE-ERR-01 / D-06 (Phase 15): `ok` is always true on success;
 /// `sync_warning` carries the (non-fatal) error message of the post-select
-/// sync_caldav_inner attempt, if any. Settings are persisted regardless (D-08).
+/// sync_caldav_inner attempt, if any, or else the non-fatal warnings of a
+/// successful one, joined with `; `. Settings are persisted regardless (D-08).
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectCalendarResponse {
@@ -2594,14 +2595,33 @@ pub async fn select_caldav_calendar(
         AppError::Other("Es läuft bereits ein Sync — bitte warten oder abbrechen".to_string())
     })?;
 
-    switch_event_calendar_inner(&state.db, &calendar_path, &calendar_name).await?;
+    select_caldav_calendar_inner(
+        &state.db,
+        &state.sync_cancel,
+        &calendar_path,
+        &calendar_name,
+    )
+    .await
+}
+
+/// Kern von [`select_caldav_calendar`] hinter dem Sync-Guard: Auswahl speichern,
+/// dann der erste Sync.
+pub(crate) async fn select_caldav_calendar_inner(
+    db: &sqlx::SqlitePool,
+    cancel: &Arc<AtomicBool>,
+    calendar_path: &str,
+    calendar_name: &str,
+) -> Result<SelectCalendarResponse> {
+    switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
     // Der initiale Sync ist best-effort; sein Fehler wird nicht-fatal als
     // sync_warning an das Frontend zurueckgereicht (Quick-56-Pattern).
-    let sync_result = sync_caldav_inner(&state.db, &state.sync_cancel).await;
+    let sync_result = sync_caldav_inner(db, cancel).await;
     let sync_warning = match sync_result {
-        Ok(_) => None,
+        // D-09: sonst erfuehre man erst beim naechsten Sync, welche Termine nicht
+        // uebertragen werden.
+        Ok(response) => Some(response.warnings.join("; ")).filter(|w| !w.is_empty()),
         Err(e) => {
             log::warn!(
                 "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
@@ -18477,6 +18497,20 @@ mod tests {
                     1,
                 ),
                 (
+                    "Titel mit Leerraum",
+                    "h@example.com",
+                    base,
+                    with(|f| f.title = " Gig \n"),
+                    0,
+                ),
+                (
+                    "Beschreibung mit Leerraum",
+                    "i@example.com",
+                    base,
+                    with(|f| f.description = Some(" Text \n")),
+                    0,
+                ),
+                (
                     "eigene UID, Zeit anders",
                     "y@bandcal.app",
                     base,
@@ -19276,6 +19310,295 @@ mod tests {
                 sqlx::query(change).execute(&pool).await.expect("change");
                 assert_eq!(e3_run(&pool).await.len(), expected, "{case}");
             }
+        });
+    }
+
+    /// E-3 (D-09, Naht): Die Kalenderauswahl reicht die Warnungen ihres ersten
+    /// Syncs weiter, sonst erfaehrt man beim Neuverbinden nichts.
+    #[test]
+    fn e3_calendar_selection_passes_warning() {
+        async fn select_after_reconnect(
+            source_deleted: bool,
+            report_status: u16,
+        ) -> (sqlx::SqlitePool, SelectCalendarResponse) {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let start = e2_start();
+            e2_import(&pool, &fake, SC6_PRINCIPAL, start).await;
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            if source_deleted {
+                let keep_start = start + chrono::Duration::days(5);
+                let keep = e2_ics(
+                    "ev-keep",
+                    "Gig K",
+                    keep_start,
+                    keep_start + chrono::Duration::hours(2),
+                );
+                fake.set_report_raw(&[("ev-keep", keep.as_str())]);
+            }
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+            fake.set_report_status(report_status);
+            let response = select_caldav_calendar_inner(&pool, &no_cancel(), "/cal/", "Band")
+                .await
+                .expect("select calendar");
+            (pool, response)
+        }
+        block_on(async {
+            let (_, response) = select_after_reconnect(true, 207).await;
+            assert!(response.ok);
+            let warning = response.sync_warning.expect("Warnung nach der Auswahl");
+            assert!(warning.contains(E3_TEXT), "{warning}");
+            assert!(warning.contains("Gig A"), "{warning}");
+            assert!(!warning.contains("Gig K"), "{warning}");
+
+            let (_, response) = select_after_reconnect(false, 207).await;
+            assert!(response.ok);
+            assert_eq!(response.sync_warning, None);
+
+            let (pool, response) = select_after_reconnect(true, 500).await;
+            assert!(response.ok);
+            let warning = response.sync_warning.expect("Fehlertext");
+            assert!(
+                warning.starts_with("Initialer Sync fehlgeschlagen: "),
+                "{warning}"
+            );
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_path").await, "/cal/");
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_name").await, "Band");
+        });
+    }
+
+    /// D-12, D-15 (T-10.1-16): Alle Ausnahmen in einer Datenbank. Die Warnung
+    /// nennt genau die Termine, die der Push wegen ihrer Herkunft auslaesst und
+    /// deren Quelle fehlt. Jede "warnt nicht"-Zeile scheitert an genau einer
+    /// Bedingung.
+    #[test]
+    fn e3_exclusions_match_push_selection() {
+        const OTHER: &str = "/2/principal/";
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            // Eine Zeitbasis, damit gleicher Tag auch gleicher Beginn heisst.
+            let base = e2_start();
+            let at = |days: i64| {
+                let start = base + chrono::Duration::days(days - 30);
+                (berlin(start), berlin(start + chrono::Duration::hours(2)))
+            };
+            // (Termin, Titel, Quell-UID, Tage bis Beginn, Konto der Zeile).
+            // Kennungen und Beginne laufen absichtlich nicht gleich.
+            for (id, title, uid, days, account) in [
+                (21, "Eigenes Konto", "ic-own", 33, SC6_PRINCIPAL),
+                (22, "Rückfrage offen", "ic-open", 31, OTHER),
+                (23, "Rückfrage verneint", "ic-no", 32, OTHER),
+                (
+                    24,
+                    "Eigenes trotz Erlaubnis",
+                    "ic-own-yes",
+                    31,
+                    SC6_PRINCIPAL,
+                ),
+                (31, "Abgesagt", "ic-cancelled", 34, SC6_PRINCIPAL),
+                (32, "Beendet", "ic-ended", 20, SC6_PRINCIPAL),
+                (33, "Quelle vor dem Fenster", "ic-before", 34, SC6_PRINCIPAL),
+                (
+                    34,
+                    "Quelle hinter dem Fenster",
+                    "ic-behind",
+                    34,
+                    SC6_PRINCIPAL,
+                ),
+                (35, "Quelle ohne Beginn", "ic-null", 34, SC6_PRINCIPAL),
+                (36, "Unterdrückt", "ic-suppressed", 34, SC6_PRINCIPAL),
+                (
+                    37,
+                    "Anders weitergeleitet",
+                    "ic-forwarded",
+                    34,
+                    SC6_PRINCIPAL,
+                ),
+                (38, "Unlesbar", "ic-unreadable", 35, SC6_PRINCIPAL),
+                (39, "Quelle vorhanden", "ic-present", 34, SC6_PRINCIPAL),
+                (40, "Übertragung erlaubt", "ic-yes", 30, OTHER),
+            ] {
+                let (start, end) = at(days);
+                e3_seed_detached(&pool, id, title, uid, &start, &end, account).await;
+            }
+            // Transfer-Antworten: nur die Zeilen 24 und 40 duerften uebertragen,
+            // Zeile 24 ist aber vom eigenen Konto.
+            for (id, allowed) in [(23, 0), (24, 1), (40, 1)] {
+                sqlx::query(
+                    "UPDATE icloud_event_forwards_detached SET transfer_account = ?, \
+                     transfer_allowed = ? WHERE bandcal_event_id = ?",
+                )
+                .bind(SC6_PRINCIPAL)
+                .bind(allowed)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("transfer answer");
+            }
+            sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 31")
+                .execute(&pool)
+                .await
+                .expect("cancel");
+            let (ended_start, ended_end) = at(-2);
+            sqlx::query("UPDATE events SET start_at = ?, end_at = ? WHERE id = 32")
+                .bind(ended_start)
+                .bind(ended_end)
+                .execute(&pool)
+                .await
+                .expect("end event");
+            for (id, source_start) in [(33, Some(at(-10).0)), (34, Some(at(400).0)), (35, None)] {
+                sqlx::query(
+                    "UPDATE icloud_event_forwards_detached SET source_start_at = ? \
+                     WHERE bandcal_event_id = ?",
+                )
+                .bind(source_start)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("source start");
+            }
+            sqlx::query(
+                "UPDATE icloud_event_forwards_detached \
+                 SET suppressed_at = '2026-05-25T00:00:00.000Z' WHERE bandcal_event_id = 36",
+            )
+            .execute(&pool)
+            .await
+            .expect("suppress");
+            // Die aktive Weiterleitung haengt an einer gelisteten Quelle, sonst
+            // sagte die Loesch-Erkennung den Termin ab.
+            let (start, end) = at(34);
+            insert_icloud(&pool, 5, "ic-live", "Live", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 37, "Live", &start, &end, "e1", false).await;
+
+            // REPORT: zwoelf lesbare Eintraege und einer mit UID ohne DTSTART.
+            let report_start = base + chrono::Duration::days(3);
+            let report_end = report_start + chrono::Duration::hours(2);
+            let mut entries: Vec<(String, String)> = (0..10)
+                .map(|i| format!("fill-{i}"))
+                .chain(["ic-live".to_string(), "ic-present".to_string()])
+                .map(|uid| {
+                    let ics = e2_ics(&uid, "Fest", report_start, report_end);
+                    (uid, ics)
+                })
+                .collect();
+            entries.push((
+                "ic-unreadable".to_string(),
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+                 UID:ic-unreadable\r\nSUMMARY:Ohne Beginn\r\nEND:VEVENT\r\nEND:VCALENDAR"
+                    .to_string(),
+            ));
+            let entries: Vec<(&str, &str)> = entries
+                .iter()
+                .map(|(id, ics)| (id.as_str(), ics.as_str()))
+                .collect();
+            fake.set_report_raw(&entries);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(resp.sync_warning, None, "Loesch-Erkennung nicht ausgesetzt");
+            let uids = icloud_uids(&pool).await;
+            assert!(uids.contains(&"ic-present".to_string()), "{uids:?}");
+            assert!(!uids.contains(&"ic-unreadable".to_string()), "{uids:?}");
+            assert_eq!(e3_row(&pool, 38).await.1, 0, "UID trotzdem gelesen");
+
+            let window = SyncWindow::at(chrono::Utc::now());
+            let warned = [
+                "Rückfrage offen",
+                "Eigenes trotz Erlaubnis",
+                "Rückfrage verneint",
+                "Eigenes Konto",
+            ];
+            let titles = missing_source_titles(&pool, &window).await.unwrap();
+            assert_eq!(titles, warned);
+            let pushed = || async {
+                let events = load_events_for_push(&pool).await.expect("push selection");
+                events.into_iter().map(|(e, _)| e.title).collect::<Vec<_>>()
+            };
+            assert_eq!(pushed().await, ["Übertragung erlaubt"]);
+
+            // Die Fensterbedingung der Abfrage fuer sich, ohne die im UPDATE.
+            e3_set_marker(&pool).await;
+            let titles = missing_source_titles(&pool, &window).await.unwrap();
+            assert_eq!(titles, [&warned[..], &["Unlesbar"]].concat());
+
+            // Ohne bekanntes Konto wird nichts Abgetrenntes uebertragen.
+            sc6_set_principal(&pool, "").await;
+            let titles = missing_source_titles(&pool, &window).await.unwrap();
+            assert_eq!(
+                titles,
+                [&["Übertragung erlaubt"][..], &warned[..], &["Unlesbar"]].concat()
+            );
+            assert!(pushed().await.is_empty());
+        });
+    }
+
+    /// Steht die Quelle beim naechsten vollen Abruf wieder im REPORT, ist die
+    /// Warnung weg. Zeile 11 wird dabei nicht wieder angehaengt (unlesbar), ihren
+    /// Merker kann also nur das UPDATE zuruecksetzen.
+    #[test]
+    fn e3_source_reappears_clears_marker() {
+        block_on(async {
+            let (pool, fake) = e3_connected().await;
+            let (start, end) = e3_slot(31);
+            e3_seed_detached(
+                &pool,
+                11,
+                "Gig Fremd",
+                "ic-b",
+                &start,
+                &end,
+                "/2/principal/",
+            )
+            .await;
+
+            // Zehn lesbare Eintraege halten den unlesbaren unter der 10-%-Schwelle.
+            let report_start = e2_start();
+            let report_end = report_start + chrono::Duration::hours(2);
+            let entry = |uid: &str| {
+                let ics = e2_ics(uid, "Fest", report_start, report_end);
+                (uid.to_string(), ics)
+            };
+            let report = |entries: &[(String, String)]| {
+                let entries: Vec<(&str, &str)> = entries
+                    .iter()
+                    .map(|(id, ics)| (id.as_str(), ics.as_str()))
+                    .collect();
+                fake.set_report_raw(&entries);
+            };
+            let mut entries: Vec<(String, String)> =
+                (0..10).map(|i| entry(&format!("fill-{i}"))).collect();
+            report(&entries);
+
+            let found = e3_run(&pool).await;
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("Gig Halle"), "{found:?}");
+            assert!(found[0].contains("Gig Fremd"), "{found:?}");
+            assert_eq!(e3_row(&pool, 10).await.1, 1);
+            assert_eq!(e3_row(&pool, 11).await.1, 1);
+
+            entries.push(entry("ic-a"));
+            entries.push((
+                "ic-b".to_string(),
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+                 UID:ic-b\r\nSUMMARY:Ohne Beginn\r\nEND:VEVENT\r\nEND:VCALENDAR"
+                    .to_string(),
+            ));
+            report(&entries);
+
+            let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+            assert_eq!(resp.sync_warning, None, "Loesch-Erkennung nicht ausgesetzt");
+            assert!(
+                e3_warnings(&resp.warnings).is_empty(),
+                "{:?}",
+                resp.warnings
+            );
+            assert_eq!(fake.counts().1, 2, "zwei volle Abrufe");
+            assert_eq!(e2_event_of(&pool, "ic-a").await, 10, "wieder angehaengt");
+            assert_eq!(e3_row(&pool, 11).await, ("ic-b".to_string(), 0));
         });
     }
 
