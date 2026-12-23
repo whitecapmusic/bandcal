@@ -20158,7 +20158,7 @@ mod tests {
                     .await;
 
             assert_eq!(sec06_event_state(&pool).await, before, "Zustand");
-            let err = result.err().expect("fremder Kalender").to_string();
+            let err = result.expect_err("fremder Kalender").to_string();
             assert_eq!(err, FOREIGN_CALENDAR_TEXT);
             assert_eq!(foreign.connections(), 0, "Fremdhost");
             assert!(fake.requests.lock().unwrap().is_empty(), "Fake");
@@ -20199,7 +20199,7 @@ mod tests {
 
             assert_eq!(sec06_blocker_state(&pool).await, before, "Zustand");
             assert_eq!(int11_delete_requests(&fake), 0, "kein DELETE");
-            let err = result.err().expect("fremder Kalender").to_string();
+            let err = result.expect_err("fremder Kalender").to_string();
             assert_eq!(err, FOREIGN_CALENDAR_TEXT);
             assert_eq!(foreign.connections(), 0, "Fremdhost");
             assert!(fake.requests.lock().unwrap().is_empty(), "Fake");
@@ -20239,37 +20239,22 @@ mod tests {
             let foreign = Err(FOREIGN_CALENDAR_TEXT);
             for (path, expected) in [
                 // Eigener Host, absolut und relativ
-                (
-                    "https://p34-caldav.icloud.com/1/calendars/band/",
-                    own.clone(),
-                ),
-                (
-                    "https://p34-caldav.icloud.com:443/1/calendars/band/",
-                    own.clone(),
-                ),
-                ("/1/calendars/band/", own.clone()),
+                ("https://p34-caldav.icloud.com/1/calendars/band/", own),
+                ("https://p34-caldav.icloud.com:443/1/calendars/band/", own),
+                ("/1/calendars/band/", own),
                 // Sieht fremd aus, ist aber ein Pfad auf dem eigenen Host
-                ("//evil.example/x", own.clone()),
-                ("@evil.example/x", own.clone()),
+                ("//evil.example/x", own),
+                ("@evil.example/x", own),
                 // Wirklich fremd
-                (
-                    "https://p34-caldav.icloud.com@evil.example/x",
-                    foreign.clone(),
-                ),
-                ("https://evil.example/x", foreign.clone()),
-                (
-                    "https://p35-caldav.icloud.com/1/calendars/band/",
-                    foreign.clone(),
-                ),
+                ("https://p34-caldav.icloud.com@evil.example/x", foreign),
+                ("https://evil.example/x", foreign),
+                ("https://p35-caldav.icloud.com/1/calendars/band/", foreign),
                 (
                     "https://p34-caldav.icloud.com:8443/1/calendars/band/",
-                    foreign.clone(),
+                    foreign,
                 ),
-                (
-                    "http://p34-caldav.icloud.com/1/calendars/band/",
-                    foreign.clone(),
-                ),
-                ("", foreign.clone()),
+                ("http://p34-caldav.icloud.com/1/calendars/band/", foreign),
+                ("", foreign),
             ] {
                 let result = ensure_own_calendar_path(&pool, path)
                     .await
