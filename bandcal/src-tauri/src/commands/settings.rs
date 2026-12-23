@@ -5632,4 +5632,280 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // --- E-1/D-05: Naht von Start zu Start ---
+
+    /// Start wie `setup_db`: Config auflösen, dann öffnen und migrieren.
+    async fn e1_start(data_dir: &std::path::Path) -> (sqlx::SqlitePool, std::path::PathBuf) {
+        let (db_path, is_network, _) =
+            crate::db::resolve_db_target(data_dir, false).expect("Pfad auflösen");
+        let (pool, _) = crate::db::open_and_migrate(&db_path, is_network)
+            .await
+            .expect("Datenbank öffnen");
+        (pool, db_path)
+    }
+
+    /// Nummern, wie die geöffnete Verbindung sie sieht.
+    async fn e1_numbers(pool: &sqlx::SqlitePool) -> Vec<i64> {
+        sqlx::query_scalar("SELECT n FROM int10_writes ORDER BY n")
+            .fetch_all(pool)
+            .await
+            .expect("read int10_writes")
+    }
+
+    async fn e1_insert(pool: &sqlx::SqlitePool, n: i64) {
+        sqlx::query("INSERT INTO int10_writes (n) VALUES (?)")
+            .bind(n)
+            .execute(pool)
+            .await
+            .expect("insert");
+    }
+
+    /// Datenbank mit Nummer `n` als `root/folder/bandcal.sqlite`.
+    async fn e1_db(root: &std::path::Path, folder: &str, n: i64) -> std::path::PathBuf {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let db = dir.join("bandcal.sqlite");
+        int10_db_with_number(&db, n).await;
+        db
+    }
+
+    #[test]
+    fn e1_move_and_reset_follow_opened_file() {
+        block_on(async {
+            // „neu“: Config mit Merker, geöffnet wird `quelle%20a`.
+            // „Bestand“: altes Format ohne Merker, geöffnet wird `quelle a`.
+            for (run, marker) in [("neu", true), ("Bestand", false)] {
+                let root = int10_dir("e1_naht_umzug");
+                let data_dir = root.join("daten");
+                std::fs::create_dir_all(&data_dir).expect("create data dir");
+                let literal = e1_db(&root, "quelle%20a", 1).await;
+                let decoded = e1_db(&root, "quelle a", 99).await;
+                let ziel_decoy = e1_db(&root, "ziel b", 98).await;
+                if marker {
+                    crate::config::write_config(
+                        &data_dir,
+                        &crate::config::DbConfig {
+                            db_path: Some(literal.to_string_lossy().to_string()),
+                            db_path_literal: true,
+                        },
+                    )
+                    .expect("write config");
+                } else {
+                    let old = serde_json::json!({ "db_path": literal.to_string_lossy() });
+                    std::fs::write(crate::config::config_path(&data_dir), old.to_string())
+                        .expect("write old config");
+                }
+                let (source, opened, unopened, unopened_number) = if marker {
+                    (&literal, 1, &decoded, 99)
+                } else {
+                    (&decoded, 99, &literal, 1)
+                };
+                let unopened_before = std::fs::read(unopened).expect("read unopened");
+                let decoy_before = std::fs::read(&ziel_decoy).expect("read decoy");
+
+                let (pool, db_path) = e1_start(&data_dir).await;
+                assert_eq!(&db_path, source, "{run}: erster Start, Pfad");
+                assert_eq!(
+                    e1_numbers(&pool).await,
+                    vec![opened],
+                    "{run}: erster Start, geöffnete Datei"
+                );
+                e1_insert(&pool, 2).await;
+
+                // Umzug in der Reihenfolge von `finish_db_path_change`.
+                let target = root.join("ziel%20b").join("bandcal.sqlite");
+                std::fs::create_dir_all(root.join("ziel%20b")).expect("create target dir");
+                let part = close_and_copy_db(&pool, &db_path, &target)
+                    .await
+                    .expect("Kopie");
+                promote_part_file(&part, &target).expect("Umbenennen");
+                remove_wal_shm_siblings(&target);
+                crate::config::write_config(
+                    &data_dir,
+                    &crate::config::DbConfig {
+                        db_path: Some(target.to_string_lossy().to_string()),
+                        db_path_literal: true,
+                    },
+                )
+                .expect("write config");
+
+                let (pool, db_path) = e1_start(&data_dir).await;
+                assert_eq!(db_path, target, "{run}: nach dem Umzug, Pfad");
+                let mut expected = vec![opened, 2];
+                expected.sort_unstable();
+                assert_eq!(
+                    e1_numbers(&pool).await,
+                    expected,
+                    "{run}: nach dem Umzug, Stand"
+                );
+                e1_insert(&pool, 3).await;
+
+                // Zurücksetzen in der Reihenfolge von `reset_db_path`.
+                let default_db = data_dir.join("bandcal.sqlite");
+                assert!(
+                    is_custom_db_path(&db_path, &data_dir),
+                    "{run}: eigener Pfad"
+                );
+                let default_backup = backup_existing_default_db(&data_dir)
+                    .await
+                    .expect("Sicherung Standardort");
+                let part = close_and_copy_db(&pool, &db_path, &default_db)
+                    .await
+                    .expect("Kopie");
+                promote_or_drop_backup(&part, &default_db, default_backup.as_deref())
+                    .expect("Umbenennen");
+                remove_wal_shm_siblings(&default_db);
+                let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
+                crate::config::write_config(
+                    &data_dir,
+                    &crate::config::DbConfig {
+                        db_path: None,
+                        db_path_literal: true,
+                    },
+                )
+                .expect("write config");
+
+                let (pool, db_path) = e1_start(&data_dir).await;
+                assert_eq!(db_path, default_db, "{run}: nach dem Zurücksetzen, Pfad");
+                expected.push(3);
+                expected.sort_unstable();
+                assert_eq!(
+                    e1_numbers(&pool).await,
+                    expected,
+                    "{run}: nach dem Zurücksetzen, Stand"
+                );
+                pool.close().await;
+
+                assert_eq!(
+                    numbers_in(&default_db).await,
+                    expected,
+                    "{run}: Standardort"
+                );
+                assert!(
+                    std::fs::read(unopened).expect("read unopened") == unopened_before,
+                    "{run}: nicht geöffnete Quelle verändert"
+                );
+                assert!(
+                    std::fs::read(&ziel_decoy).expect("read decoy") == decoy_before,
+                    "{run}: Köder in `ziel b` verändert"
+                );
+                assert_eq!(numbers_in(unopened).await, vec![unopened_number], "{run}");
+                assert_eq!(numbers_in(&ziel_decoy).await, vec![98], "{run}");
+
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        });
+    }
+
+    /// Migrationsstand der laufenden Datenbank, wie ihn `import_database` und
+    /// `restore_backup` vor dem Schließen lesen.
+    async fn e1_migration_version(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(pool)
+            .await
+            .expect("migration version")
+            .expect("angewendete Migrationen")
+    }
+
+    /// Kern von `import_database` und `restore_backup` in deren Reihenfolge:
+    /// prüfen, vorbereiten, schließen, sichern, austauschen.
+    async fn e1_replace_db(
+        pool: &sqlx::SqlitePool,
+        db_path: &std::path::Path,
+        source: &std::path::Path,
+        data_dir: &std::path::Path,
+    ) {
+        let expected_version = e1_migration_version(pool).await;
+        validate_import_source(source, expected_version)
+            .await
+            .expect("Quelle gültig");
+        let part = stage_import_source(source, db_path).await.expect("stage");
+        close_backup_and_promote(pool, db_path, &part, data_dir)
+            .await
+            .expect("Austausch");
+    }
+
+    #[test]
+    fn e1_import_and_restore_hit_opened_file() {
+        block_on(async {
+            let root = int10_dir("e1_naht_import");
+            let data_dir = root.join("daten");
+            std::fs::create_dir_all(&data_dir).expect("create data dir");
+            let opened = e1_db(&root, "quelle%20a", 1).await;
+            let decoy = e1_db(&root, "quelle a", 99).await;
+            let import = e1_db(&root, "import%20c", 42).await;
+            let import_decoy = e1_db(&root, "import c", 97).await;
+            crate::config::write_config(
+                &data_dir,
+                &crate::config::DbConfig {
+                    db_path: Some(opened.to_string_lossy().to_string()),
+                    db_path_literal: true,
+                },
+            )
+            .expect("write config");
+            let decoy_before = std::fs::read(&decoy).expect("read decoy");
+            let import_decoy_before = std::fs::read(&import_decoy).expect("read decoy");
+
+            let (pool, db_path) = e1_start(&data_dir).await;
+            assert_eq!(db_path, opened, "erster Start, Pfad");
+            assert_eq!(e1_numbers(&pool).await, vec![1], "erster Start");
+            e1_insert(&pool, 2).await;
+
+            e1_replace_db(&pool, &db_path, &import, &data_dir).await;
+
+            let (pool, db_path) = e1_start(&data_dir).await;
+            assert_eq!(db_path, opened, "nach dem Import, Pfad");
+            assert_eq!(e1_numbers(&pool).await, vec![42], "nach dem Import, Stand");
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 1, "genau eine Sicherung: {backups:?}");
+            assert_eq!(
+                numbers_in(&backups[0].0).await,
+                vec![1, 2],
+                "Sicherung des Imports"
+            );
+
+            // Der Name trägt nur Sekunden: älter benennen statt warten, sonst
+            // ersetzt die Sicherung beim Wiederherstellen ihre eigene Quelle.
+            let older = data_dir.join(format!("{BACKUP_PREFIX}20200101-000000"));
+            std::fs::rename(&backups[0].0, &older).expect("rename backup");
+            let source = collect_backup_files(&data_dir).expect("collect backups")[0]
+                .0
+                .clone();
+            assert_eq!(source, older);
+            assert!(is_managed_backup_path(&source, &data_dir));
+
+            e1_replace_db(&pool, &db_path, &source, &data_dir).await;
+
+            let (pool, db_path) = e1_start(&data_dir).await;
+            assert_eq!(db_path, opened, "nach dem Wiederherstellen, Pfad");
+            assert_eq!(
+                e1_numbers(&pool).await,
+                vec![1, 2],
+                "nach dem Wiederherstellen, Stand"
+            );
+            pool.close().await;
+
+            assert_eq!(numbers_in(&opened).await, vec![1, 2]);
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 2, "zwei Sicherungen: {backups:?}");
+            assert_eq!(
+                numbers_in(&backups[0].0).await,
+                vec![42],
+                "Sicherung des Wiederherstellens"
+            );
+            assert!(
+                std::fs::read(&decoy).expect("read decoy") == decoy_before,
+                "Köder in `quelle a` verändert"
+            );
+            assert!(
+                std::fs::read(&import_decoy).expect("read decoy") == import_decoy_before,
+                "Köder in `import c` verändert"
+            );
+            assert_eq!(numbers_in(&decoy).await, vec![99]);
+            assert_eq!(numbers_in(&import_decoy).await, vec![97]);
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
 }
