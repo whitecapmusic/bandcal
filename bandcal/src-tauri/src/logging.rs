@@ -311,6 +311,18 @@ fn server_path_start(core: &str) -> Option<usize> {
     (core.len() - start > 1).then_some(start)
 }
 
+/// Fehler fürs Log.
+#[allow(dead_code)] // Stub, Verhalten folgt
+pub(crate) fn error_for_log(error: &crate::error::AppError) -> String {
+    error.to_string()
+}
+
+/// Fehlertext fürs Log.
+#[allow(dead_code)] // Stub, Verhalten folgt
+pub(crate) fn error_text_for_log(text: &str) -> String {
+    text.to_string()
+}
+
 /// Level für `bandcal_lib`: im Release Info, im Debug-Build Debug.
 pub(crate) fn app_level(debug_build: bool) -> log::LevelFilter {
     if debug_build {
@@ -443,6 +455,8 @@ pub(crate) mod log_scan {
     pub(crate) struct LogCall {
         pub line: usize,
         pub level: &'static str,
+        /// Der Formattext mit Anführungszeichen, leer ohne Literal.
+        pub format: String,
         /// Argumente hinter dem Formattext, ohne Kommentare.
         pub args: Vec<String>,
         /// Im Formattext genannte Variablen (`{name}`, `{name:?}`).
@@ -505,14 +519,16 @@ pub(crate) mod log_scan {
             let literal = parts
                 .first()
                 .is_some_and(|p| p.starts_with('"') || p.starts_with("r\"") || p.starts_with("r#"));
-            let inline = if literal {
-                inline_names(&parts.remove(0))
+            let format = if literal {
+                parts.remove(0)
             } else {
-                Vec::new()
+                String::new()
             };
+            let inline = inline_names(&format);
             calls.push(LogCall {
                 line: code[..start].iter().filter(|c| **c == '\n').count() + 1,
                 level,
+                format,
                 args: parts,
                 inline,
             });
@@ -1158,5 +1174,466 @@ fn b() {
             data_directory(identifier).map(|dir| log_dir_in(&dir)),
             dirs::data_dir().map(|dir| dir.join(identifier).join("logs"))
         );
+    }
+
+    /// Adressen mit Leerzeichen: Was hinter dem Leerzeichen noch nach Adresse
+    /// aussieht, fällt weg. Lokale Pfade und Zähler bleiben.
+    #[test]
+    fn sec08_redact_address_with_spaces() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "https://h.example/privat kalender/token123.ics?key=abc",
+                "https://h.example/…",
+            ),
+            (
+                "Abruf https://h.example/privat kalender/token123.ics?key=abc fehlgeschlagen",
+                "Abruf https://h.example/… fehlgeschlagen",
+            ),
+            (
+                "Abruf https://h.example/a mein privat kalender/token123.ics",
+                "Abruf https://h.example/… mein privat",
+            ),
+            (
+                "(https://h.example/privat kalender/token123.ics): Timeout",
+                "(https://h.example/…): Timeout",
+            ),
+            (
+                "https://h.example/privat  kalender/token123.ics",
+                "https://h.example/…",
+            ),
+            (
+                "https://h.example/a ?key=abc x&y token123=1",
+                "https://h.example/…",
+            ),
+            ("kaputt https://u:p@[x/ mein/token123", "kaputt [Adresse]"),
+            (
+                "DELETE /1234/calendars/mein privat/token123.ics fertig",
+                "DELETE [Pfad] fertig",
+            ),
+            (
+                "https://h.example/x nach D:/Daten/a.ics und (D:\\Daten\\b.ics) 12/2026 1/2",
+                "https://h.example/… nach D:/Daten/a.ics und (D:\\Daten\\b.ics) 12/2026 1/2",
+            ),
+            (
+                "https://h.example/x nach %USERPROFILE%/AppData",
+                "https://h.example/… nach %USERPROFILE%/AppData",
+            ),
+            // Im Zweifel verdecken.
+            ("https://h.example/x und/oder", "https://h.example/…"),
+            // Ohne Adresse davor bleibt alles stehen.
+            (
+                "12/2026 und/oder a=b & c? D:\\x D:/y",
+                "12/2026 und/oder a=b & c? D:\\x D:/y",
+            ),
+        ];
+        for (input, expected) in cases {
+            let got = redact_with_home(input, None);
+            assert_eq!(got, *expected, "Eingabe: {input}");
+            assert_eq!(redact_with_home(&got, None), got, "zweiter Lauf: {input}");
+        }
+    }
+
+    #[test]
+    fn sec08_log_scan_finds_bare_and_generic_macros() {
+        let source = r##"use log::{info, warn};
+fn a() {
+    info!("eins {name}");
+    warn!(target: "x", "zwei {}", start_url);
+    log::log!(log::Level::Warn, "drei {location}");
+    log::log!(target: "x", level, "vier {}", body);
+    ::log::error!("fuenf {}", feed_url);
+    my_info!("nicht {}", x);
+    tracing::debug!("nicht {}", y);
+    eprintln!("nicht {}", z);
+}
+"##;
+        let calls = log_scan::calls(source);
+        let found: Vec<_> = calls
+            .iter()
+            .map(|c| (c.line, c.level, c.args.join(","), c.inline.join(",")))
+            .collect();
+        let expected = [
+            (3, "info", "", "name"),
+            (4, "warn", "start_url", ""),
+            (5, "log", "", "location"),
+            (6, "log", "body", ""),
+            (7, "error", "feed_url", ""),
+        ]
+        .map(|(line, level, args, inline)| (line, level, args.to_string(), inline.to_string()));
+        assert_eq!(found, expected);
+    }
+
+    // ----- Übergreifende Prüfung aller Log-Aufrufe (D-14, D-15) -----
+
+    /// Namen, deren Wert Persönliches oder Fremdes trägt: die Listen aus den
+    /// Plänen 11-06 und 11-11, ergänzt um Versand und Einstellungen.
+    const BANNED: &[&str] = &[
+        "absolute_url",
+        "address",
+        "body",
+        "calendar_home_url",
+        "calendar_name",
+        "calendar_path",
+        "calendar_url",
+        "caldav_url",
+        "current_data",
+        "current_href",
+        "data",
+        "description",
+        "detail",
+        "entity",
+        "foreign_host",
+        "html",
+        "href",
+        "href_val",
+        "ics",
+        "ics_body",
+        "ics_data",
+        "ident",
+        "initials",
+        "initials_map",
+        "label",
+        "location",
+        "member_names",
+        "members",
+        "message",
+        "msg",
+        "name",
+        "names",
+        "normalized",
+        "normalized_url",
+        "password",
+        "plain",
+        "principal_path",
+        "raw",
+        "reason",
+        "request",
+        "resource_url",
+        "response",
+        "secret",
+        "skipped",
+        "subject",
+        "summary",
+        "text",
+        "title",
+        "to",
+        "token",
+        "url",
+        "user",
+        "username",
+    ];
+    /// Diese Wortteile verraten den Inhalt auch in zusammengesetzten Namen
+    /// (`event_title`, `member_email`, `start_url`, `feed_url`).
+    const BANNED_PARTS: &[&str] = &[
+        "body",
+        "email",
+        "emails",
+        "href",
+        "initials",
+        "location",
+        "name",
+        "names",
+        "password",
+        "recipient",
+        "summary",
+        "title",
+        "url",
+        "urls",
+    ];
+    /// Ganze Datensätze, verboten nur als alleiniges Argument (`{member:?}`).
+    const BANNED_RECORDS: &[&str] = &["config", "event", "feed", "member", "row", "settings"];
+
+    fn is_word(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn is_banned(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        BANNED.contains(&lower.as_str()) || lower.split('_').any(|p| BANNED_PARTS.contains(&p))
+    }
+
+    /// Ein Argument ohne Zeichenketten; die darin per `{x}` genannten Variablen
+    /// bleiben als Wörter stehen (`format!("{title}")`).
+    fn without_literals(arg: &str) -> String {
+        let mut code = String::new();
+        let mut chars = arg.chars();
+        while let Some(c) = chars.next() {
+            if c != '"' {
+                code.push(c);
+                continue;
+            }
+            let mut literal = String::new();
+            while let Some(inner) = chars.next() {
+                match inner {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '"' => break,
+                    _ => literal.push(inner),
+                }
+            }
+            code.push(' ');
+            for piece in literal.replace("{{", " ").split('{').skip(1) {
+                code.extend(piece.chars().take_while(|c| is_word(*c)));
+                code.push(' ');
+            }
+        }
+        code
+    }
+
+    /// Verbotene Namen eines Arguments. `x.len()` ist eine Zahl;
+    /// `url_for_log(…)` erlaubt nur Adressvariablen.
+    fn banned_in_arg(arg: &str) -> Vec<String> {
+        let mut code = without_literals(arg);
+        while let Some(at) = code.find(".len()") {
+            let start = code[..at]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !is_word(*c))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            code.replace_range(start..at + ".len()".len(), " ");
+        }
+        let mut found = Vec::new();
+        while let Some(at) = code.find("url_for_log(") {
+            let mut depth = 0usize;
+            let mut end = code.len();
+            for (i, c) in code[at..].char_indices() {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + i + 1;
+                        break;
+                    }
+                }
+            }
+            let inside = code[at + "url_for_log".len()..end].to_string();
+            found.extend(
+                inside
+                    .split(|c: char| !is_word(c))
+                    .filter(|word| is_banned(word))
+                    .filter(|word| !(word.contains("url") || word.starts_with("normalized")))
+                    .map(str::to_string),
+            );
+            code.replace_range(at..end, " ");
+        }
+        let bare = code.trim().trim_start_matches(['&', '*']);
+        if BANNED_RECORDS.contains(&bare) {
+            found.push(bare.to_string());
+        }
+        found.extend(
+            code.split(|c: char| !is_word(c))
+                .filter(|word| is_banned(word))
+                .map(str::to_string),
+        );
+        found
+    }
+
+    /// `(Zeile, Name, Formattext)` je verbotenem Namen in einem Log-Aufruf.
+    fn violations(source: &str) -> Vec<(usize, String, String)> {
+        let mut found = Vec::new();
+        for call in log_scan::calls(source) {
+            let mut names: Vec<String> = call
+                .inline
+                .iter()
+                .filter(|n| is_banned(n) || BANNED_RECORDS.contains(&n.as_str()))
+                .cloned()
+                .collect();
+            for arg in &call.args {
+                names.extend(banned_in_arg(arg));
+            }
+            names.sort();
+            names.dedup();
+            found.extend(
+                names
+                    .into_iter()
+                    .map(|name| (call.line, name, call.format.clone())),
+            );
+        }
+        found
+    }
+
+    /// Ausnahmen: Datei, Name, Stück des Formattexts, Begründung. Jede muss
+    /// noch gebraucht werden.
+    const EXCEPTIONS: &[(&str, &str, &str, &str)] = &[];
+
+    #[test]
+    fn sec08_log_ban_flags_artificial_lines() {
+        for line in [
+            r#"log::info!("{}", member.name);"#,
+            r#"log::info!("{name}");"#,
+            r#"log::warn!("{}", start_url);"#,
+            r#"log::warn!("{:?}", event.location);"#,
+            r#"log::debug!("{body}");"#,
+            r#"log::error!("{}", feed_url);"#,
+            r#"log::error!("{}", member_email);"#,
+            r#"log::error!("{}", event_title);"#,
+            r#"info!("{}", member_email);"#,
+            r#"log::log!(log::Level::Info, "{name}");"#,
+            r#"log::info!("{}", format!("{title}"));"#,
+            r#"log::info!("{}", url_for_log(&title));"#,
+            r#"log::info!("{:?}", member);"#,
+            r#"log::info!("{settings:?}");"#,
+            r#"log::info!("{}", url_for_log(&feed.url) + &request);"#,
+        ] {
+            assert!(
+                !violations(&format!("fn f() {{ {line} }}")).is_empty(),
+                "{line}"
+            );
+        }
+        for line in [
+            r#"log::info!("Mitglied {member_id} {} {}", event.id, members.len());"#,
+            r#"log::info!("{}", url_for_log(&feed.url));"#,
+            r#"log::info!("{}", if ok { "name" } else { "body" });"#,
+            r#"log::warn!("{} ({} Bytes)", path.display(), ics_data.len());"#,
+        ] {
+            assert_eq!(
+                violations(&format!("fn f() {{ {line} }}")),
+                Vec::new(),
+                "{line}"
+            );
+        }
+    }
+
+    fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("Quellordner") {
+            let path = entry.expect("Eintrag").path();
+            if path.is_dir() {
+                rust_files(&path, into);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                into.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn sec08_all_log_calls_are_clean() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        files.sort();
+
+        let mut calls = 0;
+        let mut used = vec![false; EXCEPTIONS.len()];
+        let mut found = Vec::new();
+        for path in &files {
+            let file = path
+                .strip_prefix(&root)
+                .expect("unter src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = fs::read_to_string(path).expect("Quelltext");
+            calls += log_scan::calls(&source).len();
+            for (line, name, format) in violations(&source) {
+                let exception = EXCEPTIONS.iter().position(|(f, n, fragment, _)| {
+                    *f == file && *n == name && format.contains(fragment)
+                });
+                match exception {
+                    Some(i) => used[i] = true,
+                    None => found.push(format!("{file}:{line} {name} {format}")),
+                }
+            }
+        }
+
+        // Fällt der Scanner aus, soll das auffallen.
+        assert!(files.len() >= 30, "nur {} Dateien gelesen", files.len());
+        assert!(calls >= 320, "nur {calls} Aufrufe gefunden");
+        assert!(
+            found.is_empty(),
+            "{} Treffer:\n{}",
+            found.len(),
+            found.join("\n")
+        );
+        for (exception, used) in EXCEPTIONS.iter().zip(used) {
+            assert!(used, "Ausnahme ohne Treffer: {exception:?}");
+        }
+    }
+
+    #[test]
+    fn sec08_paths_hide_the_profile() {
+        let home = dirs_home();
+        let user = Path::new(&home)
+            .file_name()
+            .expect("Profilname")
+            .to_string_lossy()
+            .into_owned();
+        for path in [
+            format!(r"{home}\AppData\Roaming\com.bandcal.app\bandcal.sqlite"),
+            format!("{}/Documents/band.sqlite", home.replace('\\', "/")),
+        ] {
+            let line = redact(&format!("Datenbank initialisiert: {path}"));
+            assert!(!line.contains(&user), "{line}");
+            assert!(line.contains("%USERPROFILE%"), "{line}");
+        }
+    }
+
+    /// Fürs Log bleiben Fehlerart und Code, vom Originaltext nichts.
+    #[test]
+    fn sec08_error_for_log_keeps_kind_and_status() {
+        use crate::error::AppError;
+        let cases: &[(&str, &str)] = &[
+            (
+                "CalDAV-Fehler 502 Bad Gateway: Geheimnis",
+                "CalDAV-Fehler 502",
+            ),
+            (
+                "CalDAV PUT-Fehler nach Retry 412 Precondition Failed: Geheimnis",
+                "CalDAV PUT-Fehler 412",
+            ),
+            (
+                "CalDAV DELETE-Fehler 405 Method Not Allowed: Geheimnis",
+                "CalDAV DELETE-Fehler 405",
+            ),
+            (
+                "permanent error (550): 5.1.1 <geheim@band.de> Geheimnis",
+                "permanent error (550)",
+            ),
+            ("transient error (451): Geheimnis", "transient error (451)"),
+            ("response error: Geheimnis", "response error"),
+            ("network error: Geheimnis", "network error"),
+            ("Connection error: Geheimnis", "Connection error"),
+            (
+                "CalDAV-XML konnte nicht geparst werden: <Geheimnis>",
+                "CalDAV-XML konnte nicht geparst werden",
+            ),
+            (
+                "XML-Fehler beim Parsen des Principal: Geheimnis",
+                "XML-Fehler beim Parsen des Principal",
+            ),
+            (
+                "CalDAV-Anfrage fehlgeschlagen: error sending request (Geheimnis)",
+                "CalDAV-Anfrage fehlgeschlagen",
+            ),
+            (
+                "Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. Geheimnis",
+                "gespeichertes Passwort nicht lesbar",
+            ),
+            (
+                "Unbekannte SMTP-Verschlüsselung: 'Geheimnis'",
+                "unbekannte SMTP-Verschlüsselung",
+            ),
+            (
+                "Die Adresse gehört nicht zum verbundenen Kalenderserver. (Host: Geheimnis)",
+                "Adresse außerhalb des Kalenderservers",
+            ),
+            (
+                "Zeitüberschreitung beim Senden nach 60 Sekunden. Geheimnis",
+                "Zeitüberschreitung beim Senden",
+            ),
+            ("Address parse error: Geheimnis", "Adressfehler"),
+            ("Segment Geheimnis: kaputt", "Sonstiger Fehler (25 Zeichen)"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(error_text_for_log(input), *expected, "Eingabe: {input}");
+            let error = AppError::Other(input.to_string());
+            assert_eq!(error_for_log(&error), *expected, "Eingabe: {input}");
+        }
+        assert_eq!(
+            error_for_log(&AppError::Db(sqlx::Error::PoolClosed)),
+            format!("Database error: {}", sqlx::Error::PoolClosed)
+        );
+        let address = "x".parse::<lettre::Address>().expect_err("kaputt");
+        assert_eq!(error_for_log(&AppError::Address(address)), "Adressfehler");
     }
 }

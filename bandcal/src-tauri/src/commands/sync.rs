@@ -2342,4 +2342,20 @@ mod tests {
             assert!(enabled.contains(&1), "Kontrolle: aktivierter Typ");
         });
     }
+
+    /// Fehler reisen in `full_sync` nur als Fehlerart ins Log. Die Push- und
+    /// Datenbankwege lassen sich nicht gezielt zum Scheitern bringen, deshalb
+    /// am Quelltext.
+    #[test]
+    fn sec08_sync_log_errors_are_classified() {
+        let calls = crate::logging::log_scan::calls(include_str!("sync.rs"));
+        assert!(calls.len() >= 20, "nur {} Aufrufe", calls.len());
+        let raw = |name: &str| matches!(name.trim_start_matches('&'), "e" | "err" | "w");
+        let found: Vec<_> = calls
+            .iter()
+            .filter(|c| c.args.iter().any(|a| raw(a)) || c.inline.iter().any(|n| raw(n)))
+            .map(|c| (c.line, c.format.clone()))
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
 }
