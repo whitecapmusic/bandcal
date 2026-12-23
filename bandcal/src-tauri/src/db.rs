@@ -319,24 +319,42 @@ fn legacy_decoded_path(raw: &Path) -> Option<PathBuf> {
 enum DecodedFile {
     Present,
     Absent,
-    #[allow(dead_code)]
+    /// Weder ja noch nein, z. B. Zugriff verweigert.
     Unclear,
 }
 
 fn classify_decoded_file(meta: std::io::Result<std::fs::Metadata>) -> DecodedFile {
-    if meta.is_ok_and(|m| m.is_file()) {
-        DecodedFile::Present
-    } else {
-        DecodedFile::Absent
+    use std::io::ErrorKind;
+    match meta {
+        Ok(m) if m.is_file() => DecodedFile::Present,
+        Ok(_) => DecodedFile::Absent,
+        Err(e) => match e.kind() {
+            ErrorKind::NotFound
+            | ErrorKind::InvalidInput
+            | ErrorKind::InvalidFilename
+            | ErrorKind::NotADirectory => DecodedFile::Absent,
+            _ => DecodedFile::Unclear,
+        },
     }
 }
 
+/// E-1/D-04: der Pfad für „Standard verwenden“. Ist unklar, ob am dekodierten
+/// Standardpfad eine Datei liegt, wird nicht ersatzweise der wörtliche
+/// geöffnet. Bewusst `Database` statt `UnreachablePath`: dessen Dialog böte die
+/// bereits gewählte Standard-Datenbank erneut an.
 fn forced_default_path(
     literal: PathBuf,
-    _decoded: Option<PathBuf>,
-    _state: DecodedFile,
+    decoded: Option<PathBuf>,
+    state: DecodedFile,
 ) -> Result<PathBuf, StartupError> {
-    Ok(literal)
+    match (decoded, state) {
+        (Some(decoded), DecodedFile::Present) => Ok(decoded),
+        (Some(decoded), DecodedFile::Unclear) => Err(StartupError::Database {
+            message: "Auf die Datenbank am Standardort kann nicht zugegriffen werden.".to_string(),
+            db_path: decoded,
+        }),
+        _ => Ok(literal),
+    }
 }
 
 /// `App`-freie Pfad-/Config-Aufloesung (PERS-03/PERS-05/PERS-09).
@@ -346,9 +364,11 @@ fn forced_default_path(
 /// erledigt `open_and_migrate`. Die Trennung existiert ausschliesslich,
 /// damit beide Funktionen ohne `tauri::App` unit-testbar sind.
 ///
-/// E-1: Die Funktion schreibt die Config in genau einem Fall. Ohne Merker
-/// `db_path_literal` und mit einer Datei am dekodierten Pfad wird dieser Pfad
-/// samt Merker gespeichert (D-02). `force_default` schreibt nie.
+/// E-1: Die Funktion schreibt die Config nur, wenn der Merker
+/// `db_path_literal` fehlt und das Dekodieren den Pfad verändert: mit einer
+/// Datei am dekodierten Pfad wird dieser samt Merker gespeichert (D-02), ohne
+/// Datei bleibt `db_path` wie er war und nur der Merker kommt dazu (D-03).
+/// `force_default` und ein Startfehler schreiben nie.
 pub(crate) fn resolve_db_target(
     app_data_dir: &Path,
     force_default: bool,
@@ -388,26 +408,48 @@ pub(crate) fn resolve_db_target(
         // bleibt unangetastet, nur der laufende Prozess weicht ab.
         let fallback_from = cfg.db_path.map(PathBuf::from);
         let literal = app_data_dir.join("bandcal.sqlite");
-        let path = forced_default_path(literal, None, DecodedFile::Absent)?;
+        // E-1/D-02: auch den Standardpfad hat die alte Version dekodiert
+        // geöffnet, außer er gilt laut Merker schon wörtlich.
+        let decoded = if fallback_from.is_none() && cfg.db_path_literal {
+            None
+        } else {
+            legacy_decoded_path(&literal)
+        };
+        let state = decoded.as_deref().map_or(DecodedFile::Absent, |path| {
+            classify_decoded_file(std::fs::metadata(path))
+        });
+        let path = forced_default_path(literal, decoded, state)?;
         return Ok((path, false, fallback_from));
     }
 
     // E-1/D-02: liegt am bisher geöffneten, dekodierten Pfad eine Datei, ist
     // das die Datenbank dieser Installation. Die Prüfung steht vor der des
     // Elternordners: der wörtliche Ordner muss gar nicht existieren.
+    let mut set_marker = false;
     if !cfg.db_path_literal {
         let raw = match cfg.db_path {
             Some(ref custom) => PathBuf::from(custom),
             None => app_data_dir.join("bandcal.sqlite"),
         };
-        let decoded = legacy_decoded_path(&raw)
-            .filter(|path| classify_decoded_file(std::fs::metadata(path)) == DecodedFile::Present);
-        if let Some(decoded) = decoded {
-            return Ok(adopt_decoded_path(app_data_dir, decoded));
+        if let Some(decoded) = legacy_decoded_path(&raw) {
+            match classify_decoded_file(std::fs::metadata(&decoded)) {
+                DecodedFile::Present => return Ok(adopt_decoded_path(app_data_dir, decoded)),
+                // Den wörtlichen Pfad zu öffnen könnte eine andere Datenbank
+                // treffen.
+                DecodedFile::Unclear => {
+                    log::warn!(
+                        "Bisheriger Datenbank-Pfad nicht prüfbar: {}",
+                        decoded.display()
+                    );
+                    return Err(StartupError::UnreachablePath { requested: decoded });
+                }
+                // Gespeichert erst unten, wenn der wörtliche Pfad erreichbar ist.
+                DecodedFile::Absent => set_marker = true,
+            }
         }
     }
 
-    match cfg.db_path {
+    let target = match cfg.db_path {
         Some(ref custom) => {
             let custom_path = PathBuf::from(custom);
             let custom_dir = custom_path.parent().unwrap_or_else(|| Path::new("."));
@@ -419,7 +461,7 @@ pub(crate) fn resolve_db_target(
                     custom_path.display(),
                     network
                 );
-                Ok((custom_path, network, None))
+                (custom_path, network, None)
             } else {
                 log::warn!(
                     "Benutzerdefinierter Datenbank-Pfad nicht erreichbar: {}",
@@ -429,12 +471,29 @@ pub(crate) fn resolve_db_target(
                 // wie sie war. Der Aufrufer (lib.rs) zeigt den Startdialog
                 // (Variante B) und wiederholt die Pruefung bei "Erneut
                 // versuchen".
-                Err(StartupError::UnreachablePath {
+                return Err(StartupError::UnreachablePath {
                     requested: custom_path,
-                })
+                });
             }
         }
-        None => Ok((app_data_dir.join("bandcal.sqlite"), false, None)),
+        None => (app_data_dir.join("bandcal.sqlite"), false, None),
+    };
+
+    if set_marker {
+        remember_literal_path(app_data_dir, cfg.db_path);
+    }
+    Ok(target)
+}
+
+/// E-1: speichert `db_path` samt Merker. Ein Schreibfehler hält den Start nicht
+/// auf, der nächste Start prüft erneut.
+fn remember_literal_path(app_data_dir: &Path, db_path: Option<String>) {
+    let config = crate::config::DbConfig {
+        db_path,
+        db_path_literal: true,
+    };
+    if let Err(e) = crate::config::write_config(app_data_dir, &config) {
+        log::warn!("Datenbank-Pfad konnte nicht in der Konfiguration gespeichert werden: {e}");
     }
 }
 
@@ -442,13 +501,7 @@ pub(crate) fn resolve_db_target(
 /// trotzdem er geöffnet, nie der wörtliche; der nächste Start kommt zum selben
 /// Ergebnis.
 fn adopt_decoded_path(app_data_dir: &Path, decoded: PathBuf) -> (PathBuf, bool, Option<PathBuf>) {
-    let config = crate::config::DbConfig {
-        db_path: decoded.to_str().map(str::to_string),
-        db_path_literal: true,
-    };
-    if let Err(e) = crate::config::write_config(app_data_dir, &config) {
-        log::warn!("Übernommener Datenbank-Pfad konnte nicht gespeichert werden: {e}");
-    }
+    remember_literal_path(app_data_dir, decoded.to_str().map(str::to_string));
     let network =
         crate::config::is_network_path(decoded.parent().unwrap_or_else(|| Path::new(".")));
     log::info!(
