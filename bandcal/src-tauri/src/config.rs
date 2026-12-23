@@ -4,6 +4,11 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct DbConfig {
     pub db_path: Option<String>,
+    /// true = `db_path` gilt wörtlich (bei None: der Standardpfad). Fehlt er,
+    /// stammt die Config aus einer Version, die Prozentkodierung im Pfad
+    /// aufgelöst hat.
+    #[serde(default)]
+    pub db_path_literal: bool,
 }
 
 const CONFIG_FILENAME: &str = "bandcal-config.json";
@@ -195,6 +200,7 @@ mod tests {
 
         let cfg1 = DbConfig {
             db_path: Some("C:\\first.sqlite".to_string()),
+            db_path_literal: false,
         };
         write_config(&dir, &cfg1).expect("first write");
 
@@ -212,6 +218,7 @@ mod tests {
         // ausschliesslich den neuen Wert enthalten, kein Rest des alten.
         let cfg2 = DbConfig {
             db_path: Some("C:\\second.sqlite".to_string()),
+            db_path_literal: false,
         };
         write_config(&dir, &cfg2).expect("second write");
         assert!(!tmp_path.exists());
@@ -272,6 +279,7 @@ mod tests {
         std::fs::create_dir_all(&parsed_dir).expect("create temp dir");
         let cfg = DbConfig {
             db_path: Some("D:\\band.sqlite".to_string()),
+            db_path_literal: false,
         };
         write_config(&parsed_dir, &cfg).expect("write config");
         match read_config_checked(&parsed_dir) {
@@ -281,6 +289,29 @@ mod tests {
             other => panic!("erwartete Parsed, bekam: {:?}", other),
         }
         let _ = std::fs::remove_dir_all(&parsed_dir);
+    }
+
+    /// E-1/D-03: eine Config ohne Merker bleibt lesbar und gilt als alt.
+    #[test]
+    fn e1_old_config_without_marker_parses() {
+        let dir = temp_dir("e1-marker");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        for (json, expected) in [
+            (r#"{"db_path":"X"}"#, false),
+            (r#"{"db_path":"X","db_path_literal":true}"#, true),
+        ] {
+            std::fs::write(config_path(&dir), json).expect("write config");
+            match read_config_checked(&dir) {
+                ConfigReadResult::Parsed(c) => {
+                    assert_eq!(c.db_path.as_deref(), Some("X"));
+                    assert_eq!(c.db_path_literal, expected, "{json}");
+                }
+                other => panic!("erwartete Parsed, bekam: {:?}", other),
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Test A: ein nicht lesbarer Config-PFAD (hier als Verzeichnis angelegt)

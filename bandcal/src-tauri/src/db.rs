@@ -407,7 +407,10 @@ pub(crate) fn standard_db_escape_available(app_data_dir: &Path, force_default: b
     }
     matches!(
         crate::config::read_config_checked(app_data_dir),
-        crate::config::ConfigReadResult::Parsed(crate::config::DbConfig { db_path: Some(_) })
+        crate::config::ConfigReadResult::Parsed(crate::config::DbConfig {
+            db_path: Some(_),
+            ..
+        })
     )
 }
 
@@ -1253,6 +1256,7 @@ mod tests {
             &dir,
             &crate::config::DbConfig {
                 db_path: Some(custom_path.to_string()),
+                db_path_literal: false,
             },
         )
         .expect("write config");
@@ -1297,6 +1301,7 @@ mod tests {
             &dir,
             &crate::config::DbConfig {
                 db_path: Some(custom_path.to_string()),
+                db_path_literal: false,
             },
         )
         .expect("write config");
@@ -1336,6 +1341,7 @@ mod tests {
             &dir,
             &crate::config::DbConfig {
                 db_path: Some("Z:\\band\\bandcal.sqlite".to_string()),
+                db_path_literal: false,
             },
         )
         .expect("write config");
@@ -1355,8 +1361,14 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir_all(&dir_with_none).expect("create temp app_data_dir");
-        crate::config::write_config(&dir_with_none, &crate::config::DbConfig { db_path: None })
-            .expect("write config");
+        crate::config::write_config(
+            &dir_with_none,
+            &crate::config::DbConfig {
+                db_path: None,
+                db_path_literal: false,
+            },
+        )
+        .expect("write config");
         assert!(!standard_db_escape_available(&dir_with_none, false));
         let _ = std::fs::remove_dir_all(&dir_with_none);
 
@@ -1384,6 +1396,7 @@ mod tests {
             &dir,
             &crate::config::DbConfig {
                 db_path: Some("Z:\\band\\bandcal.sqlite".to_string()),
+                db_path_literal: false,
             },
         )
         .expect("write config");
@@ -1391,6 +1404,128 @@ mod tests {
         assert!(!standard_db_escape_available(&dir, true));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- E-1: wörtlicher Datenbankpfad und einmalige Übernahme -----
+
+    fn e1_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bandcal-db-test-e1-{}-{}",
+            tag,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    /// Migrierte Datenbank mit genau einer Marke, über `.filename()` angelegt,
+    /// also garantiert unter dem wörtlichen Pfad.
+    fn e1_db_with_marker(path: &Path, marker: &str) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create db dir");
+        block_on(async {
+            let options = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true);
+            let pool = SqlitePool::connect_with(options).await.expect("open db");
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("migrations");
+            sqlx::query("CREATE TABLE e1_marker (name TEXT NOT NULL)")
+                .execute(&pool)
+                .await
+                .expect("create marker table");
+            sqlx::query("INSERT INTO e1_marker (name) VALUES (?)")
+                .bind(marker)
+                .execute(&pool)
+                .await
+                .expect("insert marker");
+            pool.close().await;
+        });
+    }
+
+    /// Öffnet über den Produktivweg `open_and_migrate` und liest die Marke.
+    fn e1_open_marker(path: &Path) -> String {
+        block_on(async {
+            let (pool, _) = open_and_migrate(path, false)
+                .await
+                .expect("open_and_migrate");
+            let name: String = sqlx::query_scalar("SELECT name FROM e1_marker")
+                .fetch_one(&pool)
+                .await
+                .expect("read marker");
+            pool.close().await;
+            name
+        })
+    }
+
+    /// Config im alten Format: nur `db_path`, ohne Merker.
+    fn e1_write_old_config(app_data_dir: &Path, db_path: Option<&Path>) {
+        let json = serde_json::json!({
+            "db_path": db_path.map(|p| p.to_str().expect("utf-8 path"))
+        });
+        std::fs::write(crate::config::config_path(app_data_dir), json.to_string())
+            .expect("write old config");
+    }
+
+    fn e1_config_bytes(app_data_dir: &Path) -> Vec<u8> {
+        std::fs::read(crate::config::config_path(app_data_dir)).expect("read config")
+    }
+
+    fn e1_config(app_data_dir: &Path) -> crate::config::DbConfig {
+        serde_json::from_slice(&e1_config_bytes(app_data_dir)).expect("parse config")
+    }
+
+    fn e1_target(app_data_dir: &Path) -> PathBuf {
+        resolve_db_target(app_data_dir, false)
+            .expect("resolve_db_target")
+            .0
+    }
+
+    /// D-02: der erste Start übernimmt die Datei, die die alte Version
+    /// geöffnet hat, der zweite ändert nichts mehr.
+    #[test]
+    fn e1_start_adopts_decoded_file_once() {
+        let root = e1_dir("adopt");
+        let literal = root.join("a%20b").join("bandcal.sqlite");
+        let decoded = root.join("a b").join("bandcal.sqlite");
+        e1_db_with_marker(&literal, "woertlich");
+        e1_db_with_marker(&decoded, "dekodiert");
+        let literal_before = std::fs::read(&literal).expect("read literal db");
+        e1_write_old_config(&root, Some(&literal));
+
+        let first = e1_target(&root);
+        assert_eq!(first, decoded);
+        assert_eq!(e1_open_marker(&first), "dekodiert");
+        let cfg = e1_config(&root);
+        assert_eq!(cfg.db_path.as_deref(), decoded.to_str());
+        assert!(cfg.db_path_literal);
+
+        let config_after_first = e1_config_bytes(&root);
+        assert_eq!(e1_target(&root), decoded);
+        assert_eq!(e1_config_bytes(&root), config_after_first);
+        assert_eq!(
+            std::fs::read(&literal).expect("read literal db"),
+            literal_before,
+            "die nicht übernommene Datei bleibt unverändert"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-01: geöffnet wird genau der übergebene Pfad.
+    #[test]
+    fn e1_open_is_literal() {
+        let root = e1_dir("literal");
+        let literal = root.join("a%20b").join("bandcal.sqlite");
+        e1_db_with_marker(&literal, "woertlich");
+
+        assert_eq!(e1_open_marker(&literal), "woertlich");
+
+        e1_db_with_marker(&root.join("a b").join("bandcal.sqlite"), "dekodiert");
+        assert_eq!(e1_open_marker(&literal), "woertlich");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ----- CRED-01/D-11: Startup-Sweep `encrypt_plaintext_credentials` -----

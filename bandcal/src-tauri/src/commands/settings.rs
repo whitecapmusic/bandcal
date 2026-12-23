@@ -1839,6 +1839,7 @@ async fn finish_db_path_change(
         &data_dir,
         &crate::config::DbConfig {
             db_path: Some(new_db_path.to_string_lossy().to_string()),
+            db_path_literal: true,
         },
     ) {
         let _ = std::fs::remove_file(&new_db_path);
@@ -1991,6 +1992,7 @@ pub async fn apply_db_path_change(
                 &data_dir,
                 &crate::config::DbConfig {
                     db_path: Some(new_db_path.to_string_lossy().to_string()),
+                    db_path_literal: true,
                 },
             )
             .map_err(|e| {
@@ -2126,10 +2128,14 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
     if !is_custom_db_path(&state.db_path, &data_dir) {
         // Already at the default location -- nothing to copy back, same
         // behaviour as before this plan.
-        crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
-            .map_err(|e| {
-                AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e))
-            })?;
+        crate::config::write_config(
+            &data_dir,
+            &crate::config::DbConfig {
+                db_path: None,
+                db_path_literal: true,
+            },
+        )
+        .map_err(|e| AppError::Other(format!("Config konnte nicht gespeichert werden: {}", e)))?;
 
         state.db.close().await;
 
@@ -2182,9 +2188,13 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
     // D-24: erst nach dem Austausch rotieren, wie in `close_backup_and_promote`.
     let _ = rotate_import_backups(&data_dir, BACKUP_KEEP);
 
-    if let Err(write_err) =
-        crate::config::write_config(&data_dir, &crate::config::DbConfig { db_path: None })
-    {
+    if let Err(write_err) = crate::config::write_config(
+        &data_dir,
+        &crate::config::DbConfig {
+            db_path: None,
+            db_path_literal: true,
+        },
+    ) {
         // Anders als `finish_db_path_change`: die promotete Datei wird HIER
         // NICHT geloescht -- sie liegt am app-eigenen Standardort (kein
         // verwaister Fremdordner, T-04-27 zielt auf einen nutzergewaehlten
