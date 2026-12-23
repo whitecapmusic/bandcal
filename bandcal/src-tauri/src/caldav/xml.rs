@@ -278,8 +278,12 @@ pub fn parse_calendar_list(xml: &str) -> Vec<CalendarInfo> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => {
-                log::error!("XML parse error in calendar list: {:?}", e);
+            Err(_) => {
+                // SEC-08 / D-14: Der Parserfehler kann Antworttext zitieren.
+                log::error!(
+                    "XML-Fehler in der Kalenderliste an Byte {}",
+                    reader.error_position()
+                );
                 break;
             }
             _ => {}
@@ -449,8 +453,7 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                     "response" if in_response => {
                         current_href = current_href.trim().to_string();
                         log::debug!(
-                            "CalDAV XML Response: href={}, etag_len={}, data_len={}",
-                            current_href,
+                            "CalDAV XML Response: etag_len={}, data_len={}",
                             current_etag.len(),
                             current_data.len()
                         );
@@ -462,8 +465,7 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                             ));
                         } else if !current_href.is_empty() {
                             log::warn!(
-                                "CalDAV XML: href={} hat leere calendar-data (uebersprungen)",
-                                current_href
+                                "CalDAV XML: Eintrag mit leerer calendar-data (uebersprungen)"
                             );
                         }
                         in_response = false;
@@ -473,7 +475,10 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                log::error!("XML parse error in calendar events: {:?}", e);
+                log::error!(
+                    "XML-Fehler in den Kalendereintraegen an Byte {}",
+                    reader.error_position()
+                );
                 return Err(format!("CalDAV-XML konnte nicht geparst werden: {}", e));
             }
             _ => {}
@@ -507,26 +512,28 @@ fn local_name_end<'a>(e: &'a quick_xml::events::BytesEnd<'a>) -> String {
 /// Handles the five predefined XML entities and numeric (decimal/hex) character
 /// references. Anything else (unknown named entity, invalid char ref) is kept as
 /// its literal `&name;` text and logged, instead of being dropped without trace.
-fn push_ref(buf: &mut String, r: &BytesRef<'_>) {
-    match r.resolve_char_ref() {
+fn push_ref(buf: &mut String, entity: &BytesRef<'_>) {
+    match entity.resolve_char_ref() {
         Ok(Some(c)) => buf.push(c),
-        Ok(None) => match resolve_predefined_entity(r) {
+        Ok(None) => match resolve_predefined_entity(entity) {
             Some(replacement) => buf.push_str(replacement),
             None => {
-                log::warn!("CalDAV XML: unbekannte Entity-Referenz &{};", &**r);
+                log::warn!(
+                    "CalDAV XML: unbekannte Entity-Referenz ({} Bytes)",
+                    entity.len()
+                );
                 buf.push('&');
-                buf.push_str(r);
+                buf.push_str(entity);
                 buf.push(';');
             }
         },
-        Err(err) => {
+        Err(_) => {
             log::warn!(
-                "CalDAV XML: ungueltige Zeichenreferenz &{}; ({})",
-                &**r,
-                err
+                "CalDAV XML: ungueltige Zeichenreferenz ({} Bytes)",
+                entity.len()
             );
             buf.push('&');
-            buf.push_str(r);
+            buf.push_str(entity);
             buf.push(';');
         }
     }

@@ -1130,7 +1130,11 @@ async fn pull_and_reconcile_events(
             raw_count - parsed_count,
             raw_count
         );
-        log::warn!("{}", msg);
+        log::warn!(
+            "CalDAV: Loesch-Erkennung ausgesetzt, {} von {} Eintraegen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        );
         Some(msg)
     } else {
         None
@@ -1572,16 +1576,15 @@ async fn pull_and_reconcile_events(
                                     {
                                         Ok(_) => {
                                             log::info!(
-                                                "Zombie cascade: Y@bandcal-Mirror auf iCloud geloescht fuer Event {} ({})",
-                                                ev_id,
-                                                absolute_url
+                                                "Zombie cascade: Y@bandcal-Mirror auf iCloud geloescht fuer Event {}",
+                                                ev_id
                                             );
                                         }
                                         Err(e) => {
                                             // Soft-Error: Sync laeuft weiter, push_log
                                             // bleibt fuer naechsten Versuch.
                                             log::warn!(
-                                                "Zombie cascade: CalDAV-DELETE Y@bandcal fuer Event {} fehlgeschlagen ({}), push_log bleibt erhalten",
+                                                "Zombie cascade: CalDAV-DELETE Y@bandcal fuer Event {} fehlgeschlagen, push_log bleibt erhalten: {}",
                                                 ev_id,
                                                 e
                                             );
@@ -1589,11 +1592,11 @@ async fn pull_and_reconcile_events(
                                         }
                                     }
                                 }
-                                Err(e) => {
+                                Err(_) => {
+                                    // Der Fehlertext von resolve_url nennt den href.
                                     log::warn!(
-                                        "Zombie cascade: resolve_url fuer Event {} fehlgeschlagen ({}), push_log bleibt erhalten",
-                                        ev_id,
-                                        e
+                                        "Zombie cascade: href von Event {} nicht aufloesbar, push_log bleibt erhalten",
+                                        ev_id
                                     );
                                     remote_delete_ok = false;
                                 }
@@ -1973,7 +1976,7 @@ pub(crate) async fn sync_caldav_run_at(
             Ok(ctag) => ctag,
             Err(e) => {
                 log::warn!(
-                    "CalDAV Sync: CTag-Abfrage fehlgeschlagen ({}), voller Pull",
+                    "CalDAV Sync: CTag-Abfrage fehlgeschlagen, voller Pull: {}",
                     e
                 );
                 None
@@ -2298,7 +2301,7 @@ async fn import_one_candidate(
     db: &sqlx::SqlitePool,
     account: &str,
     member_ids: &[i64],
-    (icloud_event_id, title): &(i64, String),
+    (icloud_event_id, _): &(i64, String),
 ) -> bool {
     let result: Result<bool> = async {
         let mut tx = db.begin().await?;
@@ -2312,8 +2315,8 @@ async fn import_one_candidate(
         if created.is_none() {
             tx.rollback().await?;
             log::info!(
-                "Auto-Import: '{}' uebersprungen, inzwischen vergeben, gesperrt oder weg",
-                title
+                "Auto-Import: iCloud-Termin {} uebersprungen, inzwischen vergeben, gesperrt oder weg",
+                icloud_event_id
             );
             return Ok(false);
         }
@@ -2323,7 +2326,11 @@ async fn import_one_candidate(
     .await;
 
     result.unwrap_or_else(|e| {
-        log::warn!("Auto-Import: '{}' fehlgeschlagen: {}", title, e);
+        log::warn!(
+            "Auto-Import: iCloud-Termin {} fehlgeschlagen: {}",
+            icloud_event_id,
+            e
+        );
         false
     })
 }
@@ -2593,12 +2600,6 @@ pub async fn select_caldav_calendar(
     calendar_path: String,
     calendar_name: String,
 ) -> Result<SelectCalendarResponse> {
-    log::info!(
-        "Kalender ausgewaehlt: {} ({})",
-        calendar_name,
-        calendar_path
-    );
-
     // M02/M06: Cancel-Flag unter dem Sync-Lock resetten, bevor der initiale Sync laeuft —
     // heilt das "stale true vom abgebrochenen Sync"-Problem.
     // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
@@ -2656,6 +2657,7 @@ pub(crate) async fn select_caldav_calendar_inner(
     calendar_name: &str,
 ) -> Result<SelectCalendarResponse> {
     ensure_own_calendar_path(db, calendar_path).await?;
+    log::info!("Kalender ausgewaehlt");
     switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
@@ -2667,10 +2669,16 @@ pub(crate) async fn select_caldav_calendar_inner(
         // uebertragen werden.
         Ok(response) => Some(response.warnings.join("; ")).filter(|w| !w.is_empty()),
         Err(e) => {
-            log::warn!(
-                "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
-                e
-            );
+            // SEC-08: Der Text kann die Serverantwort zitieren (XML-Parser),
+            // deshalb nur Datenbankfehler ausschreiben. Status und XML-Stelle
+            // loggen client.rs und xml.rs selbst.
+            match &e {
+                AppError::Db(_) => log::warn!(
+                    "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
+                    e
+                ),
+                _ => log::warn!("Kalender ausgewaehlt -- initialer Sync fehlgeschlagen"),
+            }
             Some(format!("Initialer Sync fehlgeschlagen: {}", e))
         }
     };
@@ -2696,12 +2704,6 @@ pub async fn select_caldav_blocker_calendar(
     let _guard = state
         .try_begin_cancellable()
         .ok_or_else(|| AppError::Other(SYNC_RUNNING_MSG.to_string()))?;
-    log::info!(
-        "Blocker-Kalender ausgewaehlt: {} ({})",
-        calendar_name,
-        calendar_path
-    );
-
     select_caldav_blocker_calendar_inner(&state.db, &calendar_path, &calendar_name).await
 }
 
@@ -2713,6 +2715,7 @@ pub(crate) async fn select_caldav_blocker_calendar_inner(
     calendar_name: &str,
 ) -> Result<BlockerCleanupResponse> {
     ensure_own_calendar_path(db, calendar_path).await?;
+    log::info!("Blocker-Kalender ausgewaehlt");
     let old_path: String =
         sqlx::query_scalar("SELECT caldav_blocker_calendar_path FROM settings WHERE id = 1")
             .fetch_one(db)
@@ -3120,11 +3123,16 @@ fn merge_blocker_entries(
             crate::ics_guard::MAX_ICS_ENTRY_BYTES,
         ) {
             Ok(c) => c,
-            Err(reason) => {
+            Err(_) => {
+                let ursache = caldav::client::ics_reject_for_log(
+                    &entry.ics,
+                    crate::ics_guard::MAX_ICS_ENTRY_BYTES,
+                );
+                // Ins Log nur die UID, nie den href-Ersatz aus `ident`.
                 log::warn!(
                     "CalDAV Blocker-Sync: Eintrag {} uebersprungen: {}",
-                    ident,
-                    reason
+                    skip_uid.as_deref().unwrap_or("ohne UID"),
+                    ursache
                 );
                 record_skip(ident);
                 continue;
@@ -3153,7 +3161,7 @@ fn merge_blocker_entries(
         } else {
             log::warn!(
                 "CalDAV Blocker-Sync: Eintrag {} ohne VEVENT mit UID uebersprungen",
-                ident
+                skip_uid.as_deref().unwrap_or("ohne UID")
             );
             record_skip(ident);
         }
@@ -3228,7 +3236,11 @@ pub(crate) async fn ingest_blocker_events(
             raw_count - parsed_count,
             raw_count
         );
-        log::warn!("{}", msg);
+        log::warn!(
+            "CalDAV: Loesch-Erkennung ausgesetzt, {} von {} Eintraegen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        );
         Some(msg)
     } else {
         None
@@ -3265,24 +3277,19 @@ pub(crate) async fn ingest_blocker_events(
             .or_default()
             .push(*id);
     }
-    for (initials, ids) in &initials_map {
+    for ids in initials_map.values() {
         if ids.len() > 1 {
             log::warn!(
-                "CalDAV Blocker-Sync: Kuerzel-Kollision '{}' betrifft {} Mitglieder (IDs: {:?})",
-                initials,
+                "CalDAV Blocker-Sync: Kuerzel-Kollision betrifft {} Mitglieder (IDs: {:?})",
                 ids.len(),
                 ids
             );
         }
     }
     log::info!(
-        "CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen: {:?}",
+        "CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen",
         members.len(),
-        initials_map.len(),
-        initials_map
-            .iter()
-            .map(|(k, v)| format!("{}({})", k, v.len()))
-            .collect::<Vec<_>>()
+        initials_map.len()
     );
 
     let mut synced = 0usize;
@@ -3348,7 +3355,10 @@ pub(crate) async fn ingest_blocker_events(
                 if warned_titles.len() <= crate::commands::blockers::MAX_WARNINGS_PER_FEED {
                     warnings.push(message);
                 } else {
-                    log::warn!("Blocker-Warnung unterdrueckt: {message}");
+                    log::warn!(
+                        "Blocker-Warnung unterdrueckt: Instanz {} ohne Kuerzel-Match",
+                        occ.feed_uid
+                    );
                 }
             }
             continue;
@@ -3431,9 +3441,8 @@ pub(crate) async fn ingest_blocker_events(
         );
     } else if skipped_uidless > 0 {
         log::warn!(
-            "CalDAV Blocker-Sync: {} uebersprungene Eintraege ohne UID ({:?}) - Reconciliation-Cleanup uebersprungen",
-            skipped_uidless,
-            skipped
+            "CalDAV Blocker-Sync: {} uebersprungene Eintraege ohne UID - Reconciliation-Cleanup uebersprungen",
+            skipped_uidless
         );
     } else {
         match sqlx::query(CALDAV_BLOCKER_STALE_DELETE_SQL)
@@ -3520,7 +3529,7 @@ pub async fn sync_caldav_blockers_inner(
             Ok(ctag) => ctag,
             Err(e) => {
                 log::warn!(
-                    "CalDAV Blocker-Sync: CTag-Abfrage fehlgeschlagen ({}), voller Pull",
+                    "CalDAV Blocker-Sync: CTag-Abfrage fehlgeschlagen, voller Pull: {}",
                     e
                 );
                 None
@@ -3893,9 +3902,8 @@ async fn create_event_from_icloud_inner(
     mut fields: ForwardedEventFields,
 ) -> Result<i64> {
     log::info!(
-        "Event aus iCloud Event {} erstellt: {} ({})",
+        "Event aus iCloud Event {} erstellt ({})",
         icloud_event_id,
-        fields.title,
         fields.event_type
     );
 
@@ -4249,15 +4257,15 @@ pub(crate) async fn apply_icloud_changes_inner_at(
             // zuerst der Preflight (CANCEL-ICS baubar?), dann der Flip nur ueber
             // den gemeinsamen Helfer. Ein bereits abgesagter Termin liefert
             // `None` bzw. `Ok(false)`: kein Zaehler, keine Warnung.
-            if let Some(text) = cancel_preflight_error(db, bandcal_event_id).await? {
+            if let Some(grund) = cancel_preflight_error(db, bandcal_event_id).await? {
                 log::warn!(
                     "iCloud-Event geloescht, BandCal Event {} nicht abgesagt: {}",
                     bandcal_event_id,
-                    text
+                    grund
                 );
                 warnings.push(format!(
                     "Termin {} wurde nicht abgesagt (iCloud-Termin gelöscht): {}",
-                    bandcal_event_id, text
+                    bandcal_event_id, grund
                 ));
                 continue;
             }
@@ -4579,9 +4587,9 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
         }
         Err(e) => {
             log::warn!(
-                "Tombstone-Retry: CalDAV-Einstellungen nicht lesbar ({}), {} Tombstone(s) bleiben",
-                e,
-                rows.len()
+                "Tombstone-Retry: CalDAV-Einstellungen nicht lesbar, {} Tombstone(s) bleiben: {}",
+                rows.len(),
+                e
             );
             return Ok(rows.len());
         }
@@ -4594,9 +4602,9 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
         Ok(c) => c,
         Err(e) => {
             log::warn!(
-                "Tombstone-Retry: HTTP-Client nicht erstellbar ({}), {} Tombstone(s) bleiben",
-                e,
-                rows.len()
+                "Tombstone-Retry: HTTP-Client nicht erstellbar, {} Tombstone(s) bleiben: {}",
+                rows.len(),
+                e
             );
             return Ok(rows.len());
         }
@@ -4610,25 +4618,20 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
 
         let absolute_url = match caldav::client::resolve_url(&calendar_url, &href) {
             Ok(u) => u,
-            Err(e) => {
+            Err(_) => {
                 log::warn!(
-                    "Tombstone-Retry: href von {} nicht aufloesbar ({}), Tombstone bleibt",
-                    uid,
-                    e
+                    "Tombstone-Retry: href von {} nicht aufloesbar, Tombstone bleibt",
+                    uid
                 );
                 remaining += 1;
                 continue;
             }
         };
         if !tombstone_host_matches(&server_url, &absolute_url) {
-            let foreign_host = reqwest::Url::parse(&absolute_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_default();
             log::warn!(
-                "Tombstone-Retry: href von {} zeigt auf fremden Host '{}', Tombstone bleibt",
+                "Tombstone-Retry: href von {} zeigt auf fremden Host, Tombstone bleibt: {}",
                 uid,
-                foreign_host
+                crate::logging::url_for_log(&absolute_url)
             );
             remaining += 1;
             continue;
@@ -4662,12 +4665,12 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
                     );
                     remaining += 1;
                 } else {
-                    log::info!("Tombstone-Retry: iCloud-Quelle geloescht: {}", absolute_url);
+                    log::info!("Tombstone-Retry: iCloud-Quelle geloescht: {}", uid);
                 }
             }
             Err(e) => {
                 log::warn!(
-                    "Tombstone-Retry: DELETE von {} fehlgeschlagen ({}), Tombstone bleibt",
+                    "Tombstone-Retry: DELETE von {} fehlgeschlagen, Tombstone bleibt: {}",
                     uid,
                     e
                 );
@@ -9557,6 +9560,11 @@ mod tests {
         /// G-08-3: Status fuer REPORT-Requests. Default 207 (Erfolg); jeder andere
         /// Status liefert den Body "boom" und macht `caldav_request` zu Err.
         report_status: u16,
+        /// SEC-08: Body der PROPFIND- und REPORT-Fehler. Default "boom".
+        error_body: String,
+        /// SEC-08: Status und Body fuer PUT. Default 405 ohne Body.
+        put_status: u16,
+        put_body: String,
     }
 
     /// Minimaler HTTP/1.1-Server (nur std, keine neue Abhaengigkeit): PROPFIND ->
@@ -9582,6 +9590,9 @@ mod tests {
                 delete_status: 405,
                 cancel_on_delete: None,
                 report_status: 207,
+                error_body: "boom".to_string(),
+                put_status: 405,
+                put_body: String::new(),
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let (req2, state2, stop2) = (requests.clone(), state.clone(), stop.clone());
@@ -9644,11 +9655,12 @@ mod tests {
                                         ),
                                     )
                                 }
-                                "PROPFIND" => (st.propfind_status, "boom".to_string()),
+                                "PROPFIND" => (st.propfind_status, st.error_body.clone()),
                                 "REPORT" if st.report_status == 207 => {
                                     (207u16, st.report_body.clone())
                                 }
-                                "REPORT" => (st.report_status, "boom".to_string()),
+                                "REPORT" => (st.report_status, st.error_body.clone()),
+                                "PUT" => (st.put_status, st.put_body.clone()),
                                 "DELETE" => {
                                     if let Some(flag) = &st.cancel_on_delete {
                                         flag.store(true, Ordering::SeqCst);
@@ -9711,6 +9723,16 @@ mod tests {
 
         fn set_report_status(&self, status: u16) {
             self.state.lock().unwrap().report_status = status;
+        }
+
+        fn set_error_body(&self, body: &str) {
+            self.state.lock().unwrap().error_body = body.to_string();
+        }
+
+        fn set_put(&self, status: u16, body: &str) {
+            let mut state = self.state.lock().unwrap();
+            state.put_status = status;
+            state.put_body = body.to_string();
         }
 
         fn set_report(&self, entries: &[(&str, &str)]) {
@@ -20300,5 +20322,485 @@ mod tests {
                 Some("Es ist kein Kalender-Konto verbunden.")
             );
         });
+    }
+
+    // ----- SEC-08 / D-14 / D-15: Der CalDAV-Weg schreibt keine Inhalte ins Log -----
+
+    /// Fehlertext eines Servers mit Titel und E-Mail-Adresse.
+    const SEC08_SERVER_TEXT: &str = "Geheimer Servertext zu Geheimer Gig an geheim@example.org";
+
+    /// VEVENT in 30 Tagen; `uid = None` ergibt einen Eintrag ohne UID.
+    fn sec08_vevent(uid: Option<&str>, summary: &str) -> String {
+        let start = chrono::Utc::now() + chrono::Duration::days(30);
+        let fmt = |d: chrono::DateTime<chrono::Utc>| d.format("%Y%m%dT%H%M%SZ").to_string();
+        let uid = uid.map(|u| format!("UID:{u}\r\n")).unwrap_or_default();
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+             {uid}DTSTAMP:20260101T000000Z\r\nDTSTART:{}\r\nDTEND:{}\r\nSUMMARY:{summary}\r\n\
+             LOCATION:Geheimer Ort\r\nDESCRIPTION:Geheime Beschreibung\r\n\
+             END:VEVENT\r\nEND:VCALENDAR",
+            fmt(start),
+            fmt(start + chrono::Duration::hours(2)),
+        )
+    }
+
+    /// Nicht lesbarer Eintrag: der Parserfehler zitiert die Zeile.
+    fn sec08_broken(uid: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nGeheimer Muell ohne Ende")
+    }
+
+    async fn sec08_count(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+    }
+
+    /// Kalenderauswahl, Sync mit Auto-Import, Push, Sperrtermine und DELETE
+    /// gegen den Fake-Server. Prueft nebenbei, dass die Inhalte wirklich
+    /// ankommen und die Meldungen der Oberflaeche sie behalten (D-15).
+    async fn sec08_sync_flow() {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        insert_member(&pool, 7, "Zacharias Quastenflosser").await;
+        insert_member(&pool, 8, "Zora Quandt").await;
+        seed_caldav_settings(&pool, &fake).await;
+        sqlx::query("UPDATE settings SET caldav_password = 'Passwort-Geheim' WHERE id = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let cancel = no_cancel();
+
+        // Auswahl beider Kalender samt erstem Sync und Auto-Import.
+        let gig = sec08_vevent(Some("ev-gig"), "Geheimer Gig");
+        let gig2 = sec08_vevent(Some("ev-gig2"), "Geheimer Zweitgig");
+        let broken = sec08_broken("ev-kaputt");
+        fake.set_report_raw(&[("ev-gig", &gig), ("ev-gig2", &gig2), ("ev-kaputt", &broken)]);
+        select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/privatkalender-geheim/",
+            "Kalendername Geheim",
+        )
+        .await
+        .expect("Terminkalender");
+        select_caldav_blocker_calendar_inner(&pool, "/sperrkalender-geheim/", "Sperrname Geheim")
+            .await
+            .expect("Sperrkalender");
+        assert_eq!(
+            sec08_count(
+                &pool,
+                "SELECT COUNT(*) FROM events WHERE title = 'Geheimer Gig'"
+            )
+            .await,
+            1,
+            "Auto-Import"
+        );
+
+        // Eigene Termine; die weitergeleiteten oben gehen nicht in den Push.
+        let own_start = berlin(chrono::Utc::now() + chrono::Duration::days(20));
+        let own_end = berlin(chrono::Utc::now() + chrono::Duration::days(21));
+        for (id, title) in [(101, "Geheimer Auftritt"), (102, "Geheime Probe")] {
+            insert_event(&pool, id, "CONFIRMED", title, &own_start, &own_end, 0).await;
+        }
+
+        // Push: erst 405, dann 201.
+        fake.set_put(405, SEC08_SERVER_TEXT);
+        let pushed = push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push mit 405");
+        assert!(
+            pushed
+                .errors
+                .iter()
+                .any(|e| e.contains("Geheimer Servertext")),
+            "{:?}",
+            pushed.errors
+        );
+        fake.set_put(201, "");
+        let pushed = push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push mit 201");
+        assert_eq!(pushed.pushed, 2, "{:?}", pushed.errors);
+
+        // Sperrtermin-Pull: Kuerzel, unbekannte Titel ueber der Warnungsgrenze,
+        // ein Eintrag ohne UID und ein nicht lesbarer.
+        let mut entries = vec![
+            (
+                "b-zq".to_string(),
+                sec08_vevent(Some("b-zq"), "ZQ Geheimer Urlaub"),
+            ),
+            ("b-kaputt".to_string(), sec08_broken("b-kaputt")),
+            (
+                "ohne-uid".to_string(),
+                sec08_vevent(None, "Geheim ohne Kennung"),
+            ),
+        ];
+        for i in 0..=crate::commands::blockers::MAX_WARNINGS_PER_FEED {
+            let uid = format!("b-{i}");
+            let data = sec08_vevent(Some(&uid), &format!("XY Geheime Sache {i}"));
+            entries.push((uid, data));
+        }
+        let raw: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(id, data)| (id.as_str(), data.as_str()))
+            .collect();
+        fake.set_report_raw(&raw);
+        let pulled = sync_caldav_blockers_inner(&pool, &cancel)
+            .await
+            .expect("Sperrtermin-Pull");
+        assert!(
+            pulled.warnings.iter().any(|w| w.contains("Geheime Sache")),
+            "{:?}",
+            pulled.warnings
+        );
+
+        // Sperrtermin-Push: erst 405, dann 201.
+        let start = berlin(chrono::Utc::now() + chrono::Duration::days(40));
+        let end = berlin(chrono::Utc::now() + chrono::Duration::days(41));
+        for member in [7i64, 8] {
+            sqlx::query(
+                "INSERT INTO blockers (member_id, title, start_at, end_at) \
+                 VALUES (?, 'Geheimer Sperrgrund', ?, ?)",
+            )
+            .bind(member)
+            .bind(&start)
+            .bind(&end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        fake.set_put(405, SEC08_SERVER_TEXT);
+        push_blockers_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Blocker-Push mit 405");
+        fake.set_put(201, "");
+        push_blockers_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Blocker-Push mit 201");
+
+        // Abrufe scheitern mit 500 und einem Text mit Titel und Adresse.
+        fake.set_error_body(SEC08_SERVER_TEXT);
+        fake.set_report_status(500);
+        let mut pending = Vec::new();
+        let failed = sync_caldav_run_at(&pool, &cancel, chrono::Utc::now(), &mut pending).await;
+        let Err(error) = failed else {
+            panic!("REPORT 500 muss scheitern");
+        };
+        let message = error.to_string();
+        assert!(message.contains("Geheimer Servertext"), "{message}");
+        let selected = select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/zweitkalender-geheim/",
+            "Zweitname Geheim",
+        )
+        .await
+        .expect("Auswahl trotz 500");
+        let warning = selected.sync_warning.expect("Warnung");
+        assert!(warning.contains("Geheimer Servertext"), "{warning}");
+        fake.set_propfind_status(500);
+        assert!(sync_caldav_blockers_inner(&pool, &cancel).await.is_err());
+
+        // Kaputtes XML: Der Parserfehler zitiert Elementnamen der Antwort.
+        fake.set_propfind_status(207);
+        fake.set_report_status(207);
+        fake.state.lock().unwrap().report_body = "<d:multistatus><d:a></d:b geheimtag>".to_string();
+        let selected = select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/drittkalender-geheim/",
+            "Drittname Geheim",
+        )
+        .await
+        .expect("Auswahl trotz kaputtem XML");
+        let warning = selected.sync_warning.expect("Warnung");
+        assert!(warning.contains("geheimtag"), "{warning}");
+
+        // DELETE: Kopie eines abgesagten Termins und eine Quell-Kopie.
+        fake.set_report_raw(&[]);
+        select_caldav_calendar_inner(
+            &pool,
+            &cancel,
+            "/privatkalender-geheim/",
+            "Kalendername Geheim",
+        )
+        .await
+        .expect("zurueck zum ersten Kalender");
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push nach Wechsel");
+        sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 101")
+            .execute(&pool)
+            .await
+            .unwrap();
+        fake.set_delete_status(405);
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Orphan-DELETE mit 405");
+        fake.set_delete_status(204);
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Orphan-DELETE mit 204");
+        sqlx::query(
+            "INSERT INTO caldav_source_tombstones (icloud_uid, href) \
+             VALUES ('ev-weg', '/privatkalender-geheim/ev-weg.ics')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retry_source_tombstones(&pool).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn sec08_caldav_sync_log_is_clean() {
+        use crate::logging::log_scan;
+        if log_scan::child_logger() {
+            block_on(sec08_sync_flow());
+            return;
+        }
+        let log = log_scan::run_in_child(
+            "commands::caldav::tests::sec08_caldav_sync_log_is_clean",
+            &[],
+        );
+
+        let lower = log.to_lowercase();
+        let leaks: Vec<&str> = lower
+            .lines()
+            .filter(|line| {
+                [
+                    "geheim",
+                    "quastenflosser",
+                    "quandt",
+                    "zacharias",
+                    "zora",
+                    "zq",
+                    "kalender-",
+                    "/cal/",
+                    ".ics",
+                ]
+                .iter()
+                .any(|secret| line.contains(secret))
+            })
+            .collect();
+        assert!(leaks.is_empty(), "Inhalte im Log:\n{}", leaks.join("\n"));
+
+        // Je Abschnitt mindestens eine Zeile, mit IDs und Statuscodes.
+        for expected in [
+            "] Kalender ausgewaehlt\n",
+            "Blocker-Kalender ausgewaehlt",
+            "CalDAV Sync gestartet",
+            "ICS-Parse fehlgeschlagen",
+            "Auto-Import: 2 neue",
+            "Push Event ",
+            "CalDAV PUT-Fehler 405",
+            "CalDAV Blocker-Sync: Eintrag b-kaputt uebersprungen",
+            "Blocker-Warnung unterdrueckt",
+            "Kuerzel-Kollision",
+            "Push Segment ",
+            "CalDAV-Fehler 500",
+            "initialer Sync fehlgeschlagen",
+            "CalDAV Loesche event ",
+            "CalDAV DELETE erfolgreich (Status 204",
+            "Tombstone-Retry: iCloud-Quelle geloescht",
+        ] {
+            assert!(
+                log.replace("\r\n", "\n").contains(expected),
+                "fehlt im Log: {expected}\n{log}"
+            );
+        }
+    }
+
+    /// Namen, deren Wert Inhalte traegt und die deshalb in keinem Log-Argument
+    /// stehen duerfen (ausser in `url_for_log(…)` oder als `.len()`).
+    const SEC08_FORBIDDEN: &[&str] = &[
+        "title",
+        "name",
+        "names",
+        "member_names",
+        "members",
+        "initials",
+        "initials_map",
+        "summary",
+        "location",
+        "description",
+        "calendar_name",
+        "calendar_path",
+        "body",
+        "text",
+        "data",
+        "ics",
+        "ics_body",
+        "ics_data",
+        "href",
+        "href_val",
+        "current_href",
+        "current_data",
+        "url",
+        "resource_url",
+        "absolute_url",
+        "caldav_url",
+        "calendar_url",
+        "calendar_home_url",
+        "principal_path",
+        "foreign_host",
+        "ident",
+        "skipped",
+        "msg",
+        "message",
+        "reason",
+        "entity",
+    ];
+
+    /// Verbotene Bezeichner in den Argumenten eines Log-Aufrufs.
+    fn sec08_violations(source: &str) -> Vec<(usize, String)> {
+        let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+        let mut violations = Vec::new();
+        for call in crate::logging::log_scan::calls(source) {
+            for arg in call.args.iter().chain(call.inline.iter()) {
+                // Zeichenketten und `url_for_log(…)` herausnehmen.
+                let mut code = String::new();
+                let mut chars = arg.chars();
+                while let Some(c) = chars.next() {
+                    if c != '"' {
+                        code.push(c);
+                        continue;
+                    }
+                    while let Some(inner) = chars.next() {
+                        if inner == '\\' {
+                            chars.next();
+                        } else if inner == '"' {
+                            break;
+                        }
+                    }
+                }
+                while let Some(at) = code.find("url_for_log(") {
+                    let mut depth = 0usize;
+                    let mut end = code.len();
+                    for (i, c) in code.char_indices().skip(at) {
+                        if c == '(' {
+                            depth += 1;
+                        } else if c == ')' {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = i + 1;
+                                break;
+                            }
+                        }
+                    }
+                    code.replace_range(at..end, " ");
+                }
+                // `x.len()` ist eine Zahl: Empfaenger und Methode zaehlen nicht.
+                while let Some(at) = code.find(".len()") {
+                    let start = code[..at]
+                        .rfind(|c: char| !is_ident(c))
+                        .map_or(0, |i| i + 1);
+                    code.replace_range(start..at + ".len()".len(), " ");
+                }
+                for token in code.split(|c: char| !is_ident(c)) {
+                    if SEC08_FORBIDDEN.contains(&token) {
+                        violations.push((call.line, token.to_string()));
+                    }
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn sec08_caldav_log_sources_are_clean() {
+        // Selbsttest: jedes Verbot schlaegt an, als Argument und im Formattext.
+        for name in SEC08_FORBIDDEN {
+            for source in [
+                format!("fn f() {{ log::info!(\"x {{}}\", {name}); }}"),
+                format!("fn f() {{ log::debug!(\"x {{{name}:?}}\"); }}"),
+                format!("fn f() {{ log::warn!(\"x {{}}\", a.{name}.clone()); }}"),
+            ] {
+                assert!(!sec08_violations(&source).is_empty(), "{source}");
+            }
+        }
+        let allowed = "fn f() { log::info!(\"{} {} {} {}\", url_for_log(&resource_url), \
+                       ics_body.len(), a.names.len(), if x { \"name\" } else { \"body\" }); }";
+        assert_eq!(sec08_violations(allowed), Vec::new());
+
+        for (file, source) in [
+            ("caldav/client.rs", include_str!("../caldav/client.rs")),
+            ("caldav/xml.rs", include_str!("../caldav/xml.rs")),
+            ("caldav/push.rs", include_str!("../caldav/push.rs")),
+            ("commands/caldav.rs", include_str!("caldav.rs")),
+            ("commands/events.rs", include_str!("events.rs")),
+        ] {
+            assert!(
+                !crate::logging::log_scan::calls(source).is_empty(),
+                "{file}: keine Log-Aufrufe gefunden"
+            );
+            assert_eq!(sec08_violations(source), Vec::new(), "{file}");
+        }
+    }
+
+    /// Termin anlegen und die gepushte Kopie loeschen: erst gescheitert, dann
+    /// bestaetigt.
+    async fn sec08_event_commands_flow() {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        let cancel = no_cancel();
+        let start = berlin(chrono::Utc::now() + chrono::Duration::days(20));
+        let end = berlin(chrono::Utc::now() + chrono::Duration::days(21));
+        let id = create_event_inner(
+            &pool,
+            "Geheimer Auftritt".to_string(),
+            start,
+            end,
+            Some("Geheimer Ort".to_string()),
+            Some("Geheime Beschreibung".to_string()),
+            None,
+            false,
+            "Gig".to_string(),
+            "TENTATIVE".to_string(),
+            Vec::new(),
+        )
+        .await
+        .expect("Termin anlegen");
+        fake.set_put(201, "");
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push");
+        // Der Fake spricht http; nur ein relativer href kommt durch resolve_url.
+        sqlx::query("UPDATE caldav_push_log SET caldav_href = '/privatpfad-geheim/termin.ics'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (status, removed) in [(405, false), (204, true)] {
+            fake.set_delete_status(status);
+            assert_eq!(
+                crate::commands::events::try_delete_pushed_event_copy(&pool, id)
+                    .await
+                    .unwrap(),
+                removed
+            );
+        }
+    }
+
+    #[test]
+    fn sec08_caldav_event_commands_log_is_clean() {
+        use crate::logging::log_scan;
+        if log_scan::child_logger() {
+            block_on(sec08_event_commands_flow());
+            return;
+        }
+        let log = log_scan::run_in_child(
+            "commands::caldav::tests::sec08_caldav_event_commands_log_is_clean",
+            &[],
+        );
+        let lower = log.to_lowercase();
+        for secret in ["geheim", "privatpfad", ".ics"] {
+            assert!(!lower.contains(secret), "{secret} im Log:\n{log}");
+        }
+        for expected in [
+            "Event erstellt: 1 (Gig)",
+            "Loeschung in iCloud steht aus",
+            "CalDAV DELETE-Fehler 405",
+            "Gepushtes Event von iCloud geloescht (Event 1)",
+        ] {
+            assert!(log.contains(expected), "fehlt im Log: {expected}\n{log}");
+        }
     }
 }
