@@ -399,9 +399,10 @@ pub(crate) async fn fetch_feed_pinned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tauri::async_runtime::block_on(fut)
@@ -768,5 +769,164 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0], ("https://hop-one.test/start".to_string(), ip_one));
         assert_eq!(log[1], ("https://hop-two.test/final".to_string(), ip_two));
+    }
+
+    // -- SEC-01: Prüfung, Pin und Anfrage sehen denselben Host ----------------
+
+    /// Schreibweisen, bei denen der Parser von reqwest die Authority vor dem
+    /// `@` beendet: Angefragt wird 127.0.0.1, nicht 8.8.8.8.
+    const HIDDEN_LOOPBACK_URLS: [&str; 3] = [
+        "https://127.0.0.1#@8.8.8.8/x",
+        "https://127.0.0.1?@8.8.8.8/x",
+        "https://127.0.0.1\\@8.8.8.8/x",
+    ];
+
+    #[test]
+    fn sec01_validator_rejects_hidden_loopback_host() {
+        for url in HIDDEN_LOOPBACK_URLS {
+            let result = block_on(validate_public_feed_url_pinned(url));
+            assert!(result.is_err(), "{url} muss abgelehnt werden: {result:?}");
+        }
+        // Gegenprobe; IP-Literale brauchen kein DNS.
+        assert_eq!(
+            block_on(validate_public_feed_url_pinned("https://8.8.8.8/x")),
+            Ok(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+        );
+    }
+
+    #[test]
+    fn sec01_redirect_target_is_validated_with_same_parser() {
+        for target in HIDDEN_LOOPBACK_URLS {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = calls.clone();
+
+            let validate = |url: String| async move { validate_public_feed_url_pinned(&url).await };
+            // Ab dem zweiten Aufruf 200: Nur eine Ablehnung des Ziels führt zu Err.
+            let transport = move |_req: HopRequest| {
+                let first = calls_clone.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    Ok::<_, HopError>(HopResponse {
+                        status: if first { 302 } else { 200 },
+                        location: first.then(|| target.to_string()),
+                        body: (!first).then_some(200u16),
+                    })
+                }
+            };
+
+            let result = block_on(fetch_with_hops("https://8.8.8.8/a", &validate, &transport));
+
+            assert!(result.is_err(), "Ziel {target} muss abgelehnt werden");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "kein Request an das Ziel {target}"
+            );
+        }
+    }
+
+    /// Lokaler Listener, der jede Verbindung sofort schließt und ihre
+    /// Gegenstelle meldet.
+    fn closing_listener() -> (SocketAddr, mpsc::Receiver<Option<SocketAddr>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let peer = stream.peer_addr().ok();
+                drop(stream);
+                if sender.send(peer).is_err() {
+                    break;
+                }
+            }
+        });
+        (address, receiver)
+    }
+
+    fn hop_to_loopback(url: String) -> Result<HopResponse<reqwest::Response>, HopError> {
+        let request = HopRequest {
+            url,
+            pinned_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        block_on(real_hop_transport(request, None))
+    }
+
+    // Regressionsschutz: Der Schlüssel des Pins muss zum Host der Anfrage passen,
+    // auch bei Großbuchstaben. `.invalid` löst ohne Pin nirgends auf.
+    #[test]
+    fn sec01_pin_uses_parsed_host() {
+        let (address, connections) = closing_listener();
+
+        let result = hop_to_loopback(format!("https://PinTest.invalid:{}/", address.port()));
+
+        assert!(result.is_err(), "der Listener spricht kein TLS");
+        connections
+            .recv_timeout(Duration::from_secs(5))
+            .expect("die Anfrage muss beim gepinnten Ziel ankommen");
+    }
+
+    /// Trägt im Kindprozess den geschlossenen Zielport.
+    const PROXY_CHILD_ENV: &str = "BANDCAL_SEC01_PROXY_CHILD";
+
+    /// Hilfstest für `sec01_feed_client_ignores_proxy`; ohne Kennvariable kehrt
+    /// er sofort zurück.
+    #[test]
+    fn sec01_proxy_child_helper() {
+        let Ok(port) = std::env::var(PROXY_CHILD_ENV) else {
+            return;
+        };
+        let result = hop_to_loopback(format!("https://proxytest.invalid:{port}/"));
+        assert!(result.is_err(), "am Zielport hört niemand");
+    }
+
+    // Ein Proxy löst den Namen selbst auf und umgeht damit Pin und Prüfung. Die
+    // Proxy-Variable wird nur in einem Kindprozess gesetzt, weil sie prozessweit
+    // gilt.
+    #[test]
+    fn sec01_feed_client_ignores_proxy() {
+        let (proxy, connections) = closing_listener();
+        let closed_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "net_safety::tests::sec01_proxy_child_helper",
+            "--nocapture",
+        ]);
+        // Erst entfernen, dann setzen: Unter Windows gilt Groß- und
+        // Kleinschreibung bei Variablennamen nicht.
+        for name in ["ALL_PROXY", "NO_PROXY", "HTTPS_PROXY", "REQUEST_METHOD"] {
+            child.env_remove(name);
+        }
+        let output = child
+            .env(PROXY_CHILD_ENV, closed_port.to_string())
+            .env("HTTPS_PROXY", format!("http://{proxy}"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "Kindprozess fehlgeschlagen: {stdout}"
+        );
+        // Null gefundene Tests enden ebenfalls erfolgreich.
+        assert!(
+            stdout.contains("1 passed"),
+            "Hilfstest lief nicht: {stdout}"
+        );
+
+        // Die eigene Verbindung kommt als letzte an; alles davor war das Kind.
+        let sentinel = TcpStream::connect(proxy).unwrap();
+        let sentinel_address = Some(sentinel.local_addr().unwrap());
+        let mut proxy_connections = 0;
+        while connections
+            .recv_timeout(Duration::from_secs(5))
+            .expect("die eigene Verbindung muss ankommen")
+            != sentinel_address
+        {
+            proxy_connections += 1;
+        }
+        assert_eq!(proxy_connections, 0, "der Feed-Client nutzte den Proxy");
     }
 }
