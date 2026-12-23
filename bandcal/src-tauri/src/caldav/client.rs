@@ -9,6 +9,7 @@
 //! Uses custom HTTP methods (PROPFIND, REPORT) via `reqwest::Method::from_bytes`.
 
 use crate::feed_url::{same_origin, url_host, UrlHost};
+use crate::logging::url_for_log;
 use base64::Engine;
 use icalendar::{Calendar, CalendarComponent, Component, EventLike};
 use reqwest::Method;
@@ -209,8 +210,9 @@ pub async fn caldav_request(
     depth: &str,
 ) -> Result<String, CaldavError> {
     client.scope.check(url)?;
-    log::info!("CalDAV {} {} (Depth: {})", method, url, depth);
-    log::debug!("CalDAV Request-Body:\n{}", body);
+    // SEC-08 / D-14: Adresse nur gekuerzt, Anfrage und Antwort nur als Laenge.
+    log::info!("CalDAV {} {} (Depth: {})", method, url_for_log(url), depth);
+    log::debug!("CalDAV Request-Body: {} Bytes", body.len());
 
     let auth = auth_header(username, password);
 
@@ -224,8 +226,10 @@ pub async fn caldav_request(
         .send()
         .await
         .map_err(|e| {
-            log::error!("CalDAV-Anfrage fehlgeschlagen: {}", e);
-            CaldavError::Other(format!("CalDAV-Anfrage fehlgeschlagen: {}", e))
+            let meldung = format!("CalDAV-Anfrage fehlgeschlagen: {}", e);
+            // Der reqwest-Fehler nennt sonst die Adresse.
+            log::error!("CalDAV-Anfrage fehlgeschlagen: {}", e.without_url());
+            CaldavError::Other(meldung)
         })?;
 
     let status = response.status();
@@ -234,10 +238,6 @@ pub async fn caldav_request(
         .map_err(CaldavError::Other)?;
 
     log::info!("CalDAV Antwort: {} ({} Bytes)", status, text.len());
-    log::debug!(
-        "CalDAV Antwort-Body:\n{}",
-        text.chars().take(2000).collect::<String>()
-    );
 
     if status.as_u16() == 207 || status.is_success() {
         Ok(text)
@@ -245,7 +245,7 @@ pub async fn caldav_request(
         log::error!("CalDAV 401 -- App-Passwort ungueltig");
         Err(CaldavError::Unauthorized)
     } else {
-        log::error!("CalDAV-Fehler {}: {}", status, cap_error_body(&text));
+        log::error!("CalDAV-Fehler {} ({} Bytes Antwort)", status, text.len());
         Err(CaldavError::Other(format_request_error(status, &text)))
     }
 }
@@ -295,7 +295,10 @@ pub async fn discover(
     username: &str,
     password: &str,
 ) -> Result<DiscoveryResult, String> {
-    log::info!("CalDAV Discovery gestartet fuer {}", caldav_url);
+    log::info!(
+        "CalDAV Discovery gestartet fuer {}",
+        url_for_log(caldav_url)
+    );
 
     // H-5: never send Basic-Auth credentials over a non-HTTPS URL. The first
     // PROPFIND below carries the iCloud app-specific password; a typo'd or
@@ -354,9 +357,8 @@ pub async fn discover(
     validate_discovered_url(caldav_url, &calendar_home_url)?;
 
     log::info!(
-        "CalDAV Discovery erfolgreich: principal={}, home={}",
-        principal_path,
-        calendar_home_url
+        "CalDAV Discovery erfolgreich: home={}",
+        url_for_log(&calendar_home_url)
     );
 
     Ok(DiscoveryResult {
@@ -567,8 +569,8 @@ pub async fn fetch_events(
                 }
                 None => {
                     log::warn!(
-                        "iCloud-Eintrag uebersprungen (kein VEVENT parsebar): href={}, data_len={}",
-                        entry.href,
+                        "iCloud-Eintrag {} uebersprungen (kein VEVENT parsebar): data_len={}",
+                        entry.uid.as_deref().unwrap_or("ohne UID"),
                         entry.ics.len()
                     );
                 }
@@ -597,16 +599,21 @@ pub async fn fetch_events(
 // ICS Parsing Helper
 // ---------------------------------------------------------------------------
 
+/// SEC-08 / D-14: Ursache eines abgelehnten ICS-Eintrags fuers Log. Der
+/// Parserfehler selbst zitiert Kalenderzeilen und darf dort nie hin; die
+/// Meldungen der Vorpruefung enthalten nur Zahlen.
+pub(crate) fn ics_reject_for_log(ics: &str, max_bytes: usize) -> String {
+    crate::ics_guard::check_ics_limits(ics, max_bytes)
+        .err()
+        .unwrap_or_else(|| "Syntaxfehler".to_string())
+}
+
 /// Parse a single VCALENDAR/VEVENT ICS string into an `ICloudEvent`.
 ///
 /// Uses the `icalendar` crate's parser (same approach as blockers.rs feed sync).
 /// Extracts SUMMARY, DTSTART, DTEND, LOCATION, DESCRIPTION, UID.
 fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
-    log::debug!(
-        "parse_ics_event: input ({} bytes): {}",
-        ics_data.len(),
-        ics_data.chars().take(200).collect::<String>()
-    );
+    log::debug!("parse_ics_event: input ({} bytes)", ics_data.len());
 
     // SEC-02/D-09/D-11: Tiefen-/Groessen-Vorpruefung vor dem rekursiven Parser;
     // Err zaehlt als uebersprungen (None) und greift in die Loeschsperre.
@@ -615,11 +622,12 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
     let calendar: Calendar =
         match crate::ics_guard::parse_calendar_checked(ics_data, MAX_HTTP_BODY_BYTES) {
             Ok(cal) => cal,
-            Err(e) => {
+            Err(_) => {
+                let ursache = ics_reject_for_log(ics_data, MAX_HTTP_BODY_BYTES);
                 log::warn!(
-                    "ICS-Parse fehlgeschlagen: {} -- Daten: {}",
-                    e,
-                    ics_data.chars().take(300).collect::<String>()
+                    "ICS-Parse fehlgeschlagen ({} Bytes): {}",
+                    ics_data.len(),
+                    ursache
                 );
                 return None;
             }
@@ -884,8 +892,8 @@ pub async fn caldav_put(
     etag: Option<&str>,
 ) -> Result<Option<String>, String> {
     client.scope.check(resource_url)?;
-    log::info!("CalDAV PUT {}", resource_url);
-    log::debug!("CalDAV PUT Body:\n{}", ics_body);
+    log::info!("CalDAV PUT {}", url_for_log(resource_url));
+    log::debug!("CalDAV PUT Body: {} Bytes", ics_body.len());
 
     let auth = auth_header(username, password);
 
@@ -954,6 +962,11 @@ pub async fn caldav_put(
         let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
             .unwrap_or_else(|_| "Keine Details".to_string());
+        log::warn!(
+            "CalDAV PUT-Fehler {} ({} Bytes Antwort)",
+            status,
+            text.len()
+        );
         Err(format_put_error(status, &text))
     }
 }
@@ -973,7 +986,7 @@ pub async fn caldav_delete(
     etag: Option<&str>,
 ) -> Result<(), String> {
     client.scope.check(resource_url)?;
-    log::info!("CalDAV DELETE {}", resource_url);
+    log::info!("CalDAV DELETE {}", url_for_log(resource_url));
 
     let auth = auth_header(username, password);
 
@@ -1026,6 +1039,11 @@ pub async fn caldav_delete(
         let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
             .unwrap_or_else(|_| "Keine Details".to_string());
+        log::warn!(
+            "CalDAV DELETE-Fehler {} ({} Bytes Antwort)",
+            status,
+            text.len()
+        );
         Err(format_delete_error(status, &text))
     }
 }

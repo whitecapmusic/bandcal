@@ -1130,7 +1130,11 @@ async fn pull_and_reconcile_events(
             raw_count - parsed_count,
             raw_count
         );
-        log::warn!("{}", msg);
+        log::warn!(
+            "CalDAV: Loesch-Erkennung ausgesetzt, {} von {} Eintraegen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        );
         Some(msg)
     } else {
         None
@@ -1572,16 +1576,15 @@ async fn pull_and_reconcile_events(
                                     {
                                         Ok(_) => {
                                             log::info!(
-                                                "Zombie cascade: Y@bandcal-Mirror auf iCloud geloescht fuer Event {} ({})",
-                                                ev_id,
-                                                absolute_url
+                                                "Zombie cascade: Y@bandcal-Mirror auf iCloud geloescht fuer Event {}",
+                                                ev_id
                                             );
                                         }
                                         Err(e) => {
                                             // Soft-Error: Sync laeuft weiter, push_log
                                             // bleibt fuer naechsten Versuch.
                                             log::warn!(
-                                                "Zombie cascade: CalDAV-DELETE Y@bandcal fuer Event {} fehlgeschlagen ({}), push_log bleibt erhalten",
+                                                "Zombie cascade: CalDAV-DELETE Y@bandcal fuer Event {} fehlgeschlagen, push_log bleibt erhalten: {}",
                                                 ev_id,
                                                 e
                                             );
@@ -1589,11 +1592,11 @@ async fn pull_and_reconcile_events(
                                         }
                                     }
                                 }
-                                Err(e) => {
+                                Err(_) => {
+                                    // Der Fehlertext von resolve_url nennt den href.
                                     log::warn!(
-                                        "Zombie cascade: resolve_url fuer Event {} fehlgeschlagen ({}), push_log bleibt erhalten",
-                                        ev_id,
-                                        e
+                                        "Zombie cascade: href von Event {} nicht aufloesbar, push_log bleibt erhalten",
+                                        ev_id
                                     );
                                     remote_delete_ok = false;
                                 }
@@ -1973,7 +1976,7 @@ pub(crate) async fn sync_caldav_run_at(
             Ok(ctag) => ctag,
             Err(e) => {
                 log::warn!(
-                    "CalDAV Sync: CTag-Abfrage fehlgeschlagen ({}), voller Pull",
+                    "CalDAV Sync: CTag-Abfrage fehlgeschlagen, voller Pull: {}",
                     e
                 );
                 None
@@ -2298,7 +2301,7 @@ async fn import_one_candidate(
     db: &sqlx::SqlitePool,
     account: &str,
     member_ids: &[i64],
-    (icloud_event_id, title): &(i64, String),
+    (icloud_event_id, _): &(i64, String),
 ) -> bool {
     let result: Result<bool> = async {
         let mut tx = db.begin().await?;
@@ -2312,8 +2315,8 @@ async fn import_one_candidate(
         if created.is_none() {
             tx.rollback().await?;
             log::info!(
-                "Auto-Import: '{}' uebersprungen, inzwischen vergeben, gesperrt oder weg",
-                title
+                "Auto-Import: iCloud-Termin {} uebersprungen, inzwischen vergeben, gesperrt oder weg",
+                icloud_event_id
             );
             return Ok(false);
         }
@@ -2323,7 +2326,11 @@ async fn import_one_candidate(
     .await;
 
     result.unwrap_or_else(|e| {
-        log::warn!("Auto-Import: '{}' fehlgeschlagen: {}", title, e);
+        log::warn!(
+            "Auto-Import: iCloud-Termin {} fehlgeschlagen: {}",
+            icloud_event_id,
+            e
+        );
         false
     })
 }
@@ -2593,12 +2600,6 @@ pub async fn select_caldav_calendar(
     calendar_path: String,
     calendar_name: String,
 ) -> Result<SelectCalendarResponse> {
-    log::info!(
-        "Kalender ausgewaehlt: {} ({})",
-        calendar_name,
-        calendar_path
-    );
-
     // M02/M06: Cancel-Flag unter dem Sync-Lock resetten, bevor der initiale Sync laeuft —
     // heilt das "stale true vom abgebrochenen Sync"-Problem.
     // D-11: lehnt sofort ab statt zu warten, wenn bereits ein Sync laeuft.
@@ -2656,6 +2657,7 @@ pub(crate) async fn select_caldav_calendar_inner(
     calendar_name: &str,
 ) -> Result<SelectCalendarResponse> {
     ensure_own_calendar_path(db, calendar_path).await?;
+    log::info!("Kalender ausgewaehlt");
     switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
@@ -2696,12 +2698,6 @@ pub async fn select_caldav_blocker_calendar(
     let _guard = state
         .try_begin_cancellable()
         .ok_or_else(|| AppError::Other(SYNC_RUNNING_MSG.to_string()))?;
-    log::info!(
-        "Blocker-Kalender ausgewaehlt: {} ({})",
-        calendar_name,
-        calendar_path
-    );
-
     select_caldav_blocker_calendar_inner(&state.db, &calendar_path, &calendar_name).await
 }
 
@@ -2713,6 +2709,7 @@ pub(crate) async fn select_caldav_blocker_calendar_inner(
     calendar_name: &str,
 ) -> Result<BlockerCleanupResponse> {
     ensure_own_calendar_path(db, calendar_path).await?;
+    log::info!("Blocker-Kalender ausgewaehlt");
     let old_path: String =
         sqlx::query_scalar("SELECT caldav_blocker_calendar_path FROM settings WHERE id = 1")
             .fetch_one(db)
@@ -3120,11 +3117,16 @@ fn merge_blocker_entries(
             crate::ics_guard::MAX_ICS_ENTRY_BYTES,
         ) {
             Ok(c) => c,
-            Err(reason) => {
+            Err(_) => {
+                let ursache = caldav::client::ics_reject_for_log(
+                    &entry.ics,
+                    crate::ics_guard::MAX_ICS_ENTRY_BYTES,
+                );
+                // Ins Log nur die UID, nie den href-Ersatz aus `ident`.
                 log::warn!(
                     "CalDAV Blocker-Sync: Eintrag {} uebersprungen: {}",
-                    ident,
-                    reason
+                    skip_uid.as_deref().unwrap_or("ohne UID"),
+                    ursache
                 );
                 record_skip(ident);
                 continue;
@@ -3153,7 +3155,7 @@ fn merge_blocker_entries(
         } else {
             log::warn!(
                 "CalDAV Blocker-Sync: Eintrag {} ohne VEVENT mit UID uebersprungen",
-                ident
+                skip_uid.as_deref().unwrap_or("ohne UID")
             );
             record_skip(ident);
         }
@@ -3228,7 +3230,11 @@ pub(crate) async fn ingest_blocker_events(
             raw_count - parsed_count,
             raw_count
         );
-        log::warn!("{}", msg);
+        log::warn!(
+            "CalDAV: Loesch-Erkennung ausgesetzt, {} von {} Eintraegen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        );
         Some(msg)
     } else {
         None
@@ -3265,24 +3271,19 @@ pub(crate) async fn ingest_blocker_events(
             .or_default()
             .push(*id);
     }
-    for (initials, ids) in &initials_map {
+    for ids in initials_map.values() {
         if ids.len() > 1 {
             log::warn!(
-                "CalDAV Blocker-Sync: Kuerzel-Kollision '{}' betrifft {} Mitglieder (IDs: {:?})",
-                initials,
+                "CalDAV Blocker-Sync: Kuerzel-Kollision betrifft {} Mitglieder (IDs: {:?})",
                 ids.len(),
                 ids
             );
         }
     }
     log::info!(
-        "CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen: {:?}",
+        "CalDAV Blocker-Sync: {} aktive Mitglieder, {} Kuerzel geladen",
         members.len(),
-        initials_map.len(),
-        initials_map
-            .iter()
-            .map(|(k, v)| format!("{}({})", k, v.len()))
-            .collect::<Vec<_>>()
+        initials_map.len()
     );
 
     let mut synced = 0usize;
@@ -3348,7 +3349,10 @@ pub(crate) async fn ingest_blocker_events(
                 if warned_titles.len() <= crate::commands::blockers::MAX_WARNINGS_PER_FEED {
                     warnings.push(message);
                 } else {
-                    log::warn!("Blocker-Warnung unterdrueckt: {message}");
+                    log::warn!(
+                        "Blocker-Warnung unterdrueckt: Instanz {} ohne Kuerzel-Match",
+                        occ.feed_uid
+                    );
                 }
             }
             continue;
@@ -3431,9 +3435,8 @@ pub(crate) async fn ingest_blocker_events(
         );
     } else if skipped_uidless > 0 {
         log::warn!(
-            "CalDAV Blocker-Sync: {} uebersprungene Eintraege ohne UID ({:?}) - Reconciliation-Cleanup uebersprungen",
-            skipped_uidless,
-            skipped
+            "CalDAV Blocker-Sync: {} uebersprungene Eintraege ohne UID - Reconciliation-Cleanup uebersprungen",
+            skipped_uidless
         );
     } else {
         match sqlx::query(CALDAV_BLOCKER_STALE_DELETE_SQL)
@@ -3520,7 +3523,7 @@ pub async fn sync_caldav_blockers_inner(
             Ok(ctag) => ctag,
             Err(e) => {
                 log::warn!(
-                    "CalDAV Blocker-Sync: CTag-Abfrage fehlgeschlagen ({}), voller Pull",
+                    "CalDAV Blocker-Sync: CTag-Abfrage fehlgeschlagen, voller Pull: {}",
                     e
                 );
                 None
@@ -3893,9 +3896,8 @@ async fn create_event_from_icloud_inner(
     mut fields: ForwardedEventFields,
 ) -> Result<i64> {
     log::info!(
-        "Event aus iCloud Event {} erstellt: {} ({})",
+        "Event aus iCloud Event {} erstellt ({})",
         icloud_event_id,
-        fields.title,
         fields.event_type
     );
 
@@ -4249,15 +4251,15 @@ pub(crate) async fn apply_icloud_changes_inner_at(
             // zuerst der Preflight (CANCEL-ICS baubar?), dann der Flip nur ueber
             // den gemeinsamen Helfer. Ein bereits abgesagter Termin liefert
             // `None` bzw. `Ok(false)`: kein Zaehler, keine Warnung.
-            if let Some(text) = cancel_preflight_error(db, bandcal_event_id).await? {
+            if let Some(grund) = cancel_preflight_error(db, bandcal_event_id).await? {
                 log::warn!(
                     "iCloud-Event geloescht, BandCal Event {} nicht abgesagt: {}",
                     bandcal_event_id,
-                    text
+                    grund
                 );
                 warnings.push(format!(
                     "Termin {} wurde nicht abgesagt (iCloud-Termin gelöscht): {}",
-                    bandcal_event_id, text
+                    bandcal_event_id, grund
                 ));
                 continue;
             }
@@ -4579,9 +4581,9 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
         }
         Err(e) => {
             log::warn!(
-                "Tombstone-Retry: CalDAV-Einstellungen nicht lesbar ({}), {} Tombstone(s) bleiben",
-                e,
-                rows.len()
+                "Tombstone-Retry: CalDAV-Einstellungen nicht lesbar, {} Tombstone(s) bleiben: {}",
+                rows.len(),
+                e
             );
             return Ok(rows.len());
         }
@@ -4594,9 +4596,9 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
         Ok(c) => c,
         Err(e) => {
             log::warn!(
-                "Tombstone-Retry: HTTP-Client nicht erstellbar ({}), {} Tombstone(s) bleiben",
-                e,
-                rows.len()
+                "Tombstone-Retry: HTTP-Client nicht erstellbar, {} Tombstone(s) bleiben: {}",
+                rows.len(),
+                e
             );
             return Ok(rows.len());
         }
@@ -4610,25 +4612,20 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
 
         let absolute_url = match caldav::client::resolve_url(&calendar_url, &href) {
             Ok(u) => u,
-            Err(e) => {
+            Err(_) => {
                 log::warn!(
-                    "Tombstone-Retry: href von {} nicht aufloesbar ({}), Tombstone bleibt",
-                    uid,
-                    e
+                    "Tombstone-Retry: href von {} nicht aufloesbar, Tombstone bleibt",
+                    uid
                 );
                 remaining += 1;
                 continue;
             }
         };
         if !tombstone_host_matches(&server_url, &absolute_url) {
-            let foreign_host = reqwest::Url::parse(&absolute_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_default();
             log::warn!(
-                "Tombstone-Retry: href von {} zeigt auf fremden Host '{}', Tombstone bleibt",
+                "Tombstone-Retry: href von {} zeigt auf fremden Host, Tombstone bleibt: {}",
                 uid,
-                foreign_host
+                crate::logging::url_for_log(&absolute_url)
             );
             remaining += 1;
             continue;
@@ -4662,12 +4659,12 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
                     );
                     remaining += 1;
                 } else {
-                    log::info!("Tombstone-Retry: iCloud-Quelle geloescht: {}", absolute_url);
+                    log::info!("Tombstone-Retry: iCloud-Quelle geloescht: {}", uid);
                 }
             }
             Err(e) => {
                 log::warn!(
-                    "Tombstone-Retry: DELETE von {} fehlgeschlagen ({}), Tombstone bleibt",
+                    "Tombstone-Retry: DELETE von {} fehlgeschlagen, Tombstone bleibt: {}",
                     uid,
                     e
                 );
@@ -20624,7 +20621,7 @@ mod tests {
         "msg",
         "message",
         "reason",
-        "r",
+        "entity",
     ];
 
     /// Verbotene Bezeichner in den Argumenten eines Log-Aufrufs.

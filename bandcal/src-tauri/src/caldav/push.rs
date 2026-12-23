@@ -11,6 +11,7 @@ use sqlx::Row;
 use std::hash::Hasher;
 
 use super::client::{self, CalDavClient};
+use crate::logging::url_for_log;
 
 // ---------------------------------------------------------------------------
 // Segment types and computation
@@ -78,13 +79,12 @@ pub fn detect_initials_collisions(member_names: &[String]) -> Vec<(String, Vec<S
             (initials, names)
         })
         .collect();
-    for (initials, names) in &collisions {
+    // SEC-08 / D-15: weder Kuerzel noch Namen ins Log, nur die Anzahl.
+    for (_, names) in &collisions {
         log::warn!(
-            "CalDAV Blocker-Push: Kuerzel-Kollision '{}' betrifft {} Mitglieder: {:?} \
+            "CalDAV Blocker-Push: Kuerzel-Kollision betrifft {} Mitglieder \
              — im gepushten ICS-Segment erscheinen sie zusammengefasst",
-            initials,
-            names.len(),
-            names
+            names.len()
         );
     }
     collisions
@@ -330,10 +330,9 @@ pub async fn push_single_segment(
     };
     let resource_url = format!("{}bandcal-segment-{}.ics", base, segment_hash);
     log::info!(
-        "Push Segment {} ({}) -> {}",
+        "Push Segment {} -> {}",
         segment_hash,
-        summary,
-        resource_url
+        url_for_log(&resource_url)
     );
 
     let etag: Option<String> = sqlx::query(
@@ -717,7 +716,7 @@ pub(crate) async fn push_event_ics(
         "Push Event {} (uid={}) -> {}",
         event.id,
         event.uid,
-        resource_url
+        url_for_log(&resource_url)
     );
 
     // Only fetch etag from push_log for conditional update
