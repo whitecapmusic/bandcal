@@ -1,7 +1,6 @@
 use crate::{
     commands::caldav::{
-        log_account_change, normalize_principal, normalize_stored_account_conn,
-        reset_for_account_change_conn,
+        log_account_change, normalize_stored_account_conn, reset_for_account_change_conn,
     },
     db::AppState,
     error::{AppError, Result},
@@ -579,13 +578,6 @@ pub(crate) async fn update_setting_guarded(
 /// dem Push-Log des alten Kontos. `key` muss aus den Identitäts-Armen von
 /// [`update_setting_inner`] stammen; Prüfungen wie HTTPS laufen davor.
 async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) -> Result<()> {
-    let is_principal = key == "caldav_principal_path";
-    let value = if is_principal {
-        normalize_principal(&value)
-    } else {
-        value
-    };
-
     let mut tx = db.begin().await?;
     // Der erste Zugriff schreibt, damit die Transaktion nicht zwischen Lesen und
     // Schreiben an einem anderen Schreiber scheitert.
@@ -602,11 +594,7 @@ async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) 
         .await?;
     normalize_stored_account_conn(&mut tx, &principal).await?;
 
-    let changed = if is_principal {
-        normalize_principal(&current) != value
-    } else {
-        current != value
-    };
+    let changed = current != value;
     let connected = connected == 1 || !principal.is_empty();
     let discarded = if changed && connected {
         Some(reset_for_account_change_conn(&mut tx).await?)
@@ -641,6 +629,18 @@ pub(crate) async fn update_setting_inner(
     log::info!("Einstellung geaendert: {}", key);
 
     match key {
+        // D-12: Adressen und Kalendername setzen nur Verbinden und Auswählen,
+        // sonst ließen sich Zugangsdaten an deren Prüfungen vorbei umleiten.
+        "caldav_server_url"
+        | "caldav_calendar_path"
+        | "caldav_principal_path"
+        | "caldav_calendar_name" => {
+            return Err(AppError::Other(
+                "Diese Einstellung wird beim Verbinden mit dem Kalender gesetzt und lässt sich \
+                 nicht direkt ändern."
+                    .to_string(),
+            ));
+        }
         // CRED-01/D-12: password fields MUST NOT go through the generic
         // unvalidated-text arm below -- every save on this key must write a
         // DPAPI ciphertext, never plaintext (RESEARCH.md Pitfall 6). D-11a:
@@ -727,8 +727,8 @@ pub(crate) async fn update_setting_inner(
             write_caldav_identity(db, key, value).await?;
         }
 
-        // Diese Schlüssel kennzeichnen wie `caldav_url` das Konto.
-        "caldav_username" | "caldav_server_url" | "caldav_principal_path" => {
+        // Der Benutzername kennzeichnet wie `caldav_url` das Konto.
+        "caldav_username" => {
             write_caldav_identity(db, key, value).await?;
         }
 
@@ -740,8 +740,6 @@ pub(crate) async fn update_setting_inner(
         | "band_name"
         | "band_logo"
         | "smtp_user"
-        | "caldav_calendar_path"
-        | "caldav_calendar_name"
         | "enabled_event_types" => {
             // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -4527,19 +4525,13 @@ mod tests {
     // --- INT-11 / D-12 / D-36: Kontowechsel über update_setting ---
 
     /// (Schlüssel, gespeicherter Wert, neuer Wert)
-    const SC6_IDENTITY: [(&str, &str, &str); 4] = [
+    const SC6_IDENTITY: [(&str, &str, &str); 2] = [
         ("caldav_username", "band@example.com", "neu@example.com"),
         (
             "caldav_url",
             "https://dav.example.com",
             "https://dav.example.org",
         ),
-        (
-            "caldav_server_url",
-            "https://p01.example.com",
-            "https://p02.example.com",
-        ),
-        ("caldav_principal_path", "/1/principal/", "/2/principal/"),
     ];
 
     async fn sc6_exec(pool: &sqlx::SqlitePool, sql: &'static str) {
@@ -4640,9 +4632,7 @@ mod tests {
                     assert_eq!(sc6_column(&pool, "caldav_blocker_calendar_path").await, "");
                     assert_eq!(sc6_counts(&pool).await, (0, 0), "{key} {half:?}");
                     assert_eq!(sc6_detached(&pool).await, vec![(10, account)], "{key}");
-                    if key != "caldav_principal_path" {
-                        assert_eq!(sc6_column(&pool, "caldav_principal_path").await, "");
-                    }
+                    assert_eq!(sc6_column(&pool, "caldav_principal_path").await, "");
                 }
             }
         });
@@ -4659,7 +4649,8 @@ mod tests {
                 sc6_assert_kept(&pool, key).await;
             }
 
-            // Andere Schreibweise desselben Principals, auch fuer gemerkte Zeilen.
+            // Gemerkte Zeilen in alter Schreibweise des Principals werden beim
+            // Speichern mit umgeschrieben, ohne dass das als Wechsel zaehlt.
             let pool = sc6_connection_pool().await;
             sc6_exec(
                 &pool,
@@ -4674,20 +4665,12 @@ mod tests {
             )
             .await;
 
-            update_setting_inner(
-                &pool,
-                "caldav_principal_path",
-                "https://p01.example.com/1/principal".to_string(),
-            )
-            .await
-            .expect("same principal");
+            update_setting_inner(&pool, "caldav_username", "band@example.com".to_string())
+                .await
+                .expect("same username");
 
             assert_eq!(sc6_column(&pool, "caldav_connected").await, "1");
             assert_eq!(sc6_counts(&pool).await, (1, 1));
-            assert_eq!(
-                sc6_column(&pool, "caldav_principal_path").await,
-                "/1/principal/"
-            );
             assert_eq!(
                 sc6_detached(&pool).await,
                 vec![(10, Some("/1/principal/".to_string()))]
