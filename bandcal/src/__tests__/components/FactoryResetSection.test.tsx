@@ -1,8 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import { FactoryResetSection } from '@/components/settings/FactoryResetSection';
-import type { ResetCounts, DbPathInfo } from '@/lib/api';
+import type { ResetCounts, DbPathInfo, ResetFiles, FactoryResetReport } from '@/lib/api';
 
 // PERS-11/D-15/D-16/D-17: localStorage darf erst nach einem erfolgreichen
 // Backend-Call geleert werden, der Custom-DB-Checkbox-Wert muss korrekt an
@@ -11,6 +11,7 @@ import type { ResetCounts, DbPathInfo } from '@/lib/api';
 
 const mockGetResetCounts = vi.fn();
 const mockGetDbPath = vi.fn();
+const mockGetResetFiles = vi.fn();
 const mockFactoryReset = vi.fn();
 const mockRestartApp = vi.fn();
 
@@ -22,6 +23,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       ...original.api,
       getResetCounts: (...args: unknown[]) => mockGetResetCounts(...args) as Promise<unknown>,
       getDbPath: (...args: unknown[]) => mockGetDbPath(...args) as Promise<unknown>,
+      getResetFiles: (...args: unknown[]) => mockGetResetFiles(...args) as Promise<unknown>,
       factoryReset: (...args: unknown[]) => mockFactoryReset(...args) as Promise<unknown>,
       restartApp: (...args: unknown[]) => mockRestartApp(...args) as Promise<unknown>,
     },
@@ -54,6 +56,24 @@ const dbPathDefault: DbPathInfo = {
   isCustom: false,
 };
 
+const noResetFiles: ResetFiles = {
+  customDbPath: null,
+  files: [],
+  customDbInDataDir: false,
+  fallbackDbPath: null,
+};
+
+function resetFilesCustom(files: string[] = []): ResetFiles {
+  return { ...noResetFiles, customDbPath: dbPathCustom.path, files };
+}
+
+function useCustomDb(files: string[] = []) {
+  mockGetDbPath.mockResolvedValue(dbPathCustom);
+  mockGetResetFiles.mockResolvedValue(resetFilesCustom(files));
+}
+
+const fileListName = 'Dateien, die mitgelöscht werden';
+
 async function openDialogAndConfirm() {
   fireEvent.click(screen.getByRole('button', { name: 'Zurücksetzen' }));
   await waitFor(() => {
@@ -70,15 +90,16 @@ describe('FactoryResetSection', () => {
     localStorage.clear();
     mockGetResetCounts.mockResolvedValue(mockCounts);
     mockGetDbPath.mockResolvedValue(dbPathDefault);
+    mockGetResetFiles.mockResolvedValue(noResetFiles);
     mockRestartApp.mockResolvedValue(undefined);
   });
 
   it('leert localStorage erst nach erfolgreichem Backend-Call', async () => {
     localStorage.setItem('bandcal:probe', 'x');
 
-    let resolveFactoryReset: (() => void) | undefined;
+    let resolveFactoryReset: ((report: FactoryResetReport) => void) | undefined;
     mockFactoryReset.mockReturnValue(
-      new Promise<void>((resolve) => {
+      new Promise<FactoryResetReport>((resolve) => {
         resolveFactoryReset = resolve;
       }),
     );
@@ -97,7 +118,7 @@ describe('FactoryResetSection', () => {
     expect(localStorage.getItem('bandcal:probe')).toBe('x');
     expect(localStorage.length).toBeGreaterThan(0);
 
-    resolveFactoryReset?.();
+    resolveFactoryReset?.({ notDeleted: [] });
 
     await waitFor(() => {
       expect(mockRestartApp).toHaveBeenCalled();
@@ -176,8 +197,8 @@ describe('FactoryResetSection', () => {
   });
 
   it('reicht die Checkbox an das Backend weiter', async () => {
-    mockGetDbPath.mockResolvedValue(dbPathCustom);
-    mockFactoryReset.mockResolvedValue(undefined);
+    useCustomDb();
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
 
     render(<FactoryResetSection />);
     await openDialogAndConfirm();
@@ -193,8 +214,8 @@ describe('FactoryResetSection', () => {
   });
 
   it('reicht false weiter, wenn die Checkbox nicht angeklickt wird', async () => {
-    mockGetDbPath.mockResolvedValue(dbPathCustom);
-    mockFactoryReset.mockResolvedValue(undefined);
+    useCustomDb();
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
 
     render(<FactoryResetSection />);
     await openDialogAndConfirm();
@@ -219,5 +240,188 @@ describe('FactoryResetSection', () => {
 
     expect(screen.queryByText(/ebenfalls löschen/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  });
+
+  // Bei 600 px Fensterhöhe (minHeight) müssen Eingabe und Knöpfe erreichbar sein.
+  it('begrenzt die Höhe des Dialogs und lässt ihn scrollen', async () => {
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(screen.getByRole('alertdialog')).toHaveClass('max-h-[90vh]', 'overflow-y-auto');
+  });
+
+  // SEC-09/D-20: was der Reset nicht erreicht, steht immer da.
+  it.each([
+    ['ohne eigene Datenbank', false],
+    ['mit eigener Datenbank', true],
+  ])('nennt frühere Ordner und Exporte %s', async (_name, custom) => {
+    if (custom) useCustomDb();
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      screen.getByText(
+        'Datenbanken in früheren Ordnern und exportierte Sicherungen bleiben erhalten. BandCal kennt ihre Speicherorte nicht.',
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/unwiederbringlich/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/gerade nicht in Benutzung/)).not.toBeInTheDocument();
+  });
+
+  // SEC-09/D-21
+  it('nennt im Ausweichmodus die eigene Datenbank ohne Häkchen', async () => {
+    mockGetResetFiles.mockResolvedValue({ ...noResetFiles, fallbackDbPath: dbPathCustom.path });
+    mockFactoryReset.mockReturnValue(new Promise(() => {}));
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      await screen.findByText(
+        `Deine eigene Datenbank unter „${dbPathCustom.path}“ ist gerade nicht in Benutzung und bleibt erhalten. Nach dem Zurücksetzen verwendet BandCal sie nicht mehr automatisch.`,
+      ),
+    ).toBeVisible();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText('Es werden gelöscht:')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+    expect(screen.getByText(/Daten werden gelöscht/)).toHaveTextContent(
+      `Die Datenbank unter „${dbPathCustom.path}“ bleibt erhalten.`,
+    );
+  });
+
+  it('kündigt an, dass eine Datenbank im App-Datenordner in jedem Fall gelöscht wird', async () => {
+    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    mockGetResetFiles.mockResolvedValue({ ...resetFilesCustom(), customDbInDataDir: true });
+    mockFactoryReset.mockReturnValue(new Promise(() => {}));
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      await screen.findByText(
+        `Deine eigene Datenbank unter „${dbPathCustom.path}“ liegt im App-Datenordner und wird in jedem Fall gelöscht.`,
+      ),
+    ).toBeVisible();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText('Es werden gelöscht:')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+    expect(screen.getByText(/Daten werden gelöscht/)).not.toHaveTextContent('bleibt erhalten');
+  });
+
+  // Die Zähler stammen aus der eigenen Datenbank, die ohne Häkchen bleibt.
+  it('sagt nur mit Häkchen, dass die gezählten Daten gelöscht werden', async () => {
+    useCustomDb();
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    const checkbox = await screen.findByRole('checkbox');
+    expect(screen.getByText('Nur mit dem Häkchen werden gelöscht:')).toBeInTheDocument();
+    expect(screen.queryByText('Es werden gelöscht:')).not.toBeInTheDocument();
+
+    fireEvent.click(checkbox);
+    expect(screen.getByText('Es werden gelöscht:')).toBeInTheDocument();
+  });
+
+  // SEC-09/D-18: was liegen blieb, steht vor dem Neustart im Dialog.
+  it('nennt nicht gelöschte Dateien und startet erst auf Klick neu', async () => {
+    localStorage.setItem('bandcal:probe', 'x');
+    const left = 'Z:\\band\\bandcal.sqlite.bak-20260101-120000';
+    mockFactoryReset.mockResolvedValue({ notDeleted: [left] });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+
+    const message =
+      'BandCal wurde zurückgesetzt. Diese Dateien ließen sich nicht löschen, bitte entferne sie selbst:';
+    await screen.findByText(message);
+    fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' });
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).getByText(message)).toBeVisible();
+    expect(within(dialog).getByText(left)).toBeVisible();
+    expect(within(dialog).queryByRole('button', { name: 'Abbrechen' })).not.toBeInTheDocument();
+    expect(localStorage.length).toBe(0);
+    expect(mockRestartApp).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Neu starten' }));
+    expect(mockRestartApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('startet ohne Reste sofort neu', async () => {
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+
+    await waitFor(() => {
+      expect(mockRestartApp).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByRole('button', { name: 'Neu starten' })).not.toBeInTheDocument();
+  });
+
+  // SEC-09/D-18: die Dateien stehen vor dem Zurücksetzen im Dialog.
+  it('zeigt die Dateinamen unter dem Häkchen', async () => {
+    const files = ['bandcal.pre-0.4.bak.sqlite', 'bandcal.sqlite.bak-20260101-120000'];
+    useCustomDb(files);
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    const list = await screen.findByRole('list', { name: fileListName });
+    expect(
+      within(list)
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual(files);
+    expect(screen.getByRole('checkbox')).toHaveAccessibleName(
+      /und die Sicherungen daneben ebenfalls löschen/,
+    );
+    expect(list).not.toHaveClass('overflow-y-auto');
+  });
+
+  it('macht die Dateiliste ab acht Einträgen scrollbar', async () => {
+    useCustomDb(Array.from({ length: 8 }, (_, i) => `bandcal.sqlite.bak-2026010${i}-120000`));
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    const list = await screen.findByRole('list', { name: fileListName });
+    expect(list).toHaveClass('overflow-y-auto');
+  });
+
+  it('zeigt ohne Dateien keine Liste', async () => {
+    useCustomDb([]);
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    await screen.findByRole('checkbox');
+    expect(screen.queryByRole('list', { name: fileListName })).not.toBeInTheDocument();
+  });
+
+  it('zeigt einen Hinweis statt des Häkchens, wenn die Liste nicht lädt', async () => {
+    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    mockGetResetFiles.mockRejectedValue('Der Ordner der Datenbank konnte nicht gelesen werden');
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(
+      await screen.findByText('Der Ordner der Datenbank konnte nicht gelesen werden'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(screen.getByText('In deiner eigenen Datenbank bleiben erhalten:')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+    await waitFor(() => {
+      expect(mockFactoryReset).toHaveBeenCalledWith(false);
+    });
   });
 });

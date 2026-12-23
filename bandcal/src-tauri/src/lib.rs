@@ -362,6 +362,7 @@ pub fn run() {
             commands::settings::get_band_logo,
             commands::settings::remove_band_logo,
             commands::settings::get_reset_counts,
+            commands::settings::get_reset_files,
             commands::settings::factory_reset,
             commands::settings::restart_app,
             commands::settings::export_database,
