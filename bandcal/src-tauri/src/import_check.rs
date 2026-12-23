@@ -1,0 +1,1463 @@
+//! SEC-07/D-09: prüft eine fremde Datenbank an einer Wegwerfkopie, bevor
+//! BandCal sie übernimmt: Integrität, Probemigration und Vergleich der Struktur
+//! mit einer frisch migrierten Datenbank. Die Quelle wird nie zum Schreiben
+//! geöffnet.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::SqlitePool;
+
+use crate::error::{AppError, Result};
+
+/// Probeordner heißen `import-probe-<uuid>`.
+const PROBE_PREFIX: &str = "import-probe-";
+
+/// Meldung für jede Datei, die die Prüfung nicht besteht.
+const REJECTED: &str = "Diese Datei passt nicht zu BandCal und wurde nicht übernommen. \
+     Deine Daten sind unverändert.";
+
+/// `detail` nennt Tabelle oder Objekt, nie Zeileninhalte.
+fn rejected(detail: impl std::fmt::Display) -> AppError {
+    AppError::Other(format!("{REJECTED} (Technisches Detail: {detail})"))
+}
+
+/// Fehler der Prüfung selbst (z. B. volle Platte), kein Urteil über die Datei.
+fn probe_failed(error: impl std::fmt::Display) -> AppError {
+    AppError::Other(format!("Die Datei konnte nicht geprüft werden: {error}"))
+}
+
+/// H-7: einer Verknüpfung wird nie gefolgt. Steht vor jeder Kopie.
+pub(crate) fn reject_symlink(source: &Path) -> Result<()> {
+    let meta = std::fs::symlink_metadata(source)
+        .map_err(|e| AppError::Other(format!("Datei nicht lesbar: {}", e)))?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::Other(
+            "Symbolische Links sind als Import-Quelle nicht erlaubt".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Lehnt eine Datenbank mit heißem Rollback-Journal (`<datei>-journal`) ab.
+/// `copy_db_file_with_wal` nimmt es nicht mit: geprüft oder gesichert würde nur
+/// die halb geschriebene Hauptdatei, SQLite spielt das Journal aber beim
+/// nächsten Öffnen ein. Heiß ist es wie bei SQLite, wenn das erste Byte nicht 0
+/// ist; ein leeres (TRUNCATE) oder genulltes (PERSIST) Journal zählt nicht.
+/// Gelesen wird nur.
+pub(crate) fn reject_hot_journal(source: &Path) -> Result<()> {
+    use std::io::Read;
+
+    let mut name = source.file_name().unwrap_or_default().to_os_string();
+    name.push("-journal");
+    let mut first = [0u8; 1];
+    let read = std::fs::File::open(source.with_file_name(&name))
+        .and_then(|mut journal| journal.read(&mut first));
+    match read {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(probe_failed(e)),
+        Ok(_) if first[0] == 0 => Ok(()),
+        Ok(_) => Err(AppError::Other(format!(
+            "Die Datenbank wird gerade benutzt oder wurde nicht sauber geschlossen \
+             (daneben liegt „{}“). Öffne sie einmal mit BandCal oder dem ursprünglichen \
+             Programm, beende es sauber und versuche es erneut. Es wurde nichts verändert.",
+            name.to_string_lossy()
+        ))),
+    }
+}
+
+/// Entfernt eine Schreibschutz-Markierung, die `fs::copy` von der Quelle
+/// übernommen hat.
+pub(crate) fn make_writable(path: &Path) -> Result<()> {
+    let mut permissions = std::fs::metadata(path).map_err(probe_failed)?.permissions();
+    if !permissions.readonly() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() | 0o200);
+    }
+    // Unter Windows fällt nur das Attribut weg; die Warnung meint Unix.
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    std::fs::set_permissions(path, permissions).map_err(probe_failed)
+}
+
+/// Import und Wiederherstellen: prüft die schon vorbereitete `.part`. Sie wird
+/// nur gelesen, migriert wird sie erst beim nächsten Start.
+pub(crate) async fn check_staged_part(
+    part: &Path,
+    probe_root: &Path,
+    expected_version: i64,
+) -> Result<()> {
+    let probe = ProbeDir::create(probe_root)?;
+    let db = probe.db();
+    std::fs::copy(part, &db).map_err(probe_failed)?;
+    check_probe(&db, expected_version).await
+}
+
+/// „Vorhandene Datenbank übernehmen“: prüft eine Kopie von `source`
+/// einschließlich eines noch nicht gecheckpointeten WAL.
+pub(crate) async fn check_in_place(
+    source: &Path,
+    probe_root: &Path,
+    expected_version: i64,
+) -> Result<()> {
+    reject_symlink(source)?;
+    reject_hot_journal(source)?;
+    let probe = ProbeDir::create(probe_root)?;
+    let db = probe.db();
+    crate::commands::settings::copy_db_file_with_wal(source, &db)
+        .await
+        .map_err(probe_failed)?;
+    check_probe(&db, expected_version).await
+}
+
+/// Ordner für die Wegwerfkopie. Er verschwindet beim Droppen, auch im
+/// Fehlerfall; die Pools darin müssen dann geschlossen sein.
+struct ProbeDir(PathBuf);
+
+impl ProbeDir {
+    fn create(root: &Path) -> Result<Self> {
+        remove_leftovers(root);
+        let dir = root.join(format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(probe_failed)?;
+        Ok(Self(dir))
+    }
+
+    fn db(&self) -> PathBuf {
+        self.0.join("bandcal.sqlite")
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        remove_probe(&self.0);
+    }
+}
+
+/// Windows gibt Datei-Handles manchmal erst kurz nach `close()` frei.
+fn remove_probe(dir: &Path) {
+    for attempt in 1..=5 {
+        if std::fs::remove_dir_all(dir).is_ok() || !dir.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+    }
+    log::warn!(
+        "Probeordner {:?} konnte nicht entfernt werden",
+        dir.file_name().unwrap_or_default()
+    );
+}
+
+/// Reste eines abgebrochenen Laufs; nur Ordner mit genau unserem Namensmuster.
+fn remove_leftovers(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir && entry.file_name().to_str().is_some_and(is_probe_name) {
+            remove_probe(&entry.path());
+        }
+    }
+}
+
+fn is_probe_name(name: &str) -> bool {
+    name.strip_prefix(PROBE_PREFIX)
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
+}
+
+async fn check_probe(db: &Path, expected_version: i64) -> Result<()> {
+    make_writable(db)?;
+    let options = SqliteConnectOptions::new()
+        .filename(db)
+        .create_if_missing(false)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(|_| rejected("keine lesbare Datenbank"))?;
+    let result = check_pool(&pool, expected_version).await;
+    pool.close().await;
+    result
+}
+
+async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
+    let findings: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
+        .fetch_all(pool)
+        .await
+        .map_err(|_| rejected("keine lesbare Datenbank"))?;
+    if findings != ["ok"] {
+        return Err(rejected("Integritätsprüfung fehlgeschlagen"));
+    }
+
+    for table in ["settings", "_sqlx_migrations"] {
+        let found: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        )
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .map_err(|_| rejected("keine lesbare Datenbank"))?;
+        if found != 1 {
+            return Err(rejected(format!("Tabelle „{table}“ fehlt")));
+        }
+    }
+
+    // Vor der Probemigration, damit ein neueres Schema seine eigene Meldung
+    // bekommt (PERS-07: älter oder gleich wird angenommen).
+    let found: Option<i64> =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(pool)
+            .await
+            .map_err(|_| rejected("Schema-Version nicht lesbar"))?;
+    if !matches!(found, Some(version) if version <= expected_version) {
+        return Err(AppError::Other(format!(
+            "Inkompatibles Datenbank-Schema (erwartet Migrations-Version {}, gefunden {:?}) -- Import abgebrochen",
+            expected_version, found
+        )));
+    }
+
+    sqlx::migrate!("./migrations")
+        .run(pool)
+        .await
+        .map_err(|e| rejected(format!("Probemigration fehlgeschlagen: {e}")))?;
+
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE id = 1")
+        .fetch_one(pool)
+        .await
+        .map_err(|_| rejected("Tabelle „settings“ ist nicht lesbar"))?;
+    if rows != 1 {
+        return Err(rejected("Einstellungszeile fehlt in Tabelle „settings“"));
+    }
+
+    // Derselbe Schritt wie beim Start: scheitert er hier, scheitert er dort.
+    // Nicht lesbare Werte eines anderen Windows-Kontos sind kein Fehler.
+    crate::db::encrypt_plaintext_credentials(pool)
+        .await
+        .map_err(|e| rejected(format!("Zugangsdaten in Tabelle „settings“: {e}")))?;
+
+    compare_structure(pool).await
+}
+
+/// Bezeichnung eines Teils der Struktur (mit Rang für die Reihenfolge der
+/// Meldung) und sein Inhalt.
+type Shape = BTreeMap<(u8, String), String>;
+
+/// Das Soll kommt aus dem eingebetteten Migrator, nicht aus einer festen Liste.
+async fn compare_structure(pool: &SqlitePool) -> Result<()> {
+    // Eine einzige Verbindung, die nie abläuft: mit ihr verschwände die DB.
+    let reference = SqlitePoolOptions::new()
+        .max_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .in_memory(true)
+                .foreign_keys(true),
+        )
+        .await
+        .map_err(probe_failed)?;
+    let result = async {
+        sqlx::migrate!("./migrations")
+            .run(&reference)
+            .await
+            .map_err(probe_failed)?;
+        match structure_difference(&reference, pool).await {
+            Ok(None) => Ok(()),
+            Ok(Some(detail)) => Err(rejected(detail)),
+            Err(e) => Err(rejected(format!("Struktur nicht lesbar: {e}"))),
+        }
+    }
+    .await;
+    reference.close().await;
+    result
+}
+
+async fn structure_difference(want: &SqlitePool, got: &SqlitePool) -> sqlx::Result<Option<String>> {
+    // Erst die Objekte: eine fremde Tabelle wird gar nicht weiter untersucht.
+    let wanted = objects(want).await?;
+    if let Some(detail) = difference(&wanted, &objects(got).await?) {
+        return Ok(Some(detail));
+    }
+    for ((rank, _), table) in &wanted {
+        if *rank != 0 {
+            continue;
+        }
+        let detail = difference(
+            &table_shape(want, table).await?,
+            &table_shape(got, table).await?,
+        );
+        if detail.is_some() {
+            return Ok(detail);
+        }
+    }
+    Ok(None)
+}
+
+fn difference(want: &Shape, got: &Shape) -> Option<String> {
+    if let Some((_, label)) = want.keys().find(|key| !got.contains_key(*key)) {
+        return Some(format!("{label} fehlt"));
+    }
+    if let Some((_, label)) = got.keys().find(|key| !want.contains_key(*key)) {
+        return Some(format!("{label} ist nicht vorgesehen"));
+    }
+    want.iter()
+        .find(|(key, value)| got.get(*key) != Some(*value))
+        .map(|((_, label), _)| format!("abweichend: {label}"))
+}
+
+/// Alle Tabellen, Indizes, Trigger und Views. Ausgenommen sind nur interne
+/// Tabellen, automatische Indizes und `_sqlx_migrations` selbst -- nie ein
+/// Trigger oder eine View.
+async fn objects(pool: &SqlitePool) -> sqlx::Result<Shape> {
+    let rows: Vec<(String, String, String, Option<String>)> =
+        sqlx::query_as("SELECT type, name, tbl_name, sql FROM sqlite_master")
+            .fetch_all(pool)
+            .await?;
+    let mut shape = Shape::new();
+    for (kind, name, table, sql) in rows {
+        let internal = match kind.as_str() {
+            "table" => name == "_sqlx_migrations" || name.starts_with("sqlite_"),
+            "index" => sql.is_none(),
+            _ => false,
+        };
+        if internal {
+            continue;
+        }
+        let text = sql.unwrap_or_default().replace("\r\n", "\n");
+        let (rank, label, value) = match kind.as_str() {
+            "table" => (0, format!("Tabelle „{name}“"), name),
+            "trigger" => (1, format!("Trigger „{name}“"), format!("{table}\n{text}")),
+            "view" => (2, format!("View „{name}“"), text),
+            "index" => (3, format!("Index „{name}“"), table),
+            _ => (4, format!("Objekt „{name}“"), text),
+        };
+        shape.insert((rank, label), value);
+    }
+    Ok(shape)
+}
+
+/// Spalten, Fremdschlüssel, Indizes, Tabellenart und die Klauseln, für die es
+/// kein PRAGMA gibt. Die Reihenfolge der Spalten zählt nicht.
+async fn table_shape(pool: &SqlitePool, table: &str) -> sqlx::Result<Shape> {
+    let columns = lines(
+        pool,
+        "SELECT quote(name) || ' ' || upper(type) || ' notnull=' || [notnull] \
+         || ' default=' || quote(dflt_value) || ' pk=' || pk || ' hidden=' || hidden \
+         FROM pragma_table_xinfo(?)",
+        table,
+    )
+    .await?;
+    let foreign_keys = lines(
+        pool,
+        "SELECT seq || ' ' || quote([table]) || ' ' || quote([from]) || ' ' || quote([to]) \
+         || ' ' || on_update || ' ' || on_delete || ' ' || [match] \
+         FROM pragma_foreign_key_list(?)",
+        table,
+    )
+    .await?;
+    let flags = lines(
+        pool,
+        "SELECT type || ' wr=' || wr || ' strict=' || strict \
+         FROM pragma_table_list WHERE schema = 'main' AND name = ?",
+        table,
+    )
+    .await?;
+
+    let index_list: Vec<(String, i64, String, i64)> =
+        sqlx::query_as("SELECT name, [unique], origin, partial FROM pragma_index_list(?)")
+            .bind(table)
+            .fetch_all(pool)
+            .await?;
+    let mut indexes = Vec::new();
+    for (name, unique, origin, partial) in index_list {
+        let parts: Vec<String> = sqlx::query_scalar(
+            "SELECT CASE WHEN name IS NULL THEN cid ELSE quote(name) END \
+             || ' ' || [desc] || ' ' || coll || ' ' || [key] \
+             FROM pragma_index_xinfo(?) ORDER BY seqno",
+        )
+        .bind(&name)
+        .fetch_all(pool)
+        .await?;
+        let expressions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pragma_index_xinfo(?) WHERE cid = -2")
+                .bind(&name)
+                .fetch_one(pool)
+                .await?;
+        // Bedingung eines Teilindex und Ausdrücke stehen nur im Text.
+        let text = if partial != 0 || expressions != 0 {
+            lines(
+                pool,
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+                &name,
+            )
+            .await?
+        } else {
+            String::new()
+        };
+        // Automatische Indizes sind nur durchnummeriert.
+        let label = if origin == "c" { name.as_str() } else { "" };
+        indexes.push(format!(
+            "{label} unique={unique} origin={origin} partial={partial} {} {text}",
+            parts.join(",")
+        ));
+    }
+    indexes.sort();
+
+    let create = lines(
+        pool,
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        table,
+    )
+    .await?;
+
+    Ok([
+        ("Spalten", columns),
+        ("Fremdschlüssel", foreign_keys),
+        ("Indizes", indexes.join("\n")),
+        ("Eigenschaften", flags),
+        (
+            "Prüfbedingungen und Klauseln",
+            hidden_clauses(&create).join("\n"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(rank, (part, value))| ((rank as u8, format!("{part} der Tabelle „{table}“")), value))
+    .collect())
+}
+
+/// Die Ergebniszeilen einer einspaltigen Abfrage, sortiert und mit LF.
+async fn lines(pool: &SqlitePool, query: &'static str, name: &str) -> sqlx::Result<String> {
+    let mut rows: Vec<String> = sqlx::query_scalar(query).bind(name).fetch_all(pool).await?;
+    rows.sort();
+    Ok(rows.join("\n").replace("\r\n", "\n"))
+}
+
+/// Klauseln eines `CREATE TABLE`, die kein PRAGMA liefert (CHECK, berechnete
+/// Spalten, COLLATE, ON CONFLICT, DEFERRABLE, AUTOINCREMENT), jeweils mit der
+/// Spalte oder Tabellenbedingung, an der sie stehen. Verglichen werden Wörter,
+/// nicht der rohe Text.
+fn hidden_clauses(sql: &str) -> Vec<String> {
+    let tokens = sql_tokens(sql);
+    let next = |at: usize| tokens.get(at + 1).map(String::as_str).unwrap_or_default();
+    let mut clauses = Vec::new();
+    let mut depth = 0i32;
+    let mut owner = "";
+    for (at, token) in tokens.iter().enumerate() {
+        let word = token.to_ascii_lowercase();
+        match word.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => {}
+        }
+        if depth == 1 && (word == "(" || word == ",") {
+            owner = next(at);
+        }
+        let clause = match word.as_str() {
+            "check" | "as" if next(at) == "(" => {
+                Some(format!("{word} {}", group(&tokens[at + 1..])))
+            }
+            "collate" | "conflict" | "initially" => {
+                Some(format!("{word} {}", next(at).to_ascii_lowercase()))
+            }
+            "autoincrement" => Some(word.clone()),
+            "deferrable" => {
+                let negated = at > 0 && tokens[at - 1].eq_ignore_ascii_case("not");
+                Some(format!("{word} negated={negated}"))
+            }
+            _ => None,
+        };
+        if let Some(clause) = clause {
+            clauses.push(format!("{owner}: {clause}"));
+        }
+    }
+    clauses.sort();
+    clauses
+}
+
+/// Die Klammer ab `tokens[0]` bis zur passenden schließenden.
+fn group(tokens: &[String]) -> String {
+    let mut depth = 0i32;
+    let mut end = tokens.len();
+    for (at, token) in tokens.iter().enumerate() {
+        match token.as_str() {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            _ => continue,
+        }
+        if depth == 0 {
+            end = at + 1;
+            break;
+        }
+    }
+    tokens[..end].join(" ")
+}
+
+/// Zerlegt SQL in Wörter, Literale und Zeichen; Kommentare und Leerraum
+/// (also auch CRLF oder LF) entfallen.
+fn sql_tokens(sql: &str) -> Vec<String> {
+    let chars: Vec<char> = sql.replace("\r\n", "\n").chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let start = i;
+        i += 1;
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '-' && chars.get(i) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i) == Some(&'*') {
+            i += 1;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(c, '\'' | '"' | '`' | '[') {
+            let close = if c == '[' { ']' } else { c };
+            while i < chars.len() && chars[i] != close {
+                i += 1;
+            }
+            i = (i + 1).min(chars.len());
+        } else if is_word(c) {
+            while i < chars.len() && is_word(chars[i]) {
+                i += 1;
+            }
+        }
+        tokens.push(chars[start..i].iter().collect());
+    }
+    tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::migrate::Migrator;
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        tauri::async_runtime::block_on(fut)
+    }
+
+    /// Temp-Ordner je Test, darin `daten` als Ordner für die Probe. Nie ein
+    /// gemeinsamer Ordner: das Aufräumen der Reste träfe parallele Tests.
+    struct Dir {
+        root: PathBuf,
+        probe_root: PathBuf,
+    }
+
+    impl Dir {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("bandcal_test_sec07_{tag}_{}", uuid::Uuid::new_v4()));
+            let probe_root = root.join("daten");
+            std::fs::create_dir_all(&probe_root).expect("create dir");
+            Self { root, probe_root }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+
+        fn leftovers(&self) -> usize {
+            std::fs::read_dir(&self.probe_root)
+                .expect("probe root")
+                .count()
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn migrator() -> Migrator {
+        sqlx::migrate!("./migrations")
+    }
+
+    fn latest() -> i64 {
+        migrator()
+            .migrations
+            .iter()
+            .map(|m| m.version)
+            .max()
+            .expect("migrations")
+    }
+
+    async fn open(path: &Path) -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .foreign_keys(false),
+            )
+            .await
+            .expect("open temp db")
+    }
+
+    /// Datenbank mit den ersten `count` Migrationen.
+    async fn database_at(path: &Path, count: usize) {
+        let pool = open(path).await;
+        let mut older = migrator();
+        older.migrations = older.migrations[..count].to_vec().into();
+        older.run(&pool).await.expect("migrations");
+        pool.close().await;
+    }
+
+    /// Voll migrierte Datenbank, danach die Änderungen.
+    async fn database(path: &Path, changes: &[&'static str]) {
+        database_at(path, migrator().migrations.len()).await;
+        let pool = open(path).await;
+        for change in changes {
+            sqlx::query(*change)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{change}: {e}"));
+        }
+        pool.close().await;
+    }
+
+    /// Ändert den Schematext von `name` direkt. Die Ersetzung muss greifen,
+    /// sonst wäre der Fall wirkungslos.
+    async fn rewrite_schema(path: &Path, name: &str, from: &str, to: &str) {
+        let pool = open(path).await;
+        sqlx::query("PRAGMA writable_schema = ON")
+            .execute(&pool)
+            .await
+            .expect("writable_schema");
+        let changed = sqlx::query(
+            "UPDATE sqlite_master SET sql = replace(sql, ?1, ?2) \
+             WHERE name = ?3 AND instr(sql, ?1) > 0",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(name)
+        .execute(&pool)
+        .await
+        .expect("rewrite schema")
+        .rows_affected();
+        assert_eq!(changed, 1, "{name}: „{from}“ nicht gefunden");
+        pool.close().await;
+    }
+
+    async fn rejection(dir: &Dir, source: &Path) -> String {
+        check_in_place(source, &dir.probe_root, latest())
+            .await
+            .expect_err("muss abgelehnt werden")
+            .to_string()
+    }
+
+    async fn accepted(dir: &Dir, source: &Path) {
+        check_in_place(source, &dir.probe_root, latest())
+            .await
+            .expect("muss angenommen werden");
+    }
+
+    async fn max_version(path: &Path) -> i64 {
+        let pool = open(path).await;
+        let version = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .expect("version");
+        pool.close().await;
+        version
+    }
+
+    async fn add_version(path: &Path, version: i64) {
+        let pool = open(path).await;
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (?, 'neuer', 1, x'00', 0)",
+        )
+        .bind(version)
+        .execute(&pool)
+        .await
+        .expect("insert version");
+        pool.close().await;
+    }
+
+    #[test]
+    fn sec07_version_boundary() {
+        block_on(async {
+            let dir = Dir::new("version");
+            let count = migrator().migrations.len();
+
+            let older = dir.file("aelter.sqlite");
+            database_at(&older, count - 1).await;
+            let before = max_version(&older).await;
+            assert!(before < latest());
+            accepted(&dir, &older).await;
+            assert_eq!(max_version(&older).await, before, "Quelle migriert");
+
+            let same = dir.file("gleich.sqlite");
+            database(&same, &[]).await;
+            accepted(&dir, &same).await;
+
+            add_version(&same, latest() + 1).await;
+            let error = rejection(&dir, &same).await;
+            assert!(error.contains("Inkompatibles Datenbank-Schema"), "{error}");
+
+            // Als Gleitkommazahl wären diese beiden Werte gleich.
+            let huge = dir.file("gross.sqlite");
+            database(&huge, &[]).await;
+            add_version(&huge, i64::MAX).await;
+            let error = check_in_place(&huge, &dir.probe_root, i64::MAX - 1)
+                .await
+                .expect_err("eins über der Grenze")
+                .to_string();
+            assert!(error.contains("Inkompatibles Datenbank-Schema"), "{error}");
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// D-10: jeder frühere Stand (also auch v0.3 und v0.4) ist nach der
+    /// Probemigration strukturgleich.
+    #[test]
+    fn sec07_every_older_version_is_accepted() {
+        block_on(async {
+            let dir = Dir::new("alle_staende");
+            for count in 1..=migrator().migrations.len() {
+                let path = dir.file(&format!("stand_{count}.sqlite"));
+                database_at(&path, count).await;
+                check_in_place(&path, &dir.probe_root, latest())
+                    .await
+                    .unwrap_or_else(|e| panic!("Stand mit {count} Migrationen: {e}"));
+            }
+        });
+    }
+
+    #[test]
+    fn sec07_line_endings_in_schema_text_are_accepted() {
+        block_on(async {
+            let dir = Dir::new("zeilenenden");
+            let path = dir.file("quelle.sqlite");
+            database(&path, &["PRAGMA writable_schema = ON"]).await;
+            let pool = open(&path).await;
+            let with_cr: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE instr(sql, char(13)) > 0",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            // Je nach Checkout die jeweils andere Form herstellen.
+            let change = if with_cr > 0 {
+                "UPDATE sqlite_master SET sql = replace(sql, char(13), '')"
+            } else {
+                "UPDATE sqlite_master SET sql = replace(sql, char(10), char(13) || char(10))"
+            };
+            sqlx::query("PRAGMA writable_schema = ON")
+                .execute(&pool)
+                .await
+                .expect("writable_schema");
+            let changed = sqlx::query(change)
+                .execute(&pool)
+                .await
+                .expect("change line endings")
+                .rows_affected();
+            assert!(changed > 0);
+            pool.close().await;
+
+            accepted(&dir, &path).await;
+        });
+    }
+
+    #[test]
+    fn sec07_structure_rejections() {
+        // (Fall, Änderungen, erwartetes Detail)
+        let statements: [(&str, &[&'static str], &str); 9] = [
+            (
+                "fehlende Spalte",
+                &["ALTER TABLE members DROP COLUMN instrument"],
+                "Spalten der Tabelle „members“",
+            ),
+            (
+                "zusätzliche Tabelle",
+                &["CREATE TABLE fremd (x TEXT)"],
+                "Tabelle „fremd“ ist nicht vorgesehen",
+            ),
+            (
+                "Trigger",
+                &["CREATE TRIGGER fremd_trigger AFTER INSERT ON members BEGIN SELECT 1; END"],
+                "Trigger „fremd_trigger“",
+            ),
+            (
+                "Trigger auf der Migrationstabelle",
+                &["CREATE TRIGGER sqlx_trigger AFTER DELETE ON _sqlx_migrations BEGIN SELECT 1; END"],
+                "Trigger „sqlx_trigger“",
+            ),
+            (
+                "View",
+                &["CREATE VIEW fremd_view AS SELECT id FROM members"],
+                "View „fremd_view“",
+            ),
+            (
+                "fehlender Index",
+                &["DROP INDEX idx_members_role"],
+                "Index „idx_members_role“ fehlt",
+            ),
+            (
+                "Index mit anderen Spalten",
+                &[
+                    "DROP INDEX idx_members_role",
+                    "CREATE INDEX idx_members_role ON members(name)",
+                ],
+                "Indizes der Tabelle „members“",
+            ),
+            (
+                "geänderter Teilindex",
+                &[
+                    "DROP INDEX idx_icloud_forwards_suppressed",
+                    "CREATE INDEX idx_icloud_forwards_suppressed \
+                     ON icloud_event_forwards(suppressed_at) WHERE suppressed_at IS NULL",
+                ],
+                "Indizes der Tabelle „icloud_event_forwards“",
+            ),
+            (
+                "fehlende Tabelle",
+                &["DROP TABLE blockers"],
+                "Tabelle „blockers“ fehlt",
+            ),
+        ];
+        // (Fall, Tabelle, alter Text, neuer Text, erwartetes Detail)
+        let rewrites = [
+            (
+                "Fremdschlüssel ohne CASCADE",
+                "event_members",
+                "ON DELETE CASCADE",
+                "",
+                "Fremdschlüssel der Tabelle „event_members“",
+            ),
+            (
+                "anderer Spaltentyp",
+                "members",
+                "instrument TEXT",
+                "instrument BLOB",
+                "Spalten der Tabelle „members“",
+            ),
+            (
+                "entfernte Prüfbedingung",
+                "settings",
+                "CHECK (id = 1)",
+                "",
+                "Prüfbedingungen und Klauseln der Tabelle „settings“",
+            ),
+            (
+                "andere Sortierung",
+                "members",
+                "name TEXT NOT NULL",
+                "name TEXT NOT NULL COLLATE NOCASE",
+                "Prüfbedingungen und Klauseln der Tabelle „members“",
+            ),
+            (
+                "Konfliktregel",
+                "members",
+                "email TEXT NOT NULL UNIQUE",
+                "email TEXT NOT NULL UNIQUE ON CONFLICT REPLACE",
+                "Prüfbedingungen und Klauseln der Tabelle „members“",
+            ),
+        ];
+
+        block_on(async {
+            let dir = Dir::new("struktur");
+            let assert_rejected = |case: &str, error: &str, detail: &str| {
+                assert!(error.contains("passt nicht zu BandCal"), "{case}: {error}");
+                assert!(error.contains(detail), "{case}: {error}");
+                assert_eq!(dir.leftovers(), 0, "{case}: Probeordner liegt noch");
+            };
+            for (i, (case, changes, detail)) in statements.iter().enumerate() {
+                let path = dir.file(&format!("s{i}.sqlite"));
+                database(&path, changes).await;
+                assert_rejected(case, &rejection(&dir, &path).await, detail);
+            }
+            for (i, (case, table, from, to, detail)) in rewrites.iter().enumerate() {
+                let path = dir.file(&format!("r{i}.sqlite"));
+                database(&path, &[]).await;
+                rewrite_schema(&path, table, from, to).await;
+                assert_rejected(case, &rejection(&dir, &path).await, detail);
+            }
+        });
+    }
+
+    #[test]
+    fn sec07_missing_settings_row_is_rejected() {
+        block_on(async {
+            let dir = Dir::new("einstellungszeile");
+            let path = dir.file("quelle.sqlite");
+            database(&path, &["DELETE FROM settings"]).await;
+            let error = rejection(&dir, &path).await;
+            assert!(error.contains("Einstellungszeile fehlt"), "{error}");
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    #[test]
+    fn sec07_blob_password_is_rejected_without_panic() {
+        block_on(async {
+            let dir = Dir::new("blob");
+            for (i, change) in [
+                "UPDATE settings SET smtp_password = x'deadbeef' WHERE id = 1",
+                "UPDATE settings SET caldav_password = x'deadbeef' WHERE id = 1",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let path = dir.file(&format!("quelle{i}.sqlite"));
+                database(&path, &[change]).await;
+                let error = rejection(&dir, &path).await;
+                assert!(error.contains("Zugangsdaten"), "{error}");
+                assert_eq!(dir.leftovers(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn sec07_corrupt_page_is_rejected() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        block_on(async {
+            let dir = Dir::new("defekt");
+            let path = dir.file("quelle.sqlite");
+            database(&path, &[]).await;
+            accepted(&dir, &path).await;
+
+            // Die Wurzelseite von `members` liest nur die Integritätsprüfung.
+            let pool = open(&path).await;
+            let page: i64 = sqlx::query_scalar(
+                "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'members'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("rootpage");
+            let size: i64 = sqlx::query_scalar("PRAGMA page_size")
+                .fetch_one(&pool)
+                .await
+                .expect("page_size");
+            pool.close().await;
+            assert!(page > 1);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("open");
+            file.seek(SeekFrom::Start(((page - 1) * size) as u64))
+                .expect("seek");
+            file.write_all(&vec![0xAB; size as usize]).expect("write");
+            drop(file);
+
+            let error = rejection(&dir, &path).await;
+            assert!(error.contains("passt nicht zu BandCal"), "{error}");
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// `quick_check` meldet hier Befundzeilen statt eines Fehlers: eine Zeile,
+    /// die ihre CHECK-Bedingung verletzt.
+    #[test]
+    fn sec07_quick_check_findings_are_rejected() {
+        block_on(async {
+            let dir = Dir::new("befundzeilen");
+            let path = dir.file("quelle.sqlite");
+            database(
+                &path,
+                &[
+                    "PRAGMA ignore_check_constraints = ON",
+                    "INSERT INTO settings (id) VALUES (2)",
+                ],
+            )
+            .await;
+            let error = rejection(&dir, &path).await;
+            assert!(
+                error.contains("Integritätsprüfung fehlgeschlagen"),
+                "{error}"
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// Fremdes Windows-Konto: DPAPI kann die Werte nicht lesen.
+    #[test]
+    fn sec07_foreign_account_credentials_are_accepted() {
+        block_on(async {
+            let dir = Dir::new("fremdes_konto");
+            let part = dir.file("quelle.sqlite.part");
+            database(
+                &part,
+                &[
+                    "UPDATE settings SET smtp_password = 'enc:v1:ZnJlbWRlcyBLb250bw==', \
+                   caldav_password = 'enc:v1:ZnJlbWRlcyBLb250bw==' WHERE id = 1",
+                ],
+            )
+            .await;
+            let before = std::fs::read(&part).expect("read part");
+
+            check_staged_part(&part, &dir.probe_root, latest())
+                .await
+                .expect("fremde Zugangsdaten sind kein Fehler");
+
+            assert!(
+                std::fs::read(&part).expect("read part") == before,
+                ".part verändert"
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// Alle Dateien unter `root`, deren Bytes `needle` enthalten.
+    fn files_containing(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(root).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(files_containing(&path, needle));
+            } else if std::fs::read(&path)
+                .expect("read")
+                .windows(needle.len())
+                .any(|window| window == needle)
+            {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn sec07_plaintext_password_stays_only_in_part() {
+        block_on(async {
+            let dir = Dir::new("klartext");
+            let part = dir.file("quelle.sqlite.part");
+            database(
+                &part,
+                &["UPDATE settings SET smtp_password = 'sec07-klartext-geheim' WHERE id = 1"],
+            )
+            .await;
+
+            check_staged_part(&part, &dir.probe_root, latest())
+                .await
+                .expect("Klartext ist kein Fehler");
+
+            assert_eq!(
+                files_containing(&dir.root, b"sec07-klartext-geheim"),
+                vec![part.clone()]
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    #[test]
+    fn sec07_adopt_leaves_target_untouched() {
+        block_on(async {
+            let dir = Dir::new("adopt_wal");
+            // Stand mit heißem WAL erzeugen und ohne offene Verbindung ablegen,
+            // damit ein schreibendes Öffnen ihn sichtbar checkpointen würde.
+            let origin = dir.file("ursprung.sqlite");
+            database(&origin, &[]).await;
+            let writer = open(&origin).await;
+            for statement in [
+                "PRAGMA journal_mode = WAL",
+                "PRAGMA wal_autocheckpoint = 0",
+                "DROP TABLE blockers",
+            ] {
+                sqlx::query(statement)
+                    .execute(&writer)
+                    .await
+                    .expect(statement);
+            }
+            let target = dir.file("bandcal.sqlite");
+            let wal = dir.file("bandcal.sqlite-wal");
+            std::fs::copy(&origin, &target).expect("copy db");
+            std::fs::copy(dir.file("ursprung.sqlite-wal"), &wal).expect("copy wal");
+            writer.close().await;
+
+            // Ohne das WAL ist die Datei noch vollständig.
+            let main_only = dir.file("ohne_wal.sqlite");
+            std::fs::copy(&target, &main_only).expect("copy main");
+            accepted(&dir, &main_only).await;
+
+            let db_before = std::fs::read(&target).expect("read db");
+            let wal_before = std::fs::read(&wal).expect("read wal");
+            assert!(!wal_before.is_empty());
+
+            let error = rejection(&dir, &target).await;
+
+            assert!(error.contains("Tabelle „blockers“ fehlt"), "{error}");
+            assert!(
+                std::fs::read(&target).expect("read db") == db_before,
+                "Datenbankdatei verändert"
+            );
+            assert!(
+                std::fs::read(&wal).expect("read wal") == wal_before,
+                "-wal verändert"
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    fn journal_of(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push("-journal");
+        name.into()
+    }
+
+    /// Anzahl der Mitglieder, deren Name so beginnt.
+    async fn members_named(path: &Path, prefix: &str) -> sqlx::Result<i64> {
+        let pool = open(path).await;
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE name LIKE ? || '%'")
+            .bind(prefix)
+            .fetch_one(&pool)
+            .await;
+        pool.close().await;
+        count
+    }
+
+    /// Kopiert Datenbank und Journal gemeinsam; was beim Öffnen der Kopie
+    /// passiert, zeigt, was SQLite mit dem Paar machen würde.
+    fn copy_pair(dir: &Dir, database: &Path) -> PathBuf {
+        let copy = dir.file(&format!("paar_{}.sqlite", uuid::Uuid::new_v4()));
+        std::fs::copy(database, &copy).expect("copy db");
+        std::fs::copy(journal_of(database), journal_of(&copy)).expect("copy journal");
+        copy
+    }
+
+    /// Legt unter `target` eine Datenbank mit heißem Journal ab, wie ein Absturz
+    /// im DELETE-Modus sie hinterlässt: die Hauptdatei trägt schon Teile von
+    /// „neu“, bestätigt ist nur „alt“.
+    async fn unclean_database(dir: &Dir, target: &Path) {
+        let origin = dir.file(&format!("ursprung_{}.sqlite", uuid::Uuid::new_v4()));
+        database(
+            &origin,
+            &[
+                "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) \
+               INSERT INTO members (name, email) \
+               SELECT printf('alt%0300d', i), 'm' || i || '@example.com' FROM c",
+            ],
+        )
+        .await;
+        let committed = std::fs::read(&origin).expect("read origin");
+
+        let pool = open(&origin).await;
+        let mut writer = pool.acquire().await.expect("connection");
+        // Gleich lange Werte: auch halb geschrieben bleibt die Struktur gültig.
+        for statement in [
+            "PRAGMA journal_mode = DELETE",
+            "PRAGMA cache_size = 1",
+            "BEGIN",
+            "UPDATE members SET name = 'neu' || substr(name, 4)",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *writer)
+                .await
+                .expect(statement);
+        }
+        std::fs::copy(&origin, target).expect("copy db");
+        std::fs::copy(journal_of(&origin), journal_of(target)).expect("copy journal");
+        sqlx::query("ROLLBACK")
+            .execute(&mut *writer)
+            .await
+            .expect("rollback");
+        drop(writer);
+        pool.close().await;
+
+        assert!(
+            std::fs::read(target).expect("read target") != committed,
+            "Hauptdatei noch unberührt"
+        );
+        let journal = std::fs::read(journal_of(target)).expect("read journal");
+        assert_ne!(journal.first(), Some(&0), "Journal ist nicht heiß");
+
+        // Ohne Journal sieht man „neu“, mit Journal stellt SQLite „alt“ her.
+        let main_only = dir.file(&format!("allein_{}.sqlite", uuid::Uuid::new_v4()));
+        std::fs::copy(target, &main_only).expect("copy main");
+        assert!(members_named(&main_only, "neu").await.expect("count") > 0);
+        let pair = copy_pair(dir, target);
+        assert_eq!(members_named(&pair, "neu").await.expect("count"), 0);
+        assert_eq!(members_named(&pair, "alt").await.expect("count"), 500);
+    }
+
+    /// Bytes von Datenbank und Journal.
+    fn pair_bytes(database: &Path) -> (Vec<u8>, Vec<u8>) {
+        (
+            std::fs::read(database).expect("read db"),
+            std::fs::read(journal_of(database)).expect("read journal"),
+        )
+    }
+
+    fn assert_unclean_message(error: &str) {
+        assert!(error.contains("nicht sauber geschlossen"), "{error}");
+        assert!(error.contains("Es wurde nichts verändert"), "{error}");
+    }
+
+    #[test]
+    fn sec07_hot_journal_blocks_adopt() {
+        block_on(async {
+            let dir = Dir::new("journal_adopt");
+            let target = dir.file("bandcal.sqlite");
+            unclean_database(&dir, &target).await;
+            let before = pair_bytes(&target);
+
+            let error = rejection(&dir, &target).await;
+
+            assert_unclean_message(&error);
+            assert!(
+                pair_bytes(&target) == before,
+                "Quelle oder Journal verändert"
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    #[test]
+    fn sec07_hot_journal_blocks_import_and_restore() {
+        block_on(async {
+            let dir = Dir::new("journal_import");
+            let source = dir.file("quelle.sqlite");
+            unclean_database(&dir, &source).await;
+            let before = pair_bytes(&source);
+
+            let error = crate::commands::settings::stage_and_check_import(
+                &source,
+                &dir.file("bandcal.sqlite"),
+                &dir.probe_root,
+                latest(),
+            )
+            .await
+            .expect_err("Quelle mit heißem Journal")
+            .to_string();
+
+            assert_unclean_message(&error);
+            assert!(
+                pair_bytes(&source) == before,
+                "Quelle oder Journal verändert"
+            );
+            assert!(!dir.file("bandcal.sqlite.part").exists());
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// Ein leeres Journal (TRUNCATE) oder eines mit genulltem Kopf (PERSIST)
+    /// ist nicht heiß.
+    #[test]
+    fn sec07_cold_journal_is_accepted() {
+        block_on(async {
+            let dir = Dir::new("journal_kalt");
+            let empty = dir.file("leer.sqlite");
+            database(&empty, &[]).await;
+            std::fs::write(journal_of(&empty), b"").expect("empty journal");
+
+            let persisted = dir.file("persist.sqlite");
+            database(&persisted, &[]).await;
+            let pool = open(&persisted).await;
+            for statement in [
+                "PRAGMA journal_mode = PERSIST",
+                "INSERT INTO members (name, email) VALUES ('x', 'x@example.com')",
+            ] {
+                sqlx::query(statement)
+                    .execute(&pool)
+                    .await
+                    .expect(statement);
+            }
+            pool.close().await;
+            let journal = std::fs::read(journal_of(&persisted)).expect("persisted journal");
+            assert_eq!(journal.first(), Some(&0), "Kopf ist nicht genullt");
+
+            for (i, source) in [&empty, &persisted].into_iter().enumerate() {
+                accepted(&dir, source).await;
+                crate::commands::settings::stage_and_check_import(
+                    source,
+                    &dir.file(&format!("ziel{i}.sqlite")),
+                    &dir.probe_root,
+                    latest(),
+                )
+                .await
+                .expect("kaltes Journal wird angenommen");
+            }
+        });
+    }
+
+    /// Die Sicherung vor dem Überschreiben kopiert ohne Journal. Sie wäre
+    /// unbrauchbar, und das Journal verschwindet mit dem Austausch.
+    #[test]
+    fn sec07_unclean_overwrite_target_is_not_backed_up() {
+        block_on(async {
+            let dir = Dir::new("journal_overwrite");
+            let target = dir.file("bandcal.sqlite");
+            unclean_database(&dir, &target).await;
+            let before = pair_bytes(&target);
+            let files = std::fs::read_dir(&dir.root).expect("dir").count();
+
+            let error = crate::commands::settings::backup_overwrite_target(&target)
+                .await
+                .expect_err("Ziel mit heißem Journal")
+                .to_string();
+
+            assert_unclean_message(&error);
+            assert_eq!(std::fs::read_dir(&dir.root).expect("dir").count(), files);
+            assert!(pair_bytes(&target) == before, "Ziel oder Journal verändert");
+        });
+    }
+
+    #[test]
+    fn sec07_unclean_default_database_is_not_backed_up() {
+        block_on(async {
+            let dir = Dir::new("journal_reset");
+            let default_db = dir.probe_root.join("bandcal.sqlite");
+            unclean_database(&dir, &default_db).await;
+            let before = pair_bytes(&default_db);
+
+            let error = crate::commands::settings::backup_existing_default_db(&dir.probe_root)
+                .await
+                .expect_err("Standard-Datenbank mit heißem Journal")
+                .to_string();
+
+            assert_unclean_message(&error);
+            assert_eq!(dir.leftovers(), 2, "nur Datenbank und Journal");
+            assert!(pair_bytes(&default_db) == before);
+        });
+    }
+
+    /// Ein liegengebliebenes Journal würde auf die neu kopierte Datei wirken.
+    #[test]
+    fn sec07_replaced_database_loses_stale_journal() {
+        block_on(async {
+            let dir = Dir::new("journal_fremd");
+            let target = dir.file("bandcal.sqlite");
+            unclean_database(&dir, &target).await;
+            let part = dir.file("bandcal.sqlite.part");
+            // Gleich viele Seiten wie das alte Ziel, sonst träfe das Journal keine.
+            database(
+                &part,
+                &["WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) \
+                   INSERT INTO members (name, email) \
+                   SELECT printf('fri%0300d', i), 'f' || i || '@example.com' FROM c"],
+            )
+            .await;
+            crate::commands::settings::promote_part_file(&part, &target).expect("promote");
+
+            // Negativkontrolle: mit dem alten Journal geht der neue Stand verloren.
+            let damaged = members_named(&copy_pair(&dir, &target), "fri").await;
+            assert!(
+                !matches!(damaged, Ok(500)),
+                "Journal wirkt nicht: {damaged:?}"
+            );
+
+            crate::commands::settings::remove_wal_shm_siblings(&target);
+
+            assert!(!journal_of(&target).exists(), "-journal liegt noch");
+            assert_eq!(members_named(&target, "fri").await.expect("count"), 500);
+            assert_eq!(members_named(&target, "").await.expect("count"), 500);
+        });
+    }
+
+    #[test]
+    fn sec07_symlink_source_is_rejected() {
+        use std::io::Write;
+
+        block_on(async {
+            let dir = Dir::new("symlink");
+            let real = dir.file("echt.sqlite");
+            database(&real, &[]).await;
+            let link = dir.file("link.sqlite");
+            #[cfg(windows)]
+            let created = std::os::windows::fs::symlink_file(&real, &link);
+            #[cfg(unix)]
+            let created = std::os::unix::fs::symlink(&real, &link);
+            if let Err(e) = created {
+                // Direkt auf stderr, `eprintln!` würde vom Testlauf verschluckt.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "ÜBERSPRUNGEN sec07_symlink_source_is_rejected: {e}"
+                );
+                return;
+            }
+
+            let adopt = rejection(&dir, &link).await;
+            assert!(adopt.contains("Symbolische Links"), "{adopt}");
+            let db_path = dir.file("bandcal.sqlite");
+            let import = crate::commands::settings::stage_and_check_import(
+                &link,
+                &db_path,
+                &dir.probe_root,
+                latest(),
+            )
+            .await
+            .expect_err("Verknüpfung als Import-Quelle")
+            .to_string();
+            assert!(import.contains("Symbolische Links"), "{import}");
+            assert!(!dir.file("bandcal.sqlite.part").exists());
+        });
+    }
+
+    #[test]
+    fn sec07_readonly_source_yields_writable_part() {
+        block_on(async {
+            let dir = Dir::new("schreibschutz");
+            let source = dir.file("quelle.sqlite");
+            database(&source, &[]).await;
+            let mut permissions = std::fs::metadata(&source).expect("meta").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&source, permissions).expect("set readonly");
+
+            let part = crate::commands::settings::stage_and_check_import(
+                &source,
+                &dir.file("bandcal.sqlite"),
+                &dir.probe_root,
+                latest(),
+            )
+            .await
+            .expect("schreibgeschützte Quelle wird angenommen");
+
+            assert!(!std::fs::metadata(&part)
+                .expect("meta")
+                .permissions()
+                .readonly());
+            assert!(std::fs::metadata(&source)
+                .expect("meta")
+                .permissions()
+                .readonly());
+            assert_eq!(dir.leftovers(), 0);
+            make_writable(&source).expect("cleanup");
+        });
+    }
+
+    #[test]
+    fn sec07_leftover_probe_dirs_are_removed() {
+        block_on(async {
+            let dir = Dir::new("reste");
+            let source = dir.file("quelle.sqlite");
+            database(&source, &[]).await;
+            let stale = dir
+                .probe_root
+                .join(format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&stale).expect("stale dir");
+            std::fs::write(stale.join("bandcal.sqlite"), b"alt").expect("stale file");
+            let foreign_dir = dir.probe_root.join("import-probe-meine-notizen");
+            std::fs::create_dir(&foreign_dir).expect("foreign dir");
+            let foreign_file = dir
+                .probe_root
+                .join(format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4()));
+            std::fs::write(&foreign_file, b"Datei, kein Ordner").expect("foreign file");
+
+            accepted(&dir, &source).await;
+
+            assert!(!stale.exists(), "Rest muss weg sein");
+            assert!(foreign_dir.exists(), "fremder Ordner bleibt");
+            assert!(foreign_file.exists(), "Datei bleibt");
+            assert_eq!(dir.leftovers(), 2);
+        });
+    }
+}

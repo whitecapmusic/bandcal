@@ -158,8 +158,10 @@ pub(crate) async fn encrypt_plaintext_credentials(db: &SqlitePool) -> Result<boo
         let row = sqlx::query("SELECT smtp_password, caldav_password FROM settings WHERE id = 1")
             .fetch_one(&mut *tx)
             .await?;
-        let smtp: String = row.get("smtp_password");
-        let caldav: String = row.get("caldav_password");
+        // `try_get`: eine importierte Datei kann in diesen Spalten einen
+        // falschen Typ tragen, das ist ein Fehler und kein Absturz.
+        let smtp: String = row.try_get("smtp_password")?;
+        let caldav: String = row.try_get("caldav_password")?;
 
         // D-11: idempotent per Praefix-Check -- leer oder bereits "enc:v1:" -> skip.
         // D-11a: is_empty() ist Pflicht -- sonst meldet die UI nach einem

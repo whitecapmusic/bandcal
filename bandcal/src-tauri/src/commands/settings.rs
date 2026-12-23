@@ -92,16 +92,18 @@ pub(crate) fn is_custom_db_path(db_path: &std::path::Path, data_dir: &std::path:
 /// `Other` error here is an EXPECTED outcome of a sharing violation, not a
 /// bug -- deliberately no retry/sleep loop (that would mask a connection
 /// that is genuinely still open).
-/// WR-04: best-effort removal of `db_path`'s `-wal`/`-shm` siblings -- shared
-/// by `perform_factory_reset_fs` (deleting a custom DB) and `reset_db_path`
-/// (after promoting the rescued copy to the default location). Same
+/// WR-04: best-effort removal of `db_path`'s `-wal`/`-shm`/`-journal` siblings.
+/// Only for callers that have just deleted or replaced the main file: a sibling
+/// of the previous database would be applied to the new one. Used by
+/// `perform_factory_reset_fs`, `close_backup_and_promote`,
+/// `finish_db_path_change` and `reset_db_path`. Same
 /// filename-suffix pattern as `import_database` (NOT `with_extension`: the
 /// file ends in `.sqlite`, the correct sibling is `bandcal.sqlite-wal`).
 /// `NotFound` is not a failure; any other error is logged only, never
-/// propagated -- a leftover sibling is at worst harmless, and this must
-/// never block the caller's own (possibly post-close, D-20a) flow.
+/// propagated, because this must never block the caller's own (possibly
+/// post-close, D-20a) flow.
 pub(crate) fn remove_wal_shm_siblings(db_path: &std::path::Path) {
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sibling = {
             let mut p = db_path.to_path_buf();
             let file_name = p
@@ -1134,71 +1136,6 @@ pub async fn export_database(
     Ok(dest.to_string_lossy().to_string())
 }
 
-/// Validate that `source` is a genuine BandCal database compatible with this
-/// build, WITHOUT trusting the path as a URI.
-///
-/// H-7: (a) reject symbolic links — never follow a link to an arbitrary file;
-/// (b) open read-only via `SqliteConnectOptions::new().filename(...)` instead of
-/// `from_str(format!("sqlite:{}", path))`, so a path containing `?`/`#` is
-/// treated literally and cannot inject URI query/fragment parameters; (c)
-/// fingerprint the schema against `_sqlx_migrations` — the imported DB must be
-/// at the same migration version as the running DB (`expected_version`), to
-/// refuse foreign / incompatible-schema databases.
-async fn validate_import_source(source: &std::path::Path, expected_version: i64) -> Result<()> {
-    // (a) Reject symlinks.
-    let meta = std::fs::symlink_metadata(source)
-        .map_err(|e| AppError::Other(format!("Datei nicht lesbar: {}", e)))?;
-    if meta.file_type().is_symlink() {
-        return Err(AppError::Other(
-            "Symbolische Links sind als Import-Quelle nicht erlaubt".to_string(),
-        ));
-    }
-
-    // (b) Open read-only via filename() — no `sqlite:` URI parsing.
-    let check_opts = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(source)
-        .read_only(true);
-    let check_pool = sqlx::SqlitePool::connect_with(check_opts)
-        .await
-        .map_err(|_| AppError::Other("Ungültige Datenbank-Datei".to_string()))?;
-
-    // Must contain a BandCal settings table.
-    let settings_ok = sqlx::query("SELECT id FROM settings LIMIT 1")
-        .fetch_optional(&check_pool)
-        .await
-        .is_ok();
-    if !settings_ok {
-        check_pool.close().await;
-        return Err(AppError::Other(
-            "Ungültige Datenbank-Datei -- keine BandCal-Datenbank".to_string(),
-        ));
-    }
-
-    // (c) Schema fingerprint: the migration version must match this build.
-    let imported_version: Option<i64> =
-        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
-            .fetch_one(&check_pool)
-            .await
-            .map_err(|_| {
-                AppError::Other(
-                    "Ungültige Datenbank-Datei -- kein BandCal-Schema (_sqlx_migrations fehlt)"
-                        .to_string(),
-                )
-            })?;
-    check_pool.close().await;
-
-    match imported_version {
-        // PERS-07: accept older, compatible backups too (v <= expected) -- the
-        // normal sqlx::migrate! startup path migrates them forward after
-        // restart. Never accept a newer/foreign schema (v > expected).
-        Some(v) if v <= expected_version => Ok(()),
-        other => Err(AppError::Other(format!(
-            "Inkompatibles Datenbank-Schema (erwartet Migrations-Version {}, gefunden {:?}) -- Import abgebrochen",
-            expected_version, other
-        ))),
-    }
-}
-
 /// PERS-10/D-23/D-24: filename prefix for automatic import backups. Also the
 /// allow-list anchor for `backup_timestamp_suffix` -- the rotation logic in
 /// `rotate_import_backups` must NEVER delete anything that doesn't match
@@ -1342,19 +1279,15 @@ pub async fn import_database(
             .flatten()
             .unwrap_or(0);
 
-    // H-7: validate without trusting the path as a URI, reject symlinks, and
-    // fingerprint the schema against _sqlx_migrations.
-    validate_import_source(&source, expected_version).await?;
-
-    // T-04-32/WR-01: copy the EXTERNAL import source into a `.part` sibling
-    // of db_path while the pool is still open -- this does not need it closed,
-    // so a failure here still returns a clean `Err` (nothing has been changed
-    // at db_path itself). Staging first also keeps the source safe from the
-    // rotation inside `close_backup_and_promote`, in case the user picked
-    // exactly the 4th-newest managed backup (mirrors `restore_backup`).
-    let import_part = stage_import_source(&source, &db_path)
-        .await
-        .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
+    // T-04-32/WR-01/SEC-07: copy the EXTERNAL import source into a `.part`
+    // sibling of db_path and check it while the pool is still open -- this does
+    // not need it closed, so a failure here still returns a clean `Err`
+    // (nothing has been changed at db_path itself). Staging first also keeps
+    // the source safe from the rotation inside `close_backup_and_promote`, in
+    // case the user picked exactly the 4th-newest managed backup (mirrors
+    // `restore_backup`).
+    let import_part =
+        stage_and_check_import(&source, &db_path, &data_dir, expected_version).await?;
 
     // Ab hier ist der Pool zu: jeder Fehler führt in den Neustart (D-08).
     let outcome = close_backup_and_promote(&state.db, &db_path, &import_part, &data_dir).await;
@@ -1549,6 +1482,36 @@ pub(crate) async fn stage_import_source(
     let _ = std::fs::remove_file(&part);
     copy_db_file_with_wal(source, &part).await?;
     Ok(part)
+}
+
+/// SEC-07/D-09: bereitet `source` als `<db_path>.part` vor und prüft diese Kopie
+/// an einer Wegwerfkopie unter `probe_root`. Bei jeder Ablehnung ist die `.part`
+/// wieder weg; `db_path` wird nicht angefasst. H-7: einer Verknüpfung wird nicht
+/// gefolgt, und Pfade gehen über `filename()` an SQLite, nie als `sqlite:`-URI.
+pub(crate) async fn stage_and_check_import(
+    source: &std::path::Path,
+    db_path: &std::path::Path,
+    probe_root: &std::path::Path,
+    expected_version: i64,
+) -> Result<std::path::PathBuf> {
+    crate::import_check::reject_symlink(source)?;
+    crate::import_check::reject_hot_journal(source)?;
+
+    let checked = async {
+        let part = stage_import_source(source, db_path)
+            .await
+            .map_err(|e| AppError::Other(format!("Datei konnte nicht kopiert werden: {}", e)))?;
+        // Sonst wäre die übernommene Datenbank schreibgeschützt.
+        crate::import_check::make_writable(&part)?;
+        crate::import_check::check_staged_part(&part, probe_root, expected_version).await?;
+        Ok(part)
+    }
+    .await;
+
+    if checked.is_err() {
+        let _ = std::fs::remove_file(part_path_for(db_path));
+    }
+    checked
 }
 
 /// BEFUND-02: sichert eine SQLite-Datei `source` nach `dest` -- einschliesslich
@@ -1934,8 +1897,7 @@ pub async fn change_db_path(
 ///   close/copy/rename/write_config/restart flow runs via
 ///   `finish_db_path_change`. Deliberately OUT of scope for the WR-02b
 ///   validation below: this branch copies the RUNNING db over the target, so
-///   no foreign schema is ever adopted -- `validate_import_source` would be
-///   moot here.
+///   no foreign schema is ever adopted -- the import check would be moot here.
 #[tauri::command]
 pub async fn apply_db_path_change(
     app_handle: tauri::AppHandle,
@@ -1977,18 +1939,18 @@ pub async fn apply_db_path_change(
                     .flatten()
                     .unwrap_or(0);
 
-            // Symlink rejection, read-only open without URI parsing, schema
-            // fingerprint (v <= expected). If this fails, NOTHING is written
-            // and NO restart happens -- the AppError goes to the frontend,
-            // which already displays it.
-            validate_import_source(&new_db_path, expected_version).await?;
-
-            // D-04: leave both the existing target DB and the current DB at
-            // the old path untouched -- just repoint config at the existing DB.
             let data_dir = app_handle.path().app_data_dir().map_err(|e| {
                 AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e))
             })?;
 
+            // SEC-07: symlink rejection, then integrity, trial migration and
+            // structure comparison on a throwaway copy. If this fails, the
+            // config stays as it is and NO restart happens -- the AppError goes
+            // to the frontend, which already displays it.
+            crate::import_check::check_in_place(&new_db_path, &data_dir, expected_version).await?;
+
+            // D-04: leave both the existing target DB and the current DB at
+            // the old path untouched -- just repoint config at the existing DB.
             crate::config::write_config(
                 &data_dir,
                 &crate::config::DbConfig {
@@ -2038,6 +2000,8 @@ pub(crate) async fn backup_overwrite_target(
         p.set_file_name(file_name);
         p
     };
+    // Die Kopie nähme ein heißes Journal nicht mit, und der Austausch entfernt es.
+    crate::import_check::reject_hot_journal(target)?;
     copy_db_file_with_wal(target, &backup_path)
         .await
         .map_err(|e| AppError::Other(format!("Backup der Zieldatei fehlgeschlagen: {}", e)))?;
@@ -2072,6 +2036,8 @@ pub(crate) async fn backup_existing_default_db(
     if !default_db.exists() {
         return Ok(None);
     }
+    // Wie in `backup_overwrite_target`.
+    crate::import_check::reject_hot_journal(&default_db)?;
 
     let backup_path = data_dir.join(format!(
         "{}{}",
@@ -2230,7 +2196,7 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
 /// `data_dir` (no subdirectory escape) AND its file name matches EXACTLY
 /// the generated backup scheme via `backup_timestamp_suffix` -- the same
 /// allow-list anchor the rotation logic uses. Runs on the RAW path, before
-/// any canonicalization; symlink rejection remains `validate_import_source`'s
+/// any canonicalization; symlink rejection remains `stage_and_check_import`'s
 /// job (it uses `symlink_metadata`).
 pub(crate) fn is_managed_backup_path(
     candidate: &std::path::Path,
@@ -2271,8 +2237,8 @@ pub(crate) fn backup_created_at_utc(suffix: &str) -> Option<String> {
 
 /// D-25: restores the running database from one of the automatic import
 /// backups. Shares EVERY security-relevant property with `import_database`:
-/// the source must pass `validate_import_source` (symlink rejection, schema
-/// fingerprint, `v <= expected`) -- PLUS an additional allow-list on the raw
+/// the source must pass `stage_and_check_import` (symlink rejection, version
+/// `v <= expected`, structure comparison) -- PLUS an additional allow-list on the raw
 /// path parameter itself, because it comes from the WebView
 /// (`is_managed_backup_path`, T-04-29).
 ///
@@ -2320,15 +2286,11 @@ pub async fn restore_backup(
             .flatten()
             .unwrap_or(0);
 
-    // D-25: mandatory -- the restore goes THROUGH the same validation as
-    // import_database, not around it.
-    validate_import_source(&source, expected_version).await?;
-
-    // T-04-32: copy the source out to a `.part` sibling BEFORE the
-    // snapshot/rotation below runs -- see the doc comment above.
-    let part = stage_import_source(&source, &state.db_path)
-        .await
-        .map_err(|e| AppError::Other(format!("Wiederherstellung fehlgeschlagen: {}", e)))?;
+    // D-25: mandatory -- the restore goes THROUGH the same check as
+    // import_database, not around it. T-04-32: the source is copied out to a
+    // `.part` sibling BEFORE the snapshot/rotation below runs -- see the doc
+    // comment above.
+    let part = stage_and_check_import(&source, &state.db_path, &data_dir, expected_version).await?;
 
     // Ab hier ist der Pool zu: jeder Fehler führt in den Neustart (D-08).
     // D-25: der Kern sichert den aktuellen Stand, ein irrtümliches
@@ -2528,12 +2490,23 @@ mod tests {
         v.expect("at least one migration")
     }
 
+    /// Prüfung wie bei Import und Wiederherstellen, mit eigenem Ordner je Aufruf.
+    async fn check_import(source: &std::path::Path, expected_version: i64) -> Result<()> {
+        let dir = int10_dir("import_pruefung");
+        let result =
+            stage_and_check_import(source, &dir.join("bandcal.sqlite"), &dir, expected_version)
+                .await
+                .map(|_| ());
+        let _ = std::fs::remove_dir_all(&dir);
+        result
+    }
+
     #[test]
     fn validate_import_accepts_matching_bandcal_db() {
         block_on(async {
             let path = temp_db_path("import_ok");
             let v = make_migrated_db(&path).await;
-            let r = validate_import_source(&path, v).await;
+            let r = check_import(&path, v).await;
             let _ = std::fs::remove_file(&path);
             assert!(
                 r.is_ok(),
@@ -2556,7 +2529,7 @@ mod tests {
             // the legitimate "import an older backup" case and would wrongly
             // pass; `v - 100` correctly models an imported file newer than
             // this build's schema (foreign/future schema), which must reject.
-            let r = validate_import_source(&path, v - 100).await;
+            let r = check_import(&path, v - 100).await;
             let _ = std::fs::remove_file(&path);
             assert!(
                 r.is_err(),
@@ -2573,7 +2546,7 @@ mod tests {
             // PERS-07: an older, migrated-forward-compatible DB (v <= expected)
             // must be accepted -- the normal sqlx::migrate! startup path
             // migrates it forward after restart.
-            let r = validate_import_source(&path, v + 1).await;
+            let r = check_import(&path, v + 1).await;
             let _ = std::fs::remove_file(&path);
             assert!(
                 r.is_ok(),
@@ -2588,7 +2561,7 @@ mod tests {
         block_on(async {
             let path = temp_db_path("import_garbage");
             std::fs::write(&path, b"this is not a sqlite database").expect("write garbage");
-            let r = validate_import_source(&path, 1).await;
+            let r = check_import(&path, 1).await;
             let _ = std::fs::remove_file(&path);
             assert!(r.is_err(), "a non-BandCal/non-sqlite file must be rejected");
         });
@@ -2604,11 +2577,71 @@ mod tests {
             // opening some other DB via injected URI parameters.
             let path =
                 std::env::temp_dir().join("bandcal_test_q_param.sqlite?mode=memory&cache=shared");
-            let r = validate_import_source(&path, 1).await;
+            let r = check_import(&path, 1).await;
             assert!(
                 r.is_err(),
                 "path with ?-params must not be interpreted as a URI (no in-memory bypass)"
             );
+        });
+    }
+
+    // --- SEC-07/D-09: Prüfung an einer Wegwerfkopie ---
+
+    #[test]
+    fn sec07_missing_table_is_rejected_before_replace() {
+        block_on(async {
+            let root = int10_dir("sec07_missing_table");
+            let probe_root = root.join("daten");
+            std::fs::create_dir_all(&probe_root).expect("create probe root");
+            let db_path = root.join("bandcal.sqlite");
+            let source = root.join("quelle.sqlite");
+            let version = make_migrated_db(&db_path).await;
+            make_migrated_db(&source).await;
+
+            // Gegenprobe: eine unveränderte Datenbank wird vorbereitet.
+            let part = stage_and_check_import(&source, &db_path, &probe_root, version)
+                .await
+                .expect("unveränderte Datenbank wird angenommen");
+            assert_eq!(part, part_path_for(&db_path));
+            std::fs::remove_file(&part).expect("remove part");
+
+            let pool = raw_file_pool(&source).await;
+            sqlx::query("DROP TABLE blockers")
+                .execute(&pool)
+                .await
+                .expect("drop blockers");
+            pool.close().await;
+            let running = raw_file_pool(&db_path).await;
+            let source_before = std::fs::read(&source).expect("read source");
+            let db_before = std::fs::read(&db_path).expect("read db");
+
+            let error = stage_and_check_import(&source, &db_path, &probe_root, version)
+                .await
+                .expect_err("Datenbank ohne `blockers` muss abgelehnt werden")
+                .to_string();
+
+            assert!(error.contains("passt nicht zu BandCal"), "Meldung: {error}");
+            assert!(error.contains("blockers"), "Detail fehlt: {error}");
+            assert!(
+                std::fs::read(&source).expect("read source") == source_before,
+                "Quelle verändert"
+            );
+            assert!(!part_path_for(&db_path).exists(), ".part muss weg sein");
+            assert_eq!(
+                std::fs::read_dir(&probe_root).expect("probe root").count(),
+                0,
+                "kein Probeordner darf liegen bleiben"
+            );
+            assert!(
+                std::fs::read(&db_path).expect("read db") == db_before,
+                "laufende Datenbank verändert"
+            );
+            sqlx::query("SELECT COUNT(*) FROM blockers")
+                .fetch_one(&running)
+                .await
+                .expect("laufende Datenbank bleibt offen und vollständig");
+            running.close().await;
+            let _ = std::fs::remove_dir_all(&root);
         });
     }
 
@@ -3607,8 +3640,11 @@ mod tests {
         std::fs::write(&db, b"db").expect("write db");
         std::fs::write(&wal, b"wal").expect("write wal");
         std::fs::write(&shm, b"shm").expect("write shm");
+        let journal = dir.join("bandcal.sqlite-journal");
+        std::fs::write(&journal, b"journal").expect("write journal");
 
         remove_wal_shm_siblings(&db);
+        assert!(!journal.exists(), "-journal sibling must be removed");
 
         assert!(!wal.exists(), "-wal sibling must be removed");
         assert!(!shm.exists(), "-shm sibling must be removed");
@@ -4694,16 +4730,13 @@ mod tests {
         "close_backup_and_promote",
     ];
     /// Funktionen, die nur einen selbst geöffneten Pool schließen.
-    const OWN_POOL: [&str; 3] = [
-        "validate_import_source",
-        "copy_db_file_with_wal",
-        "snapshot_closed_db_to_part",
-    ];
+    const OWN_POOL: [&str; 2] = ["copy_db_file_with_wal", "snapshot_closed_db_to_part"];
 
     /// Aufrufe, die etwas auf der Platte verändern: keiner vor dem Guard.
-    const WRITE_STEPS: [&str; 5] = [
+    const WRITE_STEPS: [&str; 6] = [
         "write_config(",
         "stage_import_source(",
+        "stage_and_check_import(",
         "rotate_import_backups(",
         "backup_existing_default_db(",
         "backup_overwrite_target(",
@@ -4829,6 +4862,53 @@ mod tests {
 
         // Der Helfer selbst muss wirklich sperren.
         assert!(body_of(&fns, "factory_reset_guards").contains("acquire_db_replace("));
+    }
+
+    /// SEC-07: alle drei Wege prüfen unter dem Guard, bevor etwas übernommen
+    /// wird, und keiner bereitet an der Prüfung vorbei vor.
+    #[test]
+    fn sec07_all_three_paths_use_the_check() {
+        let src = production_source();
+        let fns = functions(&src);
+
+        for (command, check, takes_over) in [
+            (
+                "import_database",
+                "stage_and_check_import(",
+                "close_backup_and_promote(",
+            ),
+            (
+                "restore_backup",
+                "stage_and_check_import(",
+                "close_backup_and_promote(",
+            ),
+            (
+                "apply_db_path_change",
+                "import_check::check_in_place(",
+                "write_config(",
+            ),
+        ] {
+            let flat = compact(body_of(&fns, command));
+            let position = |call: &str| {
+                flat.find(call)
+                    .unwrap_or_else(|| panic!("{command}: {call} fehlt"))
+            };
+            assert!(
+                position(guard_call(command)) < position(check),
+                "{command}: Prüfung vor dem Guard"
+            );
+            assert!(
+                position(check) < position(takes_over),
+                "{command}: übernimmt vor der Prüfung"
+            );
+            assert!(
+                !flat.contains("stage_import_source("),
+                "{command}: bereitet an der Prüfung vorbei vor"
+            );
+        }
+
+        let helper = compact(body_of(&fns, "stage_and_check_import"));
+        assert!(helper.contains("import_check::check_staged_part("));
     }
 
     #[test]
@@ -5646,20 +5726,32 @@ mod tests {
         (pool, db_path)
     }
 
-    /// Nummern, wie die geöffnete Verbindung sie sieht.
+    /// Nummern, wie die geöffnete Verbindung sie sieht. Die Nummer ist die `id`
+    /// eines Mitglieds: die Datenbank bleibt strukturgleich mit den Migrationen
+    /// und besteht damit die Importprüfung.
     async fn e1_numbers(pool: &sqlx::SqlitePool) -> Vec<i64> {
-        sqlx::query_scalar("SELECT n FROM int10_writes ORDER BY n")
+        sqlx::query_scalar("SELECT id FROM members ORDER BY id")
             .fetch_all(pool)
             .await
-            .expect("read int10_writes")
+            .expect("read members")
     }
 
     async fn e1_insert(pool: &sqlx::SqlitePool, n: i64) {
-        sqlx::query("INSERT INTO int10_writes (n) VALUES (?)")
+        sqlx::query("INSERT INTO members (id, name, email) VALUES (?, ?, ?)")
             .bind(n)
+            .bind(format!("Mitglied {n}"))
+            .bind(format!("m{n}@example.com"))
             .execute(pool)
             .await
             .expect("insert");
+    }
+
+    /// Nummern in der geschlossenen Datei `db`.
+    async fn e1_numbers_in(db: &std::path::Path) -> Vec<i64> {
+        let pool = raw_file_pool(db).await;
+        let numbers = e1_numbers(&pool).await;
+        pool.close().await;
+        numbers
     }
 
     /// Datenbank mit Nummer `n` als `root/folder/bandcal.sqlite`.
@@ -5667,7 +5759,14 @@ mod tests {
         let dir = root.join(folder);
         std::fs::create_dir_all(&dir).expect("create dir");
         let db = dir.join("bandcal.sqlite");
-        int10_db_with_number(&db, n).await;
+        make_migrated_db(&db).await;
+        let pool = raw_file_pool(&db).await;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&pool)
+            .await
+            .expect("WAL wie im Betrieb");
+        e1_insert(&pool, n).await;
+        pool.close().await;
         db
     }
 
@@ -5779,7 +5878,7 @@ mod tests {
                 pool.close().await;
 
                 assert_eq!(
-                    numbers_in(&default_db).await,
+                    e1_numbers_in(&default_db).await,
                     expected,
                     "{run}: Standardort"
                 );
@@ -5791,8 +5890,12 @@ mod tests {
                     std::fs::read(&ziel_decoy).expect("read decoy") == decoy_before,
                     "{run}: Köder in `ziel b` verändert"
                 );
-                assert_eq!(numbers_in(unopened).await, vec![unopened_number], "{run}");
-                assert_eq!(numbers_in(&ziel_decoy).await, vec![98], "{run}");
+                assert_eq!(
+                    e1_numbers_in(unopened).await,
+                    vec![unopened_number],
+                    "{run}"
+                );
+                assert_eq!(e1_numbers_in(&ziel_decoy).await, vec![98], "{run}");
 
                 let _ = std::fs::remove_dir_all(&root);
             }
@@ -5818,10 +5921,9 @@ mod tests {
         data_dir: &std::path::Path,
     ) {
         let expected_version = e1_migration_version(pool).await;
-        validate_import_source(source, expected_version)
+        let part = stage_and_check_import(source, db_path, data_dir, expected_version)
             .await
             .expect("Quelle gültig");
-        let part = stage_import_source(source, db_path).await.expect("stage");
         close_backup_and_promote(pool, db_path, &part, data_dir)
             .await
             .expect("Austausch");
@@ -5861,7 +5963,7 @@ mod tests {
             let backups = collect_backup_files(&data_dir).expect("collect backups");
             assert_eq!(backups.len(), 1, "genau eine Sicherung: {backups:?}");
             assert_eq!(
-                numbers_in(&backups[0].0).await,
+                e1_numbers_in(&backups[0].0).await,
                 vec![1, 2],
                 "Sicherung des Imports"
             );
@@ -5887,11 +5989,11 @@ mod tests {
             );
             pool.close().await;
 
-            assert_eq!(numbers_in(&opened).await, vec![1, 2]);
+            assert_eq!(e1_numbers_in(&opened).await, vec![1, 2]);
             let backups = collect_backup_files(&data_dir).expect("collect backups");
             assert_eq!(backups.len(), 2, "zwei Sicherungen: {backups:?}");
             assert_eq!(
-                numbers_in(&backups[0].0).await,
+                e1_numbers_in(&backups[0].0).await,
                 vec![42],
                 "Sicherung des Wiederherstellens"
             );
@@ -5903,8 +6005,8 @@ mod tests {
                 std::fs::read(&import_decoy).expect("read decoy") == import_decoy_before,
                 "Köder in `import c` verändert"
             );
-            assert_eq!(numbers_in(&decoy).await, vec![99]);
-            assert_eq!(numbers_in(&import_decoy).await, vec![97]);
+            assert_eq!(e1_numbers_in(&decoy).await, vec![99]);
+            assert_eq!(e1_numbers_in(&import_decoy).await, vec![97]);
 
             let _ = std::fs::remove_dir_all(&root);
         });
