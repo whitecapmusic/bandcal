@@ -6,7 +6,8 @@
 //! it is renamed to `bandcal.log.old` and a fresh file is created.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Maximum log file size before rotation (5 MB).
 const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
@@ -36,24 +37,229 @@ fn rotate_if_needed(log_path: &PathBuf) {
     }
 }
 
-/// Stub (rot).
-#[allow(dead_code)]
+/// Nur Schema, Host und Port einer Adresse: `schema://host[:port]/…`.
+/// Zugangsdaten, Pfad, Query und Fragment fallen weg. Was sich nicht lesen
+/// lässt, wird zu `[Adresse]`.
 pub(crate) fn url_for_log(url: &str) -> String {
-    url.to_string()
+    let unreadable = || "[Adresse]".to_string();
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return unreadable();
+    };
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return unreadable();
+    };
+    match parsed.port() {
+        Some(port) => format!("{}://{}:{}/…", parsed.scheme(), host, port),
+        None => format!("{}://{}/…", parsed.scheme(), host),
+    }
 }
 
-/// Stub (rot).
+/// Netz für jede Log-Zeile (D-14, D-02): entfernt Steuerzeichen, ersetzt den
+/// Profilpfad, schneidet Servertext hinter einem Statuspräfix ab und ersetzt
+/// Adressen, E-Mail-Adressen und serverrelative Pfade. Titel und Namen erkennt
+/// es nicht, die müssen an der Quelle wegbleiben.
 pub(crate) fn redact(text: &str) -> String {
-    redact_with_home(text, None)
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let home = HOME.get_or_init(dirs::home_dir);
+    redact_with_home(text, home.as_deref().and_then(Path::to_str))
 }
 
-fn redact_with_home(text: &str, _home: Option<&str>) -> String {
-    text.to_string()
+fn redact_with_home(text: &str, home: Option<&str>) -> String {
+    let mut line: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    if let Some(home) = home {
+        line = replace_profile(&line, home);
+    }
+    if let Some(end) = server_answer_start(&line) {
+        line.truncate(end);
+    }
+    line.split(' ')
+        .map(redact_word)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
-/// Stub (rot).
-pub(crate) fn app_level(_debug_build: bool) -> log::LevelFilter {
-    log::LevelFilter::Debug
+/// Ersetzt den Profilordner ohne Groß-/Kleinschreibung, mit `\`, `/` oder
+/// doppeltem Backslash (Debug-Ausgabe).
+fn replace_profile(text: &str, home: &str) -> String {
+    let parts: Vec<&str> = home
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    // Ein Laufwerk allein ist kein Profilordner.
+    if parts.len() < 2 {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = profile_end(&chars, i, &parts) {
+            out.push_str("%USERPROFILE%");
+            i = end;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Ende des Profilpfads, falls er bei `start` beginnt.
+fn profile_end(chars: &[char], start: usize, parts: &[&str]) -> Option<usize> {
+    let is_separator = |i: usize| matches!(chars.get(i), Some('\\' | '/'));
+    let mut i = start;
+    for (n, part) in parts.iter().enumerate() {
+        if n > 0 {
+            if !is_separator(i) {
+                return None;
+            }
+            while is_separator(i) {
+                i += 1;
+            }
+        }
+        for expected in part.chars() {
+            if !chars.get(i)?.to_lowercase().eq(expected.to_lowercase()) {
+                return None;
+            }
+            i += 1;
+        }
+    }
+    // `C:\Users\Ramon` darf `C:\Users\Ramona` nicht treffen.
+    let continues = |c: &char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let longer_name = match chars.get(i) {
+        Some('.') => chars.get(i + 1).is_some_and(continues),
+        Some(c) => continues(c),
+        None => false,
+    };
+    (!longer_name).then_some(i)
+}
+
+/// Stelle, ab der fremder Servertext folgt. Präfix und Statuscode davor
+/// bleiben stehen.
+fn server_answer_start(line: &str) -> Option<usize> {
+    let caldav = ["CalDAV-Fehler", "CalDAV PUT-Fehler", "CalDAV DELETE-Fehler"]
+        .into_iter()
+        .flat_map(|prefix| line.match_indices(prefix))
+        .filter_map(|(at, prefix)| {
+            let mut rest = &line[at + prefix.len()..];
+            rest = rest.strip_prefix(" nach Retry").unwrap_or(rest);
+            rest = rest.strip_prefix(':').unwrap_or(rest);
+            let code = rest.strip_prefix(' ')?;
+            if code.len() < 3 || !code.bytes().take(3).all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // Zwischen Code und Doppelpunkt steht nur der Standardtext zum Code.
+            code.find(':').map(|colon| line.len() - code.len() + colon)
+        });
+    let smtp = ["permanent error (", "transient error ("]
+        .into_iter()
+        .flat_map(|prefix| line.match_indices(prefix))
+        .filter_map(|(at, prefix)| {
+            let from = at + prefix.len();
+            line[from..].find(')').map(|close| from + close + 1)
+        });
+    let response = line
+        .match_indices("response error")
+        .map(|(at, prefix)| at + prefix.len());
+    caldav.chain(smtp).chain(response).min()
+}
+
+/// Bereinigt ein Wort; umgebende Satzzeichen und Klammern bleiben stehen.
+fn redact_word(word: &str) -> String {
+    let core_and_tail =
+        word.trim_start_matches(['(', '[', '{', '<', '"', '\'', '`', '„', '“', '»', '«']);
+    let lead = &word[..word.len() - core_and_tail.len()];
+    let mut end = core_and_tail.len();
+    while let Some(c) = core_and_tail[..end].chars().next_back() {
+        let head = &core_and_tail[..end];
+        let punctuation = matches!(
+            c,
+            ')' | '}'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '“'
+                | '”'
+                | '«'
+                | '»'
+                | '.'
+                | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+        );
+        // `]` gehört zum Kern, wenn es zu einer Klammer darin passt (IPv6).
+        let closes = c == ']' && head.matches('[').count() < head.matches(']').count();
+        if !punctuation && !closes {
+            break;
+        }
+        end -= c.len_utf8();
+    }
+    let (core, tail) = core_and_tail.split_at(end);
+    format!("{lead}{}{tail}", redact_core(core))
+}
+
+fn redact_core(core: &str) -> String {
+    // Adressen zuerst: `user:pass@host` darin ist keine E-Mail-Adresse.
+    if let Some(separator) = core.find("://") {
+        let start = core[..separator]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        return format!(
+            "{}{}",
+            redact_core(&core[..start]),
+            url_for_log(&core[start..])
+        );
+    }
+    if let Some(start) = server_path_start(core) {
+        return format!("{}[Pfad]", redact_core(&core[..start]));
+    }
+    if core.contains('@') || core.to_ascii_lowercase().contains("%40") {
+        return "[E-Mail]".to_string();
+    }
+    core.to_string()
+}
+
+/// Beginn eines serverrelativen Pfads (`/1234/calendars/…`) im Wort.
+fn server_path_start(core: &str) -> Option<usize> {
+    let (start, _) = core.char_indices().find(|&(i, c)| {
+        if c != '/' {
+            return false;
+        }
+        let mut before = core[..i].chars().rev();
+        match before.next() {
+            None | Some('=' | '"' | '\'' | '(' | '[' | '<' | '{' | ',') => true,
+            // `D:/…` ist ein Windows-Pfad, kein Serverpfad.
+            Some(':') => {
+                !(before.next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && before.next().is_none_or(|c| !c.is_ascii_alphanumeric()))
+            }
+            _ => false,
+        }
+    })?;
+    (core.len() - start > 1).then_some(start)
+}
+
+/// Level für `bandcal_lib`: im Release Info, im Debug-Build Debug.
+pub(crate) fn app_level(debug_build: bool) -> log::LevelFilter {
+    if debug_build {
+        log::LevelFilter::Debug
+    } else {
+        log::LevelFilter::Info
+    }
 }
 
 /// Der einzige Formatierer für Datei und stdout; die fertige Nachricht läuft
@@ -158,19 +364,299 @@ pub(crate) mod log_scan {
         pub inline: Vec<String>,
     }
 
-    /// Stub (rot).
-    pub(crate) fn calls(_source: &str) -> Vec<LogCall> {
-        Vec::new()
+    /// Alle `log::…!`-Aufrufe außerhalb von Testmodulen und Kommentaren.
+    pub(crate) fn calls(source: &str) -> Vec<LogCall> {
+        let source: Vec<char> = source.replace("\r\n", "\n").chars().collect();
+        let (mut code, mut plain) = mask(&source);
+        blank_test_modules(&mut code, &mut plain);
+
+        let mut calls = Vec::new();
+        for start in 0..code.len() {
+            if !starts_at(&code, start, "log::") || (start > 0 && is_ident(code[start - 1])) {
+                continue;
+            }
+            let Some((level, after)) = ["error", "warn", "info", "debug", "trace"]
+                .into_iter()
+                .find_map(|level| {
+                    let bang = start + 5 + level.len();
+                    (starts_at(&code, start + 5, level) && starts_at(&code, bang, "!"))
+                        .then_some((level, bang + 1))
+                })
+            else {
+                continue;
+            };
+            let open = skip_space(&code, after);
+            if code.get(open) != Some(&'(') {
+                continue;
+            }
+
+            // Argumente an den Kommas der obersten Ebene trennen.
+            let close = closing(&code, open);
+            let mut parts = Vec::new();
+            let mut depth = 0usize;
+            let mut from = open + 1;
+            for i in open + 1..close {
+                match code[i] {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        parts.push((from, i));
+                        from = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            parts.push((from, close));
+            let mut parts: Vec<String> = parts
+                .into_iter()
+                .map(|(from, to)| plain[from..to].iter().collect::<String>())
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect();
+            if parts.first().is_some_and(|p| p.starts_with("target:")) {
+                parts.remove(0);
+            }
+            // Ohne Formatliteral (`concat!` u. a.) zählt alles als Argument.
+            let literal = parts
+                .first()
+                .is_some_and(|p| p.starts_with('"') || p.starts_with("r\"") || p.starts_with("r#"));
+            let inline = if literal {
+                inline_names(&parts.remove(0))
+            } else {
+                Vec::new()
+            };
+            calls.push(LogCall {
+                line: code[..start].iter().filter(|c| **c == '\n').count() + 1,
+                level,
+                args: parts,
+                inline,
+            });
+        }
+        calls
     }
 
-    /// Stub (rot).
+    fn is_ident(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn starts_at(code: &[char], at: usize, needle: &str) -> bool {
+        needle
+            .chars()
+            .enumerate()
+            .all(|(k, c)| code.get(at + k) == Some(&c))
+    }
+
+    fn skip_space(code: &[char], mut at: usize) -> usize {
+        while code.get(at).is_some_and(|c| c.is_whitespace()) {
+            at += 1;
+        }
+        at
+    }
+
+    /// Position der Klammer, die die Klammer bei `open` schließt.
+    fn closing(code: &[char], open: usize) -> usize {
+        let mut depth = 0usize;
+        for (i, c) in code.iter().enumerate().skip(open) {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        code.len()
+    }
+
+    /// Liefert den Quelltext zweimal mit gleichen Positionen: einmal ohne
+    /// Kommentare und Literalinhalte (zum Suchen), einmal nur ohne Kommentare.
+    fn mask(src: &[char]) -> (Vec<char>, Vec<char>) {
+        let mut code = src.to_vec();
+        let mut plain = src.to_vec();
+        let at = |i: usize| src.get(i).copied();
+        let find = |from: usize, c: char| {
+            (from..src.len())
+                .find(|&i| src[i] == c)
+                .unwrap_or(src.len())
+        };
+        let blank = |target: &mut [char], from: usize, to: usize| {
+            let to = to.min(target.len());
+            for c in &mut target[from.min(to)..to] {
+                if *c != '\n' {
+                    *c = ' ';
+                }
+            }
+        };
+        let mut i = 0;
+        while i < src.len() {
+            match src[i] {
+                '/' if at(i + 1) == Some('/') => {
+                    let end = find(i, '\n');
+                    blank(&mut code, i, end);
+                    blank(&mut plain, i, end);
+                    i = end;
+                }
+                '/' if at(i + 1) == Some('*') => {
+                    let mut depth = 1;
+                    let mut end = i + 2;
+                    while end < src.len() && depth > 0 {
+                        if src[end] == '*' && at(end + 1) == Some('/') {
+                            depth -= 1;
+                            end += 2;
+                        } else if src[end] == '/' && at(end + 1) == Some('*') {
+                            depth += 1;
+                            end += 2;
+                        } else {
+                            end += 1;
+                        }
+                    }
+                    blank(&mut code, i, end);
+                    blank(&mut plain, i, end);
+                    i = end;
+                }
+                // Rohtext: r"…", r#"…"#, br"…"
+                'r' if i == 0
+                    || !is_ident(src[i - 1])
+                    || (src[i - 1] == 'b' && (i < 2 || !is_ident(src[i - 2]))) =>
+                {
+                    let mut quote = i + 1;
+                    while at(quote) == Some('#') {
+                        quote += 1;
+                    }
+                    if at(quote) != Some('"') {
+                        i += 1;
+                        continue;
+                    }
+                    let hashes = quote - i - 1;
+                    let end = (quote + 1..src.len())
+                        .find(|&k| src[k] == '"' && (1..=hashes).all(|n| at(k + n) == Some('#')))
+                        .unwrap_or(src.len());
+                    blank(&mut code, quote + 1, end);
+                    i = end + 1 + hashes;
+                }
+                '"' => {
+                    let mut end = i + 1;
+                    while end < src.len() && src[end] != '"' {
+                        end += if src[end] == '\\' { 2 } else { 1 };
+                    }
+                    blank(&mut code, i + 1, end);
+                    i = end + 1;
+                }
+                // Zeichenliteral; alles andere mit `'` ist eine Lifetime.
+                '\'' if at(i + 1) == Some('\\') => {
+                    let end = find(i + 3, '\'');
+                    blank(&mut code, i + 1, end);
+                    i = end + 1;
+                }
+                '\'' if at(i + 2) == Some('\'') => {
+                    blank(&mut code, i + 1, i + 2);
+                    i += 3;
+                }
+                _ => i += 1,
+            }
+        }
+        (code, plain)
+    }
+
+    /// Entfernt `#[cfg(test)] mod … { … }`, wo immer es steht. Einzelne
+    /// Test-Helfer mit `#[cfg(test)]` bleiben unberührt.
+    fn blank_test_modules(code: &mut [char], plain: &mut [char]) {
+        const MARKER: &str = "#[cfg(test)]";
+        for start in 0..code.len() {
+            if !starts_at(code, start, MARKER) {
+                continue;
+            }
+            let mut at = skip_space(code, start + MARKER.len());
+            while starts_at(code, at, "#[") {
+                at = skip_space(code, closing(code, at + 1) + 1);
+            }
+            if starts_at(code, at, "pub") {
+                at = skip_space(code, at + 3);
+                if code.get(at) == Some(&'(') {
+                    at = skip_space(code, closing(code, at) + 1);
+                }
+            }
+            if !starts_at(code, at, "mod ") {
+                continue;
+            }
+            at = skip_space(code, at + 4);
+            while code.get(at).is_some_and(|c| is_ident(*c)) {
+                at += 1;
+            }
+            at = skip_space(code, at);
+            if code.get(at) != Some(&'{') {
+                continue;
+            }
+            let end = (closing(code, at) + 1).min(code.len());
+            for i in start..end {
+                if code[i] != '\n' {
+                    code[i] = ' ';
+                    plain[i] = ' ';
+                }
+            }
+        }
+    }
+
+    fn inline_names(literal: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut chars = literal.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '{' || chars.next_if_eq(&'{').is_some() {
+                continue;
+            }
+            let mut name = String::new();
+            while let Some(c) = chars.next_if(|c| is_ident(*c)) {
+                name.push(c);
+            }
+            if name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    const CHILD_ENV: &str = "BANDCAL_LOG_SCAN_FILE";
+
+    /// Im Kindprozess von [`run_in_child`]: setzt den globalen Logger mit dem
+    /// Release-Dispatch auf dessen Temp-Datei und liefert `true`.
     pub(crate) fn child_logger() -> bool {
-        false
+        let Some(path) = std::env::var_os(CHILD_ENV) else {
+            return false;
+        };
+        let file = fern::log_file(path).expect("Log-Datei im Kindprozess");
+        super::log_dispatch(super::app_level(false), file)
+            .apply()
+            .expect("globaler Logger im Kindprozess");
+        true
     }
 
-    /// Stub (rot).
-    pub(crate) fn run_in_child(_testname: &str, _env: &[(&str, &str)]) -> String {
-        String::new()
+    /// Startet den Test `testname` (Pfad ohne Crate-Namen) allein in einem
+    /// Kindprozess und liefert, was er dort ins Log geschrieben hat. Der Test
+    /// muss mit `if child_logger() { …; return; }` beginnen.
+    pub(crate) fn run_in_child(testname: &str, env: &[(&str, &str)]) -> String {
+        assert!(
+            std::env::var_os(CHILD_ENV).is_none(),
+            "run_in_child im Kindprozess: child_logger() fehlt im Test"
+        );
+        let dir = TempDir::new("logscan");
+        let log = dir.path().join("child.log");
+        let output = std::process::Command::new(std::env::current_exe().expect("Test-EXE"))
+            .args([testname, "--exact", "--test-threads=1"])
+            .env(CHILD_ENV, &log)
+            .envs(env.iter().copied())
+            .output()
+            .expect("Kindprozess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // Ein falscher Name liefert „0 tests“ mit Exit 0 und ein leeres Log.
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "im Kindprozess muss genau ein Test bestehen ({testname}):\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&log).expect("der Kindprozess hat child_logger() nicht aufgerufen")
     }
 }
 
