@@ -17,42 +17,21 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use crate::feed_url::{url_host, UrlHost};
+
 /// Max redirect hops `fetch_feed_pinned` follows before giving up (FEED-03/T-03-08).
 const MAX_HOPS: usize = 3;
 
-/// Extract `(scheme, host)` from an absolute URL without pulling in the `url`
-/// crate. Mirrors the `splitn` parsing used in `caldav::client::host_of`.
+/// `(Schema, Host)` einer absoluten Adresse, gelesen mit demselben Parser, den
+/// reqwest fuer die Anfrage benutzt (SEC-01). IPv6 ohne eckige Klammern.
 ///   "https://caldav.icloud.com/x"   -> Some(("https", "caldav.icloud.com"))
 ///   "https://[::1]:8443/x"          -> Some(("https", "::1"))
 ///   "https://user:pw@host.example/" -> Some(("https", "host.example"))
 ///   "/relative"                     -> None
 fn scheme_and_host(url: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = url.splitn(4, '/').collect();
-    if parts.len() < 3 || !parts[0].ends_with(':') || !parts[1].is_empty() {
-        return None;
-    }
-    let scheme = parts[0].trim_end_matches(':').to_lowercase();
-    let authority = parts[2];
-    if authority.is_empty() {
-        return None;
-    }
-    // Strip optional userinfo ("user:pass@host"), then optional ":port".
-    let after_userinfo = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(rest) = after_userinfo.strip_prefix('[') {
-        // IPv6 literal: "[::1]:443" -> "::1"
-        rest.split(']').next().unwrap_or(rest).to_string()
-    } else {
-        after_userinfo
-            .split(':')
-            .next()
-            .unwrap_or(after_userinfo)
-            .to_string()
-    };
-    if host.is_empty() {
-        None
-    } else {
-        Some((scheme, host))
-    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = url_host(&parsed)?.to_string();
+    Some((parsed.scheme().to_string(), host))
 }
 
 /// Addresses an outbound feed fetch must never target.
@@ -100,8 +79,10 @@ fn is_v6_link_local(ip: &Ipv6Addr) -> bool {
 /// several addresses, every one of them is checked, but the FIRST is returned
 /// as the pin.
 pub(crate) async fn validate_public_feed_url_pinned(url: &str) -> Result<IpAddr, String> {
+    // Ohne die Adresse im Text: Sie kann ein Token tragen und landet in
+    // `last_error` und im Log.
     let (scheme, host) =
-        scheme_and_host(url).ok_or_else(|| format!("Ungueltige Feed-URL (kein Host): {}", url))?;
+        scheme_and_host(url).ok_or_else(|| "Ungültige Feed-Adresse (kein Host).".to_string())?;
 
     if scheme != "https" {
         return Err(format!(
@@ -179,33 +160,13 @@ struct HopError {
     is_timeout: bool,
 }
 
-/// Resolve a `Location` header against the URL that produced it. Handles the
-/// common cases without pulling in a `url` crate (project convention: as few
-/// dependencies as possible) — absolute URLs, scheme-relative ("//host/..."),
-/// absolute-path ("/...") and same-directory-relative locations. Real feed
-/// servers almost always send absolute Locations; this covers the RFC 7231
-/// §7.1.2-permitted relative forms too.
-fn resolve_location(base: &str, location: &str) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-        return location.to_string();
-    }
-    let Some((scheme, host_and_rest)) = base.split_once("://") else {
-        return location.to_string();
-    };
-    if let Some(rest) = location.strip_prefix("//") {
-        return format!("{}://{}", scheme, rest);
-    }
-    let host_end = host_and_rest.find('/').unwrap_or(host_and_rest.len());
-    let host = &host_and_rest[..host_end];
-    if location.starts_with('/') {
-        return format!("{}://{}{}", scheme, host, location);
-    }
-    let path = &host_and_rest[host_end..];
-    let dir = match path.rfind('/') {
-        Some(idx) => &path[..=idx],
-        None => "/",
-    };
-    format!("{}://{}{}{}", scheme, host, dir, location)
+/// Resolve a `Location` header against the URL that produced it, with the same
+/// parser that later sends the request (SEC-01).
+fn resolve_location(base: &str, location: &str) -> Result<String, String> {
+    reqwest::Url::parse(base)
+        .and_then(|base| base.join(location))
+        .map(String::from)
+        .map_err(|_| "Weiterleitung auf eine ungültige Adresse".to_string())
 }
 
 /// Der EINE Redirect-Begriff dieses Moduls (CR-01). `real_hop_transport` und
@@ -267,7 +228,10 @@ where
                 message: "Weiterleitung ohne Location-Header".to_string(),
                 is_timeout: false,
             })?;
-            url = resolve_location(&url, &location);
+            url = resolve_location(&url, &location).map_err(|message| HopError {
+                message,
+                is_timeout: false,
+            })?;
             continue;
         }
         return response.body.ok_or_else(|| HopError {
@@ -322,23 +286,30 @@ async fn real_hop_transport(
     req: HopRequest,
     conditional: Option<&ConditionalHeaders>,
 ) -> Result<HopResponse<reqwest::Response>, HopError> {
-    let (_scheme, host) = scheme_and_host(&req.url).ok_or_else(|| HopError {
-        message: format!("Ungueltige URL: {}", req.url),
+    let invalid_url = || HopError {
+        message: "Ungültige Feed-Adresse".to_string(),
+        is_timeout: false,
+    };
+    // Einmal parsen: Der Pin-Schlüssel und die Anfrage stammen aus derselben `Url`.
+    let url = reqwest::Url::parse(&req.url).map_err(|_| invalid_url())?;
+
+    let mut builder = reqwest::Client::builder()
+        // Ein Proxy löst den Namen selbst auf und umgeht damit Pin und Prüfung.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60));
+    // Gepinnt wird nur ein Name, ein IP-Literal braucht keinen Pin.
+    if let UrlHost::Name(name) = url_host(&url).ok_or_else(invalid_url)? {
+        // Port 0 = Schema-Standardport bzw. der Port aus der Adresse
+        builder = builder.resolve(&name, SocketAddr::new(req.pinned_ip, 0));
+    }
+    let client = builder.build().map_err(|e| HopError {
+        message: format!("HTTP-Client-Fehler: {}", e.without_url()),
         is_timeout: false,
     })?;
 
-    let client = reqwest::Client::builder()
-        .resolve(&host, SocketAddr::new(req.pinned_ip, 0)) // Port 0 = Schema-Standardport
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| HopError {
-            message: format!("HTTP-Client-Fehler: {}", e),
-            is_timeout: false,
-        })?;
-
-    let mut request = client.get(&req.url).header("User-Agent", "BandCal/1.0");
+    let mut request = client.get(url).header("User-Agent", "BandCal/1.0");
     if let Some(cond) = conditional {
         if let Some(etag) = &cond.etag {
             request = request.header("If-None-Match", etag);
@@ -350,7 +321,8 @@ async fn real_hop_transport(
 
     let response = request.send().await.map_err(|e| HopError {
         is_timeout: e.is_timeout() || e.is_connect(),
-        message: format!("Feed-Abruf fehlgeschlagen: {}", e),
+        // reqwest haengt sonst die Adresse samt Token an die Meldung.
+        message: format!("Feed-Abruf fehlgeschlagen: {}", e.without_url()),
     })?;
 
     let status = response.status().as_u16();
@@ -399,9 +371,10 @@ pub(crate) async fn fetch_feed_pinned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{mpsc, Arc, Mutex};
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tauri::async_runtime::block_on(fut)
@@ -456,22 +429,33 @@ mod tests {
 
     #[test]
     fn resolves_relative_location_against_base() {
+        let base = "https://feed.test/cal/a.ics";
+        for (location, expected) in [
+            ("https://other.test/x.ics", "https://other.test/x.ics"),
+            ("//other.test/x.ics", "https://other.test/x.ics"),
+            ("/moved.ics", "https://feed.test/moved.ics"),
+            ("b.ics", "https://feed.test/cal/b.ics"),
+        ] {
+            assert_eq!(resolve_location(base, location), Ok(expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn sec01_relative_locations_resolve() {
+        let base = "https://8.8.8.8/dir/a.ics?t=1";
+        for location in ["/b", "b", "//8.8.4.4/c", "?x=1"] {
+            let expected = reqwest::Url::parse(base).unwrap().join(location).unwrap();
+            assert_eq!(
+                resolve_location(base, location),
+                Ok(expected.to_string()),
+                "{location}"
+            );
+        }
         assert_eq!(
-            resolve_location("https://feed.test/cal/a.ics", "https://other.test/x.ics"),
-            "https://other.test/x.ics"
+            resolve_location(base, "?x=1"),
+            Ok("https://8.8.8.8/dir/a.ics?x=1".to_string())
         );
-        assert_eq!(
-            resolve_location("https://feed.test/cal/a.ics", "//other.test/x.ics"),
-            "https://other.test/x.ics"
-        );
-        assert_eq!(
-            resolve_location("https://feed.test/cal/a.ics", "/moved.ics"),
-            "https://feed.test/moved.ics"
-        );
-        assert_eq!(
-            resolve_location("https://feed.test/cal/a.ics", "b.ics"),
-            "https://feed.test/cal/b.ics"
-        );
+        assert!(resolve_location(base, "https://[]/x").is_err());
     }
 
     // FEED-03: ein Redirect auf einen privaten HOSTNAMEN (nicht nur ein
@@ -768,5 +752,164 @@ mod tests {
         assert_eq!(log.len(), 2);
         assert_eq!(log[0], ("https://hop-one.test/start".to_string(), ip_one));
         assert_eq!(log[1], ("https://hop-two.test/final".to_string(), ip_two));
+    }
+
+    // -- SEC-01: Prüfung, Pin und Anfrage sehen denselben Host ----------------
+
+    /// Schreibweisen, bei denen der Parser von reqwest die Authority vor dem
+    /// `@` beendet: Angefragt wird 127.0.0.1, nicht 8.8.8.8.
+    const HIDDEN_LOOPBACK_URLS: [&str; 3] = [
+        "https://127.0.0.1#@8.8.8.8/x",
+        "https://127.0.0.1?@8.8.8.8/x",
+        "https://127.0.0.1\\@8.8.8.8/x",
+    ];
+
+    #[test]
+    fn sec01_validator_rejects_hidden_loopback_host() {
+        for url in HIDDEN_LOOPBACK_URLS {
+            let result = block_on(validate_public_feed_url_pinned(url));
+            assert!(result.is_err(), "{url} muss abgelehnt werden: {result:?}");
+        }
+        // Gegenprobe; IP-Literale brauchen kein DNS.
+        assert_eq!(
+            block_on(validate_public_feed_url_pinned("https://8.8.8.8/x")),
+            Ok(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)))
+        );
+    }
+
+    #[test]
+    fn sec01_redirect_target_is_validated_with_same_parser() {
+        for target in HIDDEN_LOOPBACK_URLS {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = calls.clone();
+
+            let validate = |url: String| async move { validate_public_feed_url_pinned(&url).await };
+            // Ab dem zweiten Aufruf 200: Nur eine Ablehnung des Ziels führt zu Err.
+            let transport = move |_req: HopRequest| {
+                let first = calls_clone.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    Ok::<_, HopError>(HopResponse {
+                        status: if first { 302 } else { 200 },
+                        location: first.then(|| target.to_string()),
+                        body: (!first).then_some(200u16),
+                    })
+                }
+            };
+
+            let result = block_on(fetch_with_hops("https://8.8.8.8/a", &validate, &transport));
+
+            assert!(result.is_err(), "Ziel {target} muss abgelehnt werden");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "kein Request an das Ziel {target}"
+            );
+        }
+    }
+
+    /// Lokaler Listener, der jede Verbindung sofort schließt und ihre
+    /// Gegenstelle meldet.
+    fn closing_listener() -> (SocketAddr, mpsc::Receiver<Option<SocketAddr>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let peer = stream.peer_addr().ok();
+                drop(stream);
+                if sender.send(peer).is_err() {
+                    break;
+                }
+            }
+        });
+        (address, receiver)
+    }
+
+    fn hop_to_loopback(url: String) -> Result<HopResponse<reqwest::Response>, HopError> {
+        let request = HopRequest {
+            url,
+            pinned_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        block_on(real_hop_transport(request, None))
+    }
+
+    // Regressionsschutz: Der Schlüssel des Pins muss zum Host der Anfrage passen,
+    // auch bei Großbuchstaben. `.invalid` löst ohne Pin nirgends auf.
+    #[test]
+    fn sec01_pin_uses_parsed_host() {
+        let (address, connections) = closing_listener();
+
+        let result = hop_to_loopback(format!("https://PinTest.invalid:{}/", address.port()));
+
+        assert!(result.is_err(), "der Listener spricht kein TLS");
+        connections
+            .recv_timeout(Duration::from_secs(5))
+            .expect("die Anfrage muss beim gepinnten Ziel ankommen");
+    }
+
+    /// Trägt im Kindprozess den geschlossenen Zielport.
+    const PROXY_CHILD_ENV: &str = "BANDCAL_SEC01_PROXY_CHILD";
+
+    /// Hilfstest für `sec01_feed_client_ignores_proxy`; ohne Kennvariable kehrt
+    /// er sofort zurück.
+    #[test]
+    fn sec01_proxy_child_helper() {
+        let Ok(port) = std::env::var(PROXY_CHILD_ENV) else {
+            return;
+        };
+        let result = hop_to_loopback(format!("https://proxytest.invalid:{port}/"));
+        assert!(result.is_err(), "am Zielport hört niemand");
+    }
+
+    // Ein Proxy löst den Namen selbst auf und umgeht damit Pin und Prüfung. Die
+    // Proxy-Variable wird nur in einem Kindprozess gesetzt, weil sie prozessweit
+    // gilt.
+    #[test]
+    fn sec01_feed_client_ignores_proxy() {
+        let (proxy, connections) = closing_listener();
+        let closed_port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "net_safety::tests::sec01_proxy_child_helper",
+            "--nocapture",
+        ]);
+        // Erst entfernen, dann setzen: Unter Windows gilt Groß- und
+        // Kleinschreibung bei Variablennamen nicht.
+        for name in ["ALL_PROXY", "NO_PROXY", "HTTPS_PROXY", "REQUEST_METHOD"] {
+            child.env_remove(name);
+        }
+        let output = child
+            .env(PROXY_CHILD_ENV, closed_port.to_string())
+            .env("HTTPS_PROXY", format!("http://{proxy}"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "Kindprozess fehlgeschlagen: {stdout}"
+        );
+        // Null gefundene Tests enden ebenfalls erfolgreich.
+        assert!(
+            stdout.contains("1 passed"),
+            "Hilfstest lief nicht: {stdout}"
+        );
+
+        // Die eigene Verbindung kommt als letzte an; alles davor war das Kind.
+        let sentinel = TcpStream::connect(proxy).unwrap();
+        let sentinel_address = Some(sentinel.local_addr().unwrap());
+        let mut proxy_connections = 0;
+        while connections
+            .recv_timeout(Duration::from_secs(5))
+            .expect("die eigene Verbindung muss ankommen")
+            != sentinel_address
+        {
+            proxy_connections += 1;
+        }
+        assert_eq!(proxy_connections, 0, "der Feed-Client nutzte den Proxy");
     }
 }
