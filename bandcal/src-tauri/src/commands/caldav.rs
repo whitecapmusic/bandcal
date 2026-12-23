@@ -306,6 +306,7 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
            detached_at = excluded.detached_at, \
            account = excluded.account, \
            calendar_path = excluded.calendar_path, \
+           source_missing = 0, \
            transfer_account = NULL, \
            transfer_allowed = NULL",
     )
@@ -1006,6 +1007,9 @@ struct EventPullOutcome {
     /// true = der Abschnitt hat nicht alles abgeglichen (Abbruch, ausgesetzte
     /// Loesch-Erkennung, weiche Kaskaden-Fehler). Dann darf kein CTag gemerkt werden.
     incomplete: bool,
+    /// true = `source_missing` ist aktuell, die Warnung darf erscheinen. Anders
+    /// als bei `incomplete` zaehlt ein leerer REPORT als vollstaendig (D-13).
+    missing_known: bool,
 }
 
 /// Upsert eines gepullten iCloud-Events in den Cache `icloud_events`. Liefert
@@ -1041,6 +1045,31 @@ async fn upsert_icloud_event(
     .execute(db)
     .await?;
     Ok(done.rows_affected())
+}
+
+/// E-3: vermerkt an jeder abgetrennten Zeile, ob der gerade gelesene volle REPORT
+/// ihre Quelle vermissen laesst. `listed_uids` sind die rohen UIDs, ein
+/// unlesbarer Eintrag gilt also als vorhanden. Die Fensterbedingung gehoert ins
+/// Schreiben: eine Quelle hinter dem Fensterende steht nicht im REPORT, fehlt aber
+/// nicht, und der CTag-Kurzschluss liest spaeter mit einem weiter gerueckten
+/// Fenster.
+async fn mark_missing_sources(
+    db: &sqlx::SqlitePool,
+    listed_uids: &[&str],
+    window: &SyncWindow,
+) -> Result<()> {
+    let listed = serde_json::to_string(listed_uids).map_err(|e| AppError::Other(e.to_string()))?;
+    sqlx::query(
+        "UPDATE icloud_event_forwards_detached SET source_missing = \
+         (icloud_uid NOT IN (SELECT value FROM json_each(?1)) \
+          AND COALESCE(source_start_at >= ?2 AND source_start_at < ?3, 0))",
+    )
+    .bind(&listed)
+    .bind(&window.db_start)
+    .bind(&window.db_end)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// REPORT + Upsert + Zombie-Reconciliation des Event-Kalenders. Unveraenderter
@@ -1126,6 +1155,7 @@ async fn pull_and_reconcile_events(
             cancelled: true,
             sync_warning,
             incomplete: true,
+            missing_known: false,
         });
     }
 
@@ -1168,6 +1198,7 @@ async fn pull_and_reconcile_events(
                 cancelled: true,
                 sync_warning,
                 incomplete: true,
+                missing_known: false,
             });
         }
 
@@ -1267,6 +1298,7 @@ async fn pull_and_reconcile_events(
             cancelled: true,
             sync_warning,
             incomplete: true,
+            missing_known: false,
         });
     }
 
@@ -1312,6 +1344,7 @@ async fn pull_and_reconcile_events(
                             cancelled: true,
                             sync_warning,
                             incomplete: true,
+                            missing_known: false,
                         });
                     }
                     if !fetched_uid_set.contains(caldav_uid.as_str()) {
@@ -1747,6 +1780,17 @@ async fn pull_and_reconcile_events(
     // UND Wert des Felds `incomplete`, damit beide Entscheidungen nie auseinanderlaufen.
     let incomplete = suspend_deletion_detection || cascade_incomplete || fetched_uids.is_empty();
 
+    // E-3 (D-11, D-13): den Merker nur aus einem Abruf setzen, dem man das Fehlen
+    // glauben kann. Anders als bei `incomplete` zaehlt ein leerer REPORT, deshalb
+    // ausserhalb des Blocks darunter.
+    let mut missing_known = !suspend_deletion_detection && !cascade_incomplete;
+    if missing_known {
+        if let Err(e) = mark_missing_sources(db, &fetched_uids, window).await {
+            log::warn!("CalDAV Sync: fehlende Quellen nicht vermerkbar: {}", e);
+            missing_known = false;
+        }
+    }
+
     // WR-01: Bestaetigte Quell-Tombstones (204/404 erhalten, `confirmed_at` gesetzt)
     // sperren den Import weiter, bis ein VOLLSTAENDIGER REPORT ihre UID nicht mehr
     // listet -- erst dann ist die Quelle sicher auch serverseitig weg. Entfernt wird
@@ -1794,6 +1838,7 @@ async fn pull_and_reconcile_events(
         cancelled: false,
         sync_warning,
         incomplete,
+        missing_known,
     })
 }
 
@@ -1948,6 +1993,8 @@ pub(crate) async fn sync_caldav_run_at(
             cancelled: false,
             sync_warning: None,
             incomplete: false,
+            // Der Merker stammt aus dem vollen Abruf, dessen CTag noch gilt.
+            missing_known: true,
         }
     } else {
         pull_and_reconcile_events(
@@ -2012,6 +2059,16 @@ pub(crate) async fn sync_caldav_run_at(
             "Abgetrennte Weiterleitungen konnten nicht wieder angehängt werden: {}",
             e
         )),
+    }
+
+    // E-3 (D-09, D-14): eine Sammelmeldung fuer abgetrennte Termine, deren Quelle
+    // fehlt. Nach dem Wiederanhaengen, damit wiedergefundene nicht mitzaehlen.
+    // Nur eine Warnung (D-11): nie nach `errors` oder `sync_warning`.
+    if outcome.missing_known {
+        match missing_source_titles(db, &window).await {
+            Ok(titles) => pending_warnings.extend(missing_source_warning(&titles)),
+            Err(e) => log::warn!("CalDAV Sync: fehlende Quellen nicht abfragbar: {}", e),
+        }
     }
 
     // Auto-import new iCloud events as BandCal Gig events
@@ -2091,6 +2148,77 @@ macro_rules! source_is_free {
          AND NOT EXISTS (SELECT 1 FROM icloud_event_forwards_detached d WHERE d.icloud_uid = ie.uid) \
          AND NOT EXISTS (SELECT 1 FROM caldav_source_tombstones t WHERE t.icloud_uid = ie.uid)"
     };
+}
+
+/// Termine mit abgetrennter Weiterleitung, die nicht (erneut) uebertragen
+/// werden. `?2` ist das normalisierte aktuelle Konto, NULL = unbekannt. Gemeinsam
+/// fuer die Push-Auswahl ([`PUSH_EVENT_SELECT_SQL`]) und die E-3-Warnung, damit
+/// beide nie auseinanderlaufen.
+macro_rules! detached_push_excluded {
+    () => {
+        "SELECT bandcal_event_id FROM icloud_event_forwards_detached \
+         WHERE ?2 IS NULL \
+         OR transfer_allowed IS NOT 1 \
+         OR transfer_account IS NOT ?2 \
+         OR account IS ?2"
+    };
+}
+
+/// E-3 (D-12, D-15): Titel der Termine, deren Quelle laut Merker fehlt und die
+/// deshalb nie nach iCloud kommen -- nicht abgesagt, nicht beendet, Quelle im
+/// Fenster, vom Push ausgeschlossen. "Beendet" richtet sich nach `window.now`.
+async fn missing_source_titles(db: &sqlx::SqlitePool, window: &SyncWindow) -> Result<Vec<String>> {
+    let now = crate::dateutil::format_berlin_pseudo_utc(
+        window.now.with_timezone(&chrono_tz::Europe::Berlin),
+    );
+    // Konto und Auswahl aus demselben Lesestand (wie `load_events_for_push_at`).
+    let mut tx = db.begin().await?;
+    let account = Some(current_account_conn(&mut tx).await?).filter(|account| !account.is_empty());
+    let titles = sqlx::query_scalar::<_, String>(concat!(
+        "SELECT e.title FROM icloud_event_forwards_detached d \
+         JOIN events e ON e.id = d.bandcal_event_id \
+         WHERE d.source_missing = 1 AND d.suppressed_at IS NULL \
+         AND e.status != 'CANCELLED' AND e.end_at >= ?1 \
+         AND e.id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards) \
+         AND e.id IN (",
+        detached_push_excluded!(),
+        ") AND d.source_start_at >= ?3 AND d.source_start_at < ?4 \
+         ORDER BY e.start_at, e.id"
+    ))
+    .bind(&now)
+    .bind(&account)
+    .bind(&window.db_start)
+    .bind(&window.db_end)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(titles)
+}
+
+/// E-3 (D-14): eine Meldung fuer alle betroffenen Termine -- hoechstens drei
+/// Titel zu je 60 Zeichen. Der Text behauptet nicht, die Quelle sei geloescht.
+fn missing_source_warning(titles: &[String]) -> Option<String> {
+    const SHOWN: usize = 3;
+    const MAX_CHARS: usize = 60;
+    if titles.is_empty() {
+        return None;
+    }
+    let shown = titles
+        .iter()
+        .take(SHOWN)
+        .map(|title| match title.char_indices().nth(MAX_CHARS) {
+            Some((cut, _)) => format!("{}…", &title[..cut]),
+            None => title.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match titles.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        n => format!(" und {n} weitere"),
+    };
+    Some(format!(
+        "Termin wird nicht nach iCloud übertragen (Quelle im gewählten Kalender nicht gefunden): {shown}{more}"
+    ))
 }
 
 /// Auto-import new iCloud band calendar events as BandCal "Gig" events.
@@ -4702,16 +4830,15 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
 /// braucht es die Zeile in `caldav_push_log`: Nach Trennen, Konto- oder
 /// Kalenderwechsel fällt sie weg, und BandCal entfernt die alte Kopie dann nicht
 /// mehr.
-const PUSH_EVENT_SELECT_SQL: &str =
+const PUSH_EVENT_SELECT_SQL: &str = concat!(
     "SELECT id, uid, title, start_at, end_at, location, description, manager_notes, \
      all_day, event_type, status, sequence, created_at, updated_at \
      FROM events WHERE status != 'CANCELLED' AND end_at >= ?1 \
      AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards) \
-     AND id NOT IN (SELECT bandcal_event_id FROM icloud_event_forwards_detached \
-         WHERE ?2 IS NULL \
-         OR transfer_allowed IS NOT 1 \
-         OR transfer_account IS NOT ?2 \
-         OR account IS ?2)";
+     AND id NOT IN (",
+    detached_push_excluded!(),
+    ")"
+);
 
 /// Loads the events to push together with their participant names.
 ///
