@@ -1278,6 +1278,92 @@ mod tests {
         }
     }
 
+    // -- SEC-01/D-03: Discovery-Bindung und resolve_url ---------------------
+
+    #[test]
+    fn sec01_discovery_rejects_disguised_hosts() {
+        let anchor = "https://caldav.icloud.com/";
+        // reqwest verbindet bei jeder dieser Adressen mit evil.example.
+        for candidate in [
+            "https://caldav.icloud.com:x@evil.example/",
+            "https://evil.example#.icloud.com/",
+            "https://evil.example?.icloud.com/",
+            "https://evil.example\\.icloud.com/",
+        ] {
+            assert!(
+                validate_discovered_url(anchor, candidate).is_err(),
+                "{candidate} muss abgelehnt werden"
+            );
+        }
+        for candidate in [
+            "https://p34-caldav.icloud.com:443/x",
+            "https://P34-CALDAV.ICLOUD.COM/x",
+        ] {
+            assert_eq!(
+                validate_discovered_url(anchor, candidate),
+                Ok(()),
+                "{candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn sec01_resolve_url_keeps_text() {
+        // Gespeicherte hrefs werden als Text verglichen: kein Zeichen darf sich
+        // ändern, auch nicht ein ausgeschriebener Standardport.
+        let base = "https://host.example:443/dav/";
+        for path in ["/cal/", "cal/"] {
+            assert_eq!(
+                resolve_url(base, path),
+                Ok("https://host.example:443/cal/".to_string()),
+                "{path}"
+            );
+        }
+        for absolute in [
+            "https://host.example:443/cal/",
+            "https://host.example/cal/a%2Fb.ics",
+            "https://Host.EXAMPLE/Cal/",
+        ] {
+            assert_eq!(resolve_url(base, absolute), Ok(absolute.to_string()));
+        }
+        assert_eq!(
+            resolve_url("https://Host.Example:443?x=1", "/cal/"),
+            Ok("https://Host.Example:443/cal/".to_string())
+        );
+        // Die Tests der Commands nutzen eine http-Basis.
+        assert_eq!(
+            resolve_url("http://127.0.0.1:8080/dav/", "/cal/"),
+            Ok("http://127.0.0.1:8080/cal/".to_string())
+        );
+    }
+
+    #[test]
+    fn sec01_resolve_url_rejects_garbage() {
+        let base = "https://host.example/dav/";
+        for path in [
+            "http://host.example/cal/",
+            "https://[]/x",
+            "https://a b/x",
+            "https://host.example:port/x",
+        ] {
+            assert!(
+                resolve_url(base, path).is_err(),
+                "{path} muss abgelehnt werden"
+            );
+        }
+        for (base, path) in [
+            ("https://", "/x"),
+            // Der Parser läse hier auf beiden Seiten den Host `dav`.
+            ("https:///dav/", "/dav/x"),
+            ("kein-schema", "/x"),
+        ] {
+            assert!(
+                resolve_url(base, path).is_err(),
+                "{base} + {path} muss abgelehnt werden"
+            );
+        }
+    }
+
     #[test]
     fn host_of_extracts_plain_host() {
         assert_eq!(
