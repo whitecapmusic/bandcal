@@ -5797,4 +5797,115 @@ mod tests {
             }
         });
     }
+
+    /// Migrationsstand der laufenden Datenbank, wie ihn `import_database` und
+    /// `restore_backup` vor dem Schließen lesen.
+    async fn e1_migration_version(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM _sqlx_migrations")
+            .fetch_one(pool)
+            .await
+            .expect("migration version")
+            .expect("angewendete Migrationen")
+    }
+
+    /// Kern von `import_database` und `restore_backup` in deren Reihenfolge:
+    /// prüfen, vorbereiten, schließen, sichern, austauschen.
+    async fn e1_replace_db(
+        pool: &sqlx::SqlitePool,
+        db_path: &std::path::Path,
+        source: &std::path::Path,
+        data_dir: &std::path::Path,
+    ) {
+        let expected_version = e1_migration_version(pool).await;
+        validate_import_source(source, expected_version)
+            .await
+            .expect("Quelle gültig");
+        let part = stage_import_source(source, db_path).await.expect("stage");
+        close_backup_and_promote(pool, db_path, &part, data_dir)
+            .await
+            .expect("Austausch");
+    }
+
+    #[test]
+    fn e1_import_and_restore_hit_opened_file() {
+        block_on(async {
+            let root = int10_dir("e1_naht_import");
+            let data_dir = root.join("daten");
+            std::fs::create_dir_all(&data_dir).expect("create data dir");
+            let opened = e1_db(&root, "quelle%20a", 1).await;
+            let decoy = e1_db(&root, "quelle a", 99).await;
+            let import = e1_db(&root, "import%20c", 42).await;
+            let import_decoy = e1_db(&root, "import c", 97).await;
+            crate::config::write_config(
+                &data_dir,
+                &crate::config::DbConfig {
+                    db_path: Some(opened.to_string_lossy().to_string()),
+                    db_path_literal: true,
+                },
+            )
+            .expect("write config");
+            let decoy_before = std::fs::read(&decoy).expect("read decoy");
+            let import_decoy_before = std::fs::read(&import_decoy).expect("read decoy");
+
+            let (pool, db_path) = e1_start(&data_dir).await;
+            assert_eq!(db_path, opened, "erster Start, Pfad");
+            assert_eq!(e1_numbers(&pool).await, vec![1], "erster Start");
+            e1_insert(&pool, 2).await;
+
+            e1_replace_db(&pool, &db_path, &import, &data_dir).await;
+
+            let (pool, db_path) = e1_start(&data_dir).await;
+            assert_eq!(db_path, opened, "nach dem Import, Pfad");
+            assert_eq!(e1_numbers(&pool).await, vec![42], "nach dem Import, Stand");
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 1, "genau eine Sicherung: {backups:?}");
+            assert_eq!(
+                numbers_in(&backups[0].0).await,
+                vec![1, 2],
+                "Sicherung des Imports"
+            );
+
+            // Der Name trägt nur Sekunden: älter benennen statt warten, sonst
+            // ersetzt die Sicherung beim Wiederherstellen ihre eigene Quelle.
+            let older = data_dir.join(format!("{BACKUP_PREFIX}20200101-000000"));
+            std::fs::rename(&backups[0].0, &older).expect("rename backup");
+            let source = collect_backup_files(&data_dir).expect("collect backups")[0]
+                .0
+                .clone();
+            assert_eq!(source, older);
+            assert!(is_managed_backup_path(&source, &data_dir));
+
+            e1_replace_db(&pool, &db_path, &source, &data_dir).await;
+
+            let (pool, db_path) = e1_start(&data_dir).await;
+            assert_eq!(db_path, opened, "nach dem Wiederherstellen, Pfad");
+            assert_eq!(
+                e1_numbers(&pool).await,
+                vec![1, 2],
+                "nach dem Wiederherstellen, Stand"
+            );
+            pool.close().await;
+
+            assert_eq!(numbers_in(&opened).await, vec![1, 2]);
+            let backups = collect_backup_files(&data_dir).expect("collect backups");
+            assert_eq!(backups.len(), 2, "zwei Sicherungen: {backups:?}");
+            assert_eq!(
+                numbers_in(&backups[0].0).await,
+                vec![42],
+                "Sicherung des Wiederherstellens"
+            );
+            assert!(
+                std::fs::read(&decoy).expect("read decoy") == decoy_before,
+                "Köder in `quelle a` verändert"
+            );
+            assert!(
+                std::fs::read(&import_decoy).expect("read decoy") == import_decoy_before,
+                "Köder in `import c` verändert"
+            );
+            assert_eq!(numbers_in(&decoy).await, vec![99]);
+            assert_eq!(numbers_in(&import_decoy).await, vec![97]);
+
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
 }
