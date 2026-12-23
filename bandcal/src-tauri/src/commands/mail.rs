@@ -1428,10 +1428,12 @@ impl TimedMailer {
     /// Erst die Verbindung prüfen, dann senden. Erst der zweite Schritt gilt
     /// als begonnen.
     ///
-    /// Restlücke: lettre gibt die geprüfte Verbindung in einer eigenen Aufgabe
-    /// an den Pool zurück. Beim Senden kann es deshalb eine zweite öffnen oder
-    /// die alte erneut mit NOOP prüfen. Schweigt der Server genau dort, nennt
-    /// die Meldung eine mögliche Ankunft, obwohl nichts gesendet wurde.
+    /// Restlücke (aus dem lettre-Quelltext gelesen): das Sende-Limit umfasst
+    /// mehr als `DATA`. lettre gibt die geprüfte Verbindung in einer eigenen
+    /// Aufgabe an den Pool zurück und kann deshalb eine zweite öffnen oder die
+    /// alte erneut mit NOOP prüfen; danach folgen `MAIL FROM`, `RCPT TO` und
+    /// das Warten auf `354`. Schweigt der Server an einer dieser Stellen, nennt
+    /// die Meldung eine mögliche Ankunft, obwohl kein Inhalt gesendet wurde.
     pub(crate) async fn deliver(
         &self,
         msg: lettre::Message,
