@@ -309,8 +309,9 @@ pub fn open_path_best_effort(path: &Path) {
     }
 }
 
-/// Dünner Wrapper auf `crate::logging::log_directory().join("bandcal.log")`,
-/// damit alle vier Dialogvarianten denselben Log-Pfad nennen.
+/// `logs/bandcal.log` im App-Datenordner (D-16). Dünner Wrapper auf
+/// `crate::logging::log_directory()`, damit alle vier Dialogvarianten denselben
+/// Log-Pfad nennen.
 pub fn log_file_path() -> PathBuf {
     crate::logging::log_directory().join("bandcal.log")
 }

@@ -193,8 +193,12 @@ pub fn run() {
                                 continue;
                             }
                             StartupChoice::OrdnerOeffnen => {
+                                // Datenbank und Sicherungen liegen im
+                                // App-Datenordner, das Log eine Ebene tiefer.
+                                let data_dir = app.path().app_data_dir().ok();
+                                let log_dir = log_path.parent().unwrap_or(&log_path);
                                 native_dialog::open_path_best_effort(
-                                    log_path.parent().unwrap_or(&log_path),
+                                    data_dir.as_deref().unwrap_or(log_dir),
                                 );
                                 continue;
                             }

@@ -462,8 +462,8 @@ pub(crate) mod log_scan {
             let mut parts = Vec::new();
             let mut depth = 0usize;
             let mut from = open + 1;
-            for i in open + 1..close {
-                match code[i] {
+            for (i, c) in code.iter().enumerate().take(close).skip(open + 1) {
+                match c {
                     '(' | '[' | '{' => depth += 1,
                     ')' | ']' | '}' => depth = depth.saturating_sub(1),
                     ',' if depth == 0 => {
