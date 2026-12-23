@@ -82,6 +82,9 @@ fn same_directory(a: &Path, b: &Path) -> bool {
 /// lässt, wird zu `[Adresse]`.
 pub(crate) fn url_for_log(url: &str) -> String {
     let unreadable = || "[Adresse]".to_string();
+    if has_split_userinfo(url) {
+        return unreadable();
+    }
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return unreadable();
     };
@@ -92,6 +95,21 @@ pub(crate) fn url_for_log(url: &str) -> String {
         Some(port) => format!("{}://{}:{}/…", parsed.scheme(), host, port),
         None => format!("{}://{}/…", parsed.scheme(), host),
     }
+}
+
+/// Ein unkodiertes `/`, `?` oder `#` im Passwort verschiebt die Grenze:
+/// `user:12/34@host` liest sich als Host `user` mit Port 12. Erkennbar am `:`
+/// ohne `@` vor dem ersten Trennzeichen und einem `@` dahinter. Geprüft am
+/// Rohtext, denn ein Standardport wie `:443` fehlt im geparsten Ergebnis.
+fn has_split_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    // Die Doppelpunkte einer IPv6-Adresse in Klammern zählen nicht.
+    let after_host = authority.rsplit(']').next().unwrap_or(authority);
+    !authority.contains('@') && after_host.contains(':') && tail.contains('@')
 }
 
 /// Netz für jede Log-Zeile (D-14, D-02): entfernt Steuerzeichen, ersetzt den
@@ -281,7 +299,7 @@ fn server_path_start(core: &str) -> Option<usize> {
         }
         let mut before = core[..i].chars().rev();
         match before.next() {
-            None | Some('=' | '"' | '\'' | '(' | '[' | '<' | '{' | ',') => true,
+            None | Some('=' | '"' | '\'' | '(' | '[' | '<' | '>' | '{' | ',') => true,
             // `D:/…` ist ein Windows-Pfad, kein Serverpfad.
             Some(':') => {
                 !(before.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -829,6 +847,11 @@ mod tests {
             ),
             ("Ziel https://[::1]/t", "Ziel https://[::1]/…"),
             ("kaputt https://u:geheim@[x/t", "kaputt [Adresse]"),
+            // unkodiertes `/` im Passwort: sonst wären Name und Zahl Host und Port
+            ("https://user:12/34@h.example/t", "[Adresse]"),
+            ("https://user:443/x@h.example", "[Adresse]"),
+            ("https://u:p@h.example/x@y", "https://h.example/…"),
+            ("https://[::1]/x@y", "https://[::1]/…"),
             // serverrelative Pfade
             (
                 "CalDAV DELETE /1234/calendars/privat/ fertig",
@@ -837,6 +860,10 @@ mod tests {
             (
                 r#"href=Some("/1234/calendars/privat/")"#,
                 r#"href=Some("[Pfad]")"#,
+            ),
+            (
+                "<d:href>/1234/calendars/privat/</d:href>",
+                "<d:href>[Pfad]>",
             ),
             // Servertext hinter dem Statuspräfix
             (
