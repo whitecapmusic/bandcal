@@ -283,6 +283,32 @@ pub(crate) fn log_dispatch(
         .chain(ausgabe)
 }
 
+/// Stub (rot).
+#[allow(dead_code)]
+fn data_directory(_identifier: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Stub (rot).
+#[allow(dead_code)]
+fn log_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.to_path_buf()
+}
+
+/// Stub (rot).
+#[allow(dead_code)]
+pub(crate) fn remove_legacy_logs(_exe_dir: &Path) {}
+
+/// Stub (rot).
+#[allow(dead_code)]
+pub(crate) fn open_app_log(
+    _data_dir: &Path,
+    _exe_dir: &Path,
+    _log_dir_slot: &OnceLock<PathBuf>,
+) -> Result<fern::Dispatch, String> {
+    Err("noch nicht umgesetzt".to_string())
+}
+
 /// Initialize the logging system.
 ///
 /// - Writes to `bandcal.log` next to the executable (append mode).
@@ -913,5 +939,156 @@ fn b() {
     #[should_panic(expected = "genau ein Test")]
     fn sec08_log_scan_child_fails_on_unknown_test() {
         log_scan::run_in_child("logging::tests::gibt_es_nicht", &[]);
+    }
+
+    /// Daten- und EXE-Ordner eines Starts in einem Temp-Ordner.
+    struct Start {
+        _dir: TempDir,
+        data: PathBuf,
+        exe: PathBuf,
+        slot: OnceLock<PathBuf>,
+    }
+
+    impl Start {
+        fn new() -> Self {
+            let dir = TempDir::new("start");
+            let data = dir.path().join("daten");
+            let exe = dir.path().join("programm");
+            fs::create_dir_all(&exe).unwrap();
+            Start {
+                _dir: dir,
+                data,
+                exe,
+                slot: OnceLock::new(),
+            }
+        }
+
+        fn open(&self) -> Result<fern::Dispatch, String> {
+            open_app_log(&self.data, &self.exe, &self.slot)
+        }
+
+        fn logs(&self) -> PathBuf {
+            self.data.join("logs")
+        }
+
+        fn write_legacy(&self, names: &[&str]) {
+            for name in names {
+                fs::write(self.exe.join(name), "alt").unwrap();
+            }
+        }
+
+        fn exe_entries(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.exe)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    const LEGACY: [&str; 2] = ["bandcal.log", "bandcal.log.old"];
+
+    #[test]
+    fn sec08_log_goes_to_app_data_logs() {
+        let start = Start::new();
+        let (_, logger) = start.open().expect("Log öffnen").into_log();
+        emit(
+            &*logger,
+            log::Level::Error,
+            "bandcal_lib::test",
+            "erste Zeile",
+        );
+        logger.flush();
+        drop(logger);
+
+        let log = start.logs().join("bandcal.log");
+        assert_eq!(start.slot.get(), Some(&start.logs()));
+        assert!(fs::read_to_string(&log).unwrap().contains("erste Zeile"));
+
+        let size = MAX_LOG_SIZE as usize + 1;
+        fs::write(&log, vec![b'x'; size]).unwrap();
+        drop(start.open().expect("zweiter Start"));
+        let old = start.logs().join("bandcal.log.old");
+        assert_eq!(fs::metadata(old).unwrap().len(), size as u64);
+        assert_eq!(fs::metadata(&log).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn sec08_legacy_logs_removed_after_open() {
+        let start = Start::new();
+        start.write_legacy(&LEGACY);
+        start.write_legacy(&["bandcal.log.bak", "bandcal.sqlite"]);
+        drop(start.open().expect("Log öffnen"));
+        assert_eq!(start.exe_entries(), ["bandcal.log.bak", "bandcal.sqlite"]);
+
+        // Ein Ordner mit dem alten Namen bleibt samt Inhalt.
+        let start = Start::new();
+        let folder = start.exe.join("bandcal.log");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inhalt.txt"), "bleibt").unwrap();
+        start.write_legacy(&["bandcal.log.old"]);
+        drop(start.open().expect("Log öffnen"));
+        assert_eq!(start.exe_entries(), ["bandcal.log"]);
+        assert!(folder.join("inhalt.txt").is_file());
+
+        // Alter und neuer Ordner gleich (auch anders geschrieben): nichts löschen.
+        let start = Start::new();
+        fs::create_dir_all(start.logs()).unwrap();
+        fs::write(start.logs().join("bandcal.log.old"), "alt").unwrap();
+        let same = start.logs().join("..").join("logs");
+        drop(open_app_log(&start.data, &same, &start.slot).expect("Log öffnen"));
+        for name in LEGACY {
+            assert!(start.logs().join(name).is_file(), "{name} fehlt");
+        }
+    }
+
+    #[test]
+    fn sec08_legacy_logs_stay_when_new_log_fails() {
+        // Der Ordner lässt sich nicht anlegen: an seiner Stelle liegt eine Datei.
+        let start = Start::new();
+        start.write_legacy(&LEGACY);
+        fs::create_dir_all(&start.data).unwrap();
+        fs::write(start.logs(), "keine Ordner").unwrap();
+        assert!(start.open().is_err());
+        assert_eq!(start.exe_entries(), LEGACY);
+        assert_eq!(start.slot.get(), Some(&start.logs()));
+
+        // Der Ordner steht, aber die Datei lässt sich nicht öffnen.
+        let start = Start::new();
+        start.write_legacy(&LEGACY);
+        fs::create_dir_all(start.logs().join("bandcal.log")).unwrap();
+        assert!(start.open().is_err());
+        assert_eq!(start.exe_entries(), LEGACY);
+        assert_eq!(start.slot.get(), Some(&start.logs()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sec08_locked_legacy_log_is_no_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 0x1 | 0x2; // ohne FILE_SHARE_DELETE
+
+        let start = Start::new();
+        start.write_legacy(&LEGACY);
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE)
+            .open(start.exe.join("bandcal.log"))
+            .unwrap();
+        assert!(start.open().is_ok());
+        // Das gesperrte bleibt, das andere verschwindet trotzdem.
+        assert_eq!(start.exe_entries(), ["bandcal.log"]);
+    }
+
+    #[test]
+    fn sec08_directory_matches_tauri() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let identifier = config["identifier"].as_str().expect("Kennung");
+        assert_eq!(
+            data_directory(identifier).map(|dir| log_dir_in(&dir)),
+            dirs::data_dir().map(|dir| dir.join(identifier).join("logs"))
+        );
     }
 }
