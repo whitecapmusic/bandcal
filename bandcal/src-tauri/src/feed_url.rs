@@ -15,6 +15,9 @@
 //! Byte im Praefixfenster BEIDE Vergleiche scheitern laesst und ein
 //! ASCII-Praefix char==byte-deckungsgleich ist.
 
+use std::fmt;
+use std::net::IpAddr;
+
 /// Normalize a feed URL's scheme: `webcal://`/`webcals://` (case-insensitive,
 /// e.g. `Webcal://`, `WEBCALS://`) become `https://`; every other URL is
 /// returned unchanged. The rest of the URL (host + path) is preserved
@@ -43,44 +46,60 @@ pub fn normalize_feed_url(url: &str) -> String {
     }
 }
 
+/// Host einer geparsten Adresse: ein Name oder ein IP-Literal.
+///
+/// Eigener Typ, weil `url::Host` von reqwest nicht weitergegeben wird und `url`
+/// keine direkte Abhängigkeit werden soll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UrlHost {
+    Name(String),
+    Ip(IpAddr),
+}
+
+/// Schreibweise ohne eckige Klammern, auch bei IPv6.
+impl fmt::Display for UrlHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            UrlHost::Name(name) => f.write_str(name),
+            UrlHost::Ip(ip) => ip.fmt(f),
+        }
+    }
+}
+
+/// Der Host, den reqwest für `url` anspricht (SEC-01). Prüfung, Pin und Anfrage
+/// lesen ihn aus dem Parser, nie aus dem Text.
+pub(crate) fn url_host(url: &reqwest::Url) -> Option<UrlHost> {
+    if let Some(domain) = url.domain() {
+        return Some(UrlHost::Name(domain.to_string()));
+    }
+    // `host_str` liefert IPv6 mit Klammern.
+    let host = url.host_str()?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse().ok().map(UrlHost::Ip)
+}
+
 /// Returns the host, if `url` is syntactically an absolute `https://` URL
 /// with a non-empty host; otherwise `None`.
 ///
-/// Bewusstes lokales Duplikat von `net_safety::scheme_and_host` (dort
-/// modul-privat, `pub(crate)`) -- dieser Plan darf `net_safety.rs` nicht
-/// anfassen (Wave-1 File-Ownership: die Datei gehoert exklusiv Plan 03-03,
-/// Gegencheck B9). Nur ein lokaler Syntax-Check (Schema + nicht-leerer Host),
-/// KEIN SSRF-/DNS-Guard -- der laeuft weiterhin ausschliesslich ueber
-/// `net_safety::fetch_feed_pinned` (Per-Hop-Validierung+Pinning) zur
+/// Nur ein lokaler Syntax-Check (Schema und Host), KEIN SSRF-/DNS-Guard -- der
+/// laeuft ueber `net_safety::fetch_feed_pinned` (Pruefung und Pin je Hop) zur
 /// Sync-/Validate-Zeit.
 pub fn https_host(url: &str) -> Option<String> {
     const PREFIX: &[u8] = b"https://";
-    if url.len() < PREFIX.len() || !url.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    let bytes = url.as_bytes();
+    if bytes.len() <= PREFIX.len() || !bytes[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
         return None;
     }
-    let rest = &url[PREFIX.len()..];
-    // Authority endet am ersten '/' (Pfad-Beginn) oder am String-Ende.
-    let authority = rest.split('/').next().unwrap_or(rest);
-    if authority.is_empty() {
+    // Der Parser ueberspringt zusaetzliche Schraegstriche: Aus `https:///pfad`
+    // wuerde sonst der Host `pfad`.
+    if matches!(bytes[PREFIX.len()], b'/' | b'\\' | b'?' | b'#') {
         return None;
     }
-    // Optionales "user:pass@" abstreifen.
-    let after_userinfo = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if let Some(v6_rest) = after_userinfo.strip_prefix('[') {
-        // IPv6-Literal: "[::1]:443" -> "::1"
-        v6_rest.split(']').next().unwrap_or(v6_rest).to_string()
-    } else {
-        after_userinfo
-            .split(':')
-            .next()
-            .unwrap_or(after_userinfo)
-            .to_string()
-    };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
-    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    url_host(&parsed).map(|host| host.to_string())
 }
 
 #[cfg(test)]
@@ -187,5 +206,41 @@ mod tests {
     #[test]
     fn https_host_rejects_empty_string() {
         assert_eq!(https_host(""), None);
+    }
+
+    // -- SEC-01: Host aus dem Parser ----------------------------------------
+
+    #[test]
+    fn sec01_https_host_is_the_requested_host() {
+        for url in [
+            "https://127.0.0.1#@8.8.8.8/x",
+            "https://127.0.0.1?@8.8.8.8/x",
+            "https://127.0.0.1\\@8.8.8.8/x",
+        ] {
+            assert_eq!(https_host(url), Some("127.0.0.1".to_string()), "{url}");
+        }
+        assert_eq!(https_host("https://[::1]:8443/x"), Some("::1".to_string()));
+        assert_eq!(
+            https_host("https://user:pw@Host.Example/x"),
+            Some("host.example".to_string())
+        );
+    }
+
+    #[test]
+    fn sec01_url_host_tells_names_from_ip_literals() {
+        let host = |url| url_host(&reqwest::Url::parse(url).unwrap());
+        assert_eq!(
+            host("https://example.com/"),
+            Some(UrlHost::Name("example.com".to_string()))
+        );
+        assert_eq!(
+            host("https://[2001:db8::1]/"),
+            Some(UrlHost::Ip("2001:db8::1".parse().unwrap()))
+        );
+        assert_eq!(
+            host("https://0x7f.1/"),
+            Some(UrlHost::Ip("127.0.0.1".parse().unwrap()))
+        );
+        assert_eq!(host("mailto:a@example.com"), None);
     }
 }
