@@ -594,7 +594,8 @@ async fn delete_remote_resource(
         };
     let absolute_url = caldav::client::resolve_url(&calendar_url, href)
         .map_err(|e| format!("URL-Aufloesung fehlgeschlagen ({}): {}", href, e))?;
-    let client = caldav::client::build_caldav_client()
+    let client = super::caldav::caldav_home_client(db)
+        .await
         .map_err(|e| format!("HTTP-Client konnte nicht erstellt werden: {}", e))?;
     caldav::client::caldav_delete(&client, &absolute_url, &username, &password, etag).await?;
     Ok(true)

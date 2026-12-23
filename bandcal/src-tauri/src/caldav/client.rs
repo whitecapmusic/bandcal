@@ -8,7 +8,7 @@
 //!
 //! Uses custom HTTP methods (PROPFIND, REPORT) via `reqwest::Method::from_bytes`.
 
-use crate::feed_url::{same_origin, url_host};
+use crate::feed_url::{same_origin, url_host, UrlHost};
 use base64::Engine;
 use icalendar::{Calendar, CalendarComponent, Component, EventLike};
 use reqwest::Method;
@@ -40,6 +40,71 @@ fn report_method() -> &'static Method {
 fn auth_header(username: &str, password: &str) -> String {
     let credentials = format!("{}:{}", username, password);
     base64::engine::general_purpose::STANDARD.encode(credentials)
+}
+
+// ---------------------------------------------------------------------------
+// Erlaubter Bereich für Zugangsdaten (SEC-06, D-04/D-05)
+// ---------------------------------------------------------------------------
+
+/// Meldung für eine abgelehnte Adresse. Nennt nur den Host, nie die ganze
+/// Adresse: Sie kann Zugangsdaten enthalten.
+pub(crate) fn foreign_address_message(url: &str) -> String {
+    let text = "Die Adresse gehört nicht zum verbundenen Kalenderserver. \
+                BandCal hat nichts dorthin gesendet.";
+    match host_of(url) {
+        Some(host) => format!("{text} (Host: {host})"),
+        None => text.to_string(),
+    }
+}
+
+/// Wohin ein [`CalDavClient`] Zugangsdaten schicken darf.
+pub enum CredentialScope {
+    /// Verbindungstest: jeder https-Host innerhalb der Domain der eingegebenen
+    /// Adresse (iCloud-Partitionen, D-04).
+    Discovery { entered_url: String },
+    /// Betrieb: nur Schema, Host und Port des gespeicherten calendar-home
+    /// (`settings.caldav_server_url`).
+    Home { server_url: String },
+}
+
+/// HTTP-Client samt erlaubtem Bereich. Beide Felder sind privat: Wer eine
+/// Anfrage mit Zugangsdaten senden will, kommt an [`CredentialScope::check`] nicht
+/// vorbei (D-05).
+pub struct CalDavClient {
+    http: reqwest::Client,
+    scope: CredentialScope,
+}
+
+impl CredentialScope {
+    /// Darf eine Anfrage mit Zugangsdaten an `url` gehen? Dieselbe Regel gilt an
+    /// der Request-Grenze und bei der Prüfung der Kalenderadresse.
+    pub(crate) fn check(&self, url: &str) -> Result<(), CaldavError> {
+        let rejected = || CaldavError::ForeignAddress(foreign_address_message(url));
+        let parsed = reqwest::Url::parse(url).map_err(|_| rejected())?;
+        if parsed.scheme() != "https" && !is_test_loopback_http(&parsed) {
+            return Err(rejected());
+        }
+        let allowed = match self {
+            CredentialScope::Discovery { entered_url } => {
+                validate_discovered_url(entered_url, url).is_ok()
+            }
+            CredentialScope::Home { server_url } => {
+                reqwest::Url::parse(server_url).is_ok_and(|home| same_origin(&home, &parsed))
+            }
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(rejected())
+        }
+    }
+}
+
+/// Klartext nur im Testbuild und nur zur eigenen Maschine (Fake-Server).
+fn is_test_loopback_http(url: &reqwest::Url) -> bool {
+    cfg!(test)
+        && url.scheme() == "http"
+        && matches!(url_host(url), Some(UrlHost::Ip(ip)) if ip.is_loopback())
 }
 
 // ---------------------------------------------------------------------------
@@ -90,6 +155,10 @@ pub(crate) async fn read_body_capped(
 pub enum CaldavError {
     /// HTTP 401 — app-specific password invalid or expired.
     Unauthorized,
+    /// Die Adresse liegt außerhalb des erlaubten Bereichs, es ging keine Anfrage
+    /// hinaus (SEC-06). Nie wie ein 404 behandeln: Die Ressource gibt es
+    /// womöglich noch. Enthält die fertige Meldung.
+    ForeignAddress(String),
     /// Any other failure (network, non-2xx status, size limit, parse, …).
     Other(String),
 }
@@ -110,7 +179,7 @@ impl std::fmt::Display for CaldavError {
                     "App-Passwort ungueltig -- bitte in Einstellungen aktualisieren"
                 )
             }
-            CaldavError::Other(s) => write!(f, "{}", s),
+            CaldavError::ForeignAddress(s) | CaldavError::Other(s) => write!(f, "{}", s),
         }
     }
 }
@@ -131,7 +200,7 @@ impl From<CaldavError> for String {
 ///   preserved via `Display`)
 /// - Other status codes → `CaldavError::Other` with a formatted message
 pub async fn caldav_request(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     method: &Method,
     url: &str,
     username: &str,
@@ -139,12 +208,14 @@ pub async fn caldav_request(
     body: &str,
     depth: &str,
 ) -> Result<String, CaldavError> {
+    client.scope.check(url)?;
     log::info!("CalDAV {} {} (Depth: {})", method, url, depth);
     log::debug!("CalDAV Request-Body:\n{}", body);
 
     let auth = auth_header(username, password);
 
     let response = client
+        .http
         .request(method.clone(), url)
         .header("Authorization", format!("Basic {}", auth))
         .header("Content-Type", "application/xml; charset=utf-8")
@@ -219,7 +290,7 @@ fn format_delete_error(status: impl std::fmt::Display, body: &str) -> String {
 /// partition host (e.g., `https://p34-caldav.icloud.com:443/12345/calendars/`).
 /// This must be used directly — do NOT reconstruct from the original host (Pitfall 1).
 pub async fn discover(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     caldav_url: &str,
     username: &str,
     password: &str,
@@ -300,7 +371,7 @@ pub async fn discover(
 
 /// List all calendars that support VEVENT under the given calendar-home URL.
 pub async fn list_calendars(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     calendar_home_url: &str,
     username: &str,
     password: &str,
@@ -331,7 +402,7 @@ pub async fn list_calendars(
 /// must treat that exactly like an error: no short-circuit, full REPORT.
 /// The response body goes through `caldav_request` and thus `read_body_capped`.
 pub async fn fetch_ctag(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     calendar_url: &str,
     username: &str,
     password: &str,
@@ -421,7 +492,7 @@ pub struct RawEntry {
 /// (e.g., `https://p34-caldav.icloud.com/12345/calendars/ABC-DEF/`).
 /// `start_utc` and `end_utc` must be in CalDAV format: `YYYYMMDDTHHMMSSZ`.
 pub async fn fetch_calendar_entries(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     calendar_url: &str,
     username: &str,
     password: &str,
@@ -464,7 +535,7 @@ pub async fn fetch_calendar_entries(
 /// the blocker pull only (review WR-02: events with large inline attachments
 /// were imported before phase 7 and must not freeze).
 pub async fn fetch_events(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     calendar_url: &str,
     username: &str,
     password: &str,
@@ -741,6 +812,9 @@ fn registrable_domain(host: &str) -> String {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host.to_lowercase();
     }
+    // `host.example.` und `host.example` sind derselbe Name. Ohne das Kürzen
+    // hieße die Domain `example.` und bei `a.com.` nur `com.`.
+    let host = host.trim_end_matches('.');
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 {
         host.to_lowercase()
@@ -802,19 +876,21 @@ fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> 
 /// `etag` is optional -- if provided, sets If-Match header for conditional update.
 /// Returns the new ETag from the response (if server provides it).
 pub async fn caldav_put(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     resource_url: &str,
     username: &str,
     password: &str,
     ics_body: &str,
     etag: Option<&str>,
 ) -> Result<Option<String>, String> {
+    client.scope.check(resource_url)?;
     log::info!("CalDAV PUT {}", resource_url);
     log::debug!("CalDAV PUT Body:\n{}", ics_body);
 
     let auth = auth_header(username, password);
 
     let mut request = client
+        .http
         .put(resource_url)
         .header("Authorization", format!("Basic {}", auth))
         .header("Content-Type", "text/calendar; charset=utf-8");
@@ -848,6 +924,7 @@ pub async fn caldav_put(
         // Retry as unconditional PUT to force create/update.
         log::warn!("CalDAV PUT 412 -- Retry ohne Bedingung");
         let retry = client
+            .http
             .put(resource_url)
             .header("Authorization", format!("Basic {}", auth))
             .header("Content-Type", "text/calendar; charset=utf-8")
@@ -889,17 +966,19 @@ pub async fn caldav_put(
 /// `resource_url` is the full URL of the .ics resource to delete.
 /// `etag` is optional -- if provided, sets If-Match for conditional delete.
 pub async fn caldav_delete(
-    client: &reqwest::Client,
+    client: &CalDavClient,
     resource_url: &str,
     username: &str,
     password: &str,
     etag: Option<&str>,
 ) -> Result<(), String> {
+    client.scope.check(resource_url)?;
     log::info!("CalDAV DELETE {}", resource_url);
 
     let auth = auth_header(username, password);
 
     let mut request = client
+        .http
         .delete(resource_url)
         .header("Authorization", format!("Basic {}", auth));
 
@@ -923,6 +1002,7 @@ pub async fn caldav_delete(
         // same pattern as caldav_put).
         log::warn!("CalDAV DELETE 412 -- Retry ohne If-Match");
         let retry = client
+            .http
             .delete(resource_url)
             .header("Authorization", format!("Basic {}", auth))
             .send()
@@ -950,19 +1030,22 @@ pub async fn caldav_delete(
     }
 }
 
-/// Build a reqwest Client configured for CalDAV requests.
+/// Build the client for CalDAV requests, bound to `scope` (SEC-06).
 ///
 /// Uses `redirect::Policy::none()` per RESEARCH.md recommendation:
 /// iCloud returns partition server URLs in XML content (not via HTTP redirects),
 /// so we handle routing manually.
-pub fn build_caldav_client() -> Result<reqwest::Client, String> {
-    let client = reqwest::Client::builder()
+pub fn build_caldav_client(scope: CredentialScope) -> Result<CalDavClient, String> {
+    let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // D-06: ein nicht erreichbarer Server wird früh aufgegeben, das
+        // Gesamtlimit je Anfrage bleibt.
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTP-Client-Fehler: {}", e))?;
     log::debug!("CalDAV HTTP-Client erstellt");
-    Ok(client)
+    Ok(CalDavClient { http, scope })
 }
 
 #[cfg(test)]
@@ -1423,8 +1506,11 @@ mod tests {
     fn discover_rejects_non_https_url() {
         // H-5: discover() must refuse to send Basic-Auth credentials over a
         // non-HTTPS URL, returning Err BEFORE any network request is made.
-        let client = reqwest::Client::new();
         for bad in ["http://attacker.example/", "ftp://x/", "caldav.icloud.com"] {
+            let client = build_caldav_client(CredentialScope::Discovery {
+                entered_url: bad.to_string(),
+            })
+            .expect("client");
             let result = tauri::async_runtime::block_on(discover(&client, bad, "user", "app-pw"));
             assert!(result.is_err(), "non-https url {:?} must be rejected", bad);
             assert!(
@@ -1501,5 +1587,79 @@ mod tests {
         assert!(
             validate_discovered_url("https://caldav.icloud.com", "https://EVIL.EXAMPLE/").is_err()
         );
+    }
+
+    // -- SEC-06 / D-04: erlaubter Bereich ------------------------------------
+
+    #[test]
+    fn sec06_scope_matrix() {
+        let discovery = CredentialScope::Discovery {
+            entered_url: "https://caldav.icloud.com".to_string(),
+        };
+        let home = CredentialScope::Home {
+            server_url: "https://p34-caldav.icloud.com/1/".to_string(),
+        };
+        let table: [(&CredentialScope, &str, bool); 11] = [
+            (&discovery, "https://p34-caldav.icloud.com/x", true),
+            (&discovery, "https://evil.example/", false),
+            (&discovery, "http://caldav.icloud.com/", false),
+            (&home, "https://p34-caldav.icloud.com/1/x.ics", true),
+            (&home, "https://p34-caldav.icloud.com:443/1/x.ics", true),
+            (&home, "https://P34-CALDAV.ICLOUD.COM/1/x.ics", true),
+            (&home, "https://p35-caldav.icloud.com/1/x.ics", false),
+            (&home, "https://p34-caldav.icloud.com:8443/1/x.ics", false),
+            (&home, "http://p34-caldav.icloud.com/1/x.ics", false),
+            (
+                &home,
+                "https://p34-caldav.icloud.com@evil.example/1/x.ics",
+                false,
+            ),
+            (&home, "/1/x.ics", false),
+        ];
+        for (scope, url, allowed) in table {
+            assert_eq!(scope.check(url).is_ok(), allowed, "{url}");
+        }
+    }
+
+    #[test]
+    fn sec06_trailing_dot_does_not_widen_discovery() {
+        // Mit Punkt am Ende zerfiel der Host in `com` und einen leeren Teil:
+        // Jeder andere `*.com.` galt als dieselbe Domain.
+        let anchor = "https://caldav.icloud.com./";
+        for candidate in ["https://evil.com./", "https://evil.com/"] {
+            assert!(
+                validate_discovered_url(anchor, candidate).is_err(),
+                "{candidate} muss abgelehnt werden"
+            );
+        }
+        for candidate in [
+            "https://p34-caldav.icloud.com/",
+            "https://p34-caldav.icloud.com./",
+        ] {
+            assert_eq!(
+                validate_discovered_url(anchor, candidate),
+                Ok(()),
+                "{candidate}"
+            );
+        }
+    }
+
+    /// D-06. Schwächerer Nachweis: ein Ziel, das Pakete verwirft, ist lokal
+    /// nicht verlässlich herstellbar, deshalb wird nur der Quelltext des
+    /// Builders geprüft.
+    #[test]
+    fn sec06_client_has_connect_timeout() {
+        let src = include_str!("client.rs");
+        let start = src.find("pub fn build_caldav_client(").expect("builder");
+        let rest = &src[start..];
+        let end = rest.find("Ok(CalDavClient").expect("end of builder");
+        let body: String = rest[..end].split_whitespace().collect();
+        for needed in [
+            ".connect_timeout(std::time::Duration::from_secs(10))",
+            ".timeout(std::time::Duration::from_secs(30))",
+            ".redirect(reqwest::redirect::Policy::none())",
+        ] {
+            assert!(body.contains(needed), "{needed} fehlt im Builder");
+        }
     }
 }

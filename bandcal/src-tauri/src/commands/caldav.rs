@@ -1080,7 +1080,7 @@ async fn mark_missing_sources(
 async fn pull_and_reconcile_events(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
-    client: &reqwest::Client,
+    client: &caldav::client::CalDavClient,
     calendar_url: &str,
     username: &str,
     password: &str,
@@ -1473,18 +1473,19 @@ async fn pull_and_reconcile_events(
         } else {
             None
         };
-        let caldav_client = caldav_creds.as_ref().and_then(|_| {
-            match caldav::client::build_caldav_client() {
+        let caldav_client = match &caldav_creds {
+            Some(_) => match caldav_home_client(db).await {
                 Ok(c) => Some(c),
                 Err(e) => {
                     log::warn!(
-                        "Zombie cascade: build_caldav_client fehlgeschlagen, ueberspringe Remote-DELETE: {}",
+                        "Zombie cascade: caldav_home_client fehlgeschlagen, ueberspringe Remote-DELETE: {}",
                         e
                     );
                     None
                 }
-            }
-        });
+            },
+            None => None,
+        };
 
         let mut cancelled_count = 0usize;
         // WR-01 (quick 261210-ihi): Termine, deren Preflight oder Flip an einem
@@ -1953,9 +1954,13 @@ pub(crate) async fn sync_caldav_run_at(
     // Resolve calendar_path against server_url origin to avoid path duplication
     let calendar_url =
         caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
+    ensure_calendar_on_home(&server_url, &calendar_url)?;
 
     // Build CalDAV client
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav::client::build_caldav_client(caldav::client::CredentialScope::Home {
+        server_url: server_url.clone(),
+    })
+    .map_err(AppError::Other)?;
 
     // CAL-05: ein Depth-0-PROPFIND liest den CTag. Unveraendert (und gleicher
     // Kalender, gleicher UTC-Tag) -> REPORT, Upsert und Zombie-Cleanup entfallen.
@@ -2463,7 +2468,10 @@ pub async fn test_caldav_connection(
     // runs fully without touching the settings table.
 
     // Create CalDAV client
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav::client::build_caldav_client(caldav::client::CredentialScope::Discovery {
+        entered_url: caldav_url.clone(),
+    })
+    .map_err(AppError::Other)?;
 
     // Run discovery
     let discovery = caldav::client::discover(&client, &caldav_url, &username, &password)
@@ -2732,7 +2740,7 @@ async fn cleanup_blocker_segments(db: &sqlx::SqlitePool) -> Result<BlockerCleanu
             return Ok(all_remaining);
         }
     };
-    let client = match caldav::client::build_caldav_client() {
+    let client = match caldav_home_client(db).await {
         Ok(client) => client,
         Err(e) => {
             log::warn!("Sperrtermine nicht entfernt: {}", e);
@@ -3464,7 +3472,7 @@ pub async fn sync_caldav_blockers_inner(
         .to_string();
 
     // Build CalDAV client
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(db).await.map_err(AppError::Other)?;
 
     // D-14 / CAL-05: CTag-Kurzschluss auch fuer den Blocker-Kalender. Der Pull-
     // Schluessel enthaelt zusaetzlich den Mitglieder-Fingerprint, weil die
@@ -4390,6 +4398,31 @@ pub(crate) async fn apply_icloud_changes_inner_at(
 // CalDAV Push Commands
 // ---------------------------------------------------------------------------
 
+/// Client für alle Anfragen nach der Discovery: gebunden an den gespeicherten
+/// calendar-home (`settings.caldav_server_url`), SEC-06 / D-04.
+pub(crate) async fn caldav_home_client(
+    db: &sqlx::SqlitePool,
+) -> std::result::Result<caldav::client::CalDavClient, String> {
+    let server_url: String =
+        sqlx::query_scalar("SELECT caldav_server_url FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await
+            .map_err(|e| format!("DB-Fehler: {}", e))?;
+    caldav::client::build_caldav_client(caldav::client::CredentialScope::Home { server_url })
+}
+
+/// SEC-06 / D-05: die Kalenderadresse muss auf dem calendar-home liegen, nach
+/// derselben Regel wie an der Request-Grenze. Steht vor den Präfix-Löschungen
+/// der Pushes: Gegen eine fremde Adresse entfernten sie jede Push-Log-Zeile.
+fn ensure_calendar_on_home(server_url: &str, calendar_url: &str) -> Result<()> {
+    let scope = caldav::client::CredentialScope::Home {
+        server_url: server_url.to_string(),
+    };
+    scope
+        .check(calendar_url)
+        .map_err(|e| AppError::Other(e.to_string()))
+}
+
 /// Helper: read CalDAV push settings for a specific calendar type.
 /// `calendar_type` is "event" (uses caldav_calendar_path) or "blocker" (uses caldav_blocker_calendar_path).
 /// Returns (calendar_url, username, password) or None if not connected/configured.
@@ -4436,6 +4469,7 @@ pub async fn read_caldav_push_settings(
     // against just the origin of server_url to avoid path duplication.
     let calendar_url =
         caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
+    ensure_calendar_on_home(&server_url, &calendar_url)?;
     Ok(Some((calendar_url, username, password)))
 }
 
@@ -4447,13 +4481,15 @@ fn tombstone_pending_warning(remaining: usize) -> String {
 /// T-08-14: Origin-Abgleich fuer den Tombstone-DELETE. `resolve_url` laesst
 /// absolute https-hrefs unveraendert durch (kein Origin-Vergleich); der href eines
 /// Tombstones stammt aber aus einem REPORT, also aus Server-Daten. Der credentialed
-/// DELETE geht deshalb nur an Host UND Port der konfigurierten Kalender-URL.
+/// DELETE geht deshalb nur an Host UND Port des gespeicherten calendar-home
+/// (`server_url`, SEC-06 / D-04), nicht der Kalenderadresse, die selbst aus der
+/// Datenbank stammt.
 /// Fail-closed: jede nicht parsebare URL gilt als abweichend. Geparst wird mit
 /// `reqwest::Url` (nicht per String-Split), damit Userinfo-Tricks wie
 /// `https://icloud.com@fremd.example/` den echten Host (`fremd.example`) zeigen.
-pub(crate) fn tombstone_host_matches(calendar_url: &str, target_url: &str) -> bool {
+pub(crate) fn tombstone_host_matches(server_url: &str, target_url: &str) -> bool {
     let (Ok(cal), Ok(target)) = (
-        reqwest::Url::parse(calendar_url),
+        reqwest::Url::parse(server_url),
         reqwest::Url::parse(target_url),
     ) else {
         return false;
@@ -4476,7 +4512,8 @@ pub(crate) fn tombstone_host_matches(calendar_url: &str, target_url: &str) -> bo
 /// - Nicht verbunden (`Ok(None)`) oder Einstellungen nicht lesbar (z.B. Passwort
 ///   nicht entschluesselbar): nichts senden, alle unbestaetigten Tombstones bleiben,
 ///   kein Fehler.
-/// - Credentialed DELETE nur ueber `resolve_url` (H02) PLUS Host-Abgleich
+/// - Credentialed DELETE nur ueber `resolve_url` (H02) PLUS Host-Abgleich gegen
+///   den calendar-home
 ///   ([`tombstone_host_matches`]): fremder Host -> kein DELETE, Zeile bleibt.
 /// - 204/404 -> Zeile als bestaetigt markiert (`confirmed_at`), NICHT geloescht
 ///   (WR-01): sie sperrt weiter den Pull-Import der UID, bis ein vollstaendiger
@@ -4515,7 +4552,11 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
             return Ok(rows.len());
         }
     };
-    let client = match caldav::client::build_caldav_client() {
+    let server_url: String =
+        sqlx::query_scalar("SELECT caldav_server_url FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await?;
+    let client = match caldav_home_client(db).await {
         Ok(c) => c,
         Err(e) => {
             log::warn!(
@@ -4545,7 +4586,7 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
                 continue;
             }
         };
-        if !tombstone_host_matches(&calendar_url, &absolute_url) {
+        if !tombstone_host_matches(&server_url, &absolute_url) {
             let foreign_host = reqwest::Url::parse(&absolute_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
@@ -4703,7 +4744,9 @@ pub async fn push_blockers_to_caldav(state: State<'_, AppState>) -> Result<PushC
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(&state.db)
+        .await
+        .map_err(AppError::Other)?;
 
     // Query ALL blockers (manual + feed) with future end_at.
     // CDAV-01 / D-14 (Phase 15): nur aktive Mitglieder pushen. Hinweis: der
@@ -5123,7 +5166,9 @@ pub async fn push_events_to_caldav(state: State<'_, AppState>) -> Result<PushCal
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(&state.db)
+        .await
+        .map_err(AppError::Other)?;
 
     let events = load_events_for_push(&state.db).await?;
     log::info!("Push Events gestartet: {} Events", events.len());
@@ -5169,7 +5214,7 @@ pub(crate) async fn push_events_to_caldav_inner(
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(db).await.map_err(AppError::Other)?;
 
     let events = load_events_for_push(db).await?;
 
@@ -5203,7 +5248,7 @@ pub(crate) async fn push_blockers_to_caldav_inner(
         }
     };
 
-    let client = caldav::client::build_caldav_client().map_err(AppError::Other)?;
+    let client = caldav_home_client(db).await.map_err(AppError::Other)?;
 
     // CDAV-01 / D-14 (Phase 15): nur aktive Mitglieder pushen. Hinweis: der
     // Orphan-Cleanup weiter unten entfernt Segmente, deren Hash in diesem Lauf
@@ -19675,4 +19720,338 @@ mod tests {
     }
 
     const E3_MIGRATION_VERSION: i64 = 20261222130000;
+
+    // ----- 11-04 (SEC-06): Zugangsdaten nur an den verbundenen Kalenderserver -----
+
+    /// Fremder Host: ein lokaler Listener zaehlt jede Verbindung und schliesst
+    /// sie sofort. Jede Verbindung heisst: der Client wollte Zugangsdaten dorthin
+    /// schicken.
+    struct ForeignHost {
+        port: u16,
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl ForeignHost {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (conns2, stop2) = (connections.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    conns2.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            ForeignHost {
+                port,
+                connections,
+                stop,
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("https://127.0.0.1:{}{}", self.port, path)
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for ForeignHost {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        }
+    }
+
+    #[test]
+    fn sec06_foreign_push_log_href_gets_no_request() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(204);
+            let foreign = ForeignHost::start();
+            seed_pushed_event(&pool, 1, &foreign.url("/x.ics")).await;
+            seed_pushed_event(&pool, 2, &foreign.url("/y.ics")).await;
+
+            // Weg beim Loeschen eines Termins.
+            let removed = crate::commands::events::try_delete_pushed_event_copy(&pool, 1)
+                .await
+                .expect("helper");
+            let via_copy = foreign.connections();
+            // Direkter Aufruf, ohne resolve_url.
+            let client = caldav_home_client(&pool).await.expect("client");
+            let direct =
+                caldav::push::delete_pushed_item(&client, &pool, "user", "secret", "event", 2)
+                    .await;
+            let via_direct = foreign.connections() - via_copy;
+
+            assert_eq!(
+                (via_copy, via_direct),
+                (0, 0),
+                "Verbindungen zum fremden Host (Kopie loeschen, direkt)"
+            );
+            assert!(!removed, "nichts abgeraeumt");
+            let err = direct.expect_err("fremder Host muss ein Fehler sein");
+            assert!(
+                err.contains("gehört nicht zum verbundenen Kalenderserver"),
+                "{err}"
+            );
+            assert!(!err.contains("secret"), "{err}");
+            assert_eq!(event_push_log_rows(&pool).await, 2, "beide Zeilen bleiben");
+
+            // Gegenprobe: eigene Adressen werden geloescht, die Zeile verschwindet.
+            // Relativ, weil resolve_url das absolute http:// des Fakes ablehnt.
+            seed_pushed_event(&pool, 3, "/cal/uid-3.ics").await;
+            seed_pushed_event(&pool, 4, &format!("{}/cal/uid-4.ics", fake.base_url())).await;
+            assert!(
+                crate::commands::events::try_delete_pushed_event_copy(&pool, 3)
+                    .await
+                    .expect("helper"),
+                "eigener relativer href"
+            );
+            caldav::push::delete_pushed_item(&client, &pool, "user", "secret", "event", 4)
+                .await
+                .expect("eigener absoluter href");
+            assert_eq!(fake_delete_count(&fake), 2);
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                2,
+                "nur die fremden bleiben"
+            );
+        });
+    }
+
+    /// Die beiden anderen Request-Funktionen. Die Push- und Pull-Wege halten
+    /// eine fremde Adresse schon vorher auf, deshalb hier direkt an der Grenze.
+    #[test]
+    fn sec06_request_boundary_covers_read_and_put() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let foreign = ForeignHost::start();
+            let client = caldav_home_client(&pool).await.expect("client");
+
+            let read =
+                caldav::client::fetch_ctag(&client, &foreign.url("/cal/"), "user", "secret").await;
+            let via_read = foreign.connections();
+            let put = caldav::client::caldav_put(
+                &client,
+                &foreign.url("/x.ics"),
+                "user",
+                "secret",
+                "BEGIN:VCALENDAR",
+                None,
+            )
+            .await;
+            let via_put = foreign.connections() - via_read;
+
+            assert_eq!(
+                (via_read, via_put),
+                (0, 0),
+                "Verbindungen zum fremden Host (lesen, PUT)"
+            );
+            assert!(
+                matches!(read, Err(caldav::client::CaldavError::ForeignAddress(_))),
+                "{read:?}"
+            );
+            let err = put.expect_err("fremder Host muss ein Fehler sein");
+            assert!(
+                err.contains("gehört nicht zum verbundenen Kalenderserver"),
+                "{err}"
+            );
+        });
+    }
+
+    #[test]
+    fn sec06_zombie_cascade_foreign_href_keeps_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let foreign = ForeignHost::start();
+            seed_pushed_event(&pool, 1, &foreign.url("/uid-1.ics")).await;
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
+            insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_delete_status(204);
+            fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            assert_eq!(foreign.connections(), 0, "kein DELETE an den fremden Host");
+            assert_eq!(fake_delete_count(&fake), 0);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED", "wie bisher");
+            assert_eq!(event_push_log_rows(&pool).await, 1, "Zeile bleibt");
+        });
+    }
+
+    #[test]
+    fn sec06_foreign_tombstone_stays() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(204);
+            let foreign = ForeignHost::start();
+            int03_seed_tombstone(&pool, "src-f", &foreign.url("/cal/src-f.ics")).await;
+
+            assert_eq!(retry_source_tombstones(&pool).await.expect("retry"), 1);
+            assert_eq!(foreign.connections(), 0);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 1);
+
+            // Kalenderpfad und Tombstone auf demselben Fremdhost.
+            sqlx::query("UPDATE settings SET caldav_calendar_path = ? WHERE id = 1")
+                .bind(foreign.url("/cal/"))
+                .execute(&pool)
+                .await
+                .expect("foreign calendar path");
+            let err = read_caldav_push_settings(&pool, "event")
+                .await
+                .expect_err("fremde Kalenderadresse");
+            assert!(
+                err.to_string()
+                    .contains("gehört nicht zum verbundenen Kalenderserver"),
+                "{err}"
+            );
+            assert_eq!(retry_source_tombstones(&pool).await.expect("retry 2"), 1);
+            assert_eq!(foreign.connections(), 0);
+            assert_eq!(fake_delete_count(&fake), 0);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 1);
+        });
+    }
+
+    #[test]
+    fn sec06_foreign_calendar_path_stops_before_purge() {
+        /// Ergebnis eines Laufs als Text: die Fehlermeldung oder "Ok".
+        fn outcome<T>(result: Result<T>) -> String {
+            match result {
+                Ok(_) => "Ok".to_string(),
+                Err(e) => e.to_string(),
+            }
+        }
+        async fn push_log_rows(pool: &sqlx::SqlitePool, item_type: &str) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM caldav_push_log WHERE item_type = ?")
+                .bind(item_type)
+                .fetch_one(pool)
+                .await
+                .expect("count push_log")
+        }
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let foreign = ForeignHost::start();
+            // Eigene hrefs: Gegen eine fremde Kalenderadresse entfernte die
+            // Praefix-Loeschung genau diese Zeilen.
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
+                 VALUES ('blocker_segment', 77, 'seg-77@bandcal.app', ?)",
+            )
+            .bind(format!("{}/block/bandcal-segment-77.ics", fake.base_url()))
+            .execute(&pool)
+            .await
+            .expect("segment row");
+            let mut observed: Vec<(&str, String, i64)> = Vec::new();
+
+            sqlx::query("UPDATE settings SET caldav_calendar_path = ? WHERE id = 1")
+                .bind(foreign.url("/cal/"))
+                .execute(&pool)
+                .await
+                .expect("foreign event path");
+            let result = push_events_to_caldav_inner(&pool, &no_cancel(), None).await;
+            observed.push((
+                "Event-Push",
+                outcome(result),
+                push_log_rows(&pool, "event").await,
+            ));
+            let mut pending = Vec::new();
+            let result =
+                sync_caldav_run_at(&pool, &no_cancel(), chrono::Utc::now(), &mut pending).await;
+            observed.push((
+                "Event-Pull",
+                outcome(result),
+                push_log_rows(&pool, "event").await,
+            ));
+
+            sqlx::query("UPDATE settings SET caldav_blocker_calendar_path = ? WHERE id = 1")
+                .bind(foreign.url("/block/"))
+                .execute(&pool)
+                .await
+                .expect("foreign blocker path");
+            let result = push_blockers_to_caldav_inner(&pool, &no_cancel(), None).await;
+            observed.push((
+                "Blocker-Push",
+                outcome(result),
+                push_log_rows(&pool, "blocker_segment").await,
+            ));
+            let result = sync_caldav_blockers_inner(&pool, &no_cancel()).await;
+            observed.push((
+                "Blocker-Pull",
+                outcome(result),
+                push_log_rows(&pool, "blocker_segment").await,
+            ));
+
+            for (run, message, rows) in &observed {
+                assert!(
+                    message.contains("gehört nicht zum verbundenen Kalenderserver")
+                        && message.contains("127.0.0.1")
+                        && !message.contains("secret")
+                        && *rows == 1,
+                    "{run}: {observed:?}"
+                );
+            }
+            assert_eq!(foreign.connections(), 0);
+        });
+    }
+
+    #[test]
+    fn sec06_explicit_default_port_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let server_url = "https://p34-caldav.icloud.com:443/1/calendars/";
+            sqlx::query(
+                "UPDATE settings SET caldav_connected = 1, caldav_server_url = ?, \
+                 caldav_calendar_path = '/1/calendars/band/', caldav_username = 'user', \
+                 caldav_password = 'secret' WHERE id = 1",
+            )
+            .bind(server_url)
+            .execute(&pool)
+            .await
+            .expect("seed settings");
+            let href = "https://p34-caldav.icloud.com:443/1/calendars/band/uid-1.ics";
+            seed_pushed_event(&pool, 1, href).await;
+
+            let (calendar_url, _, _) = read_caldav_push_settings(&pool, "event")
+                .await
+                .expect("eigene Adresse")
+                .expect("verbunden");
+            let base = caldav::push::normalize_calendar_base(&calendar_url);
+            purge_stale_event_push_log(&pool, &base).await;
+            assert_eq!(event_push_log_rows(&pool).await, 1, "Zeile bleibt");
+
+            let scope = caldav::client::CredentialScope::Home {
+                server_url: server_url.to_string(),
+            };
+            for url in [
+                href,
+                "https://p34-caldav.icloud.com/1/calendars/band/uid-1.ics",
+            ] {
+                assert!(scope.check(url).is_ok(), "{url}");
+            }
+        });
+    }
 }
