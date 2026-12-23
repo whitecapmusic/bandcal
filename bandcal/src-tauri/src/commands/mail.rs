@@ -1316,14 +1316,154 @@ pub(crate) async fn get_send_statuses_batch_inner(
     Ok(result)
 }
 
-/// Build an `AsyncSmtpTransport` from settings WITHOUT testing the connection.
+/// Zeitlimits je SMTP-Vorgang (SEC-13 / D-07). `.timeout()` am lettre-Builder
+/// begrenzt im Tokio-Pfad nur den TCP-Connect, deshalb umschliesst
+/// [`TimedMailer`] jeden Vorgang selbst.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SmtpLimits {
+    /// TCP-Verbindungsaufbau (lettre-Builder).
+    pub connect: std::time::Duration,
+    /// Verbindungstest samt Begrüssung, TLS und Anmeldung.
+    pub test: std::time::Duration,
+    /// Senden einer Mail.
+    pub send: std::time::Duration,
+}
+
+/// Werte im Betrieb.
+pub(crate) const SMTP_LIMITS: SmtpLimits = SmtpLimits {
+    connect: std::time::Duration::from_secs(15),
+    test: std::time::Duration::from_secs(30),
+    send: std::time::Duration::from_secs(60),
+};
+
+/// Im Testbuild kurze Fristen. Connect bleibt, weil ein geschlossener Port
+/// unter Windows rund 2 s braucht.
+fn smtp_limits() -> SmtpLimits {
+    if cfg!(test) {
+        SmtpLimits {
+            test: std::time::Duration::from_secs(5),
+            send: std::time::Duration::from_secs(3),
+            ..SMTP_LIMITS
+        }
+    } else {
+        SMTP_LIMITS
+    }
+}
+
+/// Warum ein SMTP-Vorgang scheiterte. Die Texte landen je Empfänger im
+/// Versandprotokoll und in der Oberfläche (D-08).
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MailFailure {
+    #[error("{0}")]
+    Smtp(#[from] lettre::transport::smtp::Error),
+
+    #[error("Der Mailserver hat nicht innerhalb von {0} Sekunden geantwortet. Die E-Mail wurde nicht gesendet.")]
+    ConnectTimeout(u64),
+
+    /// Nur für Mails, deren Senden schon begonnen hat.
+    #[error("Zeitüberschreitung beim Senden nach {0} Sekunden. Die E-Mail ist möglicherweise schon angekommen.")]
+    SendTimeout(u64),
+
+    #[error("Nicht gesendet, weil der Mailserver zuvor nicht geantwortet hat.")]
+    Unusable,
+
+    #[error(
+        "Der Mailserver hat den Verbindungstest nicht bestätigt. Die E-Mail wurde nicht gesendet."
+    )]
+    NotConfirmed,
+}
+
+impl From<MailFailure> for AppError {
+    fn from(failure: MailFailure) -> Self {
+        match failure {
+            MailFailure::Smtp(e) => AppError::Smtp(e),
+            other => AppError::Other(other.to_string()),
+        }
+    }
+}
+
+/// SMTP-Transport mit Zeitlimit um jeden Vorgang (SEC-13). Der lettre-Transport
+/// ist privat, damit nichts ohne Limit sendet.
+pub(crate) struct TimedMailer {
+    transport: lettre::AsyncSmtpTransport<lettre::Tokio1Executor>,
+    limits: SmtpLimits,
+    /// Gesetzt nach einem Zeitlimit. Die abgebrochene Verbindung geht in den
+    /// Pool zurück, ihre verspätete Antwort würde der nächsten Mail zugerechnet.
+    unusable: std::sync::atomic::AtomicBool,
+}
+
+/// Ohne Felder: der Transport trägt die Zugangsdaten.
+impl std::fmt::Debug for TimedMailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TimedMailer").finish_non_exhaustive()
+    }
+}
+
+impl TimedMailer {
+    fn give_up(&self, failure: MailFailure) -> MailFailure {
+        self.unusable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        failure
+    }
+
+    /// Verbindungstest unter dem Test-Limit. Es wurde nichts gesendet, deshalb
+    /// behauptet kein Fehler von hier eine mögliche Ankunft.
+    pub(crate) async fn test_connection(&self) -> std::result::Result<(), MailFailure> {
+        if self.unusable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(MailFailure::Unusable);
+        }
+        match tokio::time::timeout(self.limits.test, self.transport.test_connection()).await {
+            Err(_) => Err(self.give_up(MailFailure::ConnectTimeout(self.limits.test.as_secs()))),
+            // Das Connect-Limit von lettre greift vor dem Test-Limit und kommt
+            // als lettre-Fehler an.
+            Ok(Err(e)) if e.is_timeout() => {
+                Err(self.give_up(MailFailure::ConnectTimeout(self.limits.connect.as_secs())))
+            }
+            Ok(Err(e)) => Err(e.into()),
+            Ok(Ok(false)) => Err(MailFailure::NotConfirmed),
+            Ok(Ok(true)) => Ok(()),
+        }
+    }
+
+    /// Erst die Verbindung prüfen, dann senden. Erst der zweite Schritt gilt
+    /// als begonnen.
+    ///
+    /// Restlücke (aus dem lettre-Quelltext gelesen): das Sende-Limit umfasst
+    /// mehr als `DATA`. lettre gibt die geprüfte Verbindung in einer eigenen
+    /// Aufgabe an den Pool zurück und kann deshalb eine zweite öffnen oder die
+    /// alte erneut mit NOOP prüfen; danach folgen `MAIL FROM`, `RCPT TO` und
+    /// das Warten auf `354`. Schweigt der Server an einer dieser Stellen, nennt
+    /// die Meldung eine mögliche Ankunft, obwohl kein Inhalt gesendet wurde.
+    pub(crate) async fn deliver(
+        &self,
+        msg: lettre::Message,
+    ) -> std::result::Result<(), MailFailure> {
+        self.test_connection().await?;
+        let sending = lettre::AsyncTransport::send(&self.transport, msg);
+        match tokio::time::timeout(self.limits.send, sending).await {
+            Err(_) => Err(self.give_up(MailFailure::SendTimeout(self.limits.send.as_secs()))),
+            // Ein Zeitlimit des Betriebssystems: der Wortlaut bleibt der von
+            // lettre, der Transport ist trotzdem verbraucht.
+            Ok(Err(e)) if e.is_timeout() => Err(self.give_up(e.into())),
+            Ok(Err(e)) => Err(e.into()),
+            Ok(Ok(_)) => Ok(()),
+        }
+    }
+}
+
+/// Build a [`TimedMailer`] from settings WITHOUT testing the connection.
 ///
 /// Reused by `send_invitation_inner`, `send_cancel_inner` and `full_sync`
 /// so the encryption-match + credential wiring lives in exactly one place. The
 /// caller is responsible for `test_connection()` (the SMTP gate) — see M12.
-pub(crate) fn build_mailer(
+pub(crate) fn build_mailer(settings: &crate::commands::settings::Settings) -> Result<TimedMailer> {
+    build_mailer_with_limits(settings, smtp_limits())
+}
+
+fn build_mailer_with_limits(
     settings: &crate::commands::settings::Settings,
-) -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>> {
+    limits: SmtpLimits,
+) -> Result<TimedMailer> {
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, Tokio1Executor};
 
@@ -1344,14 +1484,16 @@ pub(crate) fn build_mailer(
     // loud warning). Any other unknown value (legacy/typo like "ssl", "None",
     // "", or a value smuggled in via an imported DB) must be rejected — never
     // silently fall back to plaintext, which would leak credentials + body.
-    let mailer = match settings.smtp_encryption.as_str() {
+    let transport = match settings.smtp_encryption.as_str() {
         "SSL" => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
             .port(port)
             .credentials(creds)
+            .timeout(Some(limits.connect))
             .build(),
         "STARTTLS" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)?
             .port(port)
             .credentials(creds)
+            .timeout(Some(limits.connect))
             .build(),
         "NONE" => {
             log::warn!(
@@ -1360,6 +1502,7 @@ pub(crate) fn build_mailer(
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
                 .port(port)
                 .credentials(creds)
+                .timeout(Some(limits.connect))
                 .build()
         }
         other => {
@@ -1369,14 +1512,16 @@ pub(crate) fn build_mailer(
             )));
         }
     };
-    Ok(mailer)
+    Ok(TimedMailer {
+        transport,
+        limits,
+        unusable: std::sync::atomic::AtomicBool::new(false),
+    })
 }
 
 /// Load settings from the DB, enforce the SMTP-host guard, and build the mailer.
 /// Used by `full_sync` to build ONE shared transport for all 3 mail loops.
-pub(crate) async fn build_mailer_from_db(
-    db: &sqlx::SqlitePool,
-) -> Result<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>> {
+pub(crate) async fn build_mailer_from_db(db: &sqlx::SqlitePool) -> Result<TimedMailer> {
     let settings = crate::commands::settings::get_settings_inner(db).await?;
     if settings.smtp_host.trim().is_empty() {
         return Err(AppError::Other(
@@ -1389,7 +1534,7 @@ pub(crate) async fn build_mailer_from_db(
 /// Transport seam of the send cores (INT-09 / D-03): production sends through
 /// the SMTP transport, tests observe the messages through a recording fake.
 /// Deliberately narrow (one method, string error) so a fake can fail single
-/// recipients; the user-facing error texts stay the formatted lettre errors.
+/// recipients; the user-facing error texts are those of `MailFailure`.
 pub(crate) trait MailSender: Send + Sync {
     fn send<'a>(
         &'a self,
@@ -1397,17 +1542,12 @@ pub(crate) trait MailSender: Send + Sync {
     ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>>;
 }
 
-impl MailSender for lettre::AsyncSmtpTransport<lettre::Tokio1Executor> {
+impl MailSender for TimedMailer {
     fn send<'a>(
         &'a self,
         msg: lettre::Message,
     ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
-        Box::pin(async move {
-            lettre::AsyncTransport::send(self, msg)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        })
+        Box::pin(async move { self.deliver(msg).await.map_err(|e| e.to_string()) })
     }
 }
 
@@ -1440,7 +1580,7 @@ pub(crate) async fn send_invitation_inner(
     db: &sqlx::SqlitePool,
     app: &tauri::AppHandle,
     event_id: i64,
-    shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+    shared_mailer: Option<&TimedMailer>,
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
     use tauri::Emitter;
@@ -1616,9 +1756,14 @@ pub(crate) async fn send_invitation_core(
             // stay below this line.
             // D-03: single SMTP gate. For the None path the test runs here; for the Some
             // path it already ran once in the caller (full_sync).
+            // SEC-13: `SEND_LOCK` wird bei einem hängenden Server höchstens rund
+            // 120 s gehalten (dieser Test 30 s, Prüfung vor der ersten Mail 30 s,
+            // Senden 60 s); danach scheitern alle übrigen Empfänger sofort.
+            // Antwortet der Server langsam, aber jedes Mal, gilt das Limit je
+            // Mail und die Sperre hält entsprechend länger.
             owned_mailer.test_connection().await.map_err(|e| {
                 log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
-                AppError::Smtp(e)
+                AppError::from(e)
             })?;
             &owned_mailer
         }
@@ -2231,7 +2376,7 @@ pub(crate) async fn send_cancel_inner(
     event_id: i64,
     cancel_reason: Option<String>,
     mutate_status_and_seq: bool,
-    shared_mailer: Option<&lettre::AsyncSmtpTransport<lettre::Tokio1Executor>>,
+    shared_mailer: Option<&TimedMailer>,
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
     use tauri::Emitter;
@@ -2346,9 +2491,10 @@ pub(crate) async fn send_cancel_core(
             owned_mailer = build_mailer(settings)?;
             // SMTP gate before any DB mutation, mirroring the public command's contract.
             // (Some path: gate already ran once in full_sync.)
+            // SEC-13: Obergrenze für `SEND_LOCK` wie in `send_invitation_core`.
             owned_mailer.test_connection().await.map_err(|e| {
                 log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
-                AppError::Smtp(e)
+                AppError::from(e)
             })?;
             &owned_mailer
         }
@@ -5499,5 +5645,395 @@ mod tests {
             let (_, sent2) = int05_run_invitation(&pool, &rec2).await;
             assert!(sent2.is_empty(), "(4) no second CANCEL after a bump");
         });
+    }
+
+    // ----- SEC-13: Zeitlimits je SMTP-Vorgang -----
+
+    use crate::commands::smtp_fake::{Mode, SmtpFake};
+    use std::time::Duration;
+
+    const MAYBE_ARRIVED: &str = "möglicherweise schon angekommen";
+    const NOT_SENT_DEAD: &str = "Nicht gesendet, weil der Mailserver zuvor nicht geantwortet hat.";
+
+    /// Die `sec13_`-Tests halten `SEND_LOCK` sekundenlang. Nacheinander steht
+    /// höchstens einer davon in der Schlange, sonst liefe ein Bestandstest mit
+    /// begrenzter Wartezeit auf die Sperre (`guards.rs`, 15 s) in sein Limit.
+    static SEC13_ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn fake_smtp_settings(server: &SmtpFake) -> crate::commands::settings::Settings {
+        let mut s = unreachable_smtp_settings();
+        s.smtp_port = i64::from(server.port());
+        s
+    }
+
+    /// Rahmen um jeden Aufruf gegen den Testserver: ein Hänger wird zum
+    /// Fehlschlag statt zum stehenden Testlauf. Grosszügig, weil die Frist auch
+    /// das Warten auf `SEND_LOCK` enthält.
+    async fn within<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(60), fut)
+            .await
+            .expect("SMTP-Vorgang hängt: kein Zeitlimit hat gegriffen")
+    }
+
+    /// (member_id, status, error) in der Reihenfolge des Versands.
+    async fn send_log_errors(pool: &sqlx::SqlitePool, event_id: i64) -> Vec<(i64, String, String)> {
+        sqlx::query_as::<_, (i64, String, Option<String>)>(
+            "SELECT member_id, status, error FROM event_send_log \
+             WHERE event_id = ? ORDER BY id",
+        )
+        .bind(event_id)
+        .fetch_all(pool)
+        .await
+        .expect("send log rows")
+        .into_iter()
+        .map(|(id, status, error)| (id, status, error.unwrap_or_default()))
+        .collect()
+    }
+
+    /// `invitation_fixture` plus ein dritter Empfänger.
+    async fn three_recipient_fixture(pool: &sqlx::SqlitePool) {
+        invitation_fixture(pool).await;
+        insert_member(pool, 5, "Cora", "cora@band.de", "Musiker", 1).await;
+        insert_event_member(pool, 1, 5).await;
+    }
+
+    /// UID und SEQUENCE aus dem text/calendar-Teil einer empfangenen Nachricht.
+    fn ics_uid_and_sequence(message: &str) -> (String, i64) {
+        use base64::Engine;
+        let part = message
+            .split("\r\n--")
+            .find(|p| p.contains("text/calendar"))
+            .expect("calendar part");
+        let (headers, body) = part.split_once("\r\n\r\n").expect("part headers");
+        let headers = headers.to_ascii_lowercase();
+        let ics = if headers.contains("content-transfer-encoding: base64") {
+            let packed: String = body.split_whitespace().collect();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(packed)
+                .expect("base64 ICS");
+            String::from_utf8(bytes).expect("utf-8 ICS")
+        } else {
+            body.replace("=\r\n", "")
+        };
+        let value = |key: &str| {
+            ics.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{key} fehlt in {ics}"))
+                .trim()
+                .to_string()
+        };
+        (value("UID:"), value("SEQUENCE:").parse().expect("sequence"))
+    }
+
+    /// D-07/D-08: Der Server liest die Nachricht und schweigt dann. Nur die
+    /// begonnene Mail darf angekommen sein, die übrigen wurden nie gesendet, und
+    /// der nächste Lauf schickt allen dieselbe UID und SEQUENCE erneut.
+    #[test]
+    fn sec13_timeout_marks_only_the_started_mail() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            three_recipient_fixture(&pool).await;
+            let (uid, sequence): (String, i64) =
+                sqlx::query_as("SELECT uid, sequence FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("event");
+            // So steht die UID in der ICS.
+            let before = (format!("{uid}@bandcal.app"), sequence);
+            let emit = |_: &SendProgress| {};
+
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            let settings = fake_smtp_settings(&hanging);
+            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect("Ergebnis je Empfänger");
+            let elapsed = hanging.first_connection().expect("connected").elapsed();
+
+            assert_eq!((r.succeeded, r.failed), (0, 3), "{:?}", r.errors);
+            let rows = send_log_errors(&pool, 1).await;
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| row.1 == "failed"), "{rows:?}");
+            assert!(rows[0].2.contains(MAYBE_ARRIVED), "{}", rows[0].2);
+            assert_eq!(rows[1].2, NOT_SENT_DEAD);
+            assert_eq!(rows[2].2, NOT_SENT_DEAD);
+            // Unter dem Doppelten des Mail-Limits im Testbuild (3 s).
+            assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
+            assert_eq!(hanging.messages().len(), 1, "genau eine Nachricht mit DATA");
+            assert_eq!(ics_uid_and_sequence(&hanging.messages()[0]), before);
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let settings = fake_smtp_settings(&healthy);
+            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect("Wiederholung");
+
+            assert_eq!((r.succeeded, r.failed), (3, 0), "{:?}", r.errors);
+            let messages = healthy.messages();
+            assert_eq!(messages.len(), 3);
+            for message in &messages {
+                assert_eq!(ics_uid_and_sequence(message), before);
+            }
+        });
+    }
+
+    /// D-07: Ein stummer Server scheitert am Verbindungstest. Nichts wurde
+    /// gesendet, nichts protokolliert, und die Sperre ist danach wieder frei.
+    #[test]
+    fn sec13_silent_server_fails_the_gate() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+
+            let silent = SmtpFake::start(Mode::SilentAfterConnect);
+            let settings = fake_smtp_settings(&silent);
+            let err = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect_err("Verbindungstest muss scheitern")
+                .to_string();
+            let elapsed = silent.first_connection().expect("connected").elapsed();
+
+            assert!(err.contains("nicht innerhalb von 5 Sekunden"), "{err}");
+            assert!(!err.contains("möglicherweise"), "{err}");
+            assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+            assert!(send_log_errors(&pool, 1).await.is_empty());
+            assert!(emitted.lock().unwrap().is_empty());
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let settings = fake_smtp_settings(&healthy);
+            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect("Sperre ist frei");
+            assert_eq!((r.succeeded, r.failed), (2, 0), "{:?}", r.errors);
+        });
+    }
+
+    /// D-08 auf dem Absageweg: eine begonnene, eine nicht gesendete Mail, und
+    /// der zweite Lauf schickt beiden CANCEL mit derselben SEQUENCE.
+    #[test]
+    fn sec13_cancel_timeout_is_failed_and_retried() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            for member_id in [1, 2] {
+                insert_log_row(
+                    &pool,
+                    1,
+                    member_id,
+                    1,
+                    "REQUEST",
+                    "sent",
+                    "2026-11-26 10:00:00",
+                )
+                .await;
+            }
+            let emit = |_: &SendProgress| {};
+            let cancel = ("uid-1@bandcal.app".to_string(), 2);
+
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            let settings = fake_smtp_settings(&hanging);
+            let r = within(send_cancel_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                true,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect("Ergebnis je Empfänger");
+
+            assert_eq!((r.succeeded, r.failed), (0, 2), "{:?}", r.errors);
+            let rows = send_log_errors(&pool, 1).await;
+            // Die ersten beiden Zeilen sind die REQUEST-Vorgeschichte.
+            assert_eq!(rows.len(), 4, "{rows:?}");
+            assert!(rows[2].2.contains(MAYBE_ARRIVED), "{}", rows[2].2);
+            assert_eq!(rows[3].2, NOT_SENT_DEAD);
+            assert_eq!(hanging.messages().len(), 1);
+            assert_eq!(ics_uid_and_sequence(&hanging.messages()[0]), cancel);
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let settings = fake_smtp_settings(&healthy);
+            let r = within(send_cancel_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                true,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect("Wiederholung");
+
+            assert_eq!((r.succeeded, r.failed), (2, 0), "{:?}", r.errors);
+            assert_eq!(healthy.recipients(), ["anna@band.de", "bert@band.de"]);
+            for message in healthy.messages() {
+                assert!(message.contains("method=CANCEL"));
+                assert_eq!(ics_uid_and_sequence(&message), cancel);
+            }
+        });
+    }
+
+    async fn point_test_mail_at(pool: &sqlx::SqlitePool, server: &SmtpFake) {
+        let password = crate::crypto::encrypt_secret("smtp-geheim").expect("encrypt");
+        sqlx::query(
+            "UPDATE settings SET smtp_host = '127.0.0.1', smtp_port = ?, smtp_user = 'user', \
+             smtp_password = ?, smtp_encryption = 'NONE', \
+             organizer_email = 'band@example.com' WHERE id = 1",
+        )
+        .bind(i64::from(server.port()))
+        .bind(password)
+        .execute(pool)
+        .await
+        .expect("settings row");
+    }
+
+    #[test]
+    fn sec13_test_mail_times_out() {
+        use crate::commands::settings::send_test_email_inner;
+        block_on(async {
+            let pool = mem_pool().await;
+            let send = || within(send_test_email_inner(&pool, "probe@band.de"));
+
+            let silent = SmtpFake::start(Mode::SilentAfterConnect);
+            point_test_mail_at(&pool, &silent).await;
+            let err = send().await.expect_err("stumm").to_string();
+            assert!(err.contains("nicht innerhalb von"), "{err}");
+            assert!(!err.contains("möglicherweise"), "{err}");
+
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            point_test_mail_at(&pool, &hanging).await;
+            let err = send().await.expect_err("schweigt nach DATA").to_string();
+            assert!(err.contains(MAYBE_ARRIVED), "{err}");
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            point_test_mail_at(&pool, &healthy).await;
+            send().await.expect("Testmail an gesunden Server");
+            assert_eq!(healthy.messages().len(), 1);
+        });
+    }
+
+    /// `full_sync` teilt einen Transport über alle Termine: nach dem ersten
+    /// Zeitlimit wird der Server nicht mehr angesprochen.
+    #[test]
+    fn sec13_shared_dead_mailer_fails_fast() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            insert_event(&pool, 2, "CONFIRMED", 1).await;
+            insert_event_member(&pool, 2, 1).await;
+            insert_event_member(&pool, 2, 2).await;
+            let emit = |_: &SendProgress| {};
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            let settings = fake_smtp_settings(&hanging);
+            let mailer = build_mailer(&settings).expect("mailer");
+            let send = |event_id| {
+                within(send_invitation_core(
+                    &pool,
+                    &emit,
+                    event_id,
+                    Some(&mailer),
+                    Some(&settings),
+                ))
+            };
+
+            send(1).await.expect("erster Termin");
+            let connections = hanging.connections();
+            let r = send(2).await.expect("zweiter Termin");
+
+            assert_eq!((r.succeeded, r.failed), (0, 2), "{:?}", r.errors);
+            let rows = send_log_errors(&pool, 2).await;
+            assert!(rows.iter().all(|row| row.2 == NOT_SENT_DEAD), "{rows:?}");
+            // Keine neue Verbindung, also auch keine Wartezeit.
+            assert_eq!(hanging.connections(), connections);
+            assert_eq!(hanging.messages().len(), 1);
+        });
+    }
+
+    /// Ein gewöhnlicher SMTP-Fehler verbraucht den Transport nicht.
+    #[test]
+    fn sec13_rejected_recipient_keeps_transport_usable() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            three_recipient_fixture(&pool).await;
+            let emit = |_: &SendProgress| {};
+            let server = SmtpFake::start(Mode::Reject("bert@band.de".to_string()));
+            let settings = fake_smtp_settings(&server);
+
+            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect("Ergebnis je Empfänger");
+
+            assert_eq!((r.succeeded, r.failed), (2, 1), "{:?}", r.errors);
+            let rows = send_log_errors(&pool, 1).await;
+            assert_eq!(
+                rows.iter().map(|row| row.1.as_str()).collect::<Vec<_>>(),
+                ["sent", "failed", "sent"]
+            );
+            assert!(rows[1].2.contains("bert@band.de"), "{}", rows[1].2);
+            assert_eq!(server.messages().len(), 2);
+        });
+    }
+
+    /// `Ok(false)` des Verbindungstests liess das Gate früher durch.
+    #[test]
+    fn sec13_unconfirmed_check_is_an_error() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            let emit = |_: &SendProgress| {};
+            let server = SmtpFake::start(Mode::RejectNoop);
+            let settings = fake_smtp_settings(&server);
+
+            let err = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect_err("Gate")
+                .to_string();
+
+            assert!(err.contains("nicht bestätigt"), "{err}");
+            assert!(send_log_errors(&pool, 1).await.is_empty());
+            assert!(server.messages().is_empty());
+        });
+    }
+
+    /// Das Connect-Limit von lettre liegt unter dem Test-Limit und kommt als
+    /// lettre-Fehler an. Auch er sperrt den Transport, sonst wartete jeder
+    /// weitere Empfänger erneut. Unter Windows braucht die Ablehnung eines
+    /// geschlossenen Ports rund 2 s, deshalb greift hier das Limit von 1 s.
+    #[cfg(windows)]
+    #[test]
+    fn sec13_connect_timeout_blocks_further_attempts() {
+        block_on(async {
+            let limits = SmtpLimits {
+                connect: Duration::from_secs(1),
+                ..smtp_limits()
+            };
+            let mailer =
+                build_mailer_with_limits(&unreachable_smtp_settings(), limits).expect("mailer");
+
+            let first = within(mailer.test_connection()).await;
+            assert!(
+                matches!(first, Err(MailFailure::ConnectTimeout(1))),
+                "{first:?}"
+            );
+            let second = within(mailer.test_connection()).await;
+            assert!(matches!(second, Err(MailFailure::Unusable)), "{second:?}");
+        });
+    }
+
+    #[test]
+    fn sec13_production_limits() {
+        assert_eq!(SMTP_LIMITS.connect, Duration::from_secs(15));
+        assert_eq!(SMTP_LIMITS.test, Duration::from_secs(30));
+        assert_eq!(SMTP_LIMITS.send, Duration::from_secs(60));
     }
 }
