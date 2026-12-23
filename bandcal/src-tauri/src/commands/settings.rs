@@ -65,6 +65,12 @@ pub(crate) enum FactoryResetFsError {
         path: std::path::PathBuf,
         source: std::io::Error,
     },
+    /// Der Ordner der eigenen Datenbank lässt sich nicht lesen; `path` ist der
+    /// Ordner. Auch hier ist noch nichts gelöscht.
+    CustomDbUnreachable {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
     AppDataDirDeleteFailed {
         path: std::path::PathBuf,
         source: std::io::Error,
@@ -324,6 +330,18 @@ pub(crate) fn finish_factory_reset(
     FactoryResetReport { not_deleted }
 }
 
+/// `true` nur, wenn nachweislich nichts mehr unter `path` liegt: der Elternordner
+/// ist lesbar und `path` fehlt darin. `NotFound` allein genügt nicht, denn ein
+/// weggefallenes Laufwerk oder eine unerreichbare Freigabe melden dasselbe.
+fn confirmed_gone(path: &std::path::Path) -> bool {
+    path.parent()
+        .is_some_and(|folder| std::fs::read_dir(folder).is_ok())
+        && matches!(
+            std::fs::symlink_metadata(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
 pub(crate) fn perform_factory_reset_fs(
     data_dir: &std::path::Path,
     custom_db: Option<&std::path::Path>,
@@ -333,13 +351,19 @@ pub(crate) fn perform_factory_reset_fs(
     if let Some(custom_db) = custom_db {
         match std::fs::remove_file(custom_db) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Already gone -- not a failure (D-16).
-            }
+            // Already gone -- not a failure (D-16).
+            Err(_) if confirmed_gone(custom_db) => {}
             Err(source) => {
-                return Err(FactoryResetFsError::CustomDbDeleteFailed {
-                    path: custom_db.to_path_buf(),
-                    source,
+                let folder = custom_db.parent().unwrap_or(custom_db);
+                return Err(match std::fs::read_dir(folder) {
+                    Err(source) => FactoryResetFsError::CustomDbUnreachable {
+                        path: folder.to_path_buf(),
+                        source,
+                    },
+                    Ok(_) => FactoryResetFsError::CustomDbDeleteFailed {
+                        path: custom_db.to_path_buf(),
+                        source,
+                    },
                 });
             }
         }
@@ -352,9 +376,14 @@ pub(crate) fn perform_factory_reset_fs(
             let mut sibling = custom_db.as_os_str().to_owned();
             sibling.push(suffix);
             let sibling = std::path::PathBuf::from(sibling);
-            if std::fs::symlink_metadata(&sibling).is_ok() {
-                not_deleted.push(sibling.display().to_string());
+            // Ist der Ordner weg, meldet ihn die Liste unten.
+            if matches!(
+                std::fs::symlink_metadata(&sibling),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                continue;
             }
+            not_deleted.push(sibling.display().to_string());
         }
 
         // D-18: die Liste entsteht hier neu, nie aus der Oberfläche.
@@ -363,7 +392,7 @@ pub(crate) fn perform_factory_reset_fs(
                 for file in files {
                     match std::fs::remove_file(&file) {
                         Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) if confirmed_gone(&file) => {}
                         Err(e) => {
                             log::warn!(
                                 "Sicherung konnte nicht geloescht werden: {} ({})",
@@ -384,15 +413,18 @@ pub(crate) fn perform_factory_reset_fs(
                     e
                 );
                 not_deleted.push(format!(
-                    "Sicherungen im Ordner {} (Ordner ließ sich nicht lesen)",
+                    "Sicherungen und Nebendateien im Ordner {} (Ordner ließ sich nicht lesen)",
                     folder.display()
                 ));
             }
         }
     }
 
-    if data_dir.exists() {
-        std::fs::remove_dir_all(data_dir).map_err(|source| {
+    // Kein `exists()` davor: es meldet auch bei Zugriffsfehlern `false`.
+    match std::fs::remove_dir_all(data_dir) {
+        Ok(()) => {}
+        Err(_) if confirmed_gone(data_dir) => {}
+        Err(source) => {
             // Die Reste dürfen mit dem Fehler nicht verloren gehen.
             let source = if not_deleted.is_empty() {
                 source
@@ -406,11 +438,11 @@ pub(crate) fn perform_factory_reset_fs(
                     ),
                 )
             };
-            FactoryResetFsError::AppDataDirDeleteFailed {
+            return Err(FactoryResetFsError::AppDataDirDeleteFailed {
                 path: data_dir.to_path_buf(),
                 source,
-            }
-        })?;
+            });
+        }
     }
 
     Ok(not_deleted)
@@ -440,6 +472,20 @@ pub(crate) fn classify_reset_result(
             ResetOutcome::AbortNothingDeleted {
                 message: format!(
                     "Zurücksetzen abgebrochen: Die Datenbank unter „{}\" konnte nicht gelöscht werden. Es wurden keine Daten gelöscht.",
+                    path.display()
+                ),
+            }
+        }
+        Err(FactoryResetFsError::CustomDbUnreachable { path, source }) => {
+            log::warn!(
+                "Factory-Reset: Ordner der Custom-DB nicht erreichbar: {} ({})",
+                path.display(),
+                source
+            );
+            // Der Pool ist schon zu: beide Auswege gehen erst nach dem Neustart.
+            ResetOutcome::AbortNothingDeleted {
+                message: format!(
+                    "Zurücksetzen abgebrochen: Der Ordner der Datenbank unter „{}“ ist nicht erreichbar. Es wurden keine Daten gelöscht. Verbinde das Laufwerk und starte BandCal neu, oder setze nach dem Neustart ohne Häkchen zurück. Fehlt das Laufwerk dann noch, wähle beim Start „Mit Standard-Datenbank arbeiten“.",
                     path.display()
                 ),
             }
@@ -3895,6 +3941,16 @@ mod tests {
         ));
         assert_eq!(dirs.entries(), before);
         assert!(dirs.data.join("marker.txt").exists());
+    }
+
+    #[test]
+    fn sec09_confirmed_gone_needs_a_readable_folder() {
+        let dirs = ResetDirs::new();
+        assert!(confirmed_gone(&dirs.shared.join("fehlt.sqlite")));
+        assert!(!confirmed_gone(
+            &dirs.shared.join("fehlt").join("band.sqlite")
+        ));
+        assert!(!confirmed_gone(&dirs.db));
     }
 
     /// D-19: die alten Logs neben der EXE, sonst nichts.
