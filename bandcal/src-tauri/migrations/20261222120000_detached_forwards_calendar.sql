@@ -1,0 +1,13 @@
+-- INT-11 / D-06, D-07: Abgetrennte Weiterleitungen tragen auch den Kalender,
+-- aus dem sie stammen. Nur wenn Konto UND Kalender beim Wiederanhaengen
+-- uebereinstimmen, bleibt der alte Vergleichsstand erhalten.
+--
+-- calendar_path:
+--   Normalisierter Pfad des Event-Kalenders, aus dem die Weiterleitung stammt.
+--   NULL = unbekannt.
+--
+-- Kein Backfill: Vorhandene Zeilen bleiben NULL, weil ihr Kalender nicht mehr
+-- feststellbar ist.
+--
+-- Rein additiv: eine neue Spalte, keine vorhandene Spalte wird veraendert.
+ALTER TABLE icloud_event_forwards_detached ADD COLUMN calendar_path TEXT;

@@ -254,11 +254,23 @@ async fn current_account_conn(conn: &mut sqlx::SqliteConnection) -> Result<Strin
     Ok(normalize_principal(&principal.unwrap_or_default()))
 }
 
+/// Normalisierter Pfad des eingestellten Event-Kalenders, leer = unbekannt.
+async fn current_event_calendar_conn(conn: &mut sqlx::SqliteConnection) -> Result<String> {
+    let calendar: Option<String> =
+        sqlx::query_scalar("SELECT caldav_calendar_path FROM settings WHERE id = 1")
+            .fetch_optional(conn)
+            .await?;
+    Ok(normalize_principal(&calendar.unwrap_or_default()))
+}
+
 /// Kern von [`detach_forwards_for_calendar_switch`] fuer Aufrufer mit eigener
 /// Transaktion.
 ///
-/// `account` ist der Principal der gerade eingestellten Verbindung (leer =
-/// unbekannt, NULL). Eine frisch abgetrennte Zeile ist eine neue Frage (D-32):
+/// `account` ist der Principal und `calendar_path` der Event-Kalender der gerade
+/// eingestellten Verbindung (jeweils leer = unbekannt, NULL); die Aufrufer
+/// trennen ab, bevor sie beides ueberschreiben. Der Vergleichsstand
+/// (`source_*`) wandert unveraendert mit und gilt beim Wiederanhaengen nur bei
+/// gleicher Herkunft weiter (siehe [`reattach_detached_forwards`]). Eine frisch abgetrennte Zeile ist eine neue Frage (D-32):
 /// die gemerkte Antwort faellt weg. Zeilen, die nicht aus einer aktiven
 /// Weiterleitung stammen, bleiben unberuehrt -- der aktuelle Principal belegt
 /// deren Herkunft nicht.
@@ -267,6 +279,8 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
     let detached_at = format_utc_canonical(chrono::Utc::now());
 
     let account = Some(current_account_conn(conn).await?).filter(|account| !account.is_empty());
+    let calendar =
+        Some(current_event_calendar_conn(conn).await?).filter(|calendar| !calendar.is_empty());
 
     // `WHERE 1` ist noetig, damit SQLite das ON CONFLICT nicht als Teil des
     // JOIN ... ON parst (Mehrdeutigkeit bei INSERT ... SELECT ohne WHERE).
@@ -274,9 +288,9 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
         "INSERT INTO icloud_event_forwards_detached \
          (bandcal_event_id, icloud_uid, suppressed_at, source_etag, source_title, \
           source_start_at, source_end_at, source_location, source_description, detached_at, \
-          account) \
+          account, calendar_path) \
          SELECT f.bandcal_event_id, ie.uid, f.suppressed_at, f.source_etag, f.source_title, \
-                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, ? \
+                f.source_start_at, f.source_end_at, f.source_location, f.source_description, ?, ?, ? \
          FROM icloud_event_forwards f \
          JOIN icloud_events ie ON ie.id = f.icloud_event_id \
          WHERE 1 \
@@ -291,11 +305,13 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
            source_description = excluded.source_description, \
            detached_at = excluded.detached_at, \
            account = excluded.account, \
+           calendar_path = excluded.calendar_path, \
            transfer_account = NULL, \
            transfer_allowed = NULL",
     )
     .bind(&detached_at)
     .bind(&account)
+    .bind(&calendar)
     .execute(&mut *conn)
     .await?
     .rows_affected() as usize;
@@ -314,6 +330,10 @@ pub(crate) async fn detach_forwards_conn(conn: &mut sqlx::SqliteConnection) -> R
 /// Pfad, Prozentkodierung aufgeloest, genau ein Schraegstrich am Ende, leer
 /// bleibt leer. Die uebliche iCloud-Form bleibt unveraendert. Das Backend liest
 /// den Principal nie fuer Requests.
+///
+/// Gilt ebenso fuer den Vergleich von Kalenderpfaden (D-06): gespeichert wird
+/// die normalisierte Form nur in den abgetrennten Zeilen, die Einstellung
+/// `caldav_calendar_path` bleibt, wie der Server sie geliefert hat.
 pub(crate) fn normalize_principal(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
@@ -453,32 +473,94 @@ pub(crate) fn log_account_change(segments: i64) {
     );
 }
 
+/// Spalte so, wie das Terminformular sie speichern wuerde: Leerraum am Rand
+/// gekuerzt, leer = NULL. `char(...)` deckt neben dem Leerzeichen auch Tab,
+/// Zeilenumbrueche und das geschuetzte Leerzeichen ab.
+macro_rules! form_value {
+    ($column:literal) => {
+        concat!(
+            "NULLIF(TRIM(",
+            $column,
+            ", char(9, 10, 11, 12, 13, 32, 160)), '')"
+        )
+    };
+}
+
 /// CAL-09: haengt abgetrennte Forwards wieder an, sobald ihre UID im (neuen)
-/// Event-Kalender wieder in `icloud_events` auftaucht. Als Snapshot dienen die
-/// AKTUELLEN `icloud_events`-Werte (keine scheinbare Aenderung, die
-/// `apply_icloud_changes_inner` ins BandCal-Event propagieren wuerde);
+/// Event-Kalender wieder in `icloud_events` auftaucht.
+///
+/// Vergleichsstand (D-06): Sind Konto UND Kalender der abgetrennten Zeile
+/// bekannt und stimmen sie mit der eingestellten Verbindung ueberein, bleibt
+/// der alte Stand erhalten, damit `apply_icloud_changes_inner` uebernimmt, was
+/// sich waehrend der Trennung an der Quelle geaendert hat. In allen anderen
+/// Faellen gelten die AKTUELLEN `icloud_events`-Werte (keine scheinbare
+/// Aenderung). Sie gelten auch, wenn der Termin den aktuellen Stand schon traegt
+/// (D-16): sonst ginge eine inhaltsgleiche zweite Update-Mail hinaus.
+///
 /// `suppressed_at` bleibt erhalten. Die abgetrennte Zeile wird entfernt, es
-/// entsteht weder ein zweites BandCal-Event noch eine neue Einladung -- das
-/// BandCal-Event wird gar nicht angefasst. Eine Transaktion.
+/// entsteht weder ein zweites BandCal-Event noch eine neue Einladung -- diese
+/// Funktion fasst das BandCal-Event nicht an. Eine Transaktion.
 ///
 /// Gibt die Zahl der wieder angehaengten Forwards zurueck.
 pub(crate) async fn reattach_detached_forwards(db: &sqlx::SqlitePool) -> Result<usize> {
     let mut tx = db.begin().await?;
 
+    // Erst schreiben: nimmt die Schreibsperre, bevor gelesen und dann
+    // geschrieben wird (wie `transfer_account_conn`).
+    sqlx::query("UPDATE settings SET id = id WHERE id = 1")
+        .execute(&mut *tx)
+        .await?;
+    let account = Some(current_account_conn(&mut tx).await?).filter(|account| !account.is_empty());
+    let calendar =
+        Some(current_event_calendar_conn(&mut tx).await?).filter(|calendar| !calendar.is_empty());
+
+    // `keep_old` ist NULL oder 0, sobald eine Seite der Herkunft unbekannt oder
+    // verschieden ist; dann greifen die ELSE-Zweige. Der Vergleich "Termin traegt
+    // den iCloud-Stand schon" folgt Apply: Titel und Beschreibung zaehlen bei
+    // eigenen UIDs nicht.
     // NOT EXISTS: ein bereits bestehender Forward fuer dasselbe Paar (Unique-Index)
     // wird nie doppelt angelegt.
-    let attached = sqlx::query(
+    let attached = sqlx::query(concat!(
         "INSERT INTO icloud_event_forwards \
          (icloud_event_id, bandcal_event_id, source_etag, source_title, \
           source_start_at, source_end_at, source_location, source_description, suppressed_at) \
-         SELECT ie.id, d.bandcal_event_id, ie.etag, ie.title, ie.start_at, ie.end_at, \
-                ie.location, ie.description, d.suppressed_at \
-         FROM icloud_event_forwards_detached d \
-         JOIN icloud_events ie ON ie.uid = d.icloud_uid \
-         WHERE NOT EXISTS ( \
-             SELECT 1 FROM icloud_event_forwards f \
-             WHERE f.icloud_event_id = ie.id AND f.bandcal_event_id = d.bandcal_event_id)",
-    )
+         SELECT icloud_event_id, bandcal_event_id, \
+                CASE WHEN keep_old THEN source_etag ELSE etag END, \
+                CASE WHEN keep_old THEN source_title ELSE title END, \
+                CASE WHEN keep_old THEN source_start_at ELSE start_at END, \
+                CASE WHEN keep_old THEN source_end_at ELSE end_at END, \
+                CASE WHEN keep_old THEN source_location ELSE location END, \
+                CASE WHEN keep_old THEN source_description ELSE description END, \
+                suppressed_at \
+         FROM ( \
+             SELECT ie.id AS icloud_event_id, d.bandcal_event_id, d.suppressed_at, \
+                    d.source_etag, d.source_title, d.source_start_at, d.source_end_at, \
+                    d.source_location, d.source_description, \
+                    ie.etag, ie.title, ie.start_at, ie.end_at, ie.location, ie.description, \
+                    d.account = ?1 AND d.calendar_path = ?2 AND NOT ( \
+                        e.start_at IS ie.start_at AND e.end_at IS ie.end_at \
+                        AND ",
+        form_value!("e.location"),
+        " IS ",
+        form_value!("ie.location"),
+        " AND (substr(ie.uid, -12) = '@bandcal.app' OR (",
+        form_value!("e.title"),
+        " IS ",
+        form_value!("ie.title"),
+        " AND ",
+        form_value!("e.description"),
+        " IS ",
+        form_value!("ie.description"),
+        "))) AS keep_old \
+             FROM icloud_event_forwards_detached d \
+             JOIN icloud_events ie ON ie.uid = d.icloud_uid \
+             JOIN events e ON e.id = d.bandcal_event_id \
+             WHERE NOT EXISTS ( \
+                 SELECT 1 FROM icloud_event_forwards f \
+                 WHERE f.icloud_event_id = ie.id AND f.bandcal_event_id = d.bandcal_event_id))"
+    ))
+    .bind(&account)
+    .bind(&calendar)
     .execute(&mut *tx)
     .await?
     .rows_affected() as usize;
