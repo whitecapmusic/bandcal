@@ -2615,6 +2615,38 @@ pub async fn select_caldav_calendar(
     .await
 }
 
+const NO_CALDAV_ACCOUNT_MSG: &str = "Es ist kein Kalender-Konto verbunden.";
+
+const FOREIGN_CALENDAR_MSG: &str = "Dieser Kalender liegt nicht auf deinem verbundenen \
+     Kalenderserver und kann nicht ausgewählt werden.";
+
+/// SEC-06 / SEC-10 / D-12: Ein gewählter Kalender muss auf dem verbundenen
+/// Server liegen. Die Auswahl kommt als freier Text aus der Oberfläche, die
+/// Prüfung steht deshalb vor jedem löschenden oder schreibenden Schritt. Die
+/// Regel ist die der Request-Grenze ([`ensure_calendar_on_home`], mit
+/// `same_origin` und https-Pflicht), angewandt auf den aufgelösten Pfad.
+/// Gespeichert wird weiter der übergebene Text.
+///
+/// `caldav_connected` wird nicht verlangt: Erst die Auswahl des Termin-
+/// Kalenders setzt das Flag.
+async fn ensure_own_calendar_path(db: &sqlx::SqlitePool, calendar_path: &str) -> Result<()> {
+    let server_url: String =
+        sqlx::query_scalar("SELECT caldav_server_url FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await?;
+    if server_url.is_empty() {
+        return Err(AppError::Other(NO_CALDAV_ACCOUNT_MSG.to_string()));
+    }
+    let foreign = || AppError::Other(FOREIGN_CALENDAR_MSG.to_string());
+    // Ein leerer Pfad löste sich sonst zur Wurzel des eigenen Servers auf.
+    if calendar_path.is_empty() {
+        return Err(foreign());
+    }
+    let calendar_url =
+        caldav::client::resolve_url(&server_url, calendar_path).map_err(|_| foreign())?;
+    ensure_calendar_on_home(&server_url, &calendar_url).map_err(|_| foreign())
+}
+
 /// Kern von [`select_caldav_calendar`] hinter dem Sync-Guard: Auswahl speichern,
 /// dann der erste Sync.
 pub(crate) async fn select_caldav_calendar_inner(
@@ -2623,6 +2655,7 @@ pub(crate) async fn select_caldav_calendar_inner(
     calendar_path: &str,
     calendar_name: &str,
 ) -> Result<SelectCalendarResponse> {
+    ensure_own_calendar_path(db, calendar_path).await?;
     switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
@@ -2679,6 +2712,7 @@ pub(crate) async fn select_caldav_blocker_calendar_inner(
     calendar_path: &str,
     calendar_name: &str,
 ) -> Result<BlockerCleanupResponse> {
+    ensure_own_calendar_path(db, calendar_path).await?;
     let old_path: String =
         sqlx::query_scalar("SELECT caldav_blocker_calendar_path FROM settings WHERE id = 1")
             .fetch_one(db)
