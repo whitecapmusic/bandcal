@@ -725,6 +725,58 @@ mod tests {
         });
     }
 
+    // -- SEC-01/D-02: Zugangsdaten bleiben erlaubt, interne Ziele nicht -----
+
+    #[test]
+    fn sec01_feed_with_userinfo_stays_allowed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+            let url = "https://user:geheim@8.8.8.8/k.ics";
+
+            add_member_feed_inner(&pool, 1, url.to_string(), String::new())
+                .await
+                .expect("Adresse mit Zugangsdaten muss speicherbar bleiben");
+
+            let stored: String = sqlx::query_scalar("SELECT url FROM member_feeds")
+                .fetch_one(&pool)
+                .await
+                .expect("gespeicherte Adresse");
+            assert_eq!(stored, url);
+        });
+    }
+
+    #[test]
+    fn sec01_feed_with_blocked_ip_literal_is_rejected() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_active_member(&pool, 1).await;
+
+            for url in [
+                "https://127.0.0.1/k.ics",
+                "https://[::1]/k.ics",
+                "https://192.168.0.5/k.ics",
+                "https://127.0.0.1#@8.8.8.8/k.ics",
+            ] {
+                let err = add_member_feed_inner(&pool, 1, url.to_string(), String::new())
+                    .await
+                    .expect_err(url)
+                    .to_string();
+                assert!(err.contains("internes Netz"), "{url}: {err}");
+                assert!(
+                    !err.contains("k.ics"),
+                    "Meldung nennt die Adresse nicht: {err}"
+                );
+            }
+
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM member_feeds")
+                .fetch_one(&pool)
+                .await
+                .expect("Anzahl");
+            assert_eq!(count, 0, "keine abgelehnte Adresse gespeichert");
+        });
+    }
+
     // -------------------------------------------------------------------
     // Phantom-Fix Teil 1 (Runde 5): delete_member_feed_inner mit
     // Legacy-Backfill.
