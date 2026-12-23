@@ -1582,4 +1582,78 @@ mod tests {
             validate_discovered_url("https://caldav.icloud.com", "https://EVIL.EXAMPLE/").is_err()
         );
     }
+
+    // -- SEC-06 / D-04: erlaubter Bereich ------------------------------------
+
+    #[test]
+    fn sec06_scope_matrix() {
+        let discovery = CredentialScope::Discovery {
+            entered_url: "https://caldav.icloud.com".to_string(),
+        };
+        let home = CredentialScope::Home {
+            server_url: "https://p34-caldav.icloud.com/1/".to_string(),
+        };
+        let table: [(&CredentialScope, &str, bool); 11] = [
+            (&discovery, "https://p34-caldav.icloud.com/x", true),
+            (&discovery, "https://evil.example/", false),
+            (&discovery, "http://caldav.icloud.com/", false),
+            (&home, "https://p34-caldav.icloud.com/1/x.ics", true),
+            (&home, "https://p34-caldav.icloud.com:443/1/x.ics", true),
+            (&home, "https://P34-CALDAV.ICLOUD.COM/1/x.ics", true),
+            (&home, "https://p35-caldav.icloud.com/1/x.ics", false),
+            (&home, "https://p34-caldav.icloud.com:8443/1/x.ics", false),
+            (&home, "http://p34-caldav.icloud.com/1/x.ics", false),
+            (
+                &home,
+                "https://p34-caldav.icloud.com@evil.example/1/x.ics",
+                false,
+            ),
+            (&home, "/1/x.ics", false),
+        ];
+        for (scope, url, allowed) in table {
+            assert_eq!(scope.check(url).is_ok(), allowed, "{url}");
+        }
+    }
+
+    #[test]
+    fn sec06_trailing_dot_does_not_widen_discovery() {
+        // Mit Punkt am Ende zerfiel der Host in `com` und einen leeren Teil:
+        // Jeder andere `*.com.` galt als dieselbe Domain.
+        let anchor = "https://caldav.icloud.com./";
+        for candidate in ["https://evil.com./", "https://evil.com/"] {
+            assert!(
+                validate_discovered_url(anchor, candidate).is_err(),
+                "{candidate} muss abgelehnt werden"
+            );
+        }
+        for candidate in [
+            "https://p34-caldav.icloud.com/",
+            "https://p34-caldav.icloud.com./",
+        ] {
+            assert_eq!(
+                validate_discovered_url(anchor, candidate),
+                Ok(()),
+                "{candidate}"
+            );
+        }
+    }
+
+    /// D-06. Schwächerer Nachweis: ein Ziel, das Pakete verwirft, ist lokal
+    /// nicht verlässlich herstellbar, deshalb wird nur der Quelltext des
+    /// Builders geprüft.
+    #[test]
+    fn sec06_client_has_connect_timeout() {
+        let src = include_str!("client.rs");
+        let start = src.find("pub fn build_caldav_client(").expect("builder");
+        let rest = &src[start..];
+        let end = rest.find("Ok(CalDavClient").expect("end of builder");
+        let body: String = rest[..end].split_whitespace().collect();
+        for needed in [
+            ".connect_timeout(std::time::Duration::from_secs(10))",
+            ".timeout(std::time::Duration::from_secs(30))",
+            ".redirect(reqwest::redirect::Policy::none())",
+        ] {
+            assert!(body.contains(needed), "{needed} fehlt im Builder");
+        }
+    }
 }
