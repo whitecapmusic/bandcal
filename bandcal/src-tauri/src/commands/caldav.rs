@@ -17901,4 +17901,174 @@ mod tests {
             }
         }
     }
+
+    // --- E-2 (10.1-02): Aenderungen an der Quelle waehrend der Trennung --------
+
+    /// ICS mit festen Zeiten. Feste Werte sind noetig: `FakeCaldav::report`
+    /// rechnet mit der laufenden Uhr.
+    fn e2_ics(
+        uid: &str,
+        title: &str,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\nBEGIN:VEVENT\r\n\
+             UID:{uid}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:{}\r\nDTEND:{}\r\n\
+             SUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR",
+            start.format("%Y%m%dT%H%M%SZ"),
+            end.format("%Y%m%dT%H%M%SZ"),
+        )
+    }
+
+    /// In 30 Tagen, auf die volle Minute.
+    fn e2_start() -> chrono::DateTime<chrono::Utc> {
+        let secs = (chrono::Utc::now() + chrono::Duration::days(30)).timestamp();
+        chrono::DateTime::from_timestamp(secs - secs % 60, 0).expect("timestamp")
+    }
+
+    /// `ev-a` beginnt bei `a_start`, `ev-keep` fest fuenf Tage nach `base`.
+    fn e2_report(
+        fake: &FakeCaldav,
+        a_start: chrono::DateTime<chrono::Utc>,
+        base: chrono::DateTime<chrono::Utc>,
+    ) {
+        let two_hours = chrono::Duration::hours(2);
+        let keep_start = base + chrono::Duration::days(5);
+        let a = e2_ics("ev-a", "Gig A", a_start, a_start + two_hours);
+        let keep = e2_ics("ev-keep", "Gig K", keep_start, keep_start + two_hours);
+        fake.set_report_raw(&[("ev-a", a.as_str()), ("ev-keep", keep.as_str())]);
+    }
+
+    async fn e2_full_sync(pool: &sqlx::SqlitePool) {
+        let result = crate::commands::sync::full_sync_inner(pool, None, &no_cancel(), false)
+            .await
+            .expect("full_sync_inner");
+        // Ein gescheiterter Abruf kommt als Ok an: "Zeit bliebe alt" waere sonst
+        // ohne Aussage.
+        assert!(result.fatal_error.is_none(), "{:?}", result.fatal_error);
+    }
+
+    async fn e2_event_of(pool: &sqlx::SqlitePool, uid: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT f.bandcal_event_id FROM icloud_event_forwards f \
+             JOIN icloud_events ie ON ie.id = f.icloud_event_id WHERE ie.uid = ?",
+        )
+        .bind(uid)
+        .fetch_one(pool)
+        .await
+        .expect("forward")
+    }
+
+    /// (start_at, end_at, sequence)
+    async fn e2_event(pool: &sqlx::SqlitePool, id: i64) -> (String, String, i64) {
+        sqlx::query_as("SELECT start_at, end_at, sequence FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("event")
+    }
+
+    async fn e2_update_candidates(pool: &sqlx::SqlitePool) -> Vec<i64> {
+        crate::commands::sync::select_updated_mail_event_ids(pool, &["gig".to_string()])
+            .await
+            .expect("select updated mail ids")
+    }
+
+    /// Verbunden mit `/cal/` und `principal` (leer = unbekannt); `ev-a` und
+    /// `ev-keep` sind importiert. Gibt ihre BandCal-Termine zurueck. Der
+    /// Sperrkalender bleibt leer, weil der Fake auf jedem Pfad gleich antwortet.
+    async fn e2_import(
+        pool: &sqlx::SqlitePool,
+        fake: &FakeCaldav,
+        principal: &str,
+        start: chrono::DateTime<chrono::Utc>,
+    ) -> (i64, i64) {
+        seed_caldav_settings(pool, fake).await;
+        sqlx::query("UPDATE settings SET caldav_blocker_calendar_path = '' WHERE id = 1")
+            .execute(pool)
+            .await
+            .expect("no blocker calendar");
+        sc6_set_principal(pool, principal).await;
+        e2_report(fake, start, start);
+        e2_full_sync(pool).await;
+        (
+            e2_event_of(pool, "ev-a").await,
+            e2_event_of(pool, "ev-keep").await,
+        )
+    }
+
+    /// Neu verbinden und Kalender waehlen, wie es die Oberflaeche tut.
+    async fn e2_reconnect(
+        pool: &sqlx::SqlitePool,
+        fake: &FakeCaldav,
+        principal: &str,
+        calendar: &str,
+    ) {
+        sc6_persist(pool, fake, principal, "user", "secret").await;
+        switch_event_calendar_inner(pool, calendar, "Band")
+            .await
+            .expect("select calendar");
+        sync_caldav_inner(pool, &no_cancel())
+            .await
+            .expect("calendar selection sync");
+    }
+
+    /// E-2 (Naht): Trennen, Quelle verschieben, dasselbe Konto und denselben
+    /// Kalender verbinden -- der naechste Sync bringt die neue Zeit an denselben
+    /// Termin, genau einmal. Mit CTag ueberspringt dieser Sync den Abruf und
+    /// uebernimmt trotzdem.
+    #[test]
+    fn e2_source_moved_while_disconnected_is_applied() {
+        block_on(async {
+            for ctag in [None, Some("c1")] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                let start = e2_start();
+                let moved = start + chrono::Duration::days(1);
+                let (event_a, event_keep) = e2_import(&pool, &fake, SC6_PRINCIPAL, start).await;
+                seed_mail_ready(&pool, event_a).await;
+                assert!(
+                    e2_update_candidates(&pool).await.is_empty(),
+                    "Kontrolle: vor dem Trennen keine Update-Mail faellig"
+                );
+                let before = e2_event(&pool, event_a).await;
+                let keep = e2_event(&pool, event_keep).await;
+
+                disconnect_caldav_inner(&pool).await.expect("disconnect");
+                e2_report(&fake, moved, start);
+                fake.set_ctag(ctag);
+                e2_reconnect(&pool, &fake, SC6_PRINCIPAL, "/cal/").await;
+                if ctag.is_some() {
+                    assert!(load_ctag(&pool, CtagKind::Events)
+                        .await
+                        .expect("load ctag")
+                        .is_some());
+                }
+                let reports = fake.counts().1;
+
+                e2_full_sync(&pool).await;
+                if ctag.is_some() {
+                    assert_eq!(fake.counts().1, reports, "Kurzschluss: kein Abruf");
+                }
+                let after = e2_event(&pool, event_a).await;
+                assert_eq!(
+                    after,
+                    (
+                        berlin(moved),
+                        berlin(moved + chrono::Duration::hours(2)),
+                        before.2 + 1
+                    ),
+                    "ctag={ctag:?}"
+                );
+                assert_eq!(count_table(&pool, "events").await, 2, "kein Duplikat");
+                assert_eq!(e2_update_candidates(&pool).await, vec![event_a]);
+                assert_eq!(e2_event(&pool, event_keep).await, keep);
+
+                e2_full_sync(&pool).await;
+                assert_eq!(e2_event(&pool, event_a).await, after, "ctag={ctag:?}");
+                assert_eq!(e2_event(&pool, event_keep).await, keep);
+            }
+        });
+    }
 }
