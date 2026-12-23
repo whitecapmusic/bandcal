@@ -2016,4 +2016,150 @@ mod tests {
             }
         });
     }
+
+    /// Sicherung vor v0.4 (`bandcal.pre-0.4.bak.sqlite`) oder vor einem
+    /// Überschreiben (`bandcal.sqlite.bak-<Zeit>`), ohne ihre Nebendateien und
+    /// nie die laufende `bandcal.sqlite`.
+    fn is_old_backup(name: &str) -> bool {
+        (name.starts_with("bandcal.sqlite.bak-") || name.ends_with(".bak.sqlite"))
+            && !["-wal", "-shm", "-journal"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+    }
+
+    /// Reine Dateikopie samt `-wal` und `-journal`; das Original wird nicht mit
+    /// SQLite geöffnet.
+    fn copy_backup(original: &Path, copy: &Path) -> std::io::Result<()> {
+        std::fs::copy(original, copy)?;
+        for suffix in ["-wal", "-journal"] {
+            let source = sibling(original, suffix);
+            if source.exists() {
+                std::fs::copy(source, sibling(copy, suffix))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Nur die Art der Ablehnung: die Meldung selbst könnte Namen aus der Datei
+    /// enthalten.
+    fn rejection_kind(message: &str) -> &'static str {
+        [
+            ("nicht sauber geschlossen", "heißes Journal"),
+            ("Integritätsprüfung", "Integrität"),
+            ("Inkompatibles Datenbank-Schema", "Schema-Version"),
+            ("Prüfsumme", "Prüfsumme"),
+            ("Probemigration", "Probemigration"),
+            ("Einstellungszeile", "Einstellungszeile"),
+            ("Zugangsdaten", "Zugangsdaten"),
+            ("keine lesbare Datenbank", "nicht lesbar"),
+            ("Technisches Detail", "Struktur"),
+        ]
+        .iter()
+        .find(|(needle, _)| message.contains(needle))
+        .map_or("sonstiger Fehler", |(_, kind)| *kind)
+    }
+
+    /// Was der Start nach einem Import ohne die Importprüfung täte: Zeilenenden
+    /// angleichen (soweit erlaubt), migrieren, Zugangsdaten nachverschlüsseln.
+    /// Ohne das Angleichen scheiterte er allein an den Zeilenenden und bestätigte
+    /// jede Ablehnung.
+    async fn starts(copy: &Path, second: &Path) -> bool {
+        if crate::commands::settings::copy_db_file_with_wal(copy, second)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        // Eine fremde Prüfsumme bleibt stehen, dann scheitert die Migration.
+        let _ = normalize_line_ending_checksums(second).await;
+        let Ok((pool, _)) = crate::db::open_and_migrate(second, false).await else {
+            return false;
+        };
+        let swept = crate::db::encrypt_plaintext_credentials(&pool).await;
+        pool.close().await;
+        swept.is_ok()
+    }
+
+    /// Ergebniszeile für eine Sicherung, ohne Pfad und ohne Inhalte.
+    async fn probe_backup(original: &Path, work: &Path) -> std::result::Result<String, String> {
+        let folder_failed = |_| "FEHLER: Temp-Ordner nicht angelegt".to_string();
+        let target = work.join("ziel");
+        let probe_root = work.join("probe");
+        std::fs::create_dir_all(&target).map_err(folder_failed)?;
+        std::fs::create_dir_all(&probe_root).map_err(folder_failed)?;
+        let copy = work.join("quelle.sqlite");
+        copy_backup(original, &copy).map_err(|_| "FEHLER: Kopie nicht möglich".to_string())?;
+
+        let checked = crate::commands::settings::stage_and_check_import(
+            &copy,
+            &target.join("bandcal.sqlite"),
+            &probe_root,
+            latest(),
+        )
+        .await;
+        let Err(error) = checked else {
+            return Ok("OK".to_string());
+        };
+        let kind = rejection_kind(&error.to_string());
+        // Zweite Wegwerfkopie vom Original: `copy` hat die Prüfung schon gesehen.
+        let again = work.join("nochmal.sqlite");
+        copy_backup(original, &again).map_err(|_| "FEHLER: Kopie nicht möglich".to_string())?;
+        if starts(&again, &work.join("start.sqlite")).await {
+            Err(format!("FEHLER: zu streng ({kind})"))
+        } else {
+            Ok(format!("ABGELEHNT (Start scheitert ebenfalls): {kind}"))
+        }
+    }
+
+    /// Abnahme an echten alten Sicherungen dieses Rechners, nicht Teil der CI.
+    /// Weitere Ordner über `BANDCAL_PROBE_DBS`.
+    #[test]
+    #[ignore = "liest alte Sicherungen aus dem App-Datenordner"]
+    fn sec07_local_backups() {
+        block_on(async {
+            let mut folders: Vec<PathBuf> = dirs::data_dir()
+                .map(|dir| dir.join("com.bandcal.app"))
+                .into_iter()
+                .collect();
+            if let Some(extra) = std::env::var_os("BANDCAL_PROBE_DBS") {
+                folders.extend(std::env::split_paths(&extra));
+            }
+            let mut backups: Vec<PathBuf> = folders
+                .iter()
+                .filter_map(|folder| std::fs::read_dir(folder).ok())
+                .flat_map(|entries| entries.flatten())
+                .filter(|entry| entry.file_name().to_str().is_some_and(is_old_backup))
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect();
+            backups.sort();
+            backups.dedup();
+            if backups.is_empty() {
+                println!("SKIP: keine alten Sicherungen gefunden");
+                return;
+            }
+
+            // Die Kopien enthalten echte Zugangsdaten.
+            let dir = Dir::new("lokal");
+            let mut failures = Vec::new();
+            for (number, original) in (1..).zip(&backups) {
+                let before = std::fs::read(original).ok();
+                let result = probe_backup(original, &dir.file(&number.to_string())).await;
+                if std::fs::read(original).ok() != before {
+                    failures.push(format!("{number}: FEHLER: Original verändert"));
+                }
+                match result {
+                    Ok(line) => println!("{number}: {line}"),
+                    Err(line) => {
+                        println!("{number}: {line}");
+                        failures.push(format!("{number}: {line}"));
+                    }
+                }
+            }
+            remove_probe(&dir.root);
+            assert!(!dir.root.exists(), "Temp-Ordner mit Kopien nicht gelöscht");
+            println!("{} Datei(en) geprüft", backups.len());
+            assert!(failures.is_empty(), "{failures:?}");
+        });
+    }
 }
