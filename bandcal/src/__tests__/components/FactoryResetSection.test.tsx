@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import { FactoryResetSection } from '@/components/settings/FactoryResetSection';
-import type { ResetCounts, DbPathInfo, ResetFiles } from '@/lib/api';
+import type { ResetCounts, DbPathInfo, ResetFiles, FactoryResetReport } from '@/lib/api';
 
 // PERS-11/D-15/D-16/D-17: localStorage darf erst nach einem erfolgreichen
 // Backend-Call geleert werden, der Custom-DB-Checkbox-Wert muss korrekt an
@@ -92,9 +92,9 @@ describe('FactoryResetSection', () => {
   it('leert localStorage erst nach erfolgreichem Backend-Call', async () => {
     localStorage.setItem('bandcal:probe', 'x');
 
-    let resolveFactoryReset: (() => void) | undefined;
+    let resolveFactoryReset: ((report: FactoryResetReport) => void) | undefined;
     mockFactoryReset.mockReturnValue(
-      new Promise<void>((resolve) => {
+      new Promise<FactoryResetReport>((resolve) => {
         resolveFactoryReset = resolve;
       }),
     );
@@ -113,7 +113,7 @@ describe('FactoryResetSection', () => {
     expect(localStorage.getItem('bandcal:probe')).toBe('x');
     expect(localStorage.length).toBeGreaterThan(0);
 
-    resolveFactoryReset?.();
+    resolveFactoryReset?.({ notDeleted: [] });
 
     await waitFor(() => {
       expect(mockRestartApp).toHaveBeenCalled();
@@ -193,7 +193,7 @@ describe('FactoryResetSection', () => {
 
   it('reicht die Checkbox an das Backend weiter', async () => {
     useCustomDb();
-    mockFactoryReset.mockResolvedValue(undefined);
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
 
     render(<FactoryResetSection />);
     await openDialogAndConfirm();
@@ -210,7 +210,7 @@ describe('FactoryResetSection', () => {
 
   it('reicht false weiter, wenn die Checkbox nicht angeklickt wird', async () => {
     useCustomDb();
-    mockFactoryReset.mockResolvedValue(undefined);
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
 
     render(<FactoryResetSection />);
     await openDialogAndConfirm();
@@ -235,6 +235,45 @@ describe('FactoryResetSection', () => {
 
     expect(screen.queryByText(/ebenfalls löschen/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  });
+
+  // SEC-09/D-18: was liegen blieb, steht vor dem Neustart im Dialog.
+  it('nennt nicht gelöschte Dateien und startet erst auf Klick neu', async () => {
+    localStorage.setItem('bandcal:probe', 'x');
+    const left = 'Z:\\band\\bandcal.sqlite.bak-20260101-120000';
+    mockFactoryReset.mockResolvedValue({ notDeleted: [left] });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+
+    const message =
+      'BandCal wurde zurückgesetzt. Diese Dateien ließen sich nicht löschen, bitte entferne sie selbst:';
+    await screen.findByText(message);
+    fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' });
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).getByText(message)).toBeVisible();
+    expect(within(dialog).getByText(left)).toBeVisible();
+    expect(within(dialog).queryByRole('button', { name: 'Abbrechen' })).not.toBeInTheDocument();
+    expect(localStorage.length).toBe(0);
+    expect(mockRestartApp).not.toHaveBeenCalled();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Neu starten' }));
+    expect(mockRestartApp).toHaveBeenCalledTimes(1);
+  });
+
+  it('startet ohne Reste sofort neu', async () => {
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+
+    await waitFor(() => {
+      expect(mockRestartApp).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByRole('button', { name: 'Neu starten' })).not.toBeInTheDocument();
   });
 
   // SEC-09/D-18: die Dateien stehen vor dem Zurücksetzen im Dialog.
@@ -280,7 +319,7 @@ describe('FactoryResetSection', () => {
   it('zeigt einen Hinweis statt des Häkchens, wenn die Liste nicht lädt', async () => {
     mockGetDbPath.mockResolvedValue(dbPathCustom);
     mockGetResetFiles.mockRejectedValue('Der Ordner der Datenbank konnte nicht gelesen werden');
-    mockFactoryReset.mockResolvedValue(undefined);
+    mockFactoryReset.mockResolvedValue({ notDeleted: [] });
 
     render(<FactoryResetSection />);
     await openDialogAndConfirm();

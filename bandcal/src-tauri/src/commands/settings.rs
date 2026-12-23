@@ -247,10 +247,33 @@ pub async fn get_reset_files(
         .map_err(|e| AppError::Other(format!("Dateiliste konnte nicht ermittelt werden: {}", e)))?
 }
 
+/// Ergebnis eines gelungenen Werksresets.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryResetReport {
+    /// Was sich nicht löschen ließ; der Dialog nennt es vor dem Neustart.
+    pub not_deleted: Vec<String>,
+}
+
+/// Abschluss eines gelungenen Werksresets: alte Logs neben der EXE (D-19, nach
+/// Möglichkeit) und das Ergebnis für die Oberfläche. Der App-Datenordner ist
+/// hier schon weg, `exe_dir` kann also nicht mehr der heutige Log-Ordner sein.
+pub(crate) fn finish_factory_reset(
+    not_deleted: Vec<String>,
+    exe_dir: Option<&std::path::Path>,
+) -> FactoryResetReport {
+    if let Some(exe_dir) = exe_dir {
+        crate::logging::remove_legacy_logs(exe_dir);
+    }
+    FactoryResetReport { not_deleted }
+}
+
 pub(crate) fn perform_factory_reset_fs(
     data_dir: &std::path::Path,
     custom_db: Option<&std::path::Path>,
-) -> std::result::Result<(), FactoryResetFsError> {
+) -> std::result::Result<Vec<String>, FactoryResetFsError> {
+    let mut not_deleted = Vec::new();
+
     if let Some(custom_db) = custom_db {
         match std::fs::remove_file(custom_db) {
             Ok(()) => {}
@@ -268,26 +291,65 @@ pub(crate) fn perform_factory_reset_fs(
         // Best-effort WAL/SHM siblings -- failures here are logged only,
         // never propagated.
         remove_wal_shm_siblings(custom_db);
+        // Was davon liegen blieb, enthält Daten der Datenbank.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sibling = custom_db.as_os_str().to_owned();
+            sibling.push(suffix);
+            let sibling = std::path::PathBuf::from(sibling);
+            if std::fs::symlink_metadata(&sibling).is_ok() {
+                not_deleted.push(sibling.display().to_string());
+            }
+        }
 
         // D-18: die Liste entsteht hier neu, nie aus der Oberfläche.
         match managed_files_next_to_db(custom_db) {
             Ok(files) => {
                 for file in files {
-                    if let Err(e) = std::fs::remove_file(&file) {
-                        log::warn!(
-                            "Sicherung konnte nicht geloescht werden: {} ({})",
-                            file.display(),
-                            e
-                        );
+                    match std::fs::remove_file(&file) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            log::warn!(
+                                "Sicherung konnte nicht geloescht werden: {} ({})",
+                                file.display(),
+                                e
+                            );
+                            not_deleted.push(file.display().to_string());
+                        }
                     }
                 }
             }
-            Err(e) => log::warn!("Sicherungen konnten nicht ermittelt werden: {}", e),
+            // Ohne Liste lässt sich nicht sagen, ob nichts liegen blieb.
+            Err(e) => {
+                let folder = custom_db.parent().unwrap_or(custom_db);
+                log::warn!(
+                    "Sicherungen konnten nicht ermittelt werden: {} ({})",
+                    folder.display(),
+                    e
+                );
+                not_deleted.push(format!(
+                    "Sicherungen im Ordner {} (Ordner ließ sich nicht lesen)",
+                    folder.display()
+                ));
+            }
         }
     }
 
     if data_dir.exists() {
         std::fs::remove_dir_all(data_dir).map_err(|source| {
+            // Die Reste dürfen mit dem Fehler nicht verloren gehen.
+            let source = if not_deleted.is_empty() {
+                source
+            } else {
+                std::io::Error::new(
+                    source.kind(),
+                    format!(
+                        "{}. Auch nicht gelöscht: {}",
+                        source,
+                        not_deleted.join(", ")
+                    ),
+                )
+            };
             FactoryResetFsError::AppDataDirDeleteFailed {
                 path: data_dir.to_path_buf(),
                 source,
@@ -295,7 +357,7 @@ pub(crate) fn perform_factory_reset_fs(
         })?;
     }
 
-    Ok(())
+    Ok(not_deleted)
 }
 
 /// D-20a: pure classification of `perform_factory_reset_fs`'s result --
@@ -382,8 +444,9 @@ async fn factory_reset_guards(
 }
 
 /// Performs a full factory reset: closes the DB pool, deletes the custom DB
-/// (if `delete_custom_db` is set and applicable) and the entire app data
-/// directory, and returns `Ok(())` -- the restart itself lives in the
+/// and its backups (if `delete_custom_db` is set and applicable) and the entire
+/// app data directory, and returns what could not be deleted -- the restart
+/// itself lives in the
 /// separate `restart_app` command (D-17), so the frontend can only clear
 /// `localStorage` after a genuinely successful backend call (PERS-11/AUD-067).
 ///
@@ -397,7 +460,7 @@ pub async fn factory_reset(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
     delete_custom_db: bool,
-) -> std::result::Result<(), FactoryResetError> {
+) -> std::result::Result<FactoryResetReport, FactoryResetError> {
     log::warn!(
         "Factory-Reset durchgefuehrt! (Custom-DB loeschen: {})",
         delete_custom_db
@@ -431,8 +494,16 @@ pub async fn factory_reset(
     // Nur hier, nie in einem Helfer: Tests würden sonst dauerhaft blockieren.
     std::mem::forget(guards);
 
-    match classify_reset_result(perform_factory_reset_fs(&data_dir, custom_db.as_deref())) {
-        ResetOutcome::Done => Ok(()),
+    let mut not_deleted = Vec::new();
+    let result =
+        perform_factory_reset_fs(&data_dir, custom_db.as_deref()).map(|left| not_deleted = left);
+    match classify_reset_result(result) {
+        ResetOutcome::Done => {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+            Ok(finish_factory_reset(not_deleted, exe_dir.as_deref()))
+        }
         ResetOutcome::AbortNothingDeleted { message } => {
             Err(FactoryResetError::pool_closed(message))
         }
@@ -442,7 +513,7 @@ pub async fn factory_reset(
                 message
             );
             crate::native_dialog::show_variant_d(&message, &crate::native_dialog::log_file_path());
-            // Not-Neustart -- return type `!` coerces to `Result<(), FactoryResetError>`.
+            // Not-Neustart -- return type `!` coerces to the command's `Result`.
             app_handle.restart();
         }
     }
@@ -3590,6 +3661,156 @@ mod tests {
             reset_files_preview(&dirs.data.join("bandcal.sqlite"), &dirs.data).expect("preview");
         assert_eq!(preview.custom_db_path, None);
         assert!(preview.files.is_empty());
+    }
+
+    /// Offen ohne Löschfreigabe: `remove_file` scheitert, solange der Handle lebt.
+    #[cfg(windows)]
+    fn locked(path: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .expect("Datei sperren")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sec09_open_log_does_not_block_reset() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dirs = ResetDirs::new();
+        let exe_dir = dirs.shared.join("programm");
+        std::fs::create_dir_all(&exe_dir).expect("exe_dir");
+        let slot = std::sync::OnceLock::new();
+        let (_, logger) = crate::logging::open_app_log(&dirs.data, &exe_dir, &slot)
+            .expect("Log öffnen")
+            .into_log();
+        logger.log(
+            &log::Record::builder()
+                .level(log::Level::Error)
+                .target("bandcal_lib")
+                .args(format_args!("Zeile vor dem Reset"))
+                .build(),
+        );
+        logger.flush();
+        let log_file = dirs.data.join("logs").join("bandcal.log");
+        let text = std::fs::read_to_string(&log_file).expect("Log lesen");
+        assert!(text.contains("Zeile vor dem Reset"), "{text}");
+        // Beleg, dass der Handle offen ist: ein exklusives Öffnen scheitert.
+        assert!(std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&log_file)
+            .is_err());
+
+        let left = perform_factory_reset_fs(&dirs.data, None).expect("reset");
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!dirs.data.exists());
+
+        let _again =
+            crate::logging::open_app_log(&dirs.data, &exe_dir, &std::sync::OnceLock::new())
+                .expect("Log erneut öffnen");
+        assert!(log_file.is_file());
+        drop(logger);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sec09_locked_backup_is_reported() {
+        let dirs = filled_dirs();
+        let backup = dirs.shared.join("band.sqlite.bak-20260101-120000");
+        let handle = locked(&backup);
+
+        let left = perform_factory_reset_fs(&dirs.data, Some(&dirs.db)).expect("reset");
+
+        assert_eq!(left, [backup.display().to_string()]);
+        let mut kept = FOREIGN.to_vec();
+        kept.extend([MANAGED_NAME_DIR, "band.sqlite.bak-20260101-120000"]);
+        assert_eq!(dirs.entries(), sorted(&kept));
+        assert!(!dirs.data.exists());
+        drop(handle);
+    }
+
+    /// Ein liegen gebliebenes `-wal` enthält Daten der Datenbank.
+    #[cfg(windows)]
+    #[test]
+    fn sec09_locked_wal_sibling_is_reported() {
+        let dirs = ResetDirs::new();
+        dirs.write(&["band.sqlite-wal"]);
+        let wal = dirs.shared.join("band.sqlite-wal");
+        let handle = locked(&wal);
+
+        let left = perform_factory_reset_fs(&dirs.data, Some(&dirs.db)).expect("reset");
+
+        assert_eq!(left, [wal.display().to_string()]);
+        drop(handle);
+    }
+
+    #[test]
+    fn sec09_unreadable_folder_is_reported() {
+        let dirs = ResetDirs::new();
+        let gone = dirs.shared.join("fehlt");
+
+        let left =
+            perform_factory_reset_fs(&dirs.data, Some(&gone.join("band.sqlite"))).expect("reset");
+
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].contains(&gone.display().to_string()), "{left:?}");
+    }
+
+    /// Scheitert danach der App-Datenordner, gehen die Reste nicht verloren.
+    #[cfg(windows)]
+    #[test]
+    fn sec09_leftovers_survive_data_dir_failure() {
+        let dirs = filled_dirs();
+        let backup = dirs.shared.join("band.sqlite.bak-20260101-120000");
+        let backup_handle = locked(&backup);
+        let marker_handle = locked(&dirs.data.join("marker.txt"));
+
+        match perform_factory_reset_fs(&dirs.data, Some(&dirs.db)) {
+            Err(FactoryResetFsError::AppDataDirDeleteFailed { source, .. }) => {
+                let text = source.to_string();
+                assert!(text.contains(&backup.display().to_string()), "{text}");
+            }
+            other => panic!("expected AppDataDirDeleteFailed, got {:?}", other),
+        }
+        drop((backup_handle, marker_handle));
+    }
+
+    #[test]
+    fn sec09_custom_db_failure_deletes_nothing() {
+        let dirs = filled_dirs();
+        std::fs::remove_file(&dirs.db).expect("db entfernen");
+        // Ein Ordner am Platz der Datenbank lässt `remove_file` scheitern.
+        std::fs::create_dir(&dirs.db).expect("Ordner");
+        let before = dirs.entries();
+
+        let result = perform_factory_reset_fs(&dirs.data, Some(&dirs.db));
+
+        assert!(matches!(
+            result,
+            Err(FactoryResetFsError::CustomDbDeleteFailed { .. })
+        ));
+        assert_eq!(dirs.entries(), before);
+        assert!(dirs.data.join("marker.txt").exists());
+    }
+
+    /// D-19: die alten Logs neben der EXE, sonst nichts.
+    #[test]
+    fn sec09_report_removes_legacy_logs() {
+        let dirs = ResetDirs::new();
+        dirs.write(&["bandcal.log", "bandcal.log.old", "anderes.log"]);
+
+        let report = finish_factory_reset(vec!["rest".to_string()], Some(&dirs.shared));
+
+        assert_eq!(report.not_deleted, ["rest"]);
+        assert_eq!(dirs.entries(), sorted(&["anderes.log", "band.sqlite"]));
+        assert_eq!(
+            serde_json::to_value(&report).expect("json"),
+            serde_json::json!({ "notDeleted": ["rest"] })
+        );
     }
 
     #[test]

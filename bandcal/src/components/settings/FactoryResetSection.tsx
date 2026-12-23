@@ -23,6 +23,9 @@ export function FactoryResetSection() {
   // becomes permanently locked (Variante D), the only way out is the
   // "Neu starten"-Button below.
   const [fatalError, setFatalError] = useState<string | null>(null);
+  // SEC-09/D-18: nach einem gelungenen Reset liegen gebliebene Dateien. Der
+  // Dialog bleibt gesperrt, bis der Nutzer sie gelesen hat und neu startet.
+  const [leftovers, setLeftovers] = useState<string[] | null>(null);
 
   // Fetch counts whenever dialog opens; reset state on close
   useEffect(() => {
@@ -35,6 +38,7 @@ export function FactoryResetSection() {
       setResetFiles(null);
       setFilesError(null);
       setFatalError(null);
+      setLeftovers(null);
 
       api
         .getResetCounts()
@@ -63,9 +67,9 @@ export function FactoryResetSection() {
 
   function handleOpenChange(val: boolean) {
     // Prevent closing while reset is running, or while the dialog is locked
-    // in the fatal (pool-closed) state -- the only way out is the "Neu
-    // starten"-Button.
-    if (isResetting || fatalError) return;
+    // because the pool is closed (fatal state or leftover files) -- the only
+    // way out is the "Neu starten"-Button.
+    if (isResetting || fatalError || leftovers) return;
     setOpen(val);
   }
 
@@ -75,10 +79,15 @@ export function FactoryResetSection() {
       // D-17/PERS-11 (AUD-067-Korrektur): der Backend-Call laeuft ZUERST --
       // localStorage.clear() darf nicht mehr vorher laufen, sonst ueberlebt
       // ein fehlgeschlagener Reset nicht mehr in der Oberflaeche erkennbar.
-      await api.factoryReset(deleteCustomDb);
+      const { notDeleted } = await api.factoryReset(deleteCustomDb);
       // Erfolgsfall: erst jetzt Theme-Cache und alle anderen localStorage-Keys
       // leeren, danach der separate Neustart-Call (D-17).
       localStorage.clear();
+      if (notDeleted.length > 0) {
+        setIsResetting(false);
+        setLeftovers(notDeleted);
+        return;
+      }
       await api.restartApp();
     } catch (err) {
       // CR-01/D-16/D-20a: der Backend-Fehler entscheidet ueber poolClosed,
@@ -176,6 +185,37 @@ export function FactoryResetSection() {
                   Die Datenbankverbindung ist bereits geschlossen — BandCal muss neu gestartet
                   werden, damit keine Daten verloren gehen.
                 </p>
+                <div className="mt-5 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void api.restartApp()}
+                    className="px-4 py-2 rounded-md text-white text-sm font-medium transition-colors flex items-center gap-2"
+                    style={{ backgroundColor: '#DC2626' }}
+                  >
+                    Neu starten
+                  </button>
+                </div>
+              </>
+            ) : leftovers ? (
+              <>
+                <AlertDialog.Title className="text-base font-semibold mb-1">
+                  App zurückgesetzt
+                </AlertDialog.Title>
+                <AlertDialog.Description
+                  id="factory-reset-description"
+                  className="text-sm text-muted-foreground mt-2"
+                >
+                  BandCal wurde zurückgesetzt. Diese Dateien ließen sich nicht löschen, bitte
+                  entferne sie selbst:
+                </AlertDialog.Description>
+                <ul
+                  aria-label="Nicht gelöschte Dateien"
+                  className="mt-3 max-h-40 overflow-y-auto font-mono text-xs break-all"
+                >
+                  {leftovers.map((path) => (
+                    <li key={path}>{path}</li>
+                  ))}
+                </ul>
                 <div className="mt-5 flex justify-end">
                   <button
                     type="button"

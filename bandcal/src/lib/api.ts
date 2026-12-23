@@ -394,6 +394,12 @@ export interface ResetFiles {
   files: string[];
 }
 
+/** SEC-09: mirrors `commands::settings::FactoryResetReport`. */
+export interface FactoryResetReport {
+  /** Was sich nicht löschen ließ; der Dialog nennt es vor dem Neustart. */
+  notDeleted: string[];
+}
+
 /**
  * PERS-10/D-23/D-25: a single automatic import backup.
  * `createdAt` is a UTC ISO string (`Z` suffix) -- use `new Date(createdAt)`,
@@ -586,7 +592,8 @@ export const api = {
    *  CR-01/D-16/D-20a: lehnt mit einem `FactoryResetError`-Objekt ab (nicht
    *  mehr mit einem rohen String) -- `poolClosed` entscheidet, ob der
    *  Aufrufer einen Neustart erzwingen muss (siehe `isFactoryResetError`). */
-  factoryReset: (deleteCustomDb: boolean) => invoke<void>('factory_reset', { deleteCustomDb }),
+  factoryReset: (deleteCustomDb: boolean) =>
+    invoke<FactoryResetReport>('factory_reset', { deleteCustomDb }),
   exportDatabase: () => invoke<string>('export_database'),
   importDatabase: () => invoke('import_database'),
   /** D-22: das Netzlaufwerk-Flag kommt aus dem Backend (`GetDriveTypeW`/UNC),
