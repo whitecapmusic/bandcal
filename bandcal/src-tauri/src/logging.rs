@@ -430,6 +430,7 @@ pub(crate) fn error_text_for_log(text: &str) -> String {
             "CalDAV DELETE fehlgeschlagen",
         ),
         ("HTTP-Client-Fehler", "HTTP-Client-Fehler"),
+        ("DB-Fehler: ", "Datenbankfehler"),
         (
             "Antwort konnte nicht gelesen werden",
             "Antwort nicht lesbar",
@@ -1903,6 +1904,7 @@ fn a() {
                 "Zeitüberschreitung beim Senden",
             ),
             ("Address parse error: Geheimnis", "Adressfehler"),
+            ("DB-Fehler: Geheimnis", "Datenbankfehler"),
             ("Segment Geheimnis: kaputt", "Sonstiger Fehler (25 Zeichen)"),
         ];
         for (input, expected) in cases {
