@@ -20054,4 +20054,131 @@ mod tests {
             }
         });
     }
+
+    // ----- 11-07 (SEC-06, SEC-10): Kalenderauswahl nur auf dem eigenen Server -----
+
+    const FOREIGN_CALENDAR_TEXT: &str = "Dieser Kalender liegt nicht auf deinem verbundenen \
+         Kalenderserver und kann nicht ausgewählt werden.";
+
+    /// Alles, was ein Wechsel des Termin-Kalenders anfasst: Pfad, Name, Cache,
+    /// Weiterleitungen, abgetrennte Weiterleitungen, Push-Log, CTag.
+    async fn sec06_event_state(
+        pool: &sqlx::SqlitePool,
+    ) -> (String, String, [i64; 4], Option<(String, String, String)>) {
+        (
+            sc6_setting(pool, "caldav_calendar_path").await,
+            sc6_setting(pool, "caldav_calendar_name").await,
+            [
+                count_table(pool, "icloud_events").await,
+                count_table(pool, "icloud_event_forwards").await,
+                count_table(pool, "icloud_event_forwards_detached").await,
+                event_push_log_rows(pool).await,
+            ],
+            load_ctag(pool, CtagKind::Events)
+                .await
+                .unwrap()
+                .map(|c| (c.ctag, c.calendar, c.day)),
+        )
+    }
+
+    /// Dasselbe für den Blocker-Kalender.
+    async fn sec06_blocker_state(
+        pool: &sqlx::SqlitePool,
+    ) -> (
+        String,
+        String,
+        Vec<String>,
+        Option<(String, String, String)>,
+    ) {
+        (
+            int11_blocker_path(pool).await,
+            sc6_setting(pool, "caldav_blocker_calendar_name").await,
+            int11_log_rows(pool).await,
+            load_ctag(pool, CtagKind::Blockers)
+                .await
+                .unwrap()
+                .map(|c| (c.ctag, c.calendar, c.day)),
+        )
+    }
+
+    #[test]
+    fn sec06_select_foreign_calendar_changes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query("UPDATE settings SET caldav_calendar_name = 'Band' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            seed_forwarded(&pool, 1, "uid-a", 10, false).await;
+            seed_pushed_event(&pool, 2, "/cal/uid-2.ics").await;
+            store_ctag(&pool, CtagKind::Events, "e1", "cal", "2026-01-01")
+                .await
+                .expect("store ctag");
+            let foreign = ForeignHost::start();
+            let before = sec06_event_state(&pool).await;
+
+            let result =
+                select_caldav_calendar_inner(&pool, &no_cancel(), &foreign.url("/x/"), "Fremd")
+                    .await;
+
+            assert_eq!(sec06_event_state(&pool).await, before, "Zustand");
+            let err = result.err().expect("fremder Kalender").to_string();
+            assert_eq!(err, FOREIGN_CALENDAR_TEXT);
+            assert_eq!(foreign.connections(), 0, "Fremdhost");
+            assert!(fake.requests.lock().unwrap().is_empty(), "Fake");
+
+            // Gegenprobe: ein eigener relativer Pfad wird angenommen und ändert
+            // genau den Zustand, der oben stehen blieb.
+            select_caldav_calendar_inner(&pool, &no_cancel(), "/cal2/", "Neu")
+                .await
+                .expect("eigener Pfad");
+            let after = sec06_event_state(&pool).await;
+            assert_eq!((after.0.as_str(), after.1.as_str()), ("/cal2/", "Neu"));
+            assert_eq!((after.2[1], after.2[3]), (0, 0), "Weiterleitung, Push-Log");
+            assert_ne!(after.3, before.3, "CTag");
+            assert!(!fake.requests.lock().unwrap().is_empty(), "Sync lief");
+        });
+    }
+
+    #[test]
+    fn sec06_select_foreign_blocker_calendar_changes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query(
+                "UPDATE settings SET caldav_blocker_calendar_name = 'Sperren' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            int11_seed_own_rows(&pool, &fake).await;
+            int11_seed_blocker_ctag(&pool).await;
+            let foreign = ForeignHost::start();
+            let before = sec06_blocker_state(&pool).await;
+
+            let result =
+                select_caldav_blocker_calendar_inner(&pool, &foreign.url("/x/"), "Fremd").await;
+
+            assert_eq!(sec06_blocker_state(&pool).await, before, "Zustand");
+            assert_eq!(int11_delete_requests(&fake), 0, "kein DELETE");
+            let err = result.err().expect("fremder Kalender").to_string();
+            assert_eq!(err, FOREIGN_CALENDAR_TEXT);
+            assert_eq!(foreign.connections(), 0, "Fremdhost");
+            assert!(fake.requests.lock().unwrap().is_empty(), "Fake");
+
+            // Gegenprobe: ein eigener relativer Pfad wird angenommen.
+            select_caldav_blocker_calendar_inner(&pool, "/block2/", "Neu")
+                .await
+                .expect("eigener Pfad");
+            let after = sec06_blocker_state(&pool).await;
+            assert_eq!((after.0.as_str(), after.1.as_str()), ("/block2/", "Neu"));
+            assert_eq!(after.2, vec!["event:1"]);
+            assert_eq!(after.3, None, "CTag");
+            assert_eq!(int11_delete_requests(&fake), 3);
+        });
+    }
 }
