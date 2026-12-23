@@ -40,6 +40,33 @@ pub(crate) fn reject_symlink(source: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Lehnt eine Datenbank mit heißem Rollback-Journal (`<datei>-journal`) ab.
+/// `copy_db_file_with_wal` nimmt es nicht mit: geprüft oder gesichert würde nur
+/// die halb geschriebene Hauptdatei, SQLite spielt das Journal aber beim
+/// nächsten Öffnen ein. Heiß ist es wie bei SQLite, wenn das erste Byte nicht 0
+/// ist; ein leeres (TRUNCATE) oder genulltes (PERSIST) Journal zählt nicht.
+/// Gelesen wird nur.
+pub(crate) fn reject_hot_journal(source: &Path) -> Result<()> {
+    use std::io::Read;
+
+    let mut name = source.file_name().unwrap_or_default().to_os_string();
+    name.push("-journal");
+    let mut first = [0u8; 1];
+    let read = std::fs::File::open(source.with_file_name(&name))
+        .and_then(|mut journal| journal.read(&mut first));
+    match read {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(probe_failed(e)),
+        Ok(_) if first[0] == 0 => Ok(()),
+        Ok(_) => Err(AppError::Other(format!(
+            "Die Datenbank wird gerade benutzt oder wurde nicht sauber geschlossen \
+             (daneben liegt „{}“). Öffne sie einmal mit BandCal oder dem ursprünglichen \
+             Programm, beende es sauber und versuche es erneut. Es wurde nichts verändert.",
+            name.to_string_lossy()
+        ))),
+    }
+}
+
 /// Entfernt eine Schreibschutz-Markierung, die `fs::copy` von der Quelle
 /// übernommen hat.
 pub(crate) fn make_writable(path: &Path) -> Result<()> {
@@ -80,6 +107,7 @@ pub(crate) async fn check_in_place(
     expected_version: i64,
 ) -> Result<()> {
     reject_symlink(source)?;
+    reject_hot_journal(source)?;
     let probe = ProbeDir::create(probe_root)?;
     let db = probe.db();
     crate::commands::settings::copy_db_file_with_wal(source, &db)

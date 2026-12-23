@@ -92,16 +92,18 @@ pub(crate) fn is_custom_db_path(db_path: &std::path::Path, data_dir: &std::path:
 /// `Other` error here is an EXPECTED outcome of a sharing violation, not a
 /// bug -- deliberately no retry/sleep loop (that would mask a connection
 /// that is genuinely still open).
-/// WR-04: best-effort removal of `db_path`'s `-wal`/`-shm` siblings -- shared
-/// by `perform_factory_reset_fs` (deleting a custom DB) and `reset_db_path`
-/// (after promoting the rescued copy to the default location). Same
+/// WR-04: best-effort removal of `db_path`'s `-wal`/`-shm`/`-journal` siblings.
+/// Only for callers that have just deleted or replaced the main file: a sibling
+/// of the previous database would be applied to the new one. Used by
+/// `perform_factory_reset_fs`, `close_backup_and_promote`,
+/// `finish_db_path_change` and `reset_db_path`. Same
 /// filename-suffix pattern as `import_database` (NOT `with_extension`: the
 /// file ends in `.sqlite`, the correct sibling is `bandcal.sqlite-wal`).
 /// `NotFound` is not a failure; any other error is logged only, never
-/// propagated -- a leftover sibling is at worst harmless, and this must
-/// never block the caller's own (possibly post-close, D-20a) flow.
+/// propagated, because this must never block the caller's own (possibly
+/// post-close, D-20a) flow.
 pub(crate) fn remove_wal_shm_siblings(db_path: &std::path::Path) {
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sibling = {
             let mut p = db_path.to_path_buf();
             let file_name = p
@@ -1493,6 +1495,7 @@ pub(crate) async fn stage_and_check_import(
     expected_version: i64,
 ) -> Result<std::path::PathBuf> {
     crate::import_check::reject_symlink(source)?;
+    crate::import_check::reject_hot_journal(source)?;
 
     let checked = async {
         let part = stage_import_source(source, db_path)
@@ -1997,6 +2000,8 @@ pub(crate) async fn backup_overwrite_target(
         p.set_file_name(file_name);
         p
     };
+    // Die Kopie nähme ein heißes Journal nicht mit, und der Austausch entfernt es.
+    crate::import_check::reject_hot_journal(target)?;
     copy_db_file_with_wal(target, &backup_path)
         .await
         .map_err(|e| AppError::Other(format!("Backup der Zieldatei fehlgeschlagen: {}", e)))?;
@@ -2031,6 +2036,8 @@ pub(crate) async fn backup_existing_default_db(
     if !default_db.exists() {
         return Ok(None);
     }
+    // Wie in `backup_overwrite_target`.
+    crate::import_check::reject_hot_journal(&default_db)?;
 
     let backup_path = data_dir.join(format!(
         "{}{}",
