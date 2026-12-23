@@ -81,6 +81,16 @@ pub(crate) fn url_host(url: &reqwest::Url) -> Option<UrlHost> {
     bare.parse().ok().map(UrlHost::Ip)
 }
 
+/// Gleiches Schema, gleicher Host, gleicher Port (Standardport eingerechnet).
+/// Ohne Host nie gleich.
+pub(crate) fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    let host = url_host(a);
+    a.scheme() == b.scheme()
+        && host.is_some()
+        && host == url_host(b)
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 /// Returns the host, if `url` is syntactically an absolute `https://` URL
 /// with a non-empty host; otherwise `None`.
 ///
@@ -242,5 +252,20 @@ mod tests {
             Some(UrlHost::Ip("127.0.0.1".parse().unwrap()))
         );
         assert_eq!(host("mailto:a@example.com"), None);
+    }
+
+    #[test]
+    fn sec01_same_origin_compares_scheme_host_and_port() {
+        let same = |a, b| {
+            same_origin(
+                &reqwest::Url::parse(a).unwrap(),
+                &reqwest::Url::parse(b).unwrap(),
+            )
+        };
+        assert!(same("https://a.example/x", "https://A.EXAMPLE:443/y"));
+        assert!(!same("https://a.example/", "http://a.example/"));
+        assert!(!same("https://a.example/", "https://b.example/"));
+        assert!(!same("https://a.example/", "https://a.example:8443/"));
+        assert!(!same("mailto:a@example.com", "mailto:a@example.com"));
     }
 }

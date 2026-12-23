@@ -8,6 +8,7 @@
 //!
 //! Uses custom HTTP methods (PROPFIND, REPORT) via `reqwest::Method::from_bytes`.
 
+use crate::feed_url::{same_origin, url_host};
 use base64::Engine;
 use icalendar::{Calendar, CalendarComponent, Component, EventLike};
 use reqwest::Method;
@@ -662,30 +663,45 @@ fn parse_ics_event(ics_data: &str) -> Option<ICloudEvent> {
 
 /// Resolve a relative path against a base URL.
 ///
-/// If `path` is already a full URL (starts with `http`), return it as-is.
-/// Otherwise, extract the scheme + host from `base_url` and prepend it.
+/// An absolute `https://` address is returned as-is; otherwise the scheme and
+/// authority of `base_url` are prepended.
+///
+/// Zurueck geht immer der Text der Eingaben, nie die Ausgabe des Parsers:
+/// Gespeicherte hrefs werden als Text verglichen, ein neu geschriebener Port
+/// (`:443` faellt weg) loeschte Push-Log-Zeilen. Der Parser prueft nur, dass das
+/// Ergebnis denselben Origin hat wie die Basis (SEC-01, D-01).
 pub fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
     if path.starts_with("http://") {
         // Defense-in-depth (H02 / CWE-319): never send credentials over cleartext.
         return Err(format!("Unsichere CalDAV-URL (kein HTTPS): {}", path));
     }
     if path.starts_with("https://") {
-        return Ok(path.to_string());
+        return match host_of(path) {
+            Some(_) => Ok(path.to_string()),
+            None => Err("Ungültige CalDAV-Adresse vom Server.".to_string()),
+        };
     }
 
-    // Extract scheme + host from base_url
+    let invalid_base = || format!("Ungueltige CalDAV-URL: {}", base_url);
     // e.g., "https://caldav.icloud.com/foo" → "https://caldav.icloud.com"
-    let url_parts: Vec<&str> = base_url.splitn(4, '/').collect();
-    if url_parts.len() < 3 {
-        return Err(format!("Ungueltige CalDAV-URL: {}", base_url));
+    let authority_start = base_url.find("://").ok_or_else(invalid_base)? + 3;
+    let authority_len = base_url[authority_start..]
+        .find(['/', '?', '#', '\\'])
+        .unwrap_or(base_url.len() - authority_start);
+    // Bei `https:///dav/` laese der Parser das erste Pfadstueck als Host.
+    if authority_len == 0 {
+        return Err(invalid_base());
     }
-    let base = format!("{}//{}", url_parts[0], url_parts[2]);
+    let origin = &base_url[..authority_start + authority_len];
 
     // Ensure path starts with /
-    if path.starts_with('/') {
-        Ok(format!("{}{}", base, path))
-    } else {
-        Ok(format!("{}/{}", base, path))
+    let separator = if path.starts_with('/') { "" } else { "/" };
+    let resolved = format!("{origin}{separator}{path}");
+
+    let base = reqwest::Url::parse(base_url).map_err(|_| invalid_base())?;
+    match reqwest::Url::parse(&resolved) {
+        Ok(url) if same_origin(&base, &url) => Ok(resolved),
+        _ => Err("Ungültige CalDAV-Adresse vom Server.".to_string()),
     }
 }
 
@@ -693,41 +709,18 @@ pub fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
 // Discovery URL Validation (H02: SSRF / credential-exfil hardening, CWE-918/522/319)
 // ---------------------------------------------------------------------------
 
-/// Extract the host (authority without userinfo/port) from an absolute URL.
+/// Host of an absolute URL as reqwest will address it (SEC-01), IPv6 without
+/// brackets.
 ///
-/// Returns `None` for relative paths or URLs without a parseable authority.
+/// Returns `None` for relative paths or URLs without a parseable host.
 ///   "https://caldav.icloud.com/foo"        -> Some("caldav.icloud.com")
 ///   "https://p34-caldav.icloud.com:443/x"  -> Some("p34-caldav.icloud.com")
-///   "http://attacker/"                      -> Some("attacker")
-///   "https://[::1]:8443/dav"                -> Some("::1")
-///   "/relative/path"                        -> None
+///   "https://a.example:x@b.example/"       -> Some("b.example")
+///   "https://[::1]:8443/dav"               -> Some("::1")
+///   "/relative/path"                       -> None
 fn host_of(url: &str) -> Option<String> {
-    // Split on '/' the same way resolve_url does: ["scheme:", "", "host[:port]", "rest..."]
-    let parts: Vec<&str> = url.splitn(4, '/').collect();
-    if parts.len() < 3 || !parts[0].ends_with(':') || !parts[1].is_empty() {
-        return None;
-    }
-    let authority = parts[2];
-    if authority.is_empty() {
-        return None;
-    }
-    // L08: IPv6 literal authority is "[ipv6]" or "[ipv6]:port".
-    // Bracket-strip the IPv6 host so registrable_domain sees a comparable literal.
-    if let Some(rest) = authority.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let host = &rest[..end];
-        if host.is_empty() {
-            return None;
-        }
-        return Some(host.to_string());
-    }
-    // Regular host: strip an optional ":port" suffix.
-    let host = authority.split(':').next().unwrap_or(authority);
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    url_host(&parsed).map(|host| host.to_string())
 }
 
 /// Compute the registrable domain (last two dot-labels) of a host.
@@ -772,15 +765,16 @@ fn registrable_domain(host: &str) -> String {
 /// (caldav.icloud.com) differs from the calendar-home host (pNN-caldav.icloud.com)
 /// but shares the `icloud.com` registrable domain.
 fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> {
-    if !candidate.starts_with("https://") {
+    let no_host = || format!("Discovery-Ziel hat keinen gueltigen Host: {}", candidate);
+    let parsed = reqwest::Url::parse(candidate).map_err(|_| no_host())?;
+    if parsed.scheme() != "https" {
         return Err(format!(
             "Unsicheres Discovery-Ziel (kein HTTPS): {}",
             candidate
         ));
     }
 
-    let candidate_host = host_of(candidate)
-        .ok_or_else(|| format!("Discovery-Ziel hat keinen gueltigen Host: {}", candidate))?;
+    let candidate_host = url_host(&parsed).ok_or_else(no_host)?.to_string();
     let anchor_host = host_of(anchor).ok_or_else(|| {
         format!(
             "Konfigurierte CalDAV-URL hat keinen gueltigen Host: {}",
