@@ -1772,4 +1772,248 @@ mod tests {
             }
         });
     }
+
+    /// Letzte Migration der Releases v0.3 und v0.4.
+    const RELEASES: [(&str, i64); 2] = [("v0.3", 20260506000016), ("v0.4", 20261126130000)];
+
+    /// Datenbank im Stand eines Releases, mit je einem Mitglied, Termin und Blocker.
+    async fn release_database(path: &Path, version: i64) {
+        let pool = open(path).await;
+        let mut older = migrator();
+        older.migrations = older
+            .iter()
+            .filter(|m| m.version <= version)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        assert_eq!(older.migrations.last().map(|m| m.version), Some(version));
+        older.run(&pool).await.expect("migrations");
+        for statement in [
+            "INSERT INTO members (id, name, email) VALUES (1, 'Anna', 'anna@example.com')",
+            "INSERT INTO events (uid, title, start_at, end_at) \
+             VALUES ('uid-1', 'Konzert', '2026-05-01T18:00:00Z', '2026-05-01T20:00:00Z')",
+            "INSERT INTO blockers (member_id, start_at, end_at, title) \
+             VALUES (1, '2026-05-02T10:00:00Z', '2026-05-02T12:00:00Z', 'Urlaub')",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect(statement);
+        }
+        pool.close().await;
+    }
+
+    /// Kopiert `origin` samt nicht leerem WAL nach `target`; die letzte Änderung
+    /// steht nur im WAL.
+    async fn copy_with_hot_wal(origin: &Path, target: &Path) {
+        let writer = open(origin).await;
+        for statement in [
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA wal_autocheckpoint = 0",
+            "UPDATE members SET name = 'Berta' WHERE id = 1",
+        ] {
+            sqlx::query(statement)
+                .execute(&writer)
+                .await
+                .expect(statement);
+        }
+        std::fs::copy(origin, target).expect("copy db");
+        std::fs::copy(sibling(origin, "-wal"), sibling(target, "-wal")).expect("copy wal");
+        writer.close().await;
+        assert!(
+            std::fs::metadata(sibling(target, "-wal"))
+                .expect("wal")
+                .len()
+                > 0
+        );
+    }
+
+    fn sibling(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        name.into()
+    }
+
+    fn file_names(folder: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// D-10: alte Sicherungen bleiben importierbar, gleich mit welchen
+    /// Zeilenenden ihr Build die Prüfsummen gespeichert hat.
+    #[test]
+    fn sec07_v03_and_v04_backups_are_accepted() {
+        block_on(async {
+            for (release, version) in RELEASES {
+                for case in ["eigene", "vertauscht", "vertauscht mit WAL"] {
+                    let label = format!("{release}, {case}");
+                    let dir = Dir::new("releases");
+                    let origin = dir.file("ursprung.sqlite");
+                    release_database(&origin, version).await;
+                    if case != "eigene" {
+                        flip_checksums(&origin, 1).await;
+                    }
+                    let mut source = origin.clone();
+                    let mut name = "Anna";
+                    if case == "vertauscht mit WAL" {
+                        source = dir.file("quelle.sqlite");
+                        copy_with_hot_wal(&origin, &source).await;
+                        name = "Berta";
+                    } else {
+                        use_wal(&source).await;
+                    }
+                    let before = std::fs::read(&source).expect("read source");
+
+                    let part = stage(&dir, &source, &dir.file("bandcal.sqlite"))
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+
+                    assert!(
+                        std::fs::read(&source).expect("read source") == before,
+                        "{label}: Quelle verändert"
+                    );
+                    let (pool, _) = crate::db::open_and_migrate(&part, false)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: Start: {e:?}"));
+                    let (reached, rows): (i64, String) = sqlx::query_as(
+                        "SELECT (SELECT MAX(version) FROM _sqlx_migrations), \
+                         (SELECT group_concat(name) FROM members) || '|' || \
+                         (SELECT group_concat(title) FROM events) || '|' || \
+                         (SELECT group_concat(title) FROM blockers)",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .expect("rows");
+                    pool.close().await;
+                    assert_eq!(reached, latest(), "{label}");
+                    assert_eq!(rows, format!("{name}|Konzert|Urlaub"), "{label}");
+                    assert_eq!(dir.leftovers(), 0, "{label}");
+                }
+            }
+        });
+    }
+
+    /// D-11: „Übernehmen“ gleicht nichts an und ändert die Datei nie.
+    #[test]
+    fn sec07_adopt_rejects_other_line_endings() {
+        block_on(async {
+            for case in ["alle", "jede zweite", "mit WAL"] {
+                let dir = Dir::new("adopt_zeilenenden");
+                let folder = dir.file("geteilt");
+                std::fs::create_dir(&folder).expect("create dir");
+                let target = folder.join("bandcal.sqlite");
+                let origin = dir.file("ursprung.sqlite");
+                release_database(&origin, RELEASES[1].1).await;
+                flip_checksums(&origin, if case == "jede zweite" { 2 } else { 1 }).await;
+                if case == "mit WAL" {
+                    copy_with_hot_wal(&origin, &target).await;
+                } else {
+                    use_wal(&origin).await;
+                    std::fs::copy(&origin, &target).expect("copy db");
+                }
+                let names = file_names(&folder);
+                let contents = |names: &[String]| -> Vec<Vec<u8>> {
+                    names
+                        .iter()
+                        .map(|name| std::fs::read(folder.join(name)).expect("read"))
+                        .collect()
+                };
+                let before = contents(&names);
+
+                let error = rejection(&dir, &target).await;
+
+                assert!(
+                    error.contains("mit einer anderen Programmfassung angelegt"),
+                    "{case}: {error}"
+                );
+                assert!(
+                    error.contains("„Aus Sicherung wiederherstellen“"),
+                    "{case}: {error}"
+                );
+                assert!(contents(&names) == before, "{case}: Datei verändert");
+                let added: Vec<String> = file_names(&folder)
+                    .into_iter()
+                    .filter(|name| !names.contains(name) && name != "bandcal.sqlite-shm")
+                    .collect();
+                assert!(added.is_empty(), "{case}: neue Dateien {added:?}");
+                assert_eq!(dir.leftovers(), 0);
+            }
+        });
+    }
+
+    /// Eine wirklich andere Migration bekommt auch beim Übernehmen die normale
+    /// Ablehnung und keinen Verweis auf die Wiederherstellung.
+    #[test]
+    fn sec07_adopt_rejects_foreign_checksum_as_foreign() {
+        block_on(async {
+            let dir = Dir::new("adopt_fremd");
+            let path = dir.file("quelle.sqlite");
+            database(&path, &[]).await;
+            flip_checksums(&path, 1).await;
+            let migrator = migrator();
+            let last = migrator.migrations.last().expect("migrations");
+            let changed = checksum_of(last, format!("{}-- geändert", last.sql.as_str()));
+            set_checksum(&path, last.version, changed).await;
+
+            let error = rejection(&dir, &path).await;
+
+            assert!(error.contains("Prüfsumme der Migration"), "{error}");
+            assert!(!error.contains("Programmfassung"), "{error}");
+        });
+    }
+
+    /// Neben der angeglichenen `.part` bleibt nichts liegen, und Nebendateien
+    /// eines abgebrochenen Laufs wirken nicht auf sie.
+    #[test]
+    fn sec07_normalization_leaves_no_sidecars() {
+        block_on(async {
+            for stale in [false, true] {
+                let dir = Dir::new("nebendateien");
+                let folder = dir.file("ziel");
+                std::fs::create_dir(&folder).expect("create dir");
+                let part = folder.join("bandcal.sqlite.part");
+                let source = dir.file("quelle.sqlite");
+                // Gleich viele Seiten wie die Datenbank zum liegenden Journal,
+                // sonst träfe es keine.
+                database(
+                    &source,
+                    &["WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) \
+                       INSERT INTO members (name, email) \
+                       SELECT printf('fri%0300d', i), 'f' || i || '@example.com' FROM c"],
+                )
+                .await;
+                flip_checksums(&source, 1).await;
+                use_wal(&source).await;
+                if stale {
+                    let other = dir.file("anderes.sqlite");
+                    unclean_database(&dir, &other).await;
+                    std::fs::copy(journal_of(&other), journal_of(&part)).expect("stale journal");
+                    std::fs::write(sibling(&part, "-wal"), b"Rest").expect("stale wal");
+                    std::fs::write(sibling(&part, "-shm"), b"Rest").expect("stale shm");
+                }
+
+                stage(&dir, &source, &folder.join("bandcal.sqlite"))
+                    .await
+                    .unwrap_or_else(|e| panic!("Reste={stale}: {e}"));
+
+                assert_eq!(
+                    file_names(&folder),
+                    ["bandcal.sqlite.part"],
+                    "Reste={stale}"
+                );
+                assert_eq!(members_named(&part, "fri").await.expect("count"), 500);
+                assert_eq!(members_named(&part, "").await.expect("count"), 500);
+            }
+        });
+    }
 }
