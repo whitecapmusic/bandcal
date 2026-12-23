@@ -6060,6 +6060,79 @@ mod tests {
         });
     }
 
+    // --- SEC-10 / D-12: Verbindungsadressen nicht über `update_setting` ---
+
+    /// Alle Zeilen einer Tabelle, jede Spalte als `quote()`, damit NULL mitzählt.
+    async fn sec10_dump(pool: &sqlx::SqlitePool, table: &'static str) -> Vec<String> {
+        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT name FROM pragma_table_info('{table}')"
+        )))
+        .fetch_all(pool)
+        .await
+        .expect("columns");
+        assert!(!columns.is_empty(), "{table}");
+        let row: Vec<String> = columns.iter().map(|c| format!("quote({c})")).collect();
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM {table} ORDER BY rowid",
+            row.join(" || ',' || ")
+        )))
+        .fetch_all(pool)
+        .await
+        .expect("rows")
+    }
+
+    async fn sec10_connection_state(pool: &sqlx::SqlitePool) -> Vec<Vec<String>> {
+        let mut state = Vec::new();
+        for table in [
+            "settings",
+            "icloud_event_forwards",
+            "icloud_event_forwards_detached",
+            "caldav_push_log",
+        ] {
+            state.push(sec10_dump(pool, table).await);
+        }
+        state
+    }
+
+    #[test]
+    fn sec10_locked_caldav_keys_are_rejected() {
+        const LOCKED: &str = "Diese Einstellung wird beim Verbinden mit dem Kalender gesetzt \
+                              und lässt sich nicht direkt ändern.";
+        block_on(async {
+            let pool = sc6_connection_pool().await;
+            sc6_exec(
+                &pool,
+                "UPDATE settings SET caldav_calendar_name = 'Band' WHERE id = 1",
+            )
+            .await;
+            let state = int10_state(pool);
+            let before = sec10_connection_state(&state.db).await;
+
+            for (key, valid) in [
+                ("caldav_server_url", "https://p02.example.com"),
+                ("caldav_calendar_path", "/cal2/"),
+                ("caldav_principal_path", "/2/principal/"),
+                ("caldav_calendar_name", "Privat"),
+                ("caldav_blocker_calendar_path", "/block2/"),
+            ] {
+                for value in [valid, "", "https://evil.example/x/"] {
+                    let err = update_setting_guarded(&state, key, value.to_string())
+                        .await
+                        .expect_err(key);
+                    // Der Blocker-Kalender war nie ein Schlüssel von `update_setting`.
+                    if key != "caldav_blocker_calendar_path" {
+                        assert_eq!(err.to_string(), LOCKED, "{key} = {value:?}");
+                    }
+                    assert_eq!(
+                        sec10_connection_state(&state.db).await,
+                        before,
+                        "{key} = {value:?}"
+                    );
+                }
+            }
+        });
+    }
+
     // --- SEC-10 / D-13: der Datenbankordner kommt nur aus dem nativen Dialog ---
 
     const SEC10_CHOOSE_AGAIN: &str = "Bitte wähle den Speicherort erneut aus.";
