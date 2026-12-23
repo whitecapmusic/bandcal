@@ -6011,4 +6011,128 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
         });
     }
+
+    // --- SEC-10 / D-13: der Datenbankordner kommt nur aus dem nativen Dialog ---
+
+    const SEC10_CHOOSE_AGAIN: &str = "Bitte wähle den Speicherort erneut aus.";
+
+    fn sec10_taken(pending: &PendingDbFolder) -> Option<std::path::PathBuf> {
+        match take_pending_db_folder(pending) {
+            Ok(folder) => Some(folder),
+            Err(e) => {
+                assert_eq!(e.to_string(), SEC10_CHOOSE_AGAIN);
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn sec10_pending_folder_is_used_once() {
+        let pending = PendingDbFolder::default();
+        assert_eq!(sec10_taken(&pending), None, "ohne Auswahl");
+
+        let folder = std::path::PathBuf::from("D:/Geteilt/Band");
+        pending.remember(folder.clone());
+        assert_eq!(sec10_taken(&pending), Some(folder));
+        assert_eq!(sec10_taken(&pending), None, "nur einmal");
+    }
+
+    #[test]
+    fn sec10_busy_refusal_keeps_the_folder() {
+        use std::time::Duration;
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let pending = PendingDbFolder::default();
+            let folder = std::path::PathBuf::from("D:/Geteilt/Band");
+            pending.remember(folder.clone());
+            let short = Duration::from_millis(50);
+
+            let sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+            let err = claim_pending_db_folder(acquire_db_replace(&state, short), &pending)
+                .await
+                .expect_err("während eines Syncs muss abgelehnt werden");
+            assert!(err.to_string().contains("Sync"), "{err}");
+            drop(sync);
+
+            // Belegtes Gate: dieselbe Ablehnung wie bei einem laufenden Versand.
+            let db_use = crate::guards::enter_db_use().await;
+            claim_pending_db_folder(acquire_db_replace(&state, short), &pending)
+                .await
+                .expect_err("während eines Versands muss abgelehnt werden");
+            drop(db_use);
+
+            let (_guards, claimed) = claim_pending_db_folder(
+                acquire_db_replace(&state, Duration::from_secs(30)),
+                &pending,
+            )
+            .await
+            .expect("der Ordner muss beide Ablehnungen überstehen");
+            assert_eq!(claimed, folder);
+            assert_eq!(sec10_taken(&pending), None, "danach verbraucht");
+        });
+    }
+
+    #[test]
+    fn sec10_new_choice_replaces_old() {
+        let pending = PendingDbFolder::default();
+        pending.remember("D:/alt".into());
+        pending.remember("D:/neu".into());
+        assert_eq!(sec10_taken(&pending), Some("D:/neu".into()));
+
+        pending.remember("D:/alt".into());
+        pending.clear();
+        assert_eq!(sec10_taken(&pending), None);
+
+        // Der Dialogweg braucht ein AppHandle: Reihenfolge per Quelltext.
+        let src = production_source();
+        let fns = functions(&src);
+        let flat = compact(body_of(&fns, "change_db_path"));
+        let at = |needle: &str| {
+            flat.find(needle)
+                .unwrap_or_else(|| panic!("change_db_path: {needle} fehlt"))
+        };
+        assert!(at("pending.clear();") < at("blocking_pick_folder()"));
+        assert_eq!(flat.matches("pending.remember(").count(), 1);
+        // Gemerkt wird nur im Konfliktfall.
+        at("ifnew_db_path.exists(){pending.remember(folder.clone());returnOk(Some(");
+    }
+
+    #[test]
+    fn sec10_apply_takes_no_path() {
+        let src = production_source();
+        let fns = functions(&src);
+        let flat = compact(body_of(&fns, "apply_db_path_change"));
+        let at = |needle: &str| {
+            flat.find(needle)
+                .unwrap_or_else(|| panic!("apply_db_path_change: {needle} fehlt"))
+        };
+
+        assert_eq!(
+            &flat[at("(") + 1..at(")->Result<()>")],
+            "app_handle:tauri::AppHandle,state:State<'_,AppState>,\
+             pending:State<'_,PendingDbFolder>,action:String,"
+        );
+
+        // Unbekannte Aktion zuerst, dann Sperren, dann der Merker. `_guards`
+        // hält die Sperren bis zum Funktionsende.
+        let claim = at("let(_guards,folder)=claim_pending_db_folder(\
+             acquire_db_replace(&state,DB_REPLACE_LOCK_WAIT),&pending");
+        assert!(at("\"adopt\"|\"overwrite\"") < claim);
+        assert!(
+            !flat[..claim].contains("pending."),
+            "Merker vor dem Guard angefasst"
+        );
+        assert_eq!(flat.matches("pending.").count(), 0);
+        assert!(!flat.contains("take_pending_db_folder("));
+
+        let helper = compact(body_of(&fns, "claim_pending_db_folder"));
+        let guard = helper.find("guard.await?").expect("Helfer wartet nicht");
+        let take = helper
+            .find("take_pending_db_folder(")
+            .expect("Helfer nimmt nicht");
+        assert!(guard < take, "erst die Sperren, dann der Merker");
+
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("app.manage(commands::settings::PendingDbFolder::default());"));
+    }
 }
