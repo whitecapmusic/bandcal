@@ -40,10 +40,6 @@ export function settingsPatchFor(key: SettingKey, value: string): Partial<Settin
     case 'smtp_encryption':
     case 'caldav_url':
     case 'caldav_username':
-    case 'caldav_calendar_path':
-    case 'caldav_calendar_name':
-    case 'caldav_server_url':
-    case 'caldav_principal_path':
     case 'enabled_event_types':
       return { [key]: value };
     default: {

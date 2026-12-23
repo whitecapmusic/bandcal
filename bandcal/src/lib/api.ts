@@ -28,10 +28,6 @@ export type SettingKey =
   | 'caldav_url'
   | 'caldav_username'
   | 'caldav_password'
-  | 'caldav_calendar_path'
-  | 'caldav_calendar_name'
-  | 'caldav_server_url'
-  | 'caldav_principal_path'
   | 'caldav_last_test_at'
   | 'caldav_last_test_ok'
   | 'caldav_connected'
@@ -589,11 +585,13 @@ export const api = {
   getDbPath: () => invoke<DbPathInfo>('get_db_path'),
   // PERS-06: returns null on success (change applied, app restarts) or a
   // structured conflict { folder } if the target already has a bandcal.sqlite
-  // -- the caller must then resolve it via applyDbPathChange(folder, action)
+  // -- the caller must then resolve it via applyDbPathChange(action)
   // instead of re-calling changeDbPath (which would re-open the folder picker).
+  // D-13: the backend remembers the chosen folder and uses it once; `folder`
+  // in the result is for display only.
   changeDbPath: () => invoke<{ folder: string } | null>('change_db_path'),
-  applyDbPathChange: (folder: string, action: 'adopt' | 'overwrite') =>
-    invoke<void>('apply_db_path_change', { folder, action }),
+  applyDbPathChange: (action: 'adopt' | 'overwrite') =>
+    invoke<void>('apply_db_path_change', { action }),
   resetDbPath: () => invoke('reset_db_path'),
   /** PERS-10/D-23/D-25: at most 3 newest automatic import backups, plus
    *  where they live and whether the running DB is at a custom path. */

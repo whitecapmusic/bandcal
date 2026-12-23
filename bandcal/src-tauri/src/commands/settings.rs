@@ -1,7 +1,6 @@
 use crate::{
     commands::caldav::{
-        log_account_change, normalize_principal, normalize_stored_account_conn,
-        reset_for_account_change_conn,
+        log_account_change, normalize_stored_account_conn, reset_for_account_change_conn,
     },
     db::AppState,
     error::{AppError, Result},
@@ -579,13 +578,6 @@ pub(crate) async fn update_setting_guarded(
 /// dem Push-Log des alten Kontos. `key` muss aus den Identitäts-Armen von
 /// [`update_setting_inner`] stammen; Prüfungen wie HTTPS laufen davor.
 async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) -> Result<()> {
-    let is_principal = key == "caldav_principal_path";
-    let value = if is_principal {
-        normalize_principal(&value)
-    } else {
-        value
-    };
-
     let mut tx = db.begin().await?;
     // Der erste Zugriff schreibt, damit die Transaktion nicht zwischen Lesen und
     // Schreiben an einem anderen Schreiber scheitert.
@@ -602,11 +594,7 @@ async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) 
         .await?;
     normalize_stored_account_conn(&mut tx, &principal).await?;
 
-    let changed = if is_principal {
-        normalize_principal(&current) != value
-    } else {
-        current != value
-    };
+    let changed = current != value;
     let connected = connected == 1 || !principal.is_empty();
     let discarded = if changed && connected {
         Some(reset_for_account_change_conn(&mut tx).await?)
@@ -641,6 +629,18 @@ pub(crate) async fn update_setting_inner(
     log::info!("Einstellung geaendert: {}", key);
 
     match key {
+        // D-12: Adressen und Kalendername setzen nur Verbinden und Auswählen,
+        // sonst ließen sich Zugangsdaten an deren Prüfungen vorbei umleiten.
+        "caldav_server_url"
+        | "caldav_calendar_path"
+        | "caldav_principal_path"
+        | "caldav_calendar_name" => {
+            return Err(AppError::Other(
+                "Diese Einstellung wird beim Verbinden mit dem Kalender gesetzt und lässt sich \
+                 nicht direkt ändern."
+                    .to_string(),
+            ));
+        }
         // CRED-01/D-12: password fields MUST NOT go through the generic
         // unvalidated-text arm below -- every save on this key must write a
         // DPAPI ciphertext, never plaintext (RESEARCH.md Pitfall 6). D-11a:
@@ -727,8 +727,8 @@ pub(crate) async fn update_setting_inner(
             write_caldav_identity(db, key, value).await?;
         }
 
-        // Diese Schlüssel kennzeichnen wie `caldav_url` das Konto.
-        "caldav_username" | "caldav_server_url" | "caldav_principal_path" => {
+        // Der Benutzername kennzeichnet wie `caldav_url` das Konto.
+        "caldav_username" => {
             write_caldav_identity(db, key, value).await?;
         }
 
@@ -740,8 +740,6 @@ pub(crate) async fn update_setting_inner(
         | "band_name"
         | "band_logo"
         | "smtp_user"
-        | "caldav_calendar_path"
-        | "caldav_calendar_name"
         | "enabled_event_types" => {
             // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1822,6 +1820,47 @@ async fn finish_db_path_change(
     app_handle.restart();
 }
 
+/// D-13: der Ordner, den der Nutzer zuletzt im nativen Dialog von
+/// [`change_db_path`] gewählt hat. Die Oberfläche kann keinen Pfad vorgeben.
+#[derive(Default)]
+pub struct PendingDbFolder(std::sync::Mutex<Option<std::path::PathBuf>>);
+
+impl PendingDbFolder {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<std::path::PathBuf>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn remember(&self, folder: std::path::PathBuf) {
+        *self.slot() = Some(folder);
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.slot() = None;
+    }
+}
+
+/// Entnimmt den gemerkten Ordner; er gilt genau einmal.
+pub(crate) fn take_pending_db_folder(pending: &PendingDbFolder) -> Result<std::path::PathBuf> {
+    pending
+        .slot()
+        .take()
+        .ok_or_else(|| AppError::Other("Bitte wähle den Speicherort erneut aus.".to_string()))
+}
+
+/// Erst die Sperren, dann der Merker: lehnt `guard` ab (Sync oder Versand
+/// läuft), bleibt der Ordner erhalten. `guard` kommt vom Aufrufer, damit der
+/// Command seinen Guard sichtbar selbst nimmt.
+pub(crate) async fn claim_pending_db_folder<G>(
+    guard: impl std::future::Future<Output = Result<G>>,
+    pending: &PendingDbFolder,
+) -> Result<(G, std::path::PathBuf)> {
+    let guards = guard.await?;
+    let folder = take_pending_db_folder(pending)?;
+    Ok((guards, folder))
+}
+
 /// Change the database storage location.
 /// Opens a native folder picker, validates write access, then either applies
 /// the change directly (no conflict) or returns a structured `DbPathConflict`
@@ -1831,8 +1870,12 @@ async fn finish_db_path_change(
 pub async fn change_db_path(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
+    pending: State<'_, PendingDbFolder>,
 ) -> Result<Option<DbPathConflict>> {
     use tauri_plugin_dialog::DialogExt;
+
+    // D-13: eine neue Wahl verwirft die alte, auch wenn sie abgebrochen wird.
+    pending.clear();
 
     // Open native folder picker (Rust-side, consistent with export/import pattern)
     let folder = app_handle
@@ -1866,6 +1909,7 @@ pub async fn change_db_path(
     // instead of mutating anything -- the frontend must re-call with an
     // explicit decision via apply_db_path_change.
     if new_db_path.exists() {
+        pending.remember(folder.clone());
         return Ok(Some(DbPathConflict {
             folder: folder.to_string_lossy().to_string(),
         }));
@@ -1883,7 +1927,8 @@ pub async fn change_db_path(
 
 /// Applies the user's explicit decision after `change_db_path` returned a
 /// `DbPathConflict` (Landmine L-4: the folder picker already ran once in
-/// `change_db_path` and must not be re-opened).
+/// `change_db_path` and must not be re-opened). D-13: the folder comes only
+/// from [`PendingDbFolder`], never from the webview, and is used once.
 ///
 /// - `"adopt"` (D-04): the existing target DB AND the current DB at the old
 ///   path are left untouched -- only the config is repointed at the existing
@@ -1902,12 +1947,10 @@ pub async fn change_db_path(
 pub async fn apply_db_path_change(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
-    folder: String,
+    pending: State<'_, PendingDbFolder>,
     action: String,
 ) -> Result<()> {
     use tauri::Manager;
-
-    let new_db_path = std::path::PathBuf::from(&folder).join("bandcal.sqlite");
 
     // Eine unbekannte Aktion wird abgelehnt, ohne Sperren zu nehmen.
     if !matches!(action.as_str(), "adopt" | "overwrite") {
@@ -1915,7 +1958,10 @@ pub async fn apply_db_path_change(
     }
 
     // D-01/D-05: vor beiden Zweigen, auch `adopt` startet ohne `close()` neu.
-    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+    // D-13: der Ordner wird erst unter den Sperren verbraucht.
+    let (_guards, folder) =
+        claim_pending_db_folder(acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT), &pending).await?;
+    let new_db_path = folder.join("bandcal.sqlite");
 
     match action.as_str() {
         "adopt" => {
@@ -4479,19 +4525,13 @@ mod tests {
     // --- INT-11 / D-12 / D-36: Kontowechsel über update_setting ---
 
     /// (Schlüssel, gespeicherter Wert, neuer Wert)
-    const SC6_IDENTITY: [(&str, &str, &str); 4] = [
+    const SC6_IDENTITY: [(&str, &str, &str); 2] = [
         ("caldav_username", "band@example.com", "neu@example.com"),
         (
             "caldav_url",
             "https://dav.example.com",
             "https://dav.example.org",
         ),
-        (
-            "caldav_server_url",
-            "https://p01.example.com",
-            "https://p02.example.com",
-        ),
-        ("caldav_principal_path", "/1/principal/", "/2/principal/"),
     ];
 
     async fn sc6_exec(pool: &sqlx::SqlitePool, sql: &'static str) {
@@ -4592,9 +4632,7 @@ mod tests {
                     assert_eq!(sc6_column(&pool, "caldav_blocker_calendar_path").await, "");
                     assert_eq!(sc6_counts(&pool).await, (0, 0), "{key} {half:?}");
                     assert_eq!(sc6_detached(&pool).await, vec![(10, account)], "{key}");
-                    if key != "caldav_principal_path" {
-                        assert_eq!(sc6_column(&pool, "caldav_principal_path").await, "");
-                    }
+                    assert_eq!(sc6_column(&pool, "caldav_principal_path").await, "");
                 }
             }
         });
@@ -4611,7 +4649,8 @@ mod tests {
                 sc6_assert_kept(&pool, key).await;
             }
 
-            // Andere Schreibweise desselben Principals, auch fuer gemerkte Zeilen.
+            // Gemerkte Zeilen in alter Schreibweise des Principals werden beim
+            // Speichern mit umgeschrieben, ohne dass das als Wechsel zaehlt.
             let pool = sc6_connection_pool().await;
             sc6_exec(
                 &pool,
@@ -4626,20 +4665,12 @@ mod tests {
             )
             .await;
 
-            update_setting_inner(
-                &pool,
-                "caldav_principal_path",
-                "https://p01.example.com/1/principal".to_string(),
-            )
-            .await
-            .expect("same principal");
+            update_setting_inner(&pool, "caldav_username", "band@example.com".to_string())
+                .await
+                .expect("same username");
 
             assert_eq!(sc6_column(&pool, "caldav_connected").await, "1");
             assert_eq!(sc6_counts(&pool).await, (1, 1));
-            assert_eq!(
-                sc6_column(&pool, "caldav_principal_path").await,
-                "/1/principal/"
-            );
             assert_eq!(
                 sc6_detached(&pool).await,
                 vec![(10, Some("/1/principal/".to_string()))]
@@ -6010,5 +6041,201 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&root);
         });
+    }
+
+    // --- SEC-10 / D-12: Verbindungsadressen nicht über `update_setting` ---
+
+    /// Alle Zeilen einer Tabelle, jede Spalte als `quote()`, damit NULL mitzählt.
+    async fn sec10_dump(pool: &sqlx::SqlitePool, table: &'static str) -> Vec<String> {
+        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT name FROM pragma_table_info('{table}')"
+        )))
+        .fetch_all(pool)
+        .await
+        .expect("columns");
+        assert!(!columns.is_empty(), "{table}");
+        let row: Vec<String> = columns.iter().map(|c| format!("quote({c})")).collect();
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM {table} ORDER BY rowid",
+            row.join(" || ',' || ")
+        )))
+        .fetch_all(pool)
+        .await
+        .expect("rows")
+    }
+
+    async fn sec10_connection_state(pool: &sqlx::SqlitePool) -> Vec<Vec<String>> {
+        let mut state = Vec::new();
+        for table in [
+            "settings",
+            "icloud_event_forwards",
+            "icloud_event_forwards_detached",
+            "caldav_push_log",
+        ] {
+            state.push(sec10_dump(pool, table).await);
+        }
+        state
+    }
+
+    #[test]
+    fn sec10_locked_caldav_keys_are_rejected() {
+        const LOCKED: &str = "Diese Einstellung wird beim Verbinden mit dem Kalender gesetzt \
+                              und lässt sich nicht direkt ändern.";
+        block_on(async {
+            let pool = sc6_connection_pool().await;
+            sc6_exec(
+                &pool,
+                "UPDATE settings SET caldav_calendar_name = 'Band' WHERE id = 1",
+            )
+            .await;
+            let state = int10_state(pool);
+            let before = sec10_connection_state(&state.db).await;
+
+            for (key, valid) in [
+                ("caldav_server_url", "https://p02.example.com"),
+                ("caldav_calendar_path", "/cal2/"),
+                ("caldav_principal_path", "/2/principal/"),
+                ("caldav_calendar_name", "Privat"),
+                ("caldav_blocker_calendar_path", "/block2/"),
+            ] {
+                for value in [valid, "", "https://evil.example/x/"] {
+                    let err = update_setting_guarded(&state, key, value.to_string())
+                        .await
+                        .expect_err(key);
+                    // Der Blocker-Kalender war nie ein Schlüssel von `update_setting`.
+                    if key != "caldav_blocker_calendar_path" {
+                        assert_eq!(err.to_string(), LOCKED, "{key} = {value:?}");
+                    }
+                    assert_eq!(
+                        sec10_connection_state(&state.db).await,
+                        before,
+                        "{key} = {value:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    // --- SEC-10 / D-13: der Datenbankordner kommt nur aus dem nativen Dialog ---
+
+    const SEC10_CHOOSE_AGAIN: &str = "Bitte wähle den Speicherort erneut aus.";
+
+    fn sec10_taken(pending: &PendingDbFolder) -> Option<std::path::PathBuf> {
+        match take_pending_db_folder(pending) {
+            Ok(folder) => Some(folder),
+            Err(e) => {
+                assert_eq!(e.to_string(), SEC10_CHOOSE_AGAIN);
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn sec10_pending_folder_is_used_once() {
+        let pending = PendingDbFolder::default();
+        assert_eq!(sec10_taken(&pending), None, "ohne Auswahl");
+
+        let folder = std::path::PathBuf::from("D:/Geteilt/Band");
+        pending.remember(folder.clone());
+        assert_eq!(sec10_taken(&pending), Some(folder));
+        assert_eq!(sec10_taken(&pending), None, "nur einmal");
+    }
+
+    #[test]
+    fn sec10_busy_refusal_keeps_the_folder() {
+        use std::time::Duration;
+        block_on(async {
+            let state = int10_state(mem_pool().await);
+            let pending = PendingDbFolder::default();
+            let folder = std::path::PathBuf::from("D:/Geteilt/Band");
+            pending.remember(folder.clone());
+            let short = Duration::from_millis(50);
+
+            let sync = state.try_begin_cancellable().expect("Sync-Lock frei");
+            let err = claim_pending_db_folder(acquire_db_replace(&state, short), &pending)
+                .await
+                .expect_err("während eines Syncs muss abgelehnt werden");
+            assert!(err.to_string().contains("Sync"), "{err}");
+            drop(sync);
+
+            // Belegtes Gate: dieselbe Ablehnung wie bei einem laufenden Versand.
+            let db_use = crate::guards::enter_db_use().await;
+            claim_pending_db_folder(acquire_db_replace(&state, short), &pending)
+                .await
+                .expect_err("während eines Versands muss abgelehnt werden");
+            drop(db_use);
+
+            let (_guards, claimed) = claim_pending_db_folder(
+                acquire_db_replace(&state, Duration::from_secs(30)),
+                &pending,
+            )
+            .await
+            .expect("der Ordner muss beide Ablehnungen überstehen");
+            assert_eq!(claimed, folder);
+            assert_eq!(sec10_taken(&pending), None, "danach verbraucht");
+        });
+    }
+
+    #[test]
+    fn sec10_new_choice_replaces_old() {
+        let pending = PendingDbFolder::default();
+        pending.remember("D:/alt".into());
+        pending.remember("D:/neu".into());
+        assert_eq!(sec10_taken(&pending), Some("D:/neu".into()));
+
+        pending.remember("D:/alt".into());
+        pending.clear();
+        assert_eq!(sec10_taken(&pending), None);
+
+        // Der Dialogweg braucht ein AppHandle: Reihenfolge per Quelltext.
+        let src = production_source();
+        let fns = functions(&src);
+        let flat = compact(body_of(&fns, "change_db_path"));
+        let at = |needle: &str| {
+            flat.find(needle)
+                .unwrap_or_else(|| panic!("change_db_path: {needle} fehlt"))
+        };
+        assert!(at("pending.clear();") < at("blocking_pick_folder()"));
+        assert_eq!(flat.matches("pending.remember(").count(), 1);
+        // Gemerkt wird nur im Konfliktfall.
+        at("ifnew_db_path.exists(){pending.remember(folder.clone());returnOk(Some(");
+    }
+
+    #[test]
+    fn sec10_apply_takes_no_path() {
+        let src = production_source();
+        let fns = functions(&src);
+        let flat = compact(body_of(&fns, "apply_db_path_change"));
+        let at = |needle: &str| {
+            flat.find(needle)
+                .unwrap_or_else(|| panic!("apply_db_path_change: {needle} fehlt"))
+        };
+
+        assert_eq!(
+            &flat[at("(") + 1..at(")->Result<()>")],
+            "app_handle:tauri::AppHandle,state:State<'_,AppState>,\
+             pending:State<'_,PendingDbFolder>,action:String,"
+        );
+
+        // Unbekannte Aktion zuerst, dann Sperren, dann der Merker. `_guards`
+        // hält die Sperren bis zum Funktionsende.
+        let claim = at("let(_guards,folder)=claim_pending_db_folder(\
+             acquire_db_replace(&state,DB_REPLACE_LOCK_WAIT),&pending");
+        assert!(at("\"adopt\"|\"overwrite\"") < claim);
+        assert!(
+            !flat.contains("pending."),
+            "Merker am Helfer vorbei angefasst"
+        );
+        assert!(!flat.contains("take_pending_db_folder("));
+
+        let helper = compact(body_of(&fns, "claim_pending_db_folder"));
+        let guard = helper.find("guard.await?").expect("Helfer wartet nicht");
+        let take = helper
+            .find("take_pending_db_folder(")
+            .expect("Helfer nimmt nicht");
+        assert!(guard < take, "erst die Sperren, dann der Merker");
+
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains("app.manage(commands::settings::PendingDbFolder::default());"));
     }
 }
