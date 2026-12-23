@@ -916,8 +916,6 @@ pub(crate) async fn send_test_email_inner(
 ) -> Result<String> {
     log::info!("Test-E-Mail senden an {}", recipient);
 
-    use lettre::AsyncTransport;
-
     let settings = get_settings_inner(db).await?;
 
     // Validate required fields before attempting connection
@@ -948,7 +946,10 @@ pub(crate) async fn send_test_email_inner(
     // writes the settings row.
     let mailer = crate::commands::mail::build_mailer(&settings)?;
 
-    mailer.send(email).await?;
+    // SEC-13: derselbe Weg mit Zeitlimits wie beim Versand. Erst der Test, damit
+    // ein stummer Server nie als "möglicherweise angekommen" gemeldet wird.
+    mailer.test_connection().await?;
+    mailer.deliver(email).await?;
 
     Ok(format!(
         "Test-E-Mail von {} an {} gesendet ({}://{}:{})",

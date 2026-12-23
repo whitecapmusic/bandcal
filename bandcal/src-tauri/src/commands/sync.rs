@@ -596,11 +596,11 @@ pub(crate) async fn full_sync_inner(
     // M12: EIN SMTP-Transport fuer den gesamten Lauf statt eines Handschlags
     // pro Event. Graceful fallback: bei fehlendem/nicht erreichbarem SMTP wird
     // None an die _inner-Fns gereicht, die dann pro Event selbst auf-/testen.
-    let shared_mailer: Option<lettre::AsyncSmtpTransport<lettre::Tokio1Executor>> =
+    let shared_mailer: Option<crate::commands::mail::TimedMailer> =
         match crate::commands::mail::build_mailer_from_db(db).await {
             Ok(m) => match m.test_connection().await {
-                Ok(true) => Some(m),
-                _ => {
+                Ok(()) => Some(m),
+                Err(_) => {
                     log::warn!(
                         "full_sync: SMTP nicht erreichbar – Pro-Event-Verbindungsaufbau als Fallback"
                     );
