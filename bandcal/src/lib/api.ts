@@ -590,9 +590,10 @@ export const api = {
   sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
   getResetFiles: () => invoke<ResetFiles>('get_reset_files'),
-  /** D-15: `deleteCustomDb` ist Default AUS; nur bei `true` wird eine
-   *  Custom-DB mitgelöscht (Rust-Parameter `delete_custom_db`, camelCase
-   *  Tauri-Auto-Konvertierung).
+  /** D-15/D-18: `deleteCustomDb` ist Default AUS; nur bei `true` werden eine
+   *  Custom-DB und die Sicherungen daneben mitgelöscht (Rust-Parameter
+   *  `delete_custom_db`, camelCase Tauri-Auto-Konvertierung). Bei Erfolg nennt
+   *  das Ergebnis, was sich nicht löschen ließ.
    *  CR-01/D-16/D-20a: lehnt mit einem `FactoryResetError`-Objekt ab (nicht
    *  mehr mit einem rohen String) -- `poolClosed` entscheidet, ob der
    *  Aufrufer einen Neustart erzwingen muss (siehe `isFactoryResetError`). */
