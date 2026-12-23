@@ -1,9 +1,12 @@
 //! File-based logging system for BandCal.
 //!
-//! Writes `bandcal.log` next to the installed executable.
-//! Uses `fern` + `log` crates for structured, filtered output.
+//! Writes `bandcal.log` to `logs` inside the app data directory, which is
+//! writable for every user, also with an installation for all users. Every line
+//! passes through [`redact`]. Uses `fern` + `log` crates.
 //! Implements basic log rotation: if the log exceeds 5 MB at startup,
 //! it is renamed to `bandcal.log.old` and a fresh file is created.
+//! Older versions wrote next to the executable; those two files are deleted as
+//! soon as the new log is open.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,28 +15,65 @@ use std::sync::OnceLock;
 /// Maximum log file size before rotation (5 MB).
 const MAX_LOG_SIZE: u64 = 5 * 1024 * 1024;
 
-/// Determine the directory where the log file should be written.
-///
-/// Uses `std::env::current_exe()` to find the running executable,
-/// then resolves its parent directory.  Falls back to the current
-/// working directory if the exe path cannot be resolved (e.g. dev mode).
+const LOG_NAME: &str = "bandcal.log";
+const OLD_LOG_NAME: &str = "bandcal.log.old";
+
+/// Log-Ordner dieses Prozesses, gesetzt beim Start.
+static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Der Ordner des Logs. Ließ er sich beim Start nicht ermitteln, der Ordner der
+/// EXE bzw. das Arbeitsverzeichnis, nur damit die Dialoge einen Pfad nennen.
 pub(crate) fn log_directory() -> PathBuf {
+    LOG_DIR.get().cloned().unwrap_or_else(|| {
+        exe_directory()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    })
+}
+
+fn exe_directory() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+/// Derselbe Ordner wie Tauris `app_data_dir()`, schon vor dem Builder.
+fn data_directory(identifier: &str) -> Option<PathBuf> {
+    dirs::data_dir().map(|dir| dir.join(identifier))
+}
+
+fn log_dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("logs")
 }
 
 /// Rotate the log file if it exceeds `MAX_LOG_SIZE`.
 ///
 /// Renames `bandcal.log` to `bandcal.log.old` (overwriting any previous
 /// `.old` file), keeping at most ~10 MB of logs on disk.
-fn rotate_if_needed(log_path: &PathBuf) {
+fn rotate_if_needed(log_path: &Path) {
     if let Ok(meta) = fs::metadata(log_path) {
         if meta.len() > MAX_LOG_SIZE {
-            let old_path = log_path.with_extension("log.old");
-            let _ = fs::rename(log_path, old_path);
+            let _ = fs::rename(log_path, log_path.with_file_name(OLD_LOG_NAME));
         }
+    }
+}
+
+/// Löscht die beiden Logs früherer Versionen neben der EXE (D-17), nur diese
+/// Namen und nur normale Dateien. Fehlende Rechte sind kein Fehler.
+///
+/// Der Aufrufer muss ausschließen, dass `exe_dir` der heutige Log-Ordner ist.
+pub(crate) fn remove_legacy_logs(exe_dir: &Path) {
+    for name in [LOG_NAME, OLD_LOG_NAME] {
+        let path = exe_dir.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn same_directory(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -283,59 +323,57 @@ pub(crate) fn log_dispatch(
         .chain(ausgabe)
 }
 
-/// Stub (rot).
-#[allow(dead_code)]
-fn data_directory(_identifier: &str) -> Option<PathBuf> {
-    None
-}
-
-/// Stub (rot).
-#[allow(dead_code)]
-fn log_dir_in(data_dir: &Path) -> PathBuf {
-    data_dir.to_path_buf()
-}
-
-/// Stub (rot).
-#[allow(dead_code)]
-pub(crate) fn remove_legacy_logs(_exe_dir: &Path) {}
-
-/// Stub (rot).
-#[allow(dead_code)]
+/// Öffnet das Log unter `data_dir/logs` und räumt erst danach die alten Logs
+/// in `exe_dir` weg. Der Ordner steht auch bei einem Fehler in `log_dir_slot`,
+/// damit die Dialoge den richtigen Ort nennen (D-16).
+///
+/// Setzt keinen globalen Logger und fasst nur die übergebenen Ordner an.
 pub(crate) fn open_app_log(
-    _data_dir: &Path,
-    _exe_dir: &Path,
-    _log_dir_slot: &OnceLock<PathBuf>,
+    data_dir: &Path,
+    exe_dir: &Path,
+    log_dir_slot: &OnceLock<PathBuf>,
 ) -> Result<fern::Dispatch, String> {
-    Err("noch nicht umgesetzt".to_string())
+    let log_dir = log_dir_in(data_dir);
+    // Nur der erste Aufruf zählt; im Betrieb gibt es genau einen.
+    let _ = log_dir_slot.set(log_dir.clone());
+    let log_path = log_dir.join(LOG_NAME);
+    let failed = |e: std::io::Error| {
+        format!(
+            "Log-Datei konnte nicht geöffnet werden: {} (Pfad: {})",
+            e,
+            log_path.display()
+        )
+    };
+
+    fs::create_dir_all(&log_dir).map_err(failed)?;
+    rotate_if_needed(&log_path);
+    let log_file = fern::log_file(&log_path).map_err(failed)?;
+
+    if !same_directory(exe_dir, &log_dir) {
+        remove_legacy_logs(exe_dir);
+    }
+
+    Ok(log_dispatch(app_level(cfg!(debug_assertions)), log_file))
 }
 
 /// Initialize the logging system.
 ///
-/// - Writes to `bandcal.log` next to the executable (append mode).
+/// - Writes to `logs/bandcal.log` in the app data directory of `identifier`
+///   (append mode).
 /// - In debug builds, also writes to stdout.
-/// - Filters: `bandcal_lib` crate at DEBUG, everything else at WARN.
+/// - Filters: `bandcal_lib` at INFO (debug builds: DEBUG), everything else WARN.
 /// - Format: `[YYYY-MM-DD HH:MM:SS][LEVEL][module] message`
 ///
 /// Returns `Ok(())` on success.  On failure, returns an error string
 /// so `lib.rs` can `eprintln!` it without crashing.
-pub fn init_logging() -> Result<(), String> {
-    let log_dir = log_directory();
-    let log_path = log_dir.join("bandcal.log");
-
-    // Rotate before opening
-    rotate_if_needed(&log_path);
-
-    // Open log file in append mode
-    let log_file = fern::log_file(&log_path).map_err(|e| {
-        format!(
-            "Log-Datei konnte nicht geoeffnet werden: {} (Pfad: {})",
-            e,
-            log_path.display()
-        )
-    })?;
+pub fn init_logging(identifier: &str) -> Result<(), String> {
+    let data_dir = data_directory(identifier)
+        .ok_or_else(|| "App-Datenordner konnte nicht ermittelt werden".to_string())?;
+    // Ohne EXE-Ordner nichts löschen: der Log-Ordner selbst zählt als „gleich“.
+    let exe_dir = exe_directory().unwrap_or_else(|| log_dir_in(&data_dir));
 
     #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-    let mut dispatch = log_dispatch(app_level(cfg!(debug_assertions)), log_file);
+    let mut dispatch = open_app_log(&data_dir, &exe_dir, &LOG_DIR)?;
 
     // In debug builds, also log to stdout
     #[cfg(debug_assertions)]
@@ -347,7 +385,10 @@ pub fn init_logging() -> Result<(), String> {
         .apply()
         .map_err(|e| format!("Logging konnte nicht initialisiert werden: {}", e))?;
 
-    log::info!("BandCal gestartet -- Log-Datei: {}", log_path.display());
+    log::info!(
+        "BandCal gestartet -- Log-Datei: {}",
+        log_directory().join(LOG_NAME).display()
+    );
 
     Ok(())
 }

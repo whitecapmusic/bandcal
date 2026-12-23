@@ -122,9 +122,13 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Der Kontext nur einmal: er liefert die Kennung für den Log-Ordner und geht
+    // am Ende an `run`.
+    let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+
     // Initialize logging as the very first thing -- before Tauri builder.
     // If logging init fails, print to stderr but do NOT prevent app startup.
-    if let Err(e) = logging::init_logging() {
+    if let Err(e) = logging::init_logging(&context.config().identifier) {
         eprintln!("Logging konnte nicht initialisiert werden: {}", e);
     }
 
@@ -380,7 +384,7 @@ pub fn run() {
             commands::startup::get_startup_status,
             commands::startup::ack_credential_warning,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
     {
         log::error!("BandCal konnte nicht gestartet werden: {}", e);
         let log_path = native_dialog::log_file_path();
