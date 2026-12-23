@@ -3633,8 +3633,11 @@ mod tests {
         std::fs::write(&db, b"db").expect("write db");
         std::fs::write(&wal, b"wal").expect("write wal");
         std::fs::write(&shm, b"shm").expect("write shm");
+        let journal = dir.join("bandcal.sqlite-journal");
+        std::fs::write(&journal, b"journal").expect("write journal");
 
         remove_wal_shm_siblings(&db);
+        assert!(!journal.exists(), "-journal sibling must be removed");
 
         assert!(!wal.exists(), "-wal sibling must be removed");
         assert!(!shm.exists(), "-shm sibling must be removed");

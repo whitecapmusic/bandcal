@@ -1080,6 +1080,261 @@ mod tests {
         });
     }
 
+    fn journal_of(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push("-journal");
+        name.into()
+    }
+
+    /// Anzahl der Mitglieder, deren Name so beginnt.
+    async fn members_named(path: &Path, prefix: &str) -> sqlx::Result<i64> {
+        let pool = open(path).await;
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE name LIKE ? || '%'")
+            .bind(prefix)
+            .fetch_one(&pool)
+            .await;
+        pool.close().await;
+        count
+    }
+
+    /// Kopiert Datenbank und Journal gemeinsam; was beim Öffnen der Kopie
+    /// passiert, zeigt, was SQLite mit dem Paar machen würde.
+    fn copy_pair(dir: &Dir, database: &Path) -> PathBuf {
+        let copy = dir.file(&format!("paar_{}.sqlite", uuid::Uuid::new_v4()));
+        std::fs::copy(database, &copy).expect("copy db");
+        std::fs::copy(journal_of(database), journal_of(&copy)).expect("copy journal");
+        copy
+    }
+
+    /// Legt unter `target` eine Datenbank mit heißem Journal ab, wie ein Absturz
+    /// im DELETE-Modus sie hinterlässt: die Hauptdatei trägt schon Teile von
+    /// „neu“, bestätigt ist nur „alt“.
+    async fn unclean_database(dir: &Dir, target: &Path) {
+        let origin = dir.file(&format!("ursprung_{}.sqlite", uuid::Uuid::new_v4()));
+        database(
+            &origin,
+            &[
+                "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) \
+               INSERT INTO members (name, email) \
+               SELECT printf('alt%0300d', i), 'm' || i || '@example.com' FROM c",
+            ],
+        )
+        .await;
+        let committed = std::fs::read(&origin).expect("read origin");
+
+        let pool = open(&origin).await;
+        let mut writer = pool.acquire().await.expect("connection");
+        // Gleich lange Werte: auch halb geschrieben bleibt die Struktur gültig.
+        for statement in [
+            "PRAGMA journal_mode = DELETE",
+            "PRAGMA cache_size = 1",
+            "BEGIN",
+            "UPDATE members SET name = 'neu' || substr(name, 4)",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut *writer)
+                .await
+                .expect(statement);
+        }
+        std::fs::copy(&origin, target).expect("copy db");
+        std::fs::copy(journal_of(&origin), journal_of(target)).expect("copy journal");
+        sqlx::query("ROLLBACK")
+            .execute(&mut *writer)
+            .await
+            .expect("rollback");
+        drop(writer);
+        pool.close().await;
+
+        assert!(
+            std::fs::read(target).expect("read target") != committed,
+            "Hauptdatei noch unberührt"
+        );
+        let journal = std::fs::read(journal_of(target)).expect("read journal");
+        assert_ne!(journal.first(), Some(&0), "Journal ist nicht heiß");
+
+        // Ohne Journal sieht man „neu“, mit Journal stellt SQLite „alt“ her.
+        let main_only = dir.file(&format!("allein_{}.sqlite", uuid::Uuid::new_v4()));
+        std::fs::copy(target, &main_only).expect("copy main");
+        assert!(members_named(&main_only, "neu").await.expect("count") > 0);
+        let pair = copy_pair(dir, target);
+        assert_eq!(members_named(&pair, "neu").await.expect("count"), 0);
+        assert_eq!(members_named(&pair, "alt").await.expect("count"), 500);
+    }
+
+    /// Bytes von Datenbank und Journal.
+    fn pair_bytes(database: &Path) -> (Vec<u8>, Vec<u8>) {
+        (
+            std::fs::read(database).expect("read db"),
+            std::fs::read(journal_of(database)).expect("read journal"),
+        )
+    }
+
+    fn assert_unclean_message(error: &str) {
+        assert!(error.contains("nicht sauber geschlossen"), "{error}");
+        assert!(error.contains("Es wurde nichts verändert"), "{error}");
+    }
+
+    #[test]
+    fn sec07_hot_journal_blocks_adopt() {
+        block_on(async {
+            let dir = Dir::new("journal_adopt");
+            let target = dir.file("bandcal.sqlite");
+            unclean_database(&dir, &target).await;
+            let before = pair_bytes(&target);
+
+            let error = rejection(&dir, &target).await;
+
+            assert_unclean_message(&error);
+            assert!(
+                pair_bytes(&target) == before,
+                "Quelle oder Journal verändert"
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    #[test]
+    fn sec07_hot_journal_blocks_import_and_restore() {
+        block_on(async {
+            let dir = Dir::new("journal_import");
+            let source = dir.file("quelle.sqlite");
+            unclean_database(&dir, &source).await;
+            let before = pair_bytes(&source);
+
+            let error = crate::commands::settings::stage_and_check_import(
+                &source,
+                &dir.file("bandcal.sqlite"),
+                &dir.probe_root,
+                latest(),
+            )
+            .await
+            .expect_err("Quelle mit heißem Journal")
+            .to_string();
+
+            assert_unclean_message(&error);
+            assert!(
+                pair_bytes(&source) == before,
+                "Quelle oder Journal verändert"
+            );
+            assert!(!dir.file("bandcal.sqlite.part").exists());
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// Ein leeres Journal (TRUNCATE) oder eines mit genulltem Kopf (PERSIST)
+    /// ist nicht heiß.
+    #[test]
+    fn sec07_cold_journal_is_accepted() {
+        block_on(async {
+            let dir = Dir::new("journal_kalt");
+            let empty = dir.file("leer.sqlite");
+            database(&empty, &[]).await;
+            std::fs::write(journal_of(&empty), b"").expect("empty journal");
+
+            let persisted = dir.file("persist.sqlite");
+            database(&persisted, &[]).await;
+            let pool = open(&persisted).await;
+            for statement in [
+                "PRAGMA journal_mode = PERSIST",
+                "INSERT INTO members (name, email) VALUES ('x', 'x@example.com')",
+            ] {
+                sqlx::query(statement)
+                    .execute(&pool)
+                    .await
+                    .expect(statement);
+            }
+            pool.close().await;
+            let journal = std::fs::read(journal_of(&persisted)).expect("persisted journal");
+            assert_eq!(journal.first(), Some(&0), "Kopf ist nicht genullt");
+
+            for (i, source) in [&empty, &persisted].into_iter().enumerate() {
+                accepted(&dir, source).await;
+                crate::commands::settings::stage_and_check_import(
+                    source,
+                    &dir.file(&format!("ziel{i}.sqlite")),
+                    &dir.probe_root,
+                    latest(),
+                )
+                .await
+                .expect("kaltes Journal wird angenommen");
+            }
+        });
+    }
+
+    /// Die Sicherung vor dem Überschreiben kopiert ohne Journal. Sie wäre
+    /// unbrauchbar, und das Journal verschwindet mit dem Austausch.
+    #[test]
+    fn sec07_unclean_overwrite_target_is_not_backed_up() {
+        block_on(async {
+            let dir = Dir::new("journal_overwrite");
+            let target = dir.file("bandcal.sqlite");
+            unclean_database(&dir, &target).await;
+            let before = pair_bytes(&target);
+            let files = std::fs::read_dir(&dir.root).expect("dir").count();
+
+            let error = crate::commands::settings::backup_overwrite_target(&target)
+                .await
+                .expect_err("Ziel mit heißem Journal")
+                .to_string();
+
+            assert_unclean_message(&error);
+            assert_eq!(std::fs::read_dir(&dir.root).expect("dir").count(), files);
+            assert!(pair_bytes(&target) == before, "Ziel oder Journal verändert");
+        });
+    }
+
+    #[test]
+    fn sec07_unclean_default_database_is_not_backed_up() {
+        block_on(async {
+            let dir = Dir::new("journal_reset");
+            let default_db = dir.probe_root.join("bandcal.sqlite");
+            unclean_database(&dir, &default_db).await;
+            let before = pair_bytes(&default_db);
+
+            let error = crate::commands::settings::backup_existing_default_db(&dir.probe_root)
+                .await
+                .expect_err("Standard-Datenbank mit heißem Journal")
+                .to_string();
+
+            assert_unclean_message(&error);
+            assert_eq!(dir.leftovers(), 2, "nur Datenbank und Journal");
+            assert!(pair_bytes(&default_db) == before);
+        });
+    }
+
+    /// Ein liegengebliebenes Journal würde auf die neu kopierte Datei wirken.
+    #[test]
+    fn sec07_replaced_database_loses_stale_journal() {
+        block_on(async {
+            let dir = Dir::new("journal_fremd");
+            let target = dir.file("bandcal.sqlite");
+            unclean_database(&dir, &target).await;
+            let part = dir.file("bandcal.sqlite.part");
+            // Gleich viele Seiten wie das alte Ziel, sonst träfe das Journal keine.
+            database(
+                &part,
+                &["WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 500) \
+                   INSERT INTO members (name, email) \
+                   SELECT printf('fri%0300d', i), 'f' || i || '@example.com' FROM c"],
+            )
+            .await;
+            crate::commands::settings::promote_part_file(&part, &target).expect("promote");
+
+            // Negativkontrolle: mit dem alten Journal geht der neue Stand verloren.
+            let damaged = members_named(&copy_pair(&dir, &target), "fri").await;
+            assert!(
+                !matches!(damaged, Ok(500)),
+                "Journal wirkt nicht: {damaged:?}"
+            );
+
+            crate::commands::settings::remove_wal_shm_siblings(&target);
+
+            assert!(!journal_of(&target).exists(), "-journal liegt noch");
+            assert_eq!(members_named(&target, "fri").await.expect("count"), 500);
+            assert_eq!(members_named(&target, "").await.expect("count"), 500);
+        });
+    }
+
     #[test]
     fn sec07_symlink_source_is_rejected() {
         use std::io::Write;
