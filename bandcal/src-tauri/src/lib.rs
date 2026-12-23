@@ -9,6 +9,7 @@ pub mod feed_url;
 mod guards;
 pub mod ics;
 mod ics_guard;
+mod import_check;
 mod logging;
 mod native_dialog;
 mod net_safety;

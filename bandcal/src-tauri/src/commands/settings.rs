@@ -1144,6 +1144,7 @@ pub async fn export_database(
 /// fingerprint the schema against `_sqlx_migrations` — the imported DB must be
 /// at the same migration version as the running DB (`expected_version`), to
 /// refuse foreign / incompatible-schema databases.
+#[cfg(test)]
 async fn validate_import_source(source: &std::path::Path, expected_version: i64) -> Result<()> {
     // (a) Reject symlinks.
     let meta = std::fs::symlink_metadata(source)
@@ -1342,19 +1343,15 @@ pub async fn import_database(
             .flatten()
             .unwrap_or(0);
 
-    // H-7: validate without trusting the path as a URI, reject symlinks, and
-    // fingerprint the schema against _sqlx_migrations.
-    validate_import_source(&source, expected_version).await?;
-
-    // T-04-32/WR-01: copy the EXTERNAL import source into a `.part` sibling
-    // of db_path while the pool is still open -- this does not need it closed,
-    // so a failure here still returns a clean `Err` (nothing has been changed
-    // at db_path itself). Staging first also keeps the source safe from the
-    // rotation inside `close_backup_and_promote`, in case the user picked
-    // exactly the 4th-newest managed backup (mirrors `restore_backup`).
-    let import_part = stage_import_source(&source, &db_path)
-        .await
-        .map_err(|e| AppError::Other(format!("Import fehlgeschlagen: {}", e)))?;
+    // T-04-32/WR-01/SEC-07: copy the EXTERNAL import source into a `.part`
+    // sibling of db_path and check it while the pool is still open -- this does
+    // not need it closed, so a failure here still returns a clean `Err`
+    // (nothing has been changed at db_path itself). Staging first also keeps
+    // the source safe from the rotation inside `close_backup_and_promote`, in
+    // case the user picked exactly the 4th-newest managed backup (mirrors
+    // `restore_backup`).
+    let import_part =
+        stage_and_check_import(&source, &db_path, &data_dir, expected_version).await?;
 
     // Ab hier ist der Pool zu: jeder Fehler führt in den Neustart (D-08).
     let outcome = close_backup_and_promote(&state.db, &db_path, &import_part, &data_dir).await;
@@ -1549,6 +1546,34 @@ pub(crate) async fn stage_import_source(
     let _ = std::fs::remove_file(&part);
     copy_db_file_with_wal(source, &part).await?;
     Ok(part)
+}
+
+/// SEC-07/D-09: bereitet `source` als `<db_path>.part` vor und prüft diese Kopie
+/// an einer Wegwerfkopie unter `probe_root`. Bei jeder Ablehnung ist die `.part`
+/// wieder weg; `db_path` wird nicht angefasst.
+pub(crate) async fn stage_and_check_import(
+    source: &std::path::Path,
+    db_path: &std::path::Path,
+    probe_root: &std::path::Path,
+    expected_version: i64,
+) -> Result<std::path::PathBuf> {
+    crate::import_check::reject_symlink(source)?;
+
+    let checked = async {
+        let part = stage_import_source(source, db_path)
+            .await
+            .map_err(|e| AppError::Other(format!("Datei konnte nicht kopiert werden: {}", e)))?;
+        // Sonst wäre die übernommene Datenbank schreibgeschützt.
+        crate::import_check::make_writable(&part)?;
+        crate::import_check::check_staged_part(&part, probe_root, expected_version).await?;
+        Ok(part)
+    }
+    .await;
+
+    if checked.is_err() {
+        let _ = std::fs::remove_file(part_path_for(db_path));
+    }
+    checked
 }
 
 /// BEFUND-02: sichert eine SQLite-Datei `source` nach `dest` -- einschliesslich
@@ -1934,8 +1959,7 @@ pub async fn change_db_path(
 ///   close/copy/rename/write_config/restart flow runs via
 ///   `finish_db_path_change`. Deliberately OUT of scope for the WR-02b
 ///   validation below: this branch copies the RUNNING db over the target, so
-///   no foreign schema is ever adopted -- `validate_import_source` would be
-///   moot here.
+///   no foreign schema is ever adopted -- the import check would be moot here.
 #[tauri::command]
 pub async fn apply_db_path_change(
     app_handle: tauri::AppHandle,
@@ -1977,18 +2001,18 @@ pub async fn apply_db_path_change(
                     .flatten()
                     .unwrap_or(0);
 
-            // Symlink rejection, read-only open without URI parsing, schema
-            // fingerprint (v <= expected). If this fails, NOTHING is written
-            // and NO restart happens -- the AppError goes to the frontend,
-            // which already displays it.
-            validate_import_source(&new_db_path, expected_version).await?;
-
-            // D-04: leave both the existing target DB and the current DB at
-            // the old path untouched -- just repoint config at the existing DB.
             let data_dir = app_handle.path().app_data_dir().map_err(|e| {
                 AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e))
             })?;
 
+            // SEC-07: symlink rejection, then integrity, trial migration and
+            // structure comparison on a throwaway copy. If this fails, the
+            // config stays as it is and NO restart happens -- the AppError goes
+            // to the frontend, which already displays it.
+            crate::import_check::check_in_place(&new_db_path, &data_dir, expected_version).await?;
+
+            // D-04: leave both the existing target DB and the current DB at
+            // the old path untouched -- just repoint config at the existing DB.
             crate::config::write_config(
                 &data_dir,
                 &crate::config::DbConfig {
@@ -2230,7 +2254,7 @@ pub async fn reset_db_path(app_handle: tauri::AppHandle, state: State<'_, AppSta
 /// `data_dir` (no subdirectory escape) AND its file name matches EXACTLY
 /// the generated backup scheme via `backup_timestamp_suffix` -- the same
 /// allow-list anchor the rotation logic uses. Runs on the RAW path, before
-/// any canonicalization; symlink rejection remains `validate_import_source`'s
+/// any canonicalization; symlink rejection remains `stage_and_check_import`'s
 /// job (it uses `symlink_metadata`).
 pub(crate) fn is_managed_backup_path(
     candidate: &std::path::Path,
@@ -2271,8 +2295,8 @@ pub(crate) fn backup_created_at_utc(suffix: &str) -> Option<String> {
 
 /// D-25: restores the running database from one of the automatic import
 /// backups. Shares EVERY security-relevant property with `import_database`:
-/// the source must pass `validate_import_source` (symlink rejection, schema
-/// fingerprint, `v <= expected`) -- PLUS an additional allow-list on the raw
+/// the source must pass `stage_and_check_import` (symlink rejection, version
+/// `v <= expected`, structure comparison) -- PLUS an additional allow-list on the raw
 /// path parameter itself, because it comes from the WebView
 /// (`is_managed_backup_path`, T-04-29).
 ///
@@ -2320,15 +2344,11 @@ pub async fn restore_backup(
             .flatten()
             .unwrap_or(0);
 
-    // D-25: mandatory -- the restore goes THROUGH the same validation as
-    // import_database, not around it.
-    validate_import_source(&source, expected_version).await?;
-
-    // T-04-32: copy the source out to a `.part` sibling BEFORE the
-    // snapshot/rotation below runs -- see the doc comment above.
-    let part = stage_import_source(&source, &state.db_path)
-        .await
-        .map_err(|e| AppError::Other(format!("Wiederherstellung fehlgeschlagen: {}", e)))?;
+    // D-25: mandatory -- the restore goes THROUGH the same check as
+    // import_database, not around it. T-04-32: the source is copied out to a
+    // `.part` sibling BEFORE the snapshot/rotation below runs -- see the doc
+    // comment above.
+    let part = stage_and_check_import(&source, &state.db_path, &data_dir, expected_version).await?;
 
     // Ab hier ist der Pool zu: jeder Fehler führt in den Neustart (D-08).
     // D-25: der Kern sichert den aktuellen Stand, ein irrtümliches
@@ -2618,13 +2638,10 @@ mod tests {
     async fn sec07_prepare(
         source: &std::path::Path,
         db_path: &std::path::Path,
-        _probe_root: &std::path::Path,
+        probe_root: &std::path::Path,
         expected_version: i64,
     ) -> Result<std::path::PathBuf> {
-        validate_import_source(source, expected_version).await?;
-        stage_import_source(source, db_path)
-            .await
-            .map_err(|e| AppError::Other(e.to_string()))
+        stage_and_check_import(source, db_path, probe_root, expected_version).await
     }
 
     #[test]
