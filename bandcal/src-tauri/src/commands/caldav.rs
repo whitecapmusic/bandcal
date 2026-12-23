@@ -18678,4 +18678,96 @@ mod tests {
             assert_eq!(sc6_origins(&pool).await, origins);
         });
     }
+
+    // --- E-3 (10.1-04): Die Quelle eines abgetrennten Termins fehlt ------------
+
+    /// Textkern der E-3-Warnung (D-09).
+    const E3_TEXT: &str = "Termin wird nicht nach iCloud übertragen";
+
+    /// Die E-3-Meldungen aus einer Warnliste. `FakeCaldav` antwortet auch dem
+    /// Blocker-Pull mit denselben Terminen; dessen Hinweise zaehlen hier nicht.
+    fn e3_warnings(warnings: &[String]) -> Vec<String> {
+        warnings
+            .iter()
+            .filter(|w| w.contains(E3_TEXT))
+            .cloned()
+            .collect()
+    }
+
+    /// E-3 (Naht): Trennen, Quelle in iCloud loeschen, neu verbinden. Der Sync
+    /// meldet den Termin in jedem Lauf, auch ohne Abruf, und aendert nichts an
+    /// ihm (D-09 bis D-11).
+    #[test]
+    fn e3_deleted_source_warns_and_changes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            let start = e2_start();
+            let end = start + chrono::Duration::hours(2);
+            let a = e2_ics("ev-a", "Gig Halle", start, end);
+            let keep = e2_ics("ev-keep", "Probe", start, end);
+            fake.set_report_raw(&[("ev-a", a.as_str()), ("ev-keep", keep.as_str())]);
+            sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("import");
+            let event_a = e2_event_of(&pool, "ev-a").await;
+            let state = |pool: sqlx::SqlitePool| async move {
+                sqlx::query_as::<_, (String, i64)>(
+                    "SELECT status, sequence FROM events WHERE id = ?",
+                )
+                .bind(event_a)
+                .fetch_one(&pool)
+                .await
+                .expect("event")
+            };
+            let before = state(pool.clone()).await;
+
+            disconnect_caldav_inner(&pool).await.expect("disconnect");
+            fake.set_report_raw(&[("ev-keep", keep.as_str())]);
+            fake.set_ctag(Some("c1"));
+            sc6_persist(&pool, &fake, SC6_PRINCIPAL, "user", "secret").await;
+            switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("select calendar");
+
+            let first = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+            let found = e3_warnings(&first.warnings);
+            assert_eq!(found.len(), 1, "{:?}", first.warnings);
+            assert!(found[0].contains("Gig Halle"), "{found:?}");
+            assert!(!found[0].contains("Probe"), "{found:?}");
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            assert_eq!(first.sync_warning, None);
+
+            let full = crate::commands::sync::full_sync_inner(&pool, None, &no_cancel(), false)
+                .await
+                .expect("full_sync_inner");
+            assert!(full.fatal_error.is_none(), "{:?}", full.fatal_error);
+            assert_eq!(e3_warnings(&full.icloud_warnings), found);
+            assert!(full.sync_errors.is_empty(), "{:?}", full.sync_errors);
+            assert!(full.icloud_errors.is_empty(), "{:?}", full.icloud_errors);
+            assert_eq!(full.icloud_sync_warning, None);
+            assert!(full.success);
+
+            assert!(load_ctag(&pool, CtagKind::Events)
+                .await
+                .expect("load ctag")
+                .is_some());
+            let reports = fake.counts().1;
+            let third = sync_caldav_inner(&pool, &no_cancel())
+                .await
+                .expect("third sync");
+            assert_eq!(fake.counts().1, reports, "Kurzschluss: kein Abruf");
+            assert_eq!(e3_warnings(&third.warnings), found);
+
+            assert_eq!(state(pool.clone()).await, before);
+            assert_eq!(count_table(&pool, "events").await, 2, "kein Duplikat");
+            let requests = fake.requests.lock().unwrap();
+            assert!(
+                !requests.iter().any(|m| m == "PUT" || m == "DELETE"),
+                "{requests:?}"
+            );
+        });
+    }
 }
