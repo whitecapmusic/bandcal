@@ -1527,9 +1527,11 @@ fn a() {
     /// Diese Wortteile verraten den Inhalt auch in zusammengesetzten Namen
     /// (`event_title`, `member_email`, `start_url`, `feed_url`).
     const BANNED_PARTS: &[&str] = &[
+        "address",
         "body",
         "email",
         "emails",
+        "errors",
         "href",
         "initials",
         "location",
@@ -1537,10 +1539,14 @@ fn a() {
         "names",
         "password",
         "recipient",
+        "request",
+        "response",
         "summary",
         "title",
         "url",
         "urls",
+        "user",
+        "username",
     ];
     /// Ganze Datensätze, verboten nur als alleiniges Argument (`{member:?}`).
     const BANNED_RECORDS: &[&str] = &["config", "event", "feed", "member", "row", "settings"];
@@ -1620,7 +1626,15 @@ fn a() {
             );
             code.replace_range(at..end, " ");
         }
-        let bare = code.trim().trim_start_matches(['&', '*']);
+        // `member.clone()` und `self.settings` sind derselbe ganze Datensatz.
+        let mut bare = code.trim().trim_start_matches(['&', '*']);
+        while let Some(rest) = [".clone()", ".as_ref()", ".to_owned()", ".as_deref()"]
+            .into_iter()
+            .find_map(|suffix| bare.strip_suffix(suffix))
+        {
+            bare = rest;
+        }
+        let bare = bare.rsplit('.').next().unwrap_or(bare);
         if BANNED_RECORDS.contains(&bare) {
             found.push(bare.to_string());
         }
@@ -1656,84 +1670,103 @@ fn a() {
         found
     }
 
-    /// Ausnahmen: Datei, Name, Stück des Formattexts, Begründung. Jede muss
-    /// noch gebraucht werden.
-    const EXCEPTIONS: &[(&str, &str, &str, &str)] = &[
+    /// Ausnahmen: Datei, Funktion, Name, Stück des Formattexts, Begründung. Jede
+    /// gilt für genau eine Zeile und muss noch gebraucht werden.
+    const EXCEPTIONS: &[(&str, &str, &str, &str, &str)] = &[
         (
             "caldav/client.rs",
+            "caldav_request",
             "without_url",
             "CalDAV-Anfrage fehlgeschlagen",
             "Methode, die die Adresse aus dem reqwest-Fehler entfernt",
         ),
         (
             "commands/mail.rs",
+            "partition_recipients",
             "msg",
             "Duplikat-Pruefung",
             "eigener Satz mit dem Datenbankfehler aus `guard_decision`",
         ),
         (
             "commands/mail.rs",
+            "send_invitation_core",
             "msg",
             "Update-Pruefung",
             "eigener Satz mit dem Datenbankfehler",
         ),
         (
             "commands/mail.rs",
+            "send_invitation_core",
             "skipped",
             "E-Mail-Einladung senden",
             "Anzahl",
         ),
         (
             "commands/settings.rs",
+            "factory_reset",
             "message",
             "Factory-Reset",
             "eigene Meldung mit Ordnerpfad und Dateisystemfehler",
         ),
         (
             "commands/settings.rs",
+            "restart_after_post_close_failure",
             "message",
             "\"{}\"",
             "eigene Meldung nach geschlossenem Pool (Pfade, Datei- und DB-Fehler)",
         ),
         (
             "commands/sync.rs",
+            "full_sync_inner",
             "new_emails_sent",
             "full_sync abgeschlossen",
             "Anzahl",
         ),
         (
             "commands/sync.rs",
+            "full_sync_inner",
             "update_emails_sent",
             "full_sync abgeschlossen",
             "Anzahl",
         ),
         (
             "commands/sync.rs",
+            "full_sync_inner",
             "cancel_emails_sent",
             "full_sync abgeschlossen",
             "Anzahl",
         ),
         (
             "import_check.rs",
+            "remove_probe",
             "file_name",
             "Probeordner",
             "Name des selbst angelegten Probeordners",
         ),
         (
             "lib.rs",
+            "run",
             "message",
             "Datenbank-Fehler beim Start",
             "eigener Satz mit Datei- oder Datenbankfehler",
         ),
         (
             "lib.rs",
+            "run",
             "reason",
             "Konfigurationsdatei beim Start",
             "Lese- oder JSON-Fehler der Konfiguration, die nur Datenbankpfade enthält",
         ),
-        ("logging.rs", "LOG_NAME", "BandCal gestartet", "Konstante"),
+        (
+            "logging.rs",
+            "init_logging",
+            "LOG_NAME",
+            "BandCal gestartet",
+            "Konstante",
+        ),
         (
             "net_safety.rs",
+            "fetch_pinned_with_retry",
             "message",
             "Feed-Abruf-Timeout",
             "eigener Text bzw. reqwest-Fehler ohne Adresse",
@@ -1788,14 +1821,36 @@ fn a() {
         }
     }
 
-    /// Treffer einer Datei ohne Ausnahme; `used` zählt, wie oft jede griff.
+    /// Name der Funktion, in der die Zeile (ab 1) steht: die letzte `fn`-Kopfzeile
+    /// davor.
+    fn enclosing_fn(source: &str, line: usize) -> &str {
+        source
+            .lines()
+            .take(line)
+            .filter_map(|text| {
+                let mut rest = text.trim_start();
+                if let Some(after) = rest.strip_prefix("pub") {
+                    rest = after.trim_start();
+                    if rest.starts_with('(') {
+                        rest = rest.split_once(')').map_or(rest, |(_, r)| r).trim_start();
+                    }
+                }
+                let rest = rest.strip_prefix("async ").unwrap_or(rest);
+                rest.strip_prefix("fn ")?.split(|c| !is_word(c)).next()
+            })
+            .last()
+            .unwrap_or("")
+    }
+
+    /// Treffer einer Datei ohne Ausnahme; `used` merkt, welche schon griff.
     fn unexcused(file: &str, source: &str, used: &mut [usize]) -> Vec<String> {
         let mut found = Vec::new();
         for (line, name, format) in violations(source) {
-            let exception = EXCEPTIONS.iter().position(|(f, n, fragment, _)| {
-                *f == file && *n == name && format.contains(fragment)
+            let function = enclosing_fn(source, line);
+            let exception = EXCEPTIONS.iter().position(|(f, inside, n, fragment, _)| {
+                *f == file && *inside == function && *n == name && format.contains(fragment)
             });
-            match exception {
+            match exception.filter(|i| used[*i] == 0) {
                 Some(i) => used[i] += 1,
                 None => found.push(format!("{file}:{line} {name} {format}")),
             }
