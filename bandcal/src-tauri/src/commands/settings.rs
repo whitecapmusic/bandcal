@@ -5489,6 +5489,27 @@ mod tests {
         panic!("{head}: Block ohne Ende");
     }
 
+    /// E-1/D-03: jede Stelle, die die Config schreibt, setzt den Merker.
+    #[test]
+    fn e1_all_config_writers_set_marker() {
+        let flat = compact(&production_source());
+        let writers: Vec<&str> = flat.split("write_config(").skip(1).collect();
+        assert_eq!(writers.len(), 4, "Zahl der Schreibstellen");
+        for after in writers {
+            let literal = after
+                .strip_prefix("&data_dir,&crate::config::DbConfig{")
+                .unwrap_or_else(|| panic!("kein DbConfig-Literal: {:.80}", after));
+            let literal = &literal[..literal.find('}').expect("Ende des Literals")];
+            assert!(literal.contains("db_path_literal:true"), "{literal}");
+        }
+        // Damit die Verneinung in `int10_no_err_after_close` nicht leer läuft.
+        assert_eq!(
+            flat.matches("write_config(&data_dir,&crate::config::DbConfig{db_path:Some")
+                .count(),
+            2
+        );
+    }
+
     #[test]
     fn int10_no_err_after_close() {
         let src = production_source();

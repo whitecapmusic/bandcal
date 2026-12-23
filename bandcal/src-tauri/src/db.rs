@@ -314,6 +314,31 @@ fn legacy_decoded_path(raw: &Path) -> Option<PathBuf> {
     (decoded != raw).then(|| decoded.to_path_buf())
 }
 
+/// E-1: was `std::fs::metadata` über den dekodierten Pfad sagt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodedFile {
+    Present,
+    Absent,
+    #[allow(dead_code)]
+    Unclear,
+}
+
+fn classify_decoded_file(meta: std::io::Result<std::fs::Metadata>) -> DecodedFile {
+    if meta.is_ok_and(|m| m.is_file()) {
+        DecodedFile::Present
+    } else {
+        DecodedFile::Absent
+    }
+}
+
+fn forced_default_path(
+    literal: PathBuf,
+    _decoded: Option<PathBuf>,
+    _state: DecodedFile,
+) -> Result<PathBuf, StartupError> {
+    Ok(literal)
+}
+
 /// `App`-freie Pfad-/Config-Aufloesung (PERS-03/PERS-05/PERS-09).
 ///
 /// Liefert `(db_path, is_network, fallback_from)` oder einen der drei
@@ -362,7 +387,9 @@ pub(crate) fn resolve_db_target(
         // D-04: der Custom-Pfad wird gar nicht erst geprueft; die Config
         // bleibt unangetastet, nur der laufende Prozess weicht ab.
         let fallback_from = cfg.db_path.map(PathBuf::from);
-        return Ok((app_data_dir.join("bandcal.sqlite"), false, fallback_from));
+        let literal = app_data_dir.join("bandcal.sqlite");
+        let path = forced_default_path(literal, None, DecodedFile::Absent)?;
+        return Ok((path, false, fallback_from));
     }
 
     // E-1/D-02: liegt am bisher geöffneten, dekodierten Pfad eine Datei, ist
@@ -374,7 +401,7 @@ pub(crate) fn resolve_db_target(
             None => app_data_dir.join("bandcal.sqlite"),
         };
         let decoded = legacy_decoded_path(&raw)
-            .filter(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file()));
+            .filter(|path| classify_decoded_file(std::fs::metadata(path)) == DecodedFile::Present);
         if let Some(decoded) = decoded {
             return Ok(adopt_decoded_path(app_data_dir, decoded));
         }
@@ -1575,6 +1602,335 @@ mod tests {
         e1_db_with_marker(&root.join("a b").join("bandcal.sqlite"), "dekodiert");
         assert_eq!(e1_open_marker(&literal), "woertlich");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-03: ohne Datei am dekodierten Pfad gilt ab sofort der wörtliche, auch
+    /// wenn dort später eine Datei auftaucht.
+    #[test]
+    fn e1_no_decoded_file_sets_marker() {
+        let root = e1_dir("no-decoded");
+        let literal = root.join("a%20b").join("bandcal.sqlite");
+        let decoded = root.join("a b").join("bandcal.sqlite");
+        e1_db_with_marker(&literal, "woertlich");
+        e1_write_old_config(&root, Some(&literal));
+
+        assert_eq!(e1_target(&root), literal);
+        let cfg = e1_config(&root);
+        assert_eq!(cfg.db_path.as_deref(), literal.to_str());
+        assert!(cfg.db_path_literal);
+
+        e1_db_with_marker(&decoded, "dekodiert");
+        assert_eq!(e1_target(&root), literal);
+
+        // Gegenprobe: dieselbe Lage ohne Merker übernimmt `a b`.
+        e1_write_old_config(&root, Some(&literal));
+        assert_eq!(e1_target(&root), decoded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-03: `%2520` wird genau einmal aufgelöst, auch wenn der Merker nicht
+    /// gespeichert werden kann.
+    #[test]
+    fn e1_double_encoding_is_resolved_once() {
+        for block_write in [false, true] {
+            let root = e1_dir("double");
+            let literal = root.join("a%2520b").join("bandcal.sqlite");
+            let once = root.join("a%20b").join("bandcal.sqlite");
+            e1_db_with_marker(&once, "einmal");
+            e1_db_with_marker(&root.join("a b").join("bandcal.sqlite"), "zweimal");
+            e1_write_old_config(&root, Some(&literal));
+            if block_write {
+                std::fs::create_dir(root.join("bandcal-config.json.part")).expect("block write");
+            }
+
+            assert_eq!(e1_target(&root), once, "block_write={block_write}");
+            assert_eq!(e1_target(&root), once, "block_write={block_write}");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn e1_decoded_file_wins_over_missing_parent() {
+        let root = e1_dir("missing-parent");
+        let literal = root.join("a%20b").join("bandcal.sqlite");
+        let decoded = root.join("a b").join("bandcal.sqlite");
+        e1_db_with_marker(&decoded, "dekodiert");
+        e1_write_old_config(&root, Some(&literal));
+
+        assert_eq!(e1_target(&root), decoded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-04: ist gar nichts erreichbar, bleibt die Config bytegleich.
+    #[test]
+    fn e1_unreachable_parent_writes_nothing() {
+        let root = e1_dir("unreachable");
+        let literal = root.join("weg%20da").join("bandcal.sqlite");
+        e1_write_old_config(&root, Some(&literal));
+        let before = e1_config_bytes(&root);
+
+        match resolve_db_target(&root, false) {
+            Err(StartupError::UnreachablePath { requested }) => assert_eq!(requested, literal),
+            other => panic!("erwartete UnreachablePath, bekam: {:?}", other),
+        }
+        assert_eq!(e1_config_bytes(&root), before);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Dekodiert unter Windows unmöglich (`?`) oder kein UTF-8: wörtlich.
+    #[test]
+    fn e1_impossible_decoded_name_uses_literal() {
+        for folder in ["x%3Fy", "x%FFy"] {
+            let root = e1_dir("impossible");
+            let literal = root.join(folder).join("bandcal.sqlite");
+            e1_db_with_marker(&literal, "woertlich");
+            e1_write_old_config(&root, Some(&literal));
+
+            assert_eq!(e1_target(&root), literal, "{folder}");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn e1_write_failure_keeps_decoded() {
+        let root = e1_dir("write-failure");
+        let literal = root.join("a%20b").join("bandcal.sqlite");
+        let decoded = root.join("a b").join("bandcal.sqlite");
+        e1_db_with_marker(&literal, "woertlich");
+        e1_db_with_marker(&decoded, "dekodiert");
+        e1_write_old_config(&root, Some(&literal));
+        // `write_config` schreibt über die `.part`-Datei; als Ordner blockiert.
+        std::fs::create_dir(root.join("bandcal-config.json.part")).expect("block write");
+        let before = e1_config_bytes(&root);
+
+        assert_eq!(e1_target(&root), decoded);
+        assert_eq!(e1_config_bytes(&root), before);
+        assert_eq!(e1_target(&root), decoded);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// D-04: „Standard verwenden“ und ein Config-Problem schreiben nie.
+    #[test]
+    fn e1_force_default_and_problem_write_nothing() {
+        // (a) eigener Pfad in alter Config
+        let root = e1_dir("force-a");
+        let literal = root.join("a%20b").join("bandcal.sqlite");
+        e1_db_with_marker(&literal, "woertlich");
+        e1_write_old_config(&root, Some(&literal));
+        let before = e1_config_bytes(&root);
+        let (path, is_network, fallback) = resolve_db_target(&root, true).expect("force_default");
+        assert_eq!(path, root.join("bandcal.sqlite"));
+        assert!(!is_network);
+        assert_eq!(fallback, Some(literal));
+        assert_eq!(e1_config_bytes(&root), before);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // (b) Standardpfad mit Prozentkodierung, Datei am dekodierten Ort
+        let root = e1_dir("force-b");
+        let app_dir = root.join("d%20x");
+        std::fs::create_dir_all(&app_dir).expect("create app dir");
+        let decoded = root.join("d x").join("bandcal.sqlite");
+        e1_db_with_marker(&decoded, "dekodiert");
+        let (path, _, fallback) = resolve_db_target(&app_dir, true).expect("force_default");
+        assert_eq!(path, decoded);
+        assert_eq!(fallback, None);
+        assert!(!crate::config::config_path(&app_dir).exists());
+
+        // (c) wie (b) mit unlesbarem JSON
+        std::fs::write(crate::config::config_path(&app_dir), "{ kein json").expect("write");
+        let result = resolve_db_target(&app_dir, false);
+        assert!(
+            matches!(result, Err(StartupError::ConfigProblem { .. })),
+            "erwartete ConfigProblem, bekam: {:?}",
+            result
+        );
+        assert!(!crate::config::config_path(&app_dir).exists());
+        let (path, _, _) = resolve_db_target(&app_dir, true).expect("force_default");
+        assert_eq!(path, decoded);
+        assert!(!crate::config::config_path(&app_dir).exists());
+
+        // (d) Merker gesetzt und kein eigener Pfad: der Standardpfad gilt wörtlich
+        std::fs::write(
+            crate::config::config_path(&app_dir),
+            r#"{"db_path":null,"db_path_literal":true}"#,
+        )
+        .expect("write");
+        let before = e1_config_bytes(&app_dir);
+        let (path, _, _) = resolve_db_target(&app_dir, true).expect("force_default");
+        assert_eq!(path, app_dir.join("bandcal.sqlite"));
+        assert_eq!(e1_config_bytes(&app_dir), before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e1_default_path_without_percent_writes_no_config() {
+        let root = e1_dir("plain");
+        for _ in 0..2 {
+            assert_eq!(e1_target(&root), root.join("bandcal.sqlite"));
+            assert!(!crate::config::config_path(&root).exists());
+        }
+
+        e1_write_old_config(&root, None);
+        let before = e1_config_bytes(&root);
+        for _ in 0..2 {
+            assert_eq!(e1_target(&root), root.join("bandcal.sqlite"));
+            assert_eq!(e1_config_bytes(&root), before);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e1_default_path_with_percent() {
+        // Mit Datei am dekodierten Standardpfad: übernommen.
+        let root = e1_dir("default-file");
+        let app_dir = root.join("d%20x");
+        std::fs::create_dir_all(&app_dir).expect("create app dir");
+        let decoded = root.join("d x").join("bandcal.sqlite");
+        e1_db_with_marker(&decoded, "dekodiert");
+
+        assert_eq!(e1_target(&app_dir), decoded);
+        let cfg = e1_config(&app_dir);
+        assert_eq!(cfg.db_path.as_deref(), decoded.to_str());
+        assert!(cfg.db_path_literal);
+        assert_eq!(e1_target(&app_dir), decoded);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Ohne Datei: nur der Merker, kein eigener Pfad.
+        let root = e1_dir("default-empty");
+        let app_dir = root.join("d%20x");
+        std::fs::create_dir_all(&app_dir).expect("create app dir");
+
+        assert_eq!(e1_target(&app_dir), app_dir.join("bandcal.sqlite"));
+        let cfg = e1_config(&app_dir);
+        assert_eq!(cfg.db_path, None);
+        assert!(cfg.db_path_literal);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e1_unclear_metadata_is_not_absence() {
+        use std::io::ErrorKind;
+        let of = |kind: ErrorKind| classify_decoded_file(Err(std::io::Error::from(kind)));
+
+        assert_eq!(of(ErrorKind::PermissionDenied), DecodedFile::Unclear);
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::InvalidInput,
+            ErrorKind::InvalidFilename,
+            ErrorKind::NotADirectory,
+        ] {
+            assert_eq!(of(kind), DecodedFile::Absent, "{kind:?}");
+        }
+
+        let root = e1_dir("classify");
+        assert_eq!(
+            classify_decoded_file(std::fs::metadata(&root)),
+            DecodedFile::Absent
+        );
+        let file = root.join("f");
+        std::fs::write(&file, b"x").expect("write");
+        assert_eq!(
+            classify_decoded_file(std::fs::metadata(&file)),
+            DecodedFile::Present
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e1_forced_default_unclear_is_error() {
+        let literal = PathBuf::from("C:\\d%20x\\bandcal.sqlite");
+        let decoded = PathBuf::from("C:\\d x\\bandcal.sqlite");
+        let pick = |decoded_path: Option<&PathBuf>, state| {
+            forced_default_path(literal.clone(), decoded_path.cloned(), state)
+        };
+
+        match pick(Some(&decoded), DecodedFile::Unclear) {
+            Err(StartupError::Database { message, db_path }) => {
+                assert_eq!(db_path, decoded);
+                assert_eq!(
+                    message,
+                    "Auf die Datenbank am Standardort kann nicht zugegriffen werden."
+                );
+            }
+            other => panic!("erwartete Database, bekam: {:?}", other),
+        }
+        assert_eq!(
+            pick(Some(&decoded), DecodedFile::Present).expect("Datei"),
+            decoded
+        );
+        assert_eq!(
+            pick(Some(&decoded), DecodedFile::Absent).expect("keine Datei"),
+            literal
+        );
+        assert_eq!(
+            pick(None, DecodedFile::Absent).expect("nicht kodiert"),
+            literal
+        );
+
+        // Kein weiteres Standard-Angebot im Dialog, also keine Schleife.
+        let root = e1_dir("no-loop");
+        e1_write_old_config(&root, Some(&literal));
+        assert!(!standard_db_escape_available(&root, true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Ordner-Verweis auf sich selbst: `metadata` darunter scheitert weder mit
+    /// `NotFound` noch mit einem Namensfehler. Ohne Adminrechte anlegbar.
+    fn e1_self_loop(link: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(link)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("mklink");
+            assert!(status.success(), "mklink /J fehlgeschlagen");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(link, link).expect("symlink");
+    }
+
+    fn e1_remove_link(link: &Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(link).expect("remove junction");
+        #[cfg(unix)]
+        std::fs::remove_file(link).expect("remove symlink");
+    }
+
+    /// D-02: ist unklar, ob am dekodierten Pfad eine Datei liegt, startet
+    /// BandCal keine andere Datenbank und schreibt nichts.
+    #[test]
+    fn e1_unclear_decoded_path_stops_start() {
+        let root = e1_dir("unclear");
+        let literal = root.join("a%20b").join("bandcal.sqlite");
+        let link = root.join("a b");
+        let decoded = link.join("bandcal.sqlite");
+        e1_db_with_marker(&literal, "woertlich");
+        e1_self_loop(&link);
+        e1_write_old_config(&root, Some(&literal));
+        let before = e1_config_bytes(&root);
+
+        assert_eq!(
+            classify_decoded_file(std::fs::metadata(&decoded)),
+            DecodedFile::Unclear
+        );
+        match resolve_db_target(&root, false) {
+            Err(StartupError::UnreachablePath { requested }) => assert_eq!(requested, decoded),
+            other => panic!("erwartete UnreachablePath, bekam: {:?}", other),
+        }
+        assert_eq!(e1_config_bytes(&root), before);
+
+        e1_remove_link(&link);
         let _ = std::fs::remove_dir_all(&root);
     }
 
