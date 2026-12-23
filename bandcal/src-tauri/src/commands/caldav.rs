@@ -19106,6 +19106,48 @@ mod tests {
         });
     }
 
+    /// D-12: Rueckt das Fenster im Kurzschluss-Lauf ueber die Quelle hinweg,
+    /// endet die Warnung, obwohl der Merker noch steht und der lokal verlegte
+    /// Termin in der Zukunft liegt.
+    #[test]
+    fn e3_source_slid_before_window_is_silent() {
+        block_on(async {
+            let first = int02_instant("2027-07-15T10:00:00Z");
+            let second = int02_instant("2027-07-15T14:00:00Z");
+            let (a_start, a_end) = ("2027-07-08T14:00:00.000Z", "2027-07-08T15:00:00.000Z");
+            assert!(SyncWindow::at(first).db_start.as_str() < a_start);
+            assert!(SyncWindow::at(second).db_start.as_str() > a_start);
+
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            e3_seed_detached(&pool, 10, "Gig A", "ic-a", a_start, a_end, SC6_PRINCIPAL).await;
+            sqlx::query(
+                "UPDATE events SET start_at = '2027-08-01T18:00:00.000Z', \
+                 end_at = '2027-08-01T20:00:00.000Z' WHERE id = 10",
+            )
+            .execute(&pool)
+            .await
+            .expect("move event");
+            let start = int02_instant("2027-08-10T18:00:00Z");
+            let other = e2_ics("ev-c", "Probe", start, start + chrono::Duration::hours(2));
+            fake.set_report_raw(&[("ev-c", other.as_str())]);
+            fake.set_ctag(Some("c1"));
+
+            for (now, expected) in [(first, 1), (second, 0)] {
+                let resp = sync_caldav_inner_at(&pool, &no_cancel(), now)
+                    .await
+                    .expect("sync");
+                assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+                let found = e3_warnings(&resp.warnings);
+                assert_eq!(found.len(), expected, "{now}: {:?}", resp.warnings);
+            }
+            assert_eq!(fake.counts().1, 1, "zweiter Lauf ist ein Kurzschluss");
+            assert_eq!(e3_row(&pool, 10).await.1, 1, "der Merker steht noch");
+        });
+    }
+
     /// D-14: hoechstens drei Titel zu je 60 Zeichen.
     #[test]
     fn e3_summary_is_capped() {
