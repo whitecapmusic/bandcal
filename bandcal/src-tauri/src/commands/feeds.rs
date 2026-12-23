@@ -1,6 +1,7 @@
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    logging::url_for_log,
 };
 use tauri::State;
 
@@ -39,7 +40,7 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
     let normalized = crate::feed_url::normalize_feed_url(&url);
     let converted = normalized != url;
 
-    log::info!("Feed-Validierung: {}", normalized);
+    log::info!("Feed-Validierung: {}", url_for_log(&normalized));
 
     // FEED-03/05: SSRF-gepinnter Fetch mit Per-Hop-Re-Validierung, Timeout +
     // einmaligem Retry -- ersetzt die fruehere Kombination aus separater
@@ -76,8 +77,8 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
 
 /// HTTP-freier Kern von `validate_feed` (SEC-02, D-09): Tiefen-/Groessen-
 /// Vorpruefung, Parse in `spawn_blocking`, Zaehlung der VEVENTs. Ein
-/// abgelehnter oder nicht parsbarer Body liefert `Ungultiges ICS-Format`; der
-/// Grund geht nur ins Log.
+/// abgelehnter oder nicht parsbarer Body liefert `Ungultiges ICS-Format`; ins
+/// Log geht nur die Fehlerart (SEC-08).
 pub(crate) async fn validate_feed_body(body: String) -> Result<usize> {
     use icalendar::CalendarComponent;
 
@@ -85,7 +86,9 @@ pub(crate) async fn validate_feed_body(body: String) -> Result<usize> {
         crate::ics_guard::parse_calendar_guarded(body, crate::caldav::client::MAX_HTTP_BODY_BYTES)
             .await
             .map_err(|reason| {
-                log::warn!("Feed-Validierung: ICS abgelehnt: {}", reason);
+                // Nur die Fehlerart: hinter dem `:` steht Text aus dem Feed.
+                let kind = reason.split(':').next().unwrap_or_default();
+                log::warn!("Feed-Validierung: ICS abgelehnt: {kind}");
                 AppError::Other("Ungultiges ICS-Format".to_string())
             })?;
 
@@ -170,9 +173,9 @@ pub(crate) async fn add_member_feed_inner(
     }
 
     log::info!(
-        "Feed hinzugefuegt fuer Member {}: {}",
+        "Feed hinzugefuegt fuer Mitglied {}: {}",
         member_id,
-        normalized
+        url_for_log(&normalized)
     );
 
     let result = sqlx::query("INSERT INTO member_feeds (member_id, url, label) VALUES (?, ?, ?)")
@@ -378,8 +381,51 @@ pub(crate) async fn update_member_feed_filter_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::log_scan;
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::Row;
+
+    /// Am Redaktor vorbei: er trennt an Leerzeichen, alles hinter dem ersten
+    /// bliebe stehen (SEC-08).
+    #[test]
+    fn sec08_feed_address_with_space_is_hidden() {
+        if log_scan::child_logger() {
+            block_on(async {
+                let pool = setup_pool().await;
+                sqlx::query(
+                    "INSERT INTO members (id, name, email, active) \
+                     VALUES (4711, 'Klarname-Probe', 'probe@test.local', 1)",
+                )
+                .execute(&pool)
+                .await
+                .expect("Mitglied");
+                add_member_feed_inner(
+                    &pool,
+                    4711,
+                    "https://h.example/privat kalender/token123.ics?key=abc".to_string(),
+                    String::new(),
+                )
+                .await
+                .expect("Feed speichern");
+                // Internes IP-Literal: abgelehnt vor DNS und Verbindung.
+                validate_feed("https://127.0.0.1/privat kalender/token123.ics?key=abc".to_string())
+                    .await
+                    .expect_err("interne Adresse");
+            });
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::feeds::tests::sec08_feed_address_with_space_is_hidden",
+            &[],
+        );
+        assert!(log.contains("Mitglied 4711"), "{log}");
+        assert!(log.contains("https://h.example/…"), "{log}");
+        assert!(log.contains("https://127.0.0.1/…"), "{log}");
+        for secret in ["kalender", "token123", "key=abc"] {
+            assert!(!log.contains(secret), "{secret} steht im Log: {log}");
+        }
+    }
 
     /// In-memory SqlitePool with all migrations applied.
     /// `max_connections(1)` so a transaction and subsequent pool reads share the

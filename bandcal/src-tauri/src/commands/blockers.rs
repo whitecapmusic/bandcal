@@ -1,6 +1,7 @@
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    logging::url_for_log,
 };
 use chrono::Datelike;
 use icalendar::Component;
@@ -637,13 +638,9 @@ fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> 
 /// absichtlich OHNE diesen Guard, damit ein Revert nicht hinter `catch_unwind`
 /// gruen bleibt. Nur fuer synchronen Code -- niemals um `.await` wickeln.
 pub(crate) fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
-        let detail = payload
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unbekannte Ursache".to_string());
-        log::error!("Panic beim Verarbeiten eines Feeds: {}", detail);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| {
+        // Ohne die Panic-Meldung: Sie kann Text aus dem Feed enthalten.
+        log::error!("Panic beim Verarbeiten eines Feeds");
         "Interner Fehler beim Verarbeiten des Feeds – Feed wurde übersprungen".to_string()
     })
 }
@@ -717,7 +714,7 @@ impl MappingBudget {
 /// D-10: Obergrenze der Serien-Warnungen je Feed. Ein 25-MB-Feed mit Tausenden
 /// kaputter Serien liesse sonst den Warnungs-Vektor (und das Sync-Ergebnis an
 /// die UI) mitwachsen; das Frontend zeigt ohnehin nur 5 (06-02). Der Rest wird
-/// zu EINER Sammelzeile verdichtet, Details stehen im Log.
+/// zu EINER Sammelzeile verdichtet, das Log nennt je Serie nur die UID.
 pub(crate) const MAX_WARNINGS_PER_FEED: usize = 50;
 
 /// D-10: Obergrenze der Schutz-UIDs, ab der der Persist wie bei erschoepftem
@@ -729,12 +726,17 @@ pub(crate) const MAX_PROTECTED_UIDS: usize = 1_000;
 
 /// D-10: reiht eine Serien-Warnung ein, solange die Obergrenze nicht erreicht
 /// ist; weitere werden nur gezaehlt (Sammelzeile nach Pass 2).
-fn push_series_warning(warnings: &mut Vec<String>, dropped: &mut usize, message: String) {
+fn push_series_warning(
+    warnings: &mut Vec<String>,
+    dropped: &mut usize,
+    uid: &str,
+    message: String,
+) {
     if warnings.len() < MAX_WARNINGS_PER_FEED {
         warnings.push(message);
     } else {
         *dropped += 1;
-        log::warn!("Feed-Warnung unterdrueckt: {message}");
+        log::warn!("Feed-Warnung unterdrueckt (UID {uid})");
     }
 }
 
@@ -1069,14 +1071,11 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                 budget.max_rdate_exdate_values,
             ),
         ) else {
-            log::warn!(
-                "Feed-Serie '{}' (UID {}) uebersprungen: zu viele RDATE/EXDATE-Werte",
-                summary,
-                uid
-            );
+            log::warn!("Feed-Serie (UID {uid}) uebersprungen: zu viele RDATE/EXDATE-Werte");
             push_series_warning(
                 &mut warnings,
                 &mut dropped_warnings,
+                uid,
                 skip_warning_budget(&summary),
             );
             protected_uids.insert(uid.clone());
@@ -1099,15 +1098,18 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                     crate::recurrence::expand_budgeted(set, scan_start, window_end, &series_budget)
                 }
                 Err(e) => {
-                    log::warn!(
-                        "Feed-Serie '{}' (UID {}) uebersprungen: {}",
-                        summary,
-                        uid,
-                        e
-                    );
+                    // Der Text der rrule-Crate zitiert den Rohwert aus dem Feed.
+                    let kind = match e {
+                        crate::recurrence::SeriesError::Rrule(_) => "Wiederholungsregel ungültig",
+                        crate::recurrence::SeriesError::UnsupportedFrequency(_) => {
+                            "Wiederholungsfrequenz nicht unterstützt"
+                        }
+                    };
+                    log::warn!("Feed-Serie (UID {uid}) uebersprungen: {kind}");
                     push_series_warning(
                         &mut warnings,
                         &mut dropped_warnings,
+                        uid,
                         skip_warning_unsupported(&summary),
                     );
                     // D-05: die UID steht weiter im Feed -- ihre bereits
@@ -1140,6 +1142,7 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                 push_series_warning(
                     &mut warnings,
                     &mut dropped_warnings,
+                    uid,
                     format!("Serie '{}' auf 365 Termine begrenzt", summary),
                 );
             }
@@ -1156,25 +1159,23 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                 }
                 if dates.is_empty() {
                     log::warn!(
-                        "Feed-Serie '{}' (UID {}) uebersprungen: Berechnungsbudget erschoepft",
-                        summary,
-                        uid
+                        "Feed-Serie (UID {uid}) uebersprungen: Berechnungsbudget erschoepft"
                     );
                     push_series_warning(
                         &mut warnings,
                         &mut dropped_warnings,
+                        uid,
                         skip_warning_budget(&summary),
                     );
                     continue;
                 }
                 log::warn!(
-                    "Feed-Serie '{}' (UID {}) nur teilweise importiert: Berechnungsbudget erschoepft",
-                    summary,
-                    uid
+                    "Feed-Serie (UID {uid}) nur teilweise importiert: Berechnungsbudget erschoepft"
                 );
                 push_series_warning(
                     &mut warnings,
                     &mut dropped_warnings,
+                    uid,
                     partial_warning_budget(&summary),
                 );
             }
@@ -1358,7 +1359,9 @@ pub(crate) async fn ingest_feed_body(
     )
     .await
     .map_err(|reason| {
-        log::warn!("Feed {}: ICS abgelehnt: {}", feed.id, reason);
+        // Nur die Fehlerart: hinter dem `:` steht Text aus dem Feed.
+        let kind = reason.split(':').next().unwrap_or_default();
+        log::warn!("Feed {}: ICS abgelehnt: {kind}", feed.id);
         "Ungultiges ICS-Format".to_string()
     })?;
 
@@ -1372,7 +1375,8 @@ pub(crate) async fn ingest_feed_body(
             window_end,
             budget,
         )
-    })?;
+    })
+    .inspect_err(|_| log::error!("Feed {}: Verarbeitung nach Panic abgebrochen", feed.id))?;
 
     // Generation-Token fuer diesen Sync-Lauf -- traegt jede upserted Zeile
     // (last_seen_sync) und ist die Grundlage sowohl fuer das Generation-Delete
@@ -1939,11 +1943,12 @@ pub(crate) async fn sync_all_feeds_inner(
         }
 
         log::info!(
-            "Sync Feed {} ({}/{}): {}",
-            feed.member_name,
+            "Sync Feed {}, Mitglied {} ({}/{}): {}",
+            feed.id,
+            feed.member_id,
             idx + 1,
             total,
-            feed.url
+            url_for_log(&feed.url)
         );
 
         let result = sync_member_feed_inner(db, feed).await;
@@ -1951,8 +1956,9 @@ pub(crate) async fn sync_all_feeds_inner(
             Ok((count, warnings)) => {
                 succeeded += 1;
                 log::info!(
-                    "Feed-Sync erfolgreich fuer {}: {} Blocker",
-                    feed.member_name,
+                    "Feed-Sync erfolgreich fuer Feed {}, Mitglied {}: {} Blocker",
+                    feed.id,
+                    feed.member_id,
                     count
                 );
                 // Feed-/RRULE-Warnungen mit Mitgliedsname praefigieren (Toast-
@@ -1967,7 +1973,13 @@ pub(crate) async fn sync_all_feeds_inner(
                 (true, None)
             }
             Err(e) => {
-                log::error!("Feed-Sync Fehler fuer {}: {}", feed.member_name, e);
+                // `e` nennt Host, IP, Status oder DB-Fehler, keine Namen und Titel.
+                log::error!(
+                    "Feed-Sync Fehler fuer Feed {}, Mitglied {}: {}",
+                    feed.id,
+                    feed.member_id,
+                    e
+                );
                 // Update last_error in member_feeds -- WHERE id = ? (fragiles
                 // URL-Match ersetzt, die id ist jetzt ueber FeedRow.id verfuegbar).
                 let _ = sqlx::query("UPDATE member_feeds SET last_error = ? WHERE id = ?")
@@ -2473,11 +2485,7 @@ pub(crate) async fn create_blocker_inner(
     recurrence_pattern: Option<RecurrencePattern>,
     recurrence_end: Option<RecurrenceEnd>,
 ) -> Result<CreateBlockerResult> {
-    log::info!(
-        "Blocker erstellt: '{}' fuer {} Mitglieder",
-        title,
-        member_ids.len()
-    );
+    log::info!("Blocker erstellt fuer Mitglieder {member_ids:?}");
 
     // Validate date input length before string slicing (INTG-06)
     if start_at.len() < 10 {
@@ -2658,7 +2666,7 @@ pub async fn update_blocker(
     end_at: String,
     all_day: bool,
 ) -> Result<()> {
-    log::info!("Blocker aktualisiert: {} ('{}')", id, title);
+    log::info!("Blocker aktualisiert: {id}");
 
     // Normalize datetimes to canonical .000Z format
     let start_at = normalize_datetime_to_canonical(&start_at);
@@ -2901,6 +2909,7 @@ fn days_in_month(year: i32, month: u32) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::log_scan;
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::Row;
     use std::sync::atomic::AtomicBool;
@@ -8682,5 +8691,323 @@ END:VCALENDAR
             assert_eq!(last_error, None, "304 muss last_error leeren");
             assert_eq!(full_fetch.as_deref(), Some("2026-01-01 00:00:00"));
         });
+    }
+
+    // -----------------------------------------------------------------------
+    // SEC-08 (Phase 11): der Feed-Weg schreibt IDs ins Log, keine Namen,
+    // Titel, Rohwerte oder Adressen mit Pfad.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sec08_feed_sync_logs_only_ids() {
+        if log_scan::child_logger() {
+            block_on(async {
+                let pool = setup_pool().await;
+                sqlx::query(
+                    "INSERT INTO members (id, name, email, active) \
+                     VALUES (4711, 'Klarname-Probe', 'probe@test.local', 1)",
+                )
+                .execute(&pool)
+                .await
+                .expect("Mitglied");
+                // Direkt per SQL: `add_member_feed_inner` lehnt 127.0.0.1 ab.
+                sqlx::query(
+                    "INSERT INTO member_feeds (id, member_id, url) \
+                     VALUES (815, 4711, 'https://nutzer:geheim@127.0.0.1/token123.ics')",
+                )
+                .execute(&pool)
+                .await
+                .expect("Feed");
+
+                let result = sync_all_feeds_inner(&pool, None, &AtomicBool::new(false))
+                    .await
+                    .expect("Sync");
+
+                // Die Oberfläche nennt weiterhin den Namen.
+                assert_eq!(result.failed.len(), 1);
+                assert_eq!(result.failed[0].member_name, "Klarname-Probe");
+                let error = &result.failed[0].error;
+                assert!(error.contains("keine oeffentliche Adresse"), "{error}");
+                let last_error: Option<String> =
+                    sqlx::query_scalar("SELECT last_error FROM member_feeds WHERE id = 815")
+                        .fetch_one(&pool)
+                        .await
+                        .expect("last_error");
+                assert_eq!(last_error.as_ref(), Some(error));
+            });
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::blockers::tests::sec08_feed_sync_logs_only_ids",
+            &[],
+        );
+        for marker in ["Sync Feed", "Feed-Sync Fehler"] {
+            let line = log
+                .lines()
+                .find(|line| line.contains(marker))
+                .unwrap_or_else(|| panic!("Zeile „{marker}“ fehlt: {log}"));
+            assert!(line.contains("Feed 815"), "{line}");
+            assert!(line.contains("Mitglied 4711"), "{line}");
+        }
+        assert!(log.contains("https://127.0.0.1/…"), "{log}");
+        for secret in ["Klarname-Probe", "nutzer", "geheim", "token123"] {
+            assert!(!log.contains(secret), "{secret} steht im Log: {log}");
+        }
+    }
+
+    #[test]
+    fn sec08_feed_mapping_logs_no_titles_or_foreign_text() {
+        if log_scan::child_logger() {
+            let (window_start, window_end) = wide_window();
+            let map = |ics: String, budget: MappingBudget| {
+                let calendar: icalendar::Calendar = ics.parse().expect("ICS");
+                map_calendar_to_feed_budgeted(
+                    &calendar,
+                    "Klarname-Probe",
+                    "all",
+                    window_start,
+                    window_end,
+                    &budget,
+                )
+            };
+            let series = |uid: String, rule: &str, extra: &str| {
+                format!(
+                    "UID:{uid}\nSUMMARY:Klarname-Serie\nDTSTART:20270104T190000\n\
+                     DTEND:20270104T210000\nRRULE:{rule}\n{extra}"
+                )
+            };
+
+            // Eine kaputte Regel mehr als die Warnungsobergrenze: die letzte
+            // Warnung wird nur noch protokolliert.
+            let broken: Vec<String> = (0..=MAX_WARNINGS_PER_FEED)
+                .map(|i| series(format!("kaputt-{i}"), "FREQ=Geheimregel", ""))
+                .collect();
+            let broken: Vec<&str> = broken.iter().map(String::as_str).collect();
+            let mapped = map(ics_with(&broken), MappingBudget::production());
+            // Die Oberfläche nennt weiterhin den Titel.
+            assert!(mapped.warnings[0].contains("Klarname-Serie"));
+
+            let mut budget = MappingBudget::production();
+            budget.max_rdate_exdate_values = 0;
+            let too_many = series(
+                "zuviele".into(),
+                "FREQ=DAILY;COUNT=3",
+                "EXDATE:20270105T190000",
+            );
+            map(ics_with(&[too_many.as_str()]), budget);
+
+            let mut budget = MappingBudget::production();
+            budget.series_time = std::time::Duration::ZERO;
+            let slow = series("langsam".into(), "FREQ=DAILY;COUNT=3", "");
+            map(ics_with(&[slow.as_str()]), budget);
+
+            let panic = guard_mapping(|| -> usize { panic!("Klarname-Panik") });
+            assert!(panic.is_err());
+
+            block_on(async {
+                let body = "BEGIN:VCALENDAR\r\nKlarname-Datei".to_string();
+                crate::commands::feeds::validate_feed_body(body.clone())
+                    .await
+                    .expect_err("Prüfung muss ablehnen");
+
+                let pool = setup_pool().await;
+                let feed = FeedRow {
+                    id: 815,
+                    member_id: 4711,
+                    url: "https://h.example/k.ics".into(),
+                    filter_mode: "all".into(),
+                    member_name: "Klarname-Probe".into(),
+                    etag: None,
+                    last_modified: None,
+                    last_full_fetch_at: None,
+                    label: String::new(),
+                };
+                let fetched = FetchedFeed {
+                    body,
+                    etag: None,
+                    last_modified: None,
+                };
+                ingest_feed_body(
+                    &pool,
+                    &feed,
+                    fetched,
+                    window_start,
+                    window_end,
+                    &MappingBudget::production(),
+                )
+                .await
+                .expect_err("Sync muss ablehnen");
+            });
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::blockers::tests::sec08_feed_mapping_logs_no_titles_or_foreign_text",
+            &[],
+        );
+        for expected in [
+            "UID kaputt-0",
+            "Feed-Warnung unterdrueckt (UID kaputt-50)",
+            "UID zuviele",
+            "UID langsam",
+            "Panic beim Verarbeiten eines Feeds",
+            "Feed-Validierung: ICS abgelehnt",
+            "Feed 815: ICS abgelehnt",
+        ] {
+            assert!(log.contains(expected), "„{expected}“ fehlt: {log}");
+        }
+        let log = log.to_lowercase();
+        for secret in ["klarname", "geheimregel"] {
+            assert!(!log.contains(secret), "{secret} steht im Log: {log}");
+        }
+    }
+
+    #[test]
+    fn sec08_feed_raw_values_stay_out_of_log() {
+        // Länger als 64 Zeichen, mit Umlauten: ein Schnitt nach Bytes bräche ab.
+        let zone = "ü".repeat(64);
+        if log_scan::child_logger() {
+            for (value, default_tzid, all_day) in [
+                ("Klarname1Z", None, false),
+                ("Klarname-2", None, true),
+                ("Klarname-3", None, false),
+                ("KlarnameT4", Some("Europe/Berlin"), false),
+                ("KlarnameT5", None, false),
+            ] {
+                let mut event = icalendar::Event::new();
+                event.add_multi_property("EXDATE", value);
+                let parsed = crate::recurrence::extract_multi_datetimes_capped(
+                    &event,
+                    "EXDATE",
+                    default_tzid,
+                    all_day,
+                    100,
+                );
+                assert_eq!(parsed.map(|values| values.len()), Some(0), "{value}");
+            }
+            let naive = chrono::NaiveDate::from_ymd_opt(2027, 1, 4)
+                .and_then(|date| date.and_hms_opt(19, 0, 0))
+                .expect("Datum");
+            crate::dateutil::resolve_tzid_in_source_zone(&format!("{zone}Klarname-Zone"), naive);
+            return;
+        }
+
+        let log = log_scan::run_in_child(
+            "commands::blockers::tests::sec08_feed_raw_values_stay_out_of_log",
+            &[],
+        );
+        assert_eq!(
+            log.matches("EXDATE").count(),
+            5,
+            "je Wert eine Warnung: {log}"
+        );
+        assert_eq!(log.matches("(10 Zeichen)").count(), 5, "{log}");
+        assert!(log.contains(&format!("'{zone}'")), "{log}");
+        assert!(!log.contains("Klarname"), "{log}");
+    }
+
+    /// Variablen, die Namen, Titel, fremden Text oder Adressen tragen.
+    const SEC08_FORBIDDEN: [&str; 11] = [
+        "member_name",
+        "title",
+        "summary",
+        "raw",
+        "detail",
+        "reason",
+        "label",
+        "message",
+        "url",
+        "normalized",
+        "normalized_url",
+    ];
+    /// Diese davon sind in einem Aufruf von `url_for_log` erlaubt.
+    const SEC08_ADDRESSES: [&str; 3] = ["url", "normalized", "normalized_url"];
+
+    /// `(Zeile, Name)` je verbotener Variable in einem Log-Aufruf.
+    fn sec08_log_violations(source: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        for call in log_scan::calls(source) {
+            for name in &call.inline {
+                if SEC08_FORBIDDEN.contains(&name.as_str()) {
+                    found.push((call.line, name.clone()));
+                }
+            }
+            for arg in &call.args {
+                // Bereiche innerhalb von `url_for_log( … )`.
+                let redacted: Vec<std::ops::Range<usize>> = arg
+                    .match_indices("url_for_log(")
+                    .map(|(at, hit)| {
+                        let mut depth = 1;
+                        let from = at + hit.len();
+                        let len = arg[from..].find(|c| {
+                            depth += match c {
+                                '(' => 1,
+                                ')' => -1,
+                                _ => 0,
+                            };
+                            depth == 0
+                        });
+                        from..from + len.unwrap_or(arg.len() - from)
+                    })
+                    .collect();
+                let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+                let mut at = 0;
+                for ident in arg.split(|c| !is_ident(c)) {
+                    let start = at;
+                    at += ident.len()
+                        + arg[at + ident.len()..]
+                            .chars()
+                            .next()
+                            .map_or(0, char::len_utf8);
+                    // `message` zählt nur allein: `e.message` ist eigener Text.
+                    let forbidden = SEC08_FORBIDDEN.contains(&ident)
+                        && (ident != "message" || arg.trim_start_matches('&') == "message");
+                    let allowed = SEC08_ADDRESSES.contains(&ident)
+                        && redacted.iter().any(|range| range.contains(&start));
+                    if forbidden && !allowed {
+                        found.push((call.line, ident.to_string()));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn sec08_feed_log_scan_flags_every_forbidden_name() {
+        let source = r#"fn a() {
+    log::info!("{member_name} {title} {summary:?} {message}");
+    log::warn!("{} {} {}", raw, feed.url, normalized);
+    log::error!("{} {} {}", detail.len(), reason, &message);
+    log::info!("{} {} {}", url, normalized_url, feed.label);
+    log::info!("{}", url_for_log(&title));
+    log::info!("{} {} {}", url_for_log(&feed.url), url_for_log(normalized), e.message);
+}
+"#;
+        let found = sec08_log_violations(source);
+        for name in SEC08_FORBIDDEN {
+            assert!(found.iter().any(|(_, n)| n == name), "{name}: {found:?}");
+        }
+        assert!(found.contains(&(6, "title".to_string())), "{found:?}");
+        assert!(found.iter().all(|(line, _)| *line != 7), "{found:?}");
+    }
+
+    #[test]
+    fn sec08_feed_log_sources_are_clean() {
+        for (file, source) in [
+            ("commands/feeds.rs", include_str!("feeds.rs")),
+            ("commands/blockers.rs", include_str!("blockers.rs")),
+            ("net_safety.rs", include_str!("../net_safety.rs")),
+            ("recurrence.rs", include_str!("../recurrence.rs")),
+            ("dateutil.rs", include_str!("../dateutil.rs")),
+        ] {
+            assert!(
+                !log_scan::calls(source).is_empty(),
+                "{file}: nichts gelesen"
+            );
+            let found = sec08_log_violations(source);
+            assert!(found.is_empty(), "{file}: {found:?}");
+        }
     }
 }

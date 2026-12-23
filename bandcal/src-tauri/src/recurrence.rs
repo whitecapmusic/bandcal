@@ -77,7 +77,8 @@ pub(crate) fn cal_dt_in_source_zone(cal_dt: &icalendar::CalendarDateTime) -> Dat
 
 /// Grund, warum eine Serie nicht expandiert wird (D-06/D-08). Beide Varianten
 /// behandelt der Aufrufer gleich: Serie ueberspringen, Warnung zeigen, UID
-/// schuetzen. `Display` ist deutsch und fuer Log-Zeilen gedacht.
+/// schuetzen. `Display` ist deutsch, zitiert aber den Rohwert aus dem Feed und
+/// darf deshalb nicht ins Log (SEC-08).
 #[derive(Debug)]
 pub(crate) enum SeriesError {
     /// RRULE unparsebar oder von der Crate abgelehnt.
@@ -422,13 +423,17 @@ pub(crate) fn extract_multi_datetimes_capped(
                 );
                 return None;
             }
+            // Fürs Log nur die Länge: Der Wert selbst stammt aus dem Feed.
+            let chars = raw.chars().count();
             let cal_dt = if let Some(naive_str) = raw.strip_suffix('Z') {
                 match chrono::NaiveDateTime::parse_from_str(naive_str, "%Y%m%dT%H%M%S") {
                     Ok(naive) => {
                         icalendar::CalendarDateTime::Utc(chrono::Utc.from_utc_datetime(&naive))
                     }
                     Err(_) => {
-                        log::warn!("{} mit unparsebarem UTC-Wert uebersprungen: {:?}", key, raw);
+                        log::warn!(
+                            "{key} mit unparsebarem UTC-Wert uebersprungen ({chars} Zeichen)"
+                        );
                         continue;
                     }
                 }
@@ -453,9 +458,7 @@ pub(crate) fn extract_multi_datetimes_capped(
                     }
                     Err(_) => {
                         log::warn!(
-                            "{} mit unparsebarem Datumswert uebersprungen: {:?}",
-                            key,
-                            raw
+                            "{key} mit unparsebarem Datumswert uebersprungen ({chars} Zeichen)"
                         );
                         continue;
                     }
@@ -475,10 +478,8 @@ pub(crate) fn extract_multi_datetimes_capped(
                 // ist der eigentliche Fortschritt: der Mismatch ist jetzt
                 // sichtbar, statt still zu verpuffen.
                 log::warn!(
-                    "{} in Datumsform ({:?}) bei einer Serie MIT Uhrzeit -- uebersprungen. \
-                     Der Feed mischt DATE- und DATE-TIME-Werte; eine Zuordnung waere geraten.",
-                    key,
-                    raw
+                    "{key} in Datumsform ({chars} Zeichen) bei einer Serie MIT Uhrzeit -- uebersprungen. \
+                     Der Feed mischt DATE- und DATE-TIME-Werte; eine Zuordnung waere geraten."
                 );
                 continue;
             } else if let Some(tz) = own_tzid.or(default_tzid) {
@@ -488,7 +489,9 @@ pub(crate) fn extract_multi_datetimes_capped(
                         tzid: tz.to_string(),
                     },
                     Err(_) => {
-                        log::warn!("{} mit unparsebarem Zeitwert uebersprungen: {:?}", key, raw);
+                        log::warn!(
+                            "{key} mit unparsebarem Zeitwert uebersprungen ({chars} Zeichen)"
+                        );
                         continue;
                     }
                 }
@@ -496,7 +499,9 @@ pub(crate) fn extract_multi_datetimes_capped(
                 match chrono::NaiveDateTime::parse_from_str(raw, "%Y%m%dT%H%M%S") {
                     Ok(naive) => icalendar::CalendarDateTime::Floating(naive),
                     Err(_) => {
-                        log::warn!("{} mit unparsebarem Zeitwert uebersprungen: {:?}", key, raw);
+                        log::warn!(
+                            "{key} mit unparsebarem Zeitwert uebersprungen ({chars} Zeichen)"
+                        );
                         continue;
                     }
                 }
