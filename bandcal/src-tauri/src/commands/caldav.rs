@@ -1954,6 +1954,7 @@ pub(crate) async fn sync_caldav_run_at(
     // Resolve calendar_path against server_url origin to avoid path duplication
     let calendar_url =
         caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
+    ensure_calendar_on_home(&server_url, &calendar_url)?;
 
     // Build CalDAV client
     let client = caldav::client::build_caldav_client(caldav::client::CredentialScope::Home {
@@ -4410,6 +4411,18 @@ pub(crate) async fn caldav_home_client(
     caldav::client::build_caldav_client(caldav::client::CredentialScope::Home { server_url })
 }
 
+/// SEC-06 / D-05: die Kalenderadresse muss auf dem calendar-home liegen, nach
+/// derselben Regel wie an der Request-Grenze. Steht vor den Präfix-Löschungen
+/// der Pushes: Gegen eine fremde Adresse entfernten sie jede Push-Log-Zeile.
+fn ensure_calendar_on_home(server_url: &str, calendar_url: &str) -> Result<()> {
+    let scope = caldav::client::CredentialScope::Home {
+        server_url: server_url.to_string(),
+    };
+    scope
+        .check(calendar_url)
+        .map_err(|e| AppError::Other(e.to_string()))
+}
+
 /// Helper: read CalDAV push settings for a specific calendar type.
 /// `calendar_type` is "event" (uses caldav_calendar_path) or "blocker" (uses caldav_blocker_calendar_path).
 /// Returns (calendar_url, username, password) or None if not connected/configured.
@@ -4456,6 +4469,7 @@ pub async fn read_caldav_push_settings(
     // against just the origin of server_url to avoid path duplication.
     let calendar_url =
         caldav::client::resolve_url(&server_url, &calendar_path).map_err(AppError::Other)?;
+    ensure_calendar_on_home(&server_url, &calendar_url)?;
     Ok(Some((calendar_url, username, password)))
 }
 
@@ -4467,13 +4481,15 @@ fn tombstone_pending_warning(remaining: usize) -> String {
 /// T-08-14: Origin-Abgleich fuer den Tombstone-DELETE. `resolve_url` laesst
 /// absolute https-hrefs unveraendert durch (kein Origin-Vergleich); der href eines
 /// Tombstones stammt aber aus einem REPORT, also aus Server-Daten. Der credentialed
-/// DELETE geht deshalb nur an Host UND Port der konfigurierten Kalender-URL.
+/// DELETE geht deshalb nur an Host UND Port des gespeicherten calendar-home
+/// (`server_url`, SEC-06 / D-04), nicht der Kalenderadresse, die selbst aus der
+/// Datenbank stammt.
 /// Fail-closed: jede nicht parsebare URL gilt als abweichend. Geparst wird mit
 /// `reqwest::Url` (nicht per String-Split), damit Userinfo-Tricks wie
 /// `https://icloud.com@fremd.example/` den echten Host (`fremd.example`) zeigen.
-pub(crate) fn tombstone_host_matches(calendar_url: &str, target_url: &str) -> bool {
+pub(crate) fn tombstone_host_matches(server_url: &str, target_url: &str) -> bool {
     let (Ok(cal), Ok(target)) = (
-        reqwest::Url::parse(calendar_url),
+        reqwest::Url::parse(server_url),
         reqwest::Url::parse(target_url),
     ) else {
         return false;
@@ -4496,7 +4512,8 @@ pub(crate) fn tombstone_host_matches(calendar_url: &str, target_url: &str) -> bo
 /// - Nicht verbunden (`Ok(None)`) oder Einstellungen nicht lesbar (z.B. Passwort
 ///   nicht entschluesselbar): nichts senden, alle unbestaetigten Tombstones bleiben,
 ///   kein Fehler.
-/// - Credentialed DELETE nur ueber `resolve_url` (H02) PLUS Host-Abgleich
+/// - Credentialed DELETE nur ueber `resolve_url` (H02) PLUS Host-Abgleich gegen
+///   den calendar-home
 ///   ([`tombstone_host_matches`]): fremder Host -> kein DELETE, Zeile bleibt.
 /// - 204/404 -> Zeile als bestaetigt markiert (`confirmed_at`), NICHT geloescht
 ///   (WR-01): sie sperrt weiter den Pull-Import der UID, bis ein vollstaendiger
@@ -4535,6 +4552,10 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
             return Ok(rows.len());
         }
     };
+    let server_url: String =
+        sqlx::query_scalar("SELECT caldav_server_url FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await?;
     let client = match caldav_home_client(db).await {
         Ok(c) => c,
         Err(e) => {
@@ -4565,7 +4586,7 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
                 continue;
             }
         };
-        if !tombstone_host_matches(&calendar_url, &absolute_url) {
+        if !tombstone_host_matches(&server_url, &absolute_url) {
             let foreign_host = reqwest::Url::parse(&absolute_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
