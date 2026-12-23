@@ -20700,12 +20700,82 @@ mod tests {
             ("caldav/xml.rs", include_str!("../caldav/xml.rs")),
             ("caldav/push.rs", include_str!("../caldav/push.rs")),
             ("commands/caldav.rs", include_str!("caldav.rs")),
+            ("commands/events.rs", include_str!("events.rs")),
         ] {
             assert!(
                 !crate::logging::log_scan::calls(source).is_empty(),
                 "{file}: keine Log-Aufrufe gefunden"
             );
             assert_eq!(sec08_violations(source), Vec::new(), "{file}");
+        }
+    }
+
+    /// Termin anlegen und die gepushte Kopie loeschen: erst gescheitert, dann
+    /// bestaetigt.
+    async fn sec08_event_commands_flow() {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        let cancel = no_cancel();
+        let start = berlin(chrono::Utc::now() + chrono::Duration::days(20));
+        let end = berlin(chrono::Utc::now() + chrono::Duration::days(21));
+        let id = create_event_inner(
+            &pool,
+            "Geheimer Auftritt".to_string(),
+            start,
+            end,
+            Some("Geheimer Ort".to_string()),
+            Some("Geheime Beschreibung".to_string()),
+            None,
+            false,
+            "Gig".to_string(),
+            "TENTATIVE".to_string(),
+            Vec::new(),
+        )
+        .await
+        .expect("Termin anlegen");
+        fake.set_put(201, "");
+        push_events_to_caldav_inner(&pool, &cancel, None)
+            .await
+            .expect("Push");
+        // Der Fake spricht http; nur ein relativer href kommt durch resolve_url.
+        sqlx::query("UPDATE caldav_push_log SET caldav_href = '/privatpfad-geheim/termin.ics'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (status, removed) in [(405, false), (204, true)] {
+            fake.set_delete_status(status);
+            assert_eq!(
+                crate::commands::events::try_delete_pushed_event_copy(&pool, id)
+                    .await
+                    .unwrap(),
+                removed
+            );
+        }
+    }
+
+    #[test]
+    fn sec08_caldav_event_commands_log_is_clean() {
+        use crate::logging::log_scan;
+        if log_scan::child_logger() {
+            block_on(sec08_event_commands_flow());
+            return;
+        }
+        let log = log_scan::run_in_child(
+            "commands::caldav::tests::sec08_caldav_event_commands_log_is_clean",
+            &[],
+        );
+        let lower = log.to_lowercase();
+        for secret in ["geheim", "privatpfad", ".ics"] {
+            assert!(!lower.contains(secret), "{secret} im Log:\n{log}");
+        }
+        for expected in [
+            "Event erstellt: 1 (Gig)",
+            "Loeschung in iCloud steht aus",
+            "CalDAV DELETE-Fehler 405",
+            "Gepushtes Event von iCloud geloescht (Event 1)",
+        ] {
+            assert!(log.contains(expected), "fehlt im Log: {expected}\n{log}");
         }
     }
 }

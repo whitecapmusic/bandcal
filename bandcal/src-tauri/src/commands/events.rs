@@ -2451,4 +2451,30 @@ mod tests {
             );
         }
     }
+
+    /// SEC-08: Der Fehlertext geht ins Log und nennt den href nicht.
+    #[test]
+    fn sec08_caldav_delete_error_names_no_href() {
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "UPDATE settings SET caldav_connected = 1, \
+                 caldav_server_url = 'https://caldav.example', caldav_calendar_path = '/cal/', \
+                 caldav_username = 'user', caldav_password = 'secret' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let error = delete_remote_resource(
+                &pool,
+                "http://caldav.example/privatpfad/geheimer-gig.ics",
+                None,
+            )
+            .await
+            .expect_err("unsicherer href");
+            assert!(error.contains("URL-Aufloesung fehlgeschlagen"), "{error}");
+            assert!(!error.contains("privatpfad"), "{error}");
+            assert!(!error.contains("geheimer-gig"), "{error}");
+        });
+    }
 }
