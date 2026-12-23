@@ -18,6 +18,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use crate::feed_url::{url_host, UrlHost};
+use crate::logging::url_for_log;
 
 /// Max redirect hops `fetch_feed_pinned` follows before giving up (FEED-03/T-03-08).
 const MAX_HOPS: usize = 3;
@@ -263,7 +264,7 @@ where
         Err(e) if e.is_timeout => {
             log::warn!(
                 "Feed-Abruf-Timeout fuer {} -- einmaliger Retry nach Backoff: {}",
-                url,
+                url_for_log(url),
                 e.message
             );
             tokio::time::sleep(Duration::from_millis(500)).await;

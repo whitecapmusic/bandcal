@@ -1,6 +1,7 @@
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    logging::url_for_log,
 };
 use chrono::Datelike;
 use icalendar::Component;
@@ -637,13 +638,9 @@ fn occurrence_from_series(occ: crate::recurrence::Occurrence, all_day: bool) -> 
 /// absichtlich OHNE diesen Guard, damit ein Revert nicht hinter `catch_unwind`
 /// gruen bleibt. Nur fuer synchronen Code -- niemals um `.await` wickeln.
 pub(crate) fn guard_mapping<T>(f: impl FnOnce() -> T) -> std::result::Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
-        let detail = payload
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unbekannte Ursache".to_string());
-        log::error!("Panic beim Verarbeiten eines Feeds: {}", detail);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| {
+        // Ohne die Panic-Meldung: Sie kann Text aus dem Feed enthalten.
+        log::error!("Panic beim Verarbeiten eines Feeds");
         "Interner Fehler beim Verarbeiten des Feeds – Feed wurde übersprungen".to_string()
     })
 }
@@ -729,12 +726,17 @@ pub(crate) const MAX_PROTECTED_UIDS: usize = 1_000;
 
 /// D-10: reiht eine Serien-Warnung ein, solange die Obergrenze nicht erreicht
 /// ist; weitere werden nur gezaehlt (Sammelzeile nach Pass 2).
-fn push_series_warning(warnings: &mut Vec<String>, dropped: &mut usize, message: String) {
+fn push_series_warning(
+    warnings: &mut Vec<String>,
+    dropped: &mut usize,
+    uid: &str,
+    message: String,
+) {
     if warnings.len() < MAX_WARNINGS_PER_FEED {
         warnings.push(message);
     } else {
         *dropped += 1;
-        log::warn!("Feed-Warnung unterdrueckt: {message}");
+        log::warn!("Feed-Warnung unterdrueckt (UID {uid})");
     }
 }
 
@@ -1069,14 +1071,11 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                 budget.max_rdate_exdate_values,
             ),
         ) else {
-            log::warn!(
-                "Feed-Serie '{}' (UID {}) uebersprungen: zu viele RDATE/EXDATE-Werte",
-                summary,
-                uid
-            );
+            log::warn!("Feed-Serie (UID {uid}) uebersprungen: zu viele RDATE/EXDATE-Werte");
             push_series_warning(
                 &mut warnings,
                 &mut dropped_warnings,
+                uid,
                 skip_warning_budget(&summary),
             );
             protected_uids.insert(uid.clone());
@@ -1099,15 +1098,18 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                     crate::recurrence::expand_budgeted(set, scan_start, window_end, &series_budget)
                 }
                 Err(e) => {
-                    log::warn!(
-                        "Feed-Serie '{}' (UID {}) uebersprungen: {}",
-                        summary,
-                        uid,
-                        e
-                    );
+                    // Der Text der rrule-Crate zitiert den Rohwert aus dem Feed.
+                    let kind = match e {
+                        crate::recurrence::SeriesError::Rrule(_) => "Wiederholungsregel ungültig",
+                        crate::recurrence::SeriesError::UnsupportedFrequency(_) => {
+                            "Wiederholungsfrequenz nicht unterstützt"
+                        }
+                    };
+                    log::warn!("Feed-Serie (UID {uid}) uebersprungen: {kind}");
                     push_series_warning(
                         &mut warnings,
                         &mut dropped_warnings,
+                        uid,
                         skip_warning_unsupported(&summary),
                     );
                     // D-05: die UID steht weiter im Feed -- ihre bereits
@@ -1140,6 +1142,7 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                 push_series_warning(
                     &mut warnings,
                     &mut dropped_warnings,
+                    uid,
                     format!("Serie '{}' auf 365 Termine begrenzt", summary),
                 );
             }
@@ -1156,25 +1159,23 @@ pub(crate) fn map_calendar_to_feed_budgeted(
                 }
                 if dates.is_empty() {
                     log::warn!(
-                        "Feed-Serie '{}' (UID {}) uebersprungen: Berechnungsbudget erschoepft",
-                        summary,
-                        uid
+                        "Feed-Serie (UID {uid}) uebersprungen: Berechnungsbudget erschoepft"
                     );
                     push_series_warning(
                         &mut warnings,
                         &mut dropped_warnings,
+                        uid,
                         skip_warning_budget(&summary),
                     );
                     continue;
                 }
                 log::warn!(
-                    "Feed-Serie '{}' (UID {}) nur teilweise importiert: Berechnungsbudget erschoepft",
-                    summary,
-                    uid
+                    "Feed-Serie (UID {uid}) nur teilweise importiert: Berechnungsbudget erschoepft"
                 );
                 push_series_warning(
                     &mut warnings,
                     &mut dropped_warnings,
+                    uid,
                     partial_warning_budget(&summary),
                 );
             }
@@ -1358,7 +1359,9 @@ pub(crate) async fn ingest_feed_body(
     )
     .await
     .map_err(|reason| {
-        log::warn!("Feed {}: ICS abgelehnt: {}", feed.id, reason);
+        // Nur die Fehlerart: hinter dem `:` steht Text aus dem Feed.
+        let kind = reason.split(':').next().unwrap_or_default();
+        log::warn!("Feed {}: ICS abgelehnt: {kind}", feed.id);
         "Ungultiges ICS-Format".to_string()
     })?;
 
@@ -1939,11 +1942,12 @@ pub(crate) async fn sync_all_feeds_inner(
         }
 
         log::info!(
-            "Sync Feed {} ({}/{}): {}",
-            feed.member_name,
+            "Sync Feed {}, Mitglied {} ({}/{}): {}",
+            feed.id,
+            feed.member_id,
             idx + 1,
             total,
-            feed.url
+            url_for_log(&feed.url)
         );
 
         let result = sync_member_feed_inner(db, feed).await;
@@ -1951,8 +1955,9 @@ pub(crate) async fn sync_all_feeds_inner(
             Ok((count, warnings)) => {
                 succeeded += 1;
                 log::info!(
-                    "Feed-Sync erfolgreich fuer {}: {} Blocker",
-                    feed.member_name,
+                    "Feed-Sync erfolgreich fuer Feed {}, Mitglied {}: {} Blocker",
+                    feed.id,
+                    feed.member_id,
                     count
                 );
                 // Feed-/RRULE-Warnungen mit Mitgliedsname praefigieren (Toast-
@@ -1967,7 +1972,13 @@ pub(crate) async fn sync_all_feeds_inner(
                 (true, None)
             }
             Err(e) => {
-                log::error!("Feed-Sync Fehler fuer {}: {}", feed.member_name, e);
+                // `e` nennt Host, IP, Status oder DB-Fehler, keine Namen und Titel.
+                log::error!(
+                    "Feed-Sync Fehler fuer Feed {}, Mitglied {}: {}",
+                    feed.id,
+                    feed.member_id,
+                    e
+                );
                 // Update last_error in member_feeds -- WHERE id = ? (fragiles
                 // URL-Match ersetzt, die id ist jetzt ueber FeedRow.id verfuegbar).
                 let _ = sqlx::query("UPDATE member_feeds SET last_error = ? WHERE id = ?")
@@ -2473,11 +2484,7 @@ pub(crate) async fn create_blocker_inner(
     recurrence_pattern: Option<RecurrencePattern>,
     recurrence_end: Option<RecurrenceEnd>,
 ) -> Result<CreateBlockerResult> {
-    log::info!(
-        "Blocker erstellt: '{}' fuer {} Mitglieder",
-        title,
-        member_ids.len()
-    );
+    log::info!("Blocker erstellt fuer Mitglieder {member_ids:?}");
 
     // Validate date input length before string slicing (INTG-06)
     if start_at.len() < 10 {
@@ -2658,7 +2665,7 @@ pub async fn update_blocker(
     end_at: String,
     all_day: bool,
 ) -> Result<()> {
-    log::info!("Blocker aktualisiert: {} ('{}')", id, title);
+    log::info!("Blocker aktualisiert: {id}");
 
     // Normalize datetimes to canonical .000Z format
     let start_at = normalize_datetime_to_canonical(&start_at);

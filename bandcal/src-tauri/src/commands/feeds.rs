@@ -1,6 +1,7 @@
 use crate::{
     db::AppState,
     error::{AppError, Result},
+    logging::url_for_log,
 };
 use tauri::State;
 
@@ -39,7 +40,7 @@ pub async fn validate_feed(url: String) -> Result<FeedValidationResult> {
     let normalized = crate::feed_url::normalize_feed_url(&url);
     let converted = normalized != url;
 
-    log::info!("Feed-Validierung: {}", normalized);
+    log::info!("Feed-Validierung: {}", url_for_log(&normalized));
 
     // FEED-03/05: SSRF-gepinnter Fetch mit Per-Hop-Re-Validierung, Timeout +
     // einmaligem Retry -- ersetzt die fruehere Kombination aus separater
@@ -85,7 +86,9 @@ pub(crate) async fn validate_feed_body(body: String) -> Result<usize> {
         crate::ics_guard::parse_calendar_guarded(body, crate::caldav::client::MAX_HTTP_BODY_BYTES)
             .await
             .map_err(|reason| {
-                log::warn!("Feed-Validierung: ICS abgelehnt: {}", reason);
+                // Nur die Fehlerart: hinter dem `:` steht Text aus dem Feed.
+                let kind = reason.split(':').next().unwrap_or_default();
+                log::warn!("Feed-Validierung: ICS abgelehnt: {kind}");
                 AppError::Other("Ungultiges ICS-Format".to_string())
             })?;
 
@@ -170,9 +173,9 @@ pub(crate) async fn add_member_feed_inner(
     }
 
     log::info!(
-        "Feed hinzugefuegt fuer Member {}: {}",
+        "Feed hinzugefuegt fuer Mitglied {}: {}",
         member_id,
-        normalized
+        url_for_log(&normalized)
     );
 
     let result = sqlx::query("INSERT INTO member_feeds (member_id, url, label) VALUES (?, ?, ?)")
