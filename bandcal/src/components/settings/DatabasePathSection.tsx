@@ -7,6 +7,14 @@ import { api } from '@/lib/api';
 const DB_PATH_ADOPTED_FROM_KEY = 'bandcal:dbPathAdoptedFrom';
 const DB_PATH_CHANGED_KEY = 'bandcal:dbPathChanged';
 
+// D-13: das Backend merkt den gewählten Ordner nur bis zum ersten Versuch.
+const CHOOSE_AGAIN = 'Bitte wähle den Speicherort erneut aus.';
+
+function withChooseAgain(msg: string): string {
+  if (msg.includes(CHOOSE_AGAIN)) return msg;
+  return `${/[.!?]$/.test(msg) ? msg : `${msg}.`} ${CHOOSE_AGAIN}`;
+}
+
 export function DatabasePathSection() {
   const [dbPath, setDbPath] = useState('');
   const [dbIsNetwork, setDbIsNetwork] = useState(false);
@@ -121,12 +129,13 @@ export function DatabasePathSection() {
     localStorage.setItem(DB_PATH_CHANGED_KEY, '1');
     try {
       // This call will not resolve on success -- app restarts
-      await api.applyDbPathChange(conflictFolder, 'adopt');
+      await api.applyDbPathChange('adopt');
     } catch (err) {
       localStorage.removeItem(DB_PATH_ADOPTED_FROM_KEY);
       localStorage.removeItem(DB_PATH_CHANGED_KEY);
       const msg = typeof err === 'string' ? err : String(err);
-      toast.error(`Übernehmen fehlgeschlagen: ${msg}`);
+      toast.error(`Übernehmen fehlgeschlagen: ${withChooseAgain(msg)}`);
+      setConflictFolder(null);
       setIsApplyingConflict(false);
     }
   }
@@ -137,11 +146,12 @@ export function DatabasePathSection() {
     localStorage.setItem(DB_PATH_CHANGED_KEY, '1');
     try {
       // This call will not resolve on success -- app restarts
-      await api.applyDbPathChange(conflictFolder, 'overwrite');
+      await api.applyDbPathChange('overwrite');
     } catch (err) {
       localStorage.removeItem(DB_PATH_CHANGED_KEY);
       const msg = typeof err === 'string' ? err : String(err);
-      toast.error(`Überschreiben fehlgeschlagen: ${msg}`);
+      toast.error(`Überschreiben fehlgeschlagen: ${withChooseAgain(msg)}`);
+      setConflictFolder(null);
       setIsApplyingConflict(false);
     }
   }

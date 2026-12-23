@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { toast } from 'sonner';
 import { DatabasePathSection } from '@/components/settings/DatabasePathSection';
 
 // IN-06: the seam under test is "does the bandcal:dbPathChanged marker
@@ -97,6 +98,60 @@ describe('DatabasePathSection', () => {
     // No further interaction — dialog stays open, undecided.
     expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBe('1');
   });
+
+  // ----- SEC-10 / D-13: der Ordner kommt nie aus der Oberfläche -----
+
+  const RECHOOSE = 'Bitte wähle den Speicherort erneut aus.';
+
+  async function openConflictDialog() {
+    mockChangeDbPath.mockResolvedValue({ folder: 'D:\\Geteilt\\Band' });
+    render(<DatabasePathSection />);
+    await screen.findByText('C:\\Users\\Test\\AppData\\Roaming\\BandCal\\bandcal.sqlite');
+    fireEvent.click(screen.getByRole('button', { name: 'Speicherort ändern' }));
+    await screen.findByText('Datenbank bereits vorhanden');
+  }
+
+  it.each([
+    ['Vorhandene Datenbank übernehmen', 'adopt'],
+    ['Überschreiben', 'overwrite'],
+  ])('SEC-10: "%s" sendet nur die Aktion', async (button, action) => {
+    mockApplyDbPathChange.mockReturnValue(new Promise(() => {}));
+    await openConflictDialog();
+
+    fireEvent.click(screen.getByRole('button', { name: button }));
+
+    await waitFor(() => expect(mockApplyDbPathChange).toHaveBeenCalledTimes(1));
+    expect(mockApplyDbPathChange.mock.calls[0]).toEqual([action]);
+  });
+
+  it.each([
+    [
+      'Vorhandene Datenbank übernehmen',
+      'Ziel-Datenbank nicht gefunden',
+      `Übernehmen fehlgeschlagen: Ziel-Datenbank nicht gefunden. ${RECHOOSE}`,
+    ],
+    [
+      'Überschreiben',
+      'Die Synchronisation läuft noch.',
+      `Überschreiben fehlgeschlagen: Die Synchronisation läuft noch. ${RECHOOSE}`,
+    ],
+    ['Überschreiben', RECHOOSE, `Überschreiben fehlgeschlagen: ${RECHOOSE}`],
+  ])(
+    'SEC-10: Ablehnung bei "%s" (%s) schließt den Dialog und verlangt eine neue Wahl',
+    async (button, reason, message) => {
+      mockApplyDbPathChange.mockRejectedValue(reason);
+      await openConflictDialog();
+
+      fireEvent.click(screen.getByRole('button', { name: button }));
+
+      await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
+      await waitFor(() =>
+        expect(screen.queryByText('Datenbank bereits vorhanden')).not.toBeInTheDocument(),
+      );
+      expect(localStorage.getItem(DB_PATH_CHANGED_KEY)).toBeNull();
+      expect(localStorage.getItem('bandcal:dbPathAdoptedFrom')).toBeNull();
+    },
+  );
 
   // ----- WR-03: Reset-Link im Fallback-Zustand -----
 

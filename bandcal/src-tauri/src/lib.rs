@@ -285,6 +285,8 @@ pub fn run() {
                 startup_fallback_reason: fallback_reason,
                 credentials_unreadable: Arc::new(AtomicBool::new(outcome.credentials_unreadable)),
             });
+            // D-13: im Ordnerdialog gewählter Speicherort bei einem Konflikt.
+            app.manage(commands::settings::PendingDbFolder::default());
 
             log::info!("Tauri-Setup abgeschlossen, Datenbank initialisiert");
 

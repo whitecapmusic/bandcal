@@ -1822,6 +1822,47 @@ async fn finish_db_path_change(
     app_handle.restart();
 }
 
+/// D-13: der Ordner, den der Nutzer zuletzt im nativen Dialog von
+/// [`change_db_path`] gewählt hat. Die Oberfläche kann keinen Pfad vorgeben.
+#[derive(Default)]
+pub struct PendingDbFolder(std::sync::Mutex<Option<std::path::PathBuf>>);
+
+impl PendingDbFolder {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<std::path::PathBuf>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn remember(&self, folder: std::path::PathBuf) {
+        *self.slot() = Some(folder);
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.slot() = None;
+    }
+}
+
+/// Entnimmt den gemerkten Ordner; er gilt genau einmal.
+pub(crate) fn take_pending_db_folder(pending: &PendingDbFolder) -> Result<std::path::PathBuf> {
+    pending
+        .slot()
+        .take()
+        .ok_or_else(|| AppError::Other("Bitte wähle den Speicherort erneut aus.".to_string()))
+}
+
+/// Erst die Sperren, dann der Merker: lehnt `guard` ab (Sync oder Versand
+/// läuft), bleibt der Ordner erhalten. `guard` kommt vom Aufrufer, damit der
+/// Command seinen Guard sichtbar selbst nimmt.
+pub(crate) async fn claim_pending_db_folder<G>(
+    guard: impl std::future::Future<Output = Result<G>>,
+    pending: &PendingDbFolder,
+) -> Result<(G, std::path::PathBuf)> {
+    let guards = guard.await?;
+    let folder = take_pending_db_folder(pending)?;
+    Ok((guards, folder))
+}
+
 /// Change the database storage location.
 /// Opens a native folder picker, validates write access, then either applies
 /// the change directly (no conflict) or returns a structured `DbPathConflict`
@@ -1831,8 +1872,12 @@ async fn finish_db_path_change(
 pub async fn change_db_path(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
+    pending: State<'_, PendingDbFolder>,
 ) -> Result<Option<DbPathConflict>> {
     use tauri_plugin_dialog::DialogExt;
+
+    // D-13: eine neue Wahl verwirft die alte, auch wenn sie abgebrochen wird.
+    pending.clear();
 
     // Open native folder picker (Rust-side, consistent with export/import pattern)
     let folder = app_handle
@@ -1866,6 +1911,7 @@ pub async fn change_db_path(
     // instead of mutating anything -- the frontend must re-call with an
     // explicit decision via apply_db_path_change.
     if new_db_path.exists() {
+        pending.remember(folder.clone());
         return Ok(Some(DbPathConflict {
             folder: folder.to_string_lossy().to_string(),
         }));
@@ -1883,7 +1929,8 @@ pub async fn change_db_path(
 
 /// Applies the user's explicit decision after `change_db_path` returned a
 /// `DbPathConflict` (Landmine L-4: the folder picker already ran once in
-/// `change_db_path` and must not be re-opened).
+/// `change_db_path` and must not be re-opened). D-13: the folder comes only
+/// from [`PendingDbFolder`], never from the webview, and is used once.
 ///
 /// - `"adopt"` (D-04): the existing target DB AND the current DB at the old
 ///   path are left untouched -- only the config is repointed at the existing
@@ -1902,12 +1949,10 @@ pub async fn change_db_path(
 pub async fn apply_db_path_change(
     app_handle: tauri::AppHandle,
     state: State<'_, AppState>,
-    folder: String,
+    pending: State<'_, PendingDbFolder>,
     action: String,
 ) -> Result<()> {
     use tauri::Manager;
-
-    let new_db_path = std::path::PathBuf::from(&folder).join("bandcal.sqlite");
 
     // Eine unbekannte Aktion wird abgelehnt, ohne Sperren zu nehmen.
     if !matches!(action.as_str(), "adopt" | "overwrite") {
@@ -1915,7 +1960,10 @@ pub async fn apply_db_path_change(
     }
 
     // D-01/D-05: vor beiden Zweigen, auch `adopt` startet ohne `close()` neu.
-    let _guards = acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT).await?;
+    // D-13: der Ordner wird erst unter den Sperren verbraucht.
+    let (_guards, folder) =
+        claim_pending_db_folder(acquire_db_replace(&state, DB_REPLACE_LOCK_WAIT), &pending).await?;
+    let new_db_path = folder.join("bandcal.sqlite");
 
     match action.as_str() {
         "adopt" => {
@@ -6119,10 +6167,9 @@ mod tests {
              acquire_db_replace(&state,DB_REPLACE_LOCK_WAIT),&pending");
         assert!(at("\"adopt\"|\"overwrite\"") < claim);
         assert!(
-            !flat[..claim].contains("pending."),
-            "Merker vor dem Guard angefasst"
+            !flat.contains("pending."),
+            "Merker am Helfer vorbei angefasst"
         );
-        assert_eq!(flat.matches("pending.").count(), 0);
         assert!(!flat.contains("take_pending_db_folder("));
 
         let helper = compact(body_of(&fns, "claim_pending_db_folder"));
