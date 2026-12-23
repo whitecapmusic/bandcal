@@ -368,7 +368,8 @@ fn forced_default_path(
 /// `db_path_literal` fehlt und das Dekodieren den Pfad verändert: mit einer
 /// Datei am dekodierten Pfad wird dieser samt Merker gespeichert (D-02), ohne
 /// Datei bleibt `db_path` wie er war und nur der Merker kommt dazu (D-03).
-/// `force_default` und ein Startfehler schreiben nie.
+/// Mit `force_default` und bei einem Fehler aus dieser Funktion wird nichts
+/// geschrieben. Scheitert erst danach `open_and_migrate`, steht der Pfad schon drin.
 pub(crate) fn resolve_db_target(
     app_data_dir: &Path,
     force_default: bool,

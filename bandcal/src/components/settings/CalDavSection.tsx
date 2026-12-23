@@ -142,8 +142,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       const response = await api.selectCaldavCalendar(cal.href, cal.displayName);
       applyLocalSettingsPatch({ caldav_connected: 1, caldav_calendar_name: cal.displayName });
       if (response.syncWarning) {
-        // BE-ERR-01 / D-07 (Phase 15): kein roter Fehler -- Auswahl OK,
-        // nur initialer Sync gescheitert (Quick-56-Pattern).
+        // BE-ERR-01 / D-07 (Phase 15): kein roter Fehler -- Auswahl OK. Der erste
+        // Sync ist gescheitert oder hat Warnungen gemeldet (Phase 10.1, D-09).
         toast.warning(`Bandkalender "${cal.displayName}" ausgewählt`, {
           description: response.syncWarning,
           duration: Infinity,

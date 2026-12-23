@@ -1778,7 +1778,8 @@ async fn pull_and_reconcile_events(
     // CTag read before a spurious empty 207 would be stored and every further
     // sync of the UTC day would short-circuit past the missing events.
     // Derselbe Ausdruck ist Gate fuer das Entfernen bestaetigter Tombstones (unten)
-    // UND Wert des Felds `incomplete`, damit beide Entscheidungen nie auseinanderlaufen.
+    // UND Grundlage des Felds `incomplete`; dort kommt nur ein nicht vermerkbares
+    // Fehlen von Quellen (E-3) hinzu.
     let incomplete = suspend_deletion_detection || cascade_incomplete || fetched_uids.is_empty();
 
     // E-3 (D-11, D-13): den Merker nur aus einem Abruf setzen, dem man das Fehlen
@@ -1838,7 +1839,9 @@ async fn pull_and_reconcile_events(
         errors,
         cancelled: false,
         sync_warning,
-        incomplete,
+        // Review WR-01: ohne Merker keinen CTag speichern, sonst liest der Kurzschluss
+        // veraltete Merker. In allen anderen Faellen ist `incomplete` hier schon wahr.
+        incomplete: incomplete || !missing_known,
         missing_known,
     })
 }
@@ -19027,6 +19030,44 @@ mod tests {
                 assert_eq!(e2_event(&pool, 11).await, before);
                 assert_eq!(event_status(&pool, 11).await, "CONFIRMED");
             }
+        });
+    }
+
+    /// Review WR-01: Laesst sich das Fehlen nicht vermerken, darf der CTag nicht
+    /// gespeichert werden. Sonst liest der Kurzschluss danach den alten Merker, und
+    /// die Warnung bleibt bis zum naechsten vollen Abruf aus.
+    #[test]
+    fn e3_failed_marking_repeats_full_pull() {
+        block_on(async {
+            let (pool, fake) = e3_connected().await;
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-b", "B")]);
+            sqlx::query(
+                "CREATE TRIGGER e3_block BEFORE UPDATE OF source_missing \
+                 ON icloud_event_forwards_detached \
+                 BEGIN SELECT RAISE(ABORT, 'gesperrt'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            // `e3_run` belegt dabei: kein Eintrag in `errors`, der Lauf gilt als Erfolg.
+            let found = e3_run(&pool).await;
+            assert!(found.is_empty(), "{found:?}");
+            assert_eq!(e3_row(&pool, 10).await.1, 0, "Merker nicht geschrieben");
+            assert_eq!(load_ctag(&pool, CtagKind::Events).await.unwrap(), None);
+
+            sqlx::query("DROP TRIGGER e3_block")
+                .execute(&pool)
+                .await
+                .expect("drop trigger");
+            let found = e3_run(&pool).await;
+            assert_eq!(fake.counts().1, 2, "zweiter Lauf ruft voll ab");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                load_ctag(&pool, CtagKind::Events).await.unwrap().is_some(),
+                "sauberer Lauf merkt sich den CTag"
+            );
         });
     }
 
