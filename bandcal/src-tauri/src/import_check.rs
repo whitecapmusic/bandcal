@@ -938,6 +938,30 @@ mod tests {
         });
     }
 
+    /// `quick_check` meldet hier Befundzeilen statt eines Fehlers: eine Zeile,
+    /// die ihre CHECK-Bedingung verletzt.
+    #[test]
+    fn sec07_quick_check_findings_are_rejected() {
+        block_on(async {
+            let dir = Dir::new("befundzeilen");
+            let path = dir.file("quelle.sqlite");
+            database(
+                &path,
+                &[
+                    "PRAGMA ignore_check_constraints = ON",
+                    "INSERT INTO settings (id) VALUES (2)",
+                ],
+            )
+            .await;
+            let error = rejection(&dir, &path).await;
+            assert!(
+                error.contains("Integritätsprüfung fehlgeschlagen"),
+                "{error}"
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
     /// Fremdes Windows-Konto: DPAPI kann die Werte nicht lesen.
     #[test]
     fn sec07_foreign_account_credentials_are_accepted() {
