@@ -124,6 +124,129 @@ pub(crate) fn remove_wal_shm_siblings(db_path: &std::path::Path) {
     }
 }
 
+/// Vorschau für den Werksreset-Dialog (D-18).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetFiles {
+    /// Eigene Datenbank, die gerade in Benutzung ist.
+    pub custom_db_path: Option<String>,
+    /// Namen der Sicherungen daneben, die das Häkchen mitlöscht.
+    pub files: Vec<String>,
+}
+
+/// Windows unterscheidet die Schreibweise von Dateinamen nicht.
+fn fold_name(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// D-18: `true` nur für Namen, die BandCal selbst neben die Datenbank
+/// `db_name` legt. `pre04_name` ist der Name der Prä-0.4-Sicherung aus
+/// `db.rs`. Alle drei Argumente sind durch `fold_name` gelaufen.
+///
+/// Diese Liste ist die Löschgrenze in einem Ordner, der auch fremde Dateien
+/// enthalten kann: ganze Namen vergleichen, nie nur den Anfang.
+fn is_managed_name(name: &str, db_name: &str, pre04_name: &str) -> bool {
+    let timestamped = name
+        .strip_prefix(db_name)
+        .and_then(|rest| rest.strip_prefix(".bak-"))
+        .is_some_and(is_backup_timestamp);
+    // `.part` samt den Dateien, die SQLite daneben anlegt.
+    let staged = [db_name, pre04_name].iter().any(|base| {
+        name.strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix(".part"))
+            .is_some_and(|rest| matches!(rest, "" | "-journal" | "-wal" | "-shm"))
+    });
+    timestamped || staged || name == pre04_name
+}
+
+/// D-18: die Sicherungen und Zwischendateien neben `db_path`, nach Namen
+/// sortiert. Nur normale Dateien; Links und Ordner bleiben außen vor. Ein
+/// nicht lesbarer Ordner ist ein Fehler, keine leere Liste.
+pub(crate) fn managed_files_next_to_db(
+    db_path: &std::path::Path,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    // Wie in `db.rs`.
+    let pre04 = db_path.with_extension("pre-0.4.bak.sqlite");
+    let (Some(dir), Some(db_name), Some(pre04_name)) = (
+        db_path.parent(),
+        db_path.file_name().and_then(|n| n.to_str()),
+        pre04.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let (db_name, pre04_name) = (fold_name(db_name), fold_name(pre04_name));
+
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        // `file_type` folgt keinem Link.
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let managed = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_managed_name(&fold_name(name), &db_name, &pre04_name));
+        if managed {
+            files.push(entry.path());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Kern von `get_reset_files`, ohne `AppHandle`. Liest nur.
+pub(crate) fn reset_files_preview(
+    db_path: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<ResetFiles> {
+    if !is_custom_db_path(db_path, data_dir) {
+        return Ok(ResetFiles {
+            custom_db_path: None,
+            files: Vec::new(),
+        });
+    }
+    let files = managed_files_next_to_db(db_path).map_err(|e| {
+        AppError::Other(format!(
+            "Der Ordner der Datenbank konnte nicht gelesen werden: {}",
+            e
+        ))
+    })?;
+    Ok(ResetFiles {
+        custom_db_path: Some(db_path.to_string_lossy().into_owned()),
+        files: files
+            .iter()
+            .filter_map(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect(),
+    })
+}
+
+/// D-18: nennt vor dem Werksreset die Dateien, die das Häkchen mitlöscht. Die
+/// Liste dient nur der Anzeige; `factory_reset` bildet sie selbst neu.
+#[tauri::command]
+pub async fn get_reset_files(
+    app_handle: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ResetFiles> {
+    use tauri::Manager;
+
+    let data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
+    let db_path = state.db_path.clone();
+
+    // Netzlaufwerke können hängen.
+    tauri::async_runtime::spawn_blocking(move || reset_files_preview(&db_path, &data_dir))
+        .await
+        .map_err(|e| AppError::Other(format!("Dateiliste konnte nicht ermittelt werden: {}", e)))?
+}
+
 pub(crate) fn perform_factory_reset_fs(
     data_dir: &std::path::Path,
     custom_db: Option<&std::path::Path>,
@@ -145,6 +268,22 @@ pub(crate) fn perform_factory_reset_fs(
         // Best-effort WAL/SHM siblings -- failures here are logged only,
         // never propagated.
         remove_wal_shm_siblings(custom_db);
+
+        // D-18: die Liste entsteht hier neu, nie aus der Oberfläche.
+        match managed_files_next_to_db(custom_db) {
+            Ok(files) => {
+                for file in files {
+                    if let Err(e) = std::fs::remove_file(&file) {
+                        log::warn!(
+                            "Sicherung konnte nicht geloescht werden: {} ({})",
+                            file.display(),
+                            e
+                        );
+                    }
+                }
+            }
+            Err(e) => log::warn!("Sicherungen konnten nicht ermittelt werden: {}", e),
+        }
     }
 
     if data_dir.exists() {
@@ -1151,16 +1290,16 @@ pub(crate) const BACKUP_KEEP: usize = 3;
 /// (and therefore never delete) `bandcal.sqlite`, `bandcal.sqlite-wal`,
 /// `bandcal-config.json`, or any other unrelated file in `app_data_dir`.
 pub(crate) fn backup_timestamp_suffix(file_name: &str) -> Option<&str> {
-    let suffix = file_name.strip_prefix(BACKUP_PREFIX)?;
+    file_name
+        .strip_prefix(BACKUP_PREFIX)
+        .filter(|suffix| is_backup_timestamp(suffix))
+}
+
+/// `true` nur für genau `%Y%m%d-%H%M%S`.
+fn is_backup_timestamp(suffix: &str) -> bool {
     let bytes = suffix.as_bytes();
-    if bytes.len() != 15 {
-        return None;
-    }
     let all_digits = |s: &[u8]| s.iter().all(|b| b.is_ascii_digit());
-    if !all_digits(&bytes[0..8]) || bytes[8] != b'-' || !all_digits(&bytes[9..15]) {
-        return None;
-    }
-    Some(suffix)
+    bytes.len() == 15 && all_digits(&bytes[0..8]) && bytes[8] == b'-' && all_digits(&bytes[9..15])
 }
 
 /// D-24: scans `data_dir` for automatic import backups, sorted DESCENDING by
@@ -3305,6 +3444,152 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    // --- SEC-09: Werksreset mit Sicherungen ---
+
+    /// Daten- und Datenbankordner in einem Temp-Ordner; die eigene Datenbank
+    /// heißt bewusst nicht `bandcal.sqlite`.
+    struct ResetDirs {
+        _dir: crate::logging::log_scan::TempDir,
+        data: std::path::PathBuf,
+        shared: std::path::PathBuf,
+        db: std::path::PathBuf,
+    }
+
+    impl ResetDirs {
+        fn new() -> Self {
+            let dir = crate::logging::log_scan::TempDir::new("sec09");
+            let data = dir.path().join("daten");
+            let shared = dir.path().join("band");
+            std::fs::create_dir_all(&data).expect("data_dir");
+            std::fs::create_dir_all(&shared).expect("shared");
+            std::fs::write(data.join("marker.txt"), b"x").expect("marker");
+            let db = shared.join("band.sqlite");
+            std::fs::write(&db, b"db").expect("db");
+            ResetDirs {
+                _dir: dir,
+                data,
+                shared,
+                db,
+            }
+        }
+
+        fn write(&self, names: &[&str]) {
+            for name in names {
+                std::fs::write(self.shared.join(name), b"x").expect(name);
+            }
+        }
+
+        fn entries(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.shared)
+                .expect("read shared")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    /// Jeder Name, den BandCal neben `band.sqlite` vergibt.
+    const MANAGED: [&str; 10] = [
+        "band.pre-0.4.bak.sqlite",
+        "band.pre-0.4.bak.sqlite.part",
+        "band.pre-0.4.bak.sqlite.part-journal",
+        "band.pre-0.4.bak.sqlite.part-shm",
+        "band.pre-0.4.bak.sqlite.part-wal",
+        "band.sqlite.bak-20260101-120000",
+        "band.sqlite.part",
+        "band.sqlite.part-journal",
+        "band.sqlite.part-shm",
+        "band.sqlite.part-wal",
+    ];
+
+    /// Ähnlich benannt, aber nicht von BandCal für diese Datenbank.
+    const FOREIGN: [&str; 10] = [
+        "Band Fotos.zip",
+        "band.sqlite.bak-20260101",
+        "band.sqlite.bak-20260101-120000.txt",
+        "band.sqlite.bak-2026010a-120000",
+        "band.sqlite.part-alt",
+        "band.sqlite.partial",
+        "bandcal.sqlite.bak-20260101-120000",
+        "bandcal.sqlite.part",
+        "xband.sqlite.part",
+        "band.pre-0.4.bak.sqlite.txt",
+    ];
+
+    /// Ein Ordner mit erlaubtem Namen.
+    const MANAGED_NAME_DIR: &str = "band.sqlite.bak-20260101-130000";
+
+    fn filled_dirs() -> ResetDirs {
+        let dirs = ResetDirs::new();
+        dirs.write(&MANAGED);
+        dirs.write(&FOREIGN);
+        std::fs::create_dir(dirs.shared.join(MANAGED_NAME_DIR)).expect("dir");
+        dirs
+    }
+
+    fn sorted(names: &[&str]) -> Vec<String> {
+        let mut names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn sec09_checkbox_deletes_managed_files() {
+        let dirs = filled_dirs();
+        perform_factory_reset_fs(&dirs.data, Some(&dirs.db)).expect("reset");
+        let mut kept = FOREIGN.to_vec();
+        kept.push(MANAGED_NAME_DIR);
+        assert_eq!(dirs.entries(), sorted(&kept));
+        assert!(!dirs.data.exists());
+
+        let dirs = filled_dirs();
+        let before = dirs.entries();
+        perform_factory_reset_fs(&dirs.data, None).expect("reset");
+        assert_eq!(dirs.entries(), before);
+        assert!(dirs.db.exists());
+        assert!(!dirs.data.exists());
+    }
+
+    /// Windows unterscheidet die Schreibweise von Dateinamen nicht.
+    #[cfg(windows)]
+    #[test]
+    fn sec09_names_match_case_insensitively() {
+        let dirs = ResetDirs::new();
+        dirs.write(&["BAND.SQLITE.BAK-20260101-120000", "Band.Sqlite.Part"]);
+        perform_factory_reset_fs(&dirs.data, Some(&dirs.db)).expect("reset");
+        assert!(dirs.entries().is_empty(), "{:?}", dirs.entries());
+    }
+
+    #[test]
+    fn sec09_preview_matches_deletion() {
+        let dirs = filled_dirs();
+        let preview = reset_files_preview(&dirs.db, &dirs.data).expect("preview");
+        assert_eq!(
+            preview.custom_db_path,
+            Some(dirs.db.to_string_lossy().into_owned())
+        );
+        assert_eq!(preview.files, sorted(&MANAGED));
+
+        let before = dirs.entries();
+        perform_factory_reset_fs(&dirs.data, Some(&dirs.db)).expect("reset");
+        let after = dirs.entries();
+        let deleted: Vec<String> = before
+            .into_iter()
+            .filter(|name| !after.contains(name) && name != "band.sqlite")
+            .collect();
+        assert_eq!(deleted, preview.files);
+
+        // Ohne eigene Datenbank gibt es keine Vorschau, auch wenn daneben
+        // Sicherungen liegen.
+        let dirs = ResetDirs::new();
+        std::fs::write(dirs.data.join("bandcal.sqlite.bak-20260101-120000"), b"x").expect("backup");
+        let preview =
+            reset_files_preview(&dirs.data.join("bandcal.sqlite"), &dirs.data).expect("preview");
+        assert_eq!(preview.custom_db_path, None);
+        assert!(preview.files.is_empty());
     }
 
     #[test]
