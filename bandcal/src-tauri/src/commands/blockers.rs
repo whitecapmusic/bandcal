@@ -2160,6 +2160,8 @@ pub async fn sync_single_member_feed(
     let mut feed_warnings: Vec<String> = Vec::new();
 
     for (idx, feed) in feeds.iter().enumerate() {
+        // Ordnet die Serien-Warnungen aus dem Abruf einem Feed zu.
+        log::info!("Sync Feed {}", feed.id);
         let result = sync_member_feed_inner(&state.db, feed).await;
         let (success, error_msg) = match &result {
             Ok((_, warnings)) => {

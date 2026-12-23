@@ -2670,15 +2670,11 @@ pub(crate) async fn select_caldav_calendar_inner(
         Ok(response) => Some(response.warnings.join("; ")).filter(|w| !w.is_empty()),
         Err(e) => {
             // SEC-08: Der Text kann die Serverantwort zitieren (XML-Parser),
-            // deshalb nur Datenbankfehler ausschreiben. Status und XML-Stelle
-            // loggen client.rs und xml.rs selbst.
-            match &e {
-                AppError::Db(_) => log::warn!(
-                    "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
-                    e
-                ),
-                _ => log::warn!("Kalender ausgewaehlt -- initialer Sync fehlgeschlagen"),
-            }
+            // deshalb nur Fehlerart und Statuscode.
+            log::warn!(
+                "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
+                crate::logging::error_for_log(&e)
+            );
             Some(format!("Initialer Sync fehlgeschlagen: {}", e))
         }
     };

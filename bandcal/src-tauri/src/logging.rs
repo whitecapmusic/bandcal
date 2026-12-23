@@ -139,10 +139,56 @@ fn redact_with_home(text: &str, home: Option<&str>) -> String {
     if let Some(end) = server_answer_start(&line) {
         line.truncate(end);
     }
-    line.split(' ')
-        .map(redact_word)
-        .collect::<Vec<_>>()
-        .join(" ")
+    redact_words(&line)
+}
+
+/// Bereinigt die Zeile Wort für Wort. Ein unkodiertes Leerzeichen in einer
+/// Adresse trennt Pfad und Token ab, deshalb fällt hinter einem Adresswort bis
+/// zum Zeilenende jedes Wort weg, das nach Adresse aussieht. Ein Rest ohne
+/// `/`, `?`, `&` und `=` bleibt stehen.
+fn redact_words(line: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut behind_address = false;
+    for word in line.split(' ') {
+        if behind_address && continues_address(word) {
+            // Mehrfache Leerzeichen gehörten zur Adresse.
+            while out.last().is_some_and(String::is_empty) {
+                out.pop();
+            }
+            // Klammer und Satzzeichen am Ende bleiben.
+            if let Some(last) = out.last_mut() {
+                last.push_str(split_word(word).2);
+            }
+            continue;
+        }
+        behind_address |= is_address(word);
+        out.push(redact_word(word));
+    }
+    out.join(" ")
+}
+
+fn is_address(word: &str) -> bool {
+    let core = split_word(word).1;
+    core.contains("://") || server_path_start(core).is_some()
+}
+
+/// Gehört das Wort noch zur Adresse davor? Weitere Adressen, lokale Pfade und
+/// Zähler wie `1/2` oder `12/2026` zählen nicht.
+fn continues_address(word: &str) -> bool {
+    let core = split_word(word).1;
+    let drive = matches!(
+        core.as_bytes(),
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()
+    );
+    let counter = core.contains(|c: char| c.is_ascii_digit())
+        && core
+            .split('/')
+            .all(|part| part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit()));
+    !core.contains("://")
+        && !drive
+        && !counter
+        && !core.starts_with("%USERPROFILE%")
+        && word.contains(['/', '?', '&', '='])
 }
 
 /// Ersetzt den Profilordner ohne Groß-/Kleinschreibung, mit `\`, `/` oder
@@ -233,6 +279,12 @@ fn server_answer_start(line: &str) -> Option<usize> {
 
 /// Bereinigt ein Wort; umgebende Satzzeichen und Klammern bleiben stehen.
 fn redact_word(word: &str) -> String {
+    let (lead, core, tail) = split_word(word);
+    format!("{lead}{}{tail}", redact_core(core))
+}
+
+/// Trennt Klammern und Satzzeichen vom Kern: `(vorn, Kern, hinten)`.
+fn split_word(word: &str) -> (&str, &str, &str) {
     let core_and_tail =
         word.trim_start_matches(['(', '[', '{', '<', '"', '\'', '`', '„', '“', '»', '«']);
     let lead = &word[..word.len() - core_and_tail.len()];
@@ -265,7 +317,7 @@ fn redact_word(word: &str) -> String {
         end -= c.len_utf8();
     }
     let (core, tail) = core_and_tail.split_at(end);
-    format!("{lead}{}{tail}", redact_core(core))
+    (lead, core, tail)
 }
 
 fn redact_core(core: &str) -> String {
@@ -311,16 +363,151 @@ fn server_path_start(core: &str) -> Option<usize> {
     (core.len() - start > 1).then_some(start)
 }
 
-/// Fehler fürs Log.
-#[allow(dead_code)] // Stub, Verhalten folgt
+/// Fehler fürs Log (D-14, D-15): Fehlerart und Statuscode. Fremde und
+/// zusammengesetzte Texte (Serverantwort, Parserzitat, Kürzel, Adresse) kommen
+/// nicht hinein; die Meldung für die Oberfläche bleibt beim Aufrufer.
 pub(crate) fn error_for_log(error: &crate::error::AppError) -> String {
-    error.to_string()
+    use crate::error::AppError;
+    match error {
+        // SQLite nennt Tabellen, Spalten und Codes; dazu feste eigene Texte.
+        AppError::Db(_) | AppError::Email(_) | AppError::EventCancelled | AppError::EventGone => {
+            error.to_string()
+        }
+        AppError::Address(_) => "Adressfehler".to_string(),
+        AppError::Smtp(e) => error_text_for_log(&e.to_string()),
+        AppError::Other(text) => error_text_for_log(text),
+    }
 }
 
-/// Fehlertext fürs Log.
-#[allow(dead_code)] // Stub, Verhalten folgt
+/// Wie [`error_for_log`] für Fehler, die nur noch als Text vorliegen. Die
+/// Ausgabe besteht allein aus festen Bezeichnungen und Ziffern. Die Zeile sollte
+/// damit enden: der Redaktor schneidet hinter manchen davon ab.
 pub(crate) fn error_text_for_log(text: &str) -> String {
-    text.to_string()
+    if let Some(status) = status_in(text) {
+        return status;
+    }
+    // lettre stellt die Fehlerart an den Anfang.
+    const SMTP_KINDS: [&str; 6] = [
+        "response error",
+        "internal client error",
+        "network error",
+        "Connection error",
+        "tls error",
+        "transport has been shut down",
+    ];
+    if let Some(kind) = SMTP_KINDS.iter().find(|kind| text.starts_with(**kind)) {
+        return (*kind).to_string();
+    }
+    /// (Erkennungsmerkmal, Bezeichnung im Log)
+    const KNOWN: &[(&str, &str)] = &[
+        (
+            "CalDAV-XML konnte nicht geparst werden",
+            "CalDAV-XML konnte nicht geparst werden",
+        ),
+        (
+            "XML-Fehler beim Parsen des Principal",
+            "XML-Fehler beim Parsen des Principal",
+        ),
+        (
+            "XML-Fehler beim Parsen der Calendar-Home",
+            "XML-Fehler beim Parsen der Calendar-Home",
+        ),
+        (
+            "CalDAV-Anfrage fehlgeschlagen",
+            "CalDAV-Anfrage fehlgeschlagen",
+        ),
+        ("CalDAV PUT fehlgeschlagen", "CalDAV PUT fehlgeschlagen"),
+        (
+            "CalDAV PUT retry fehlgeschlagen",
+            "CalDAV PUT fehlgeschlagen",
+        ),
+        (
+            "CalDAV DELETE fehlgeschlagen",
+            "CalDAV DELETE fehlgeschlagen",
+        ),
+        (
+            "CalDAV DELETE retry fehlgeschlagen",
+            "CalDAV DELETE fehlgeschlagen",
+        ),
+        ("HTTP-Client-Fehler", "HTTP-Client-Fehler"),
+        (
+            "Antwort konnte nicht gelesen werden",
+            "Antwort nicht lesbar",
+        ),
+        ("Antwort überschreitet das Größenlimit", "Antwort zu groß"),
+        (
+            "ICS-Parse-Task fehlgeschlagen",
+            "ICS-Parse-Task fehlgeschlagen",
+        ),
+        ("App-Passwort ungueltig", "App-Passwort ungültig (401)"),
+        (
+            "Passwort ist auf diesem Rechner nicht lesbar",
+            "gespeichertes Passwort nicht lesbar",
+        ),
+        ("SMTP-Passwort ist erforderlich", "SMTP-Passwort fehlt"),
+        ("SMTP-Host ist", "SMTP-Host fehlt"),
+        (
+            "Unbekannte SMTP-Verschlüsselung",
+            "unbekannte SMTP-Verschlüsselung",
+        ),
+        (
+            "Die Adresse gehört nicht zum verbundenen Kalenderserver",
+            "Adresse außerhalb des Kalenderservers",
+        ),
+        ("Unsichere CalDAV-URL", "unsichere Adresse (kein HTTPS)"),
+        (
+            "Unsicheres Discovery-Ziel",
+            "unsichere Adresse (kein HTTPS)",
+        ),
+        ("Ungueltige CalDAV-URL", "ungültige CalDAV-Adresse"),
+        ("Ungültige CalDAV-Adresse", "ungültige CalDAV-Adresse"),
+        ("Address parse error", "Adressfehler"),
+        ("Email build error", "Fehler beim E-Mail-Aufbau"),
+        // Die Meldungen aus `mail::MailFailure`.
+        (
+            "Der Mailserver hat nicht innerhalb von",
+            "Mailserver hat nicht rechtzeitig geantwortet",
+        ),
+        (
+            "Zeitüberschreitung beim Senden",
+            "Zeitüberschreitung beim Senden",
+        ),
+        (
+            "Nicht gesendet, weil der Mailserver",
+            "nicht gesendet, Mailserver antwortete zuvor nicht",
+        ),
+        (
+            "Der Mailserver hat den Verbindungstest nicht bestätigt",
+            "Verbindungstest nicht bestätigt",
+        ),
+    ];
+    match KNOWN.iter().find(|(marker, _)| text.contains(marker)) {
+        Some((_, label)) => (*label).to_string(),
+        None => format!("Sonstiger Fehler ({} Zeichen)", text.chars().count()),
+    }
+}
+
+/// HTTP- oder SMTP-Statuscode in einem Fehlertext, samt Fehlerart.
+fn status_in(text: &str) -> Option<String> {
+    let digits = |code: &&str| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit());
+    for prefix in ["CalDAV-Fehler", "CalDAV PUT-Fehler", "CalDAV DELETE-Fehler"] {
+        for (at, _) in text.match_indices(prefix) {
+            let rest = &text[at + prefix.len()..];
+            let rest = rest.strip_prefix(" nach Retry").unwrap_or(rest);
+            let rest = rest.strip_prefix(':').unwrap_or(rest);
+            let code = rest.strip_prefix(' ').and_then(|r| r.get(..3));
+            if let Some(code) = code.filter(digits) {
+                return Some(format!("{prefix} {code}"));
+            }
+        }
+    }
+    ["permanent error (", "transient error ("]
+        .into_iter()
+        .find_map(|prefix| {
+            let (_, rest) = text.split_once(prefix)?;
+            let code = rest.split_once(')').map(|(code, _)| code).filter(digits)?;
+            Some(format!("{prefix}{code})"))
+        })
 }
 
 /// Level für `bandcal_lib`: im Release Info, im Debug-Build Debug.
@@ -463,7 +650,8 @@ pub(crate) mod log_scan {
         pub inline: Vec<String>,
     }
 
-    /// Alle `log::…!`-Aufrufe außerhalb von Testmodulen und Kommentaren.
+    /// Alle Log-Aufrufe (`log::info!`, `info!`, `log!`, …) außerhalb von
+    /// Testmodulen und Kommentaren.
     pub(crate) fn calls(source: &str) -> Vec<LogCall> {
         let source: Vec<char> = source.replace("\r\n", "\n").chars().collect();
         let (mut code, mut plain) = mask(&source);
@@ -471,21 +659,30 @@ pub(crate) mod log_scan {
 
         let mut calls = Vec::new();
         for start in 0..code.len() {
-            if !starts_at(&code, start, "log::") || (start > 0 && is_ident(code[start - 1])) {
+            if start > 0 && is_ident(code[start - 1]) {
                 continue;
             }
-            let Some((level, after)) = ["error", "warn", "info", "debug", "trace"]
+            // Mit Präfix `log::` oder nackt (nach `use log::…`). Hinter einem
+            // anderen Pfad (`tracing::info!`) ist es ein anderes Makro.
+            let name_at = if starts_at(&code, start, "log::") {
+                start + 5
+            } else if start > 0 && code[start - 1] == ':' {
+                continue;
+            } else {
+                start
+            };
+            let Some((level, after)) = ["error", "warn", "info", "debug", "trace", "log"]
                 .into_iter()
                 .find_map(|level| {
-                    let bang = start + 5 + level.len();
-                    (starts_at(&code, start + 5, level) && starts_at(&code, bang, "!"))
+                    let bang = name_at + level.len();
+                    (starts_at(&code, name_at, level) && starts_at(&code, bang, "!"))
                         .then_some((level, bang + 1))
                 })
             else {
                 continue;
             };
             let open = skip_space(&code, after);
-            if code.get(open) != Some(&'(') {
+            if !matches!(code.get(open), Some('(' | '[' | '{')) {
                 continue;
             }
 
@@ -513,6 +710,10 @@ pub(crate) mod log_scan {
                 .filter(|part| !part.is_empty())
                 .collect();
             if parts.first().is_some_and(|p| p.starts_with("target:")) {
+                parts.remove(0);
+            }
+            // `log!` nennt vor dem Formattext das Level.
+            if level == "log" && !parts.is_empty() {
                 parts.remove(0);
             }
             // Ohne Formatliteral (`concat!` u. a.) zählt alles als Argument.
@@ -1456,7 +1657,87 @@ fn a() {
 
     /// Ausnahmen: Datei, Name, Stück des Formattexts, Begründung. Jede muss
     /// noch gebraucht werden.
-    const EXCEPTIONS: &[(&str, &str, &str, &str)] = &[];
+    const EXCEPTIONS: &[(&str, &str, &str, &str)] = &[
+        (
+            "caldav/client.rs",
+            "without_url",
+            "CalDAV-Anfrage fehlgeschlagen",
+            "Methode, die die Adresse aus dem reqwest-Fehler entfernt",
+        ),
+        (
+            "commands/mail.rs",
+            "msg",
+            "Duplikat-Pruefung",
+            "eigener Satz mit dem Datenbankfehler aus `guard_decision`",
+        ),
+        (
+            "commands/mail.rs",
+            "msg",
+            "Update-Pruefung",
+            "eigener Satz mit dem Datenbankfehler",
+        ),
+        (
+            "commands/mail.rs",
+            "skipped",
+            "E-Mail-Einladung senden",
+            "Anzahl",
+        ),
+        (
+            "commands/settings.rs",
+            "message",
+            "Factory-Reset",
+            "eigene Meldung mit Ordnerpfad und Dateisystemfehler",
+        ),
+        (
+            "commands/settings.rs",
+            "message",
+            "\"{}\"",
+            "eigene Meldung nach geschlossenem Pool (Pfade, Datei- und DB-Fehler)",
+        ),
+        (
+            "commands/sync.rs",
+            "new_emails_sent",
+            "full_sync abgeschlossen",
+            "Anzahl",
+        ),
+        (
+            "commands/sync.rs",
+            "update_emails_sent",
+            "full_sync abgeschlossen",
+            "Anzahl",
+        ),
+        (
+            "commands/sync.rs",
+            "cancel_emails_sent",
+            "full_sync abgeschlossen",
+            "Anzahl",
+        ),
+        (
+            "import_check.rs",
+            "file_name",
+            "Probeordner",
+            "Name des selbst angelegten Probeordners",
+        ),
+        (
+            "lib.rs",
+            "message",
+            "Datenbank-Fehler beim Start",
+            "eigener Satz mit Datei- oder Datenbankfehler",
+        ),
+        (
+            "lib.rs",
+            "reason",
+            "Konfigurationsdatei beim Start",
+            "Lese- oder JSON-Fehler der Konfiguration, die nur Datenbankpfade enthält",
+        ),
+        ("logging.rs", "LOG_NAME", "BandCal gestartet", "Konstante"),
+        (
+            "net_safety.rs",
+            "message",
+            "Feed-Abruf-Timeout",
+            "eigener Text bzw. reqwest-Fehler ohne Adresse",
+        ),
+    ];
 
     #[test]
     fn sec08_log_ban_flags_artificial_lines() {

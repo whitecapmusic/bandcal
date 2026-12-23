@@ -1648,11 +1648,7 @@ pub(crate) async fn send_invitation_core(
 
     let event_uid: String = event.get("uid");
     let event_title: String = event.get("title");
-    log::info!(
-        "E-Mail-Einladung vorbereiten: Event {} ('{}')",
-        event_id,
-        event_title
-    );
+    log::info!("E-Mail-Einladung vorbereiten: Termin {}", event_id);
     let event_start: String = event.get("start_at");
     let event_end: String = event.get("end_at");
     let event_location: Option<String> = event.get("location");
@@ -1762,7 +1758,10 @@ pub(crate) async fn send_invitation_core(
             // Antwortet der Server langsam, aber jedes Mal, gilt das Limit je
             // Mail und die Sperre hält entsprechend länger.
             owned_mailer.test_connection().await.map_err(|e| {
-                log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+                log::error!(
+                    "SMTP-Verbindungstest fehlgeschlagen: {}",
+                    crate::logging::error_text_for_log(&e.to_string())
+                );
                 AppError::from(e)
             })?;
             &owned_mailer
@@ -1931,14 +1930,19 @@ pub(crate) async fn send_invitation_core(
         let (log_status, log_error) = match &send_result {
             Ok(_) => {
                 log::info!(
-                    "Removed-member CANCEL erfolgreich gesendet an {} (Event {})",
-                    member_email,
+                    "Removed-member CANCEL erfolgreich gesendet an Mitglied {} (Termin {})",
+                    member_id,
                     event_id
                 );
                 ("sent", None)
             }
             Err(e) => {
-                log::error!("Removed-member CANCEL Fehler fuer {}: {}", member_email, e);
+                log::error!(
+                    "Removed-member CANCEL Fehler fuer Mitglied {} (Termin {}): {}",
+                    member_id,
+                    event_id,
+                    crate::logging::error_text_for_log(e)
+                );
                 ("failed", Some(e.clone()))
             }
         };
@@ -2082,11 +2086,20 @@ pub(crate) async fn send_invitation_core(
 
         let (log_status, log_error) = match &send_result {
             Ok(_) => {
-                log::info!("E-Mail erfolgreich gesendet an {}", member_email);
+                log::info!(
+                    "E-Mail erfolgreich gesendet an Mitglied {} (Termin {})",
+                    member_id,
+                    event_id
+                );
                 ("sent", None)
             }
             Err(e) => {
-                log::error!("E-Mail-Fehler fuer {}: {}", member_email, e);
+                log::error!(
+                    "E-Mail-Fehler fuer Mitglied {} (Termin {}): {}",
+                    member_id,
+                    event_id,
+                    crate::logging::error_text_for_log(e)
+                );
                 ("failed", Some(e.clone()))
             }
         };
@@ -2493,7 +2506,10 @@ pub(crate) async fn send_cancel_core(
             // (Some path: gate already ran once in full_sync.)
             // SEC-13: Obergrenze für `SEND_LOCK` wie in `send_invitation_core`.
             owned_mailer.test_connection().await.map_err(|e| {
-                log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+                log::error!(
+                    "SMTP-Verbindungstest fehlgeschlagen: {}",
+                    crate::logging::error_text_for_log(&e.to_string())
+                );
                 AppError::from(e)
             })?;
             &owned_mailer
@@ -2616,11 +2632,20 @@ pub(crate) async fn send_cancel_core(
 
         let (log_status, log_error) = match &send_result {
             Ok(_) => {
-                log::info!("Absage-E-Mail erfolgreich gesendet an {}", member_email);
+                log::info!(
+                    "Absage-E-Mail erfolgreich gesendet an Mitglied {} (Termin {})",
+                    member_id,
+                    event_id
+                );
                 ("sent", None)
             }
             Err(e) => {
-                log::error!("Absage-E-Mail-Fehler fuer {}: {}", member_email, e);
+                log::error!(
+                    "Absage-E-Mail-Fehler fuer Mitglied {} (Termin {}): {}",
+                    member_id,
+                    event_id,
+                    crate::logging::error_text_for_log(e)
+                );
                 ("failed", Some(e.clone()))
             }
         };
