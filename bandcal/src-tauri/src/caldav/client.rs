@@ -812,6 +812,9 @@ fn registrable_domain(host: &str) -> String {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host.to_lowercase();
     }
+    // `host.example.` und `host.example` sind derselbe Name. Ohne das Kürzen
+    // hieße die Domain `example.` und bei `a.com.` nur `com.`.
+    let host = host.trim_end_matches('.');
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2 {
         host.to_lowercase()
@@ -1035,6 +1038,9 @@ pub async fn caldav_delete(
 pub fn build_caldav_client(scope: CredentialScope) -> Result<CalDavClient, String> {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        // D-06: ein nicht erreichbarer Server wird früh aufgegeben, das
+        // Gesamtlimit je Anfrage bleibt.
+        .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTP-Client-Fehler: {}", e))?;
