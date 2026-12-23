@@ -2615,6 +2615,38 @@ pub async fn select_caldav_calendar(
     .await
 }
 
+const NO_CALDAV_ACCOUNT_MSG: &str = "Es ist kein Kalender-Konto verbunden.";
+
+const FOREIGN_CALENDAR_MSG: &str = "Dieser Kalender liegt nicht auf deinem verbundenen \
+     Kalenderserver und kann nicht ausgewählt werden.";
+
+/// SEC-06 / SEC-10 / D-12: Ein gewählter Kalender muss auf dem verbundenen
+/// Server liegen. Die Auswahl kommt als freier Text aus der Oberfläche, die
+/// Prüfung steht deshalb vor jedem löschenden oder schreibenden Schritt. Die
+/// Regel ist die der Request-Grenze ([`ensure_calendar_on_home`], mit
+/// `same_origin` und https-Pflicht), angewandt auf den aufgelösten Pfad.
+/// Gespeichert wird weiter der übergebene Text.
+///
+/// `caldav_connected` wird nicht verlangt: Erst die Auswahl des Termin-
+/// Kalenders setzt das Flag.
+async fn ensure_own_calendar_path(db: &sqlx::SqlitePool, calendar_path: &str) -> Result<()> {
+    let server_url: String =
+        sqlx::query_scalar("SELECT caldav_server_url FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await?;
+    if server_url.is_empty() {
+        return Err(AppError::Other(NO_CALDAV_ACCOUNT_MSG.to_string()));
+    }
+    let foreign = || AppError::Other(FOREIGN_CALENDAR_MSG.to_string());
+    // Ein leerer Pfad löste sich sonst zur Wurzel des eigenen Servers auf.
+    if calendar_path.is_empty() {
+        return Err(foreign());
+    }
+    let calendar_url =
+        caldav::client::resolve_url(&server_url, calendar_path).map_err(|_| foreign())?;
+    ensure_calendar_on_home(&server_url, &calendar_url).map_err(|_| foreign())
+}
+
 /// Kern von [`select_caldav_calendar`] hinter dem Sync-Guard: Auswahl speichern,
 /// dann der erste Sync.
 pub(crate) async fn select_caldav_calendar_inner(
@@ -2623,6 +2655,7 @@ pub(crate) async fn select_caldav_calendar_inner(
     calendar_path: &str,
     calendar_name: &str,
 ) -> Result<SelectCalendarResponse> {
+    ensure_own_calendar_path(db, calendar_path).await?;
     switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
@@ -2679,6 +2712,7 @@ pub(crate) async fn select_caldav_blocker_calendar_inner(
     calendar_path: &str,
     calendar_name: &str,
 ) -> Result<BlockerCleanupResponse> {
+    ensure_own_calendar_path(db, calendar_path).await?;
     let old_path: String =
         sqlx::query_scalar("SELECT caldav_blocker_calendar_path FROM settings WHERE id = 1")
             .fetch_one(db)
@@ -20052,6 +20086,219 @@ mod tests {
             ] {
                 assert!(scope.check(url).is_ok(), "{url}");
             }
+        });
+    }
+
+    // ----- 11-07 (SEC-06, SEC-10): Kalenderauswahl nur auf dem eigenen Server -----
+
+    const FOREIGN_CALENDAR_TEXT: &str = "Dieser Kalender liegt nicht auf deinem verbundenen \
+         Kalenderserver und kann nicht ausgewählt werden.";
+
+    /// Alles, was ein Wechsel des Termin-Kalenders anfasst: Pfad, Name, Cache,
+    /// Weiterleitungen, abgetrennte Weiterleitungen, Push-Log, CTag.
+    async fn sec06_event_state(
+        pool: &sqlx::SqlitePool,
+    ) -> (String, String, [i64; 4], Option<(String, String, String)>) {
+        (
+            sc6_setting(pool, "caldav_calendar_path").await,
+            sc6_setting(pool, "caldav_calendar_name").await,
+            [
+                count_table(pool, "icloud_events").await,
+                count_table(pool, "icloud_event_forwards").await,
+                count_table(pool, "icloud_event_forwards_detached").await,
+                event_push_log_rows(pool).await,
+            ],
+            load_ctag(pool, CtagKind::Events)
+                .await
+                .unwrap()
+                .map(|c| (c.ctag, c.calendar, c.day)),
+        )
+    }
+
+    /// Dasselbe für den Blocker-Kalender.
+    async fn sec06_blocker_state(
+        pool: &sqlx::SqlitePool,
+    ) -> (
+        String,
+        String,
+        Vec<String>,
+        Option<(String, String, String)>,
+    ) {
+        (
+            int11_blocker_path(pool).await,
+            sc6_setting(pool, "caldav_blocker_calendar_name").await,
+            int11_log_rows(pool).await,
+            load_ctag(pool, CtagKind::Blockers)
+                .await
+                .unwrap()
+                .map(|c| (c.ctag, c.calendar, c.day)),
+        )
+    }
+
+    #[test]
+    fn sec06_select_foreign_calendar_changes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query("UPDATE settings SET caldav_calendar_name = 'Band' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            seed_forwarded(&pool, 1, "uid-a", 10, false).await;
+            seed_pushed_event(&pool, 2, "/cal/uid-2.ics").await;
+            store_ctag(&pool, CtagKind::Events, "e1", "cal", "2026-01-01")
+                .await
+                .expect("store ctag");
+            let foreign = ForeignHost::start();
+            let before = sec06_event_state(&pool).await;
+
+            let result =
+                select_caldav_calendar_inner(&pool, &no_cancel(), &foreign.url("/x/"), "Fremd")
+                    .await;
+
+            assert_eq!(sec06_event_state(&pool).await, before, "Zustand");
+            let err = result.expect_err("fremder Kalender").to_string();
+            assert_eq!(err, FOREIGN_CALENDAR_TEXT);
+            assert_eq!(foreign.connections(), 0, "Fremdhost");
+            assert!(fake.requests.lock().unwrap().is_empty(), "Fake");
+
+            // Gegenprobe: ein eigener relativer Pfad wird angenommen und ändert
+            // genau den Zustand, der oben stehen blieb.
+            select_caldav_calendar_inner(&pool, &no_cancel(), "/cal2/", "Neu")
+                .await
+                .expect("eigener Pfad");
+            let after = sec06_event_state(&pool).await;
+            assert_eq!((after.0.as_str(), after.1.as_str()), ("/cal2/", "Neu"));
+            assert_eq!((after.2[1], after.2[3]), (0, 0), "Weiterleitung, Push-Log");
+            assert_ne!(after.3, before.3, "CTag");
+            assert!(!fake.requests.lock().unwrap().is_empty(), "Sync lief");
+        });
+    }
+
+    #[test]
+    fn sec06_select_foreign_blocker_calendar_changes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            sqlx::query(
+                "UPDATE settings SET caldav_blocker_calendar_name = 'Sperren' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            int11_seed_own_rows(&pool, &fake).await;
+            int11_seed_blocker_ctag(&pool).await;
+            let foreign = ForeignHost::start();
+            let before = sec06_blocker_state(&pool).await;
+
+            let result =
+                select_caldav_blocker_calendar_inner(&pool, &foreign.url("/x/"), "Fremd").await;
+
+            assert_eq!(sec06_blocker_state(&pool).await, before, "Zustand");
+            assert_eq!(int11_delete_requests(&fake), 0, "kein DELETE");
+            let err = result.expect_err("fremder Kalender").to_string();
+            assert_eq!(err, FOREIGN_CALENDAR_TEXT);
+            assert_eq!(foreign.connections(), 0, "Fremdhost");
+            assert!(fake.requests.lock().unwrap().is_empty(), "Fake");
+
+            // Gegenprobe: ein eigener relativer Pfad wird angenommen.
+            select_caldav_blocker_calendar_inner(&pool, "/block2/", "Neu")
+                .await
+                .expect("eigener Pfad");
+            let after = sec06_blocker_state(&pool).await;
+            assert_eq!((after.0.as_str(), after.1.as_str()), ("/block2/", "Neu"));
+            assert_eq!(after.2, vec!["event:1"]);
+            assert_eq!(after.3, None, "CTag");
+            assert_eq!(int11_delete_requests(&fake), 3);
+        });
+    }
+
+    /// Jede Schreibweise: `Ok(())` angenommen, `Err(Meldung)` abgelehnt. Ohne
+    /// Netz; ein angenommener Pfad muss beim eigenen Host landen.
+    #[test]
+    fn sec06_select_edge_cases() {
+        const HOST: &str = "p34-caldav.icloud.com";
+        const SERVER: &str = "https://p34-caldav.icloud.com/1/";
+
+        async fn set_server(pool: &sqlx::SqlitePool, server_url: &str) {
+            sqlx::query("UPDATE settings SET caldav_server_url = ? WHERE id = 1")
+                .bind(server_url)
+                .execute(pool)
+                .await
+                .expect("server url");
+        }
+
+        block_on(async {
+            let pool = setup_pool().await;
+            set_server(&pool, SERVER).await;
+
+            let own = Ok(());
+            let foreign = Err(FOREIGN_CALENDAR_TEXT);
+            for (path, expected) in [
+                // Eigener Host, absolut und relativ
+                ("https://p34-caldav.icloud.com/1/calendars/band/", own),
+                ("https://p34-caldav.icloud.com:443/1/calendars/band/", own),
+                ("/1/calendars/band/", own),
+                // Sieht fremd aus, ist aber ein Pfad auf dem eigenen Host
+                ("//evil.example/x", own),
+                ("@evil.example/x", own),
+                // Wirklich fremd
+                ("https://p34-caldav.icloud.com@evil.example/x", foreign),
+                ("https://evil.example/x", foreign),
+                ("https://p35-caldav.icloud.com/1/calendars/band/", foreign),
+                (
+                    "https://p34-caldav.icloud.com:8443/1/calendars/band/",
+                    foreign,
+                ),
+                ("http://p34-caldav.icloud.com/1/calendars/band/", foreign),
+                ("", foreign),
+            ] {
+                let result = ensure_own_calendar_path(&pool, path)
+                    .await
+                    .map_err(|e| e.to_string());
+                assert_eq!(
+                    result.as_ref().map_err(String::as_str).copied(),
+                    expected,
+                    "{path}"
+                );
+                if expected.is_ok() {
+                    let url = caldav::client::resolve_url(SERVER, path).expect(path);
+                    let parsed = reqwest::Url::parse(&url).expect(path);
+                    assert_eq!(parsed.host_str(), Some(HOST), "{path}");
+                }
+            }
+
+            // Derselbe fremde Pfad steht schon in den Einstellungen: Auch die
+            // erneute Wahl wird abgelehnt, vor der frühen Rückkehr.
+            sqlx::query(
+                "UPDATE settings SET caldav_blocker_calendar_path = 'https://evil.example/x', \
+                 caldav_blocker_calendar_name = 'Alt' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed foreign path");
+            let again =
+                select_caldav_blocker_calendar_inner(&pool, "https://evil.example/x", "Neu").await;
+            assert_eq!(
+                again.err().map(|e| e.to_string()).as_deref(),
+                Some(FOREIGN_CALENDAR_TEXT),
+                "erneut gewählt"
+            );
+            assert_eq!(
+                sc6_setting(&pool, "caldav_blocker_calendar_name").await,
+                "Alt"
+            );
+
+            // Nicht verbunden
+            set_server(&pool, "").await;
+            let result = ensure_own_calendar_path(&pool, "/1/calendars/band/").await;
+            assert_eq!(
+                result.err().map(|e| e.to_string()).as_deref(),
+                Some("Es ist kein Kalender-Konto verbunden.")
+            );
         });
     }
 }
