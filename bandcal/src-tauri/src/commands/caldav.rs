@@ -19675,4 +19675,113 @@ mod tests {
     }
 
     const E3_MIGRATION_VERSION: i64 = 20261222130000;
+
+    // ----- 11-04 (SEC-06): Zugangsdaten nur an den verbundenen Kalenderserver -----
+
+    /// Fremder Host: ein lokaler Listener zaehlt jede Verbindung und schliesst
+    /// sie sofort. Jede Verbindung heisst: der Client wollte Zugangsdaten dorthin
+    /// schicken.
+    struct ForeignHost {
+        port: u16,
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl ForeignHost {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().unwrap().port();
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (conns2, stop2) = (connections.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    conns2.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            ForeignHost {
+                port,
+                connections,
+                stop,
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("https://127.0.0.1:{}{}", self.port, path)
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for ForeignHost {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        }
+    }
+
+    #[test]
+    fn sec06_foreign_push_log_href_gets_no_request() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(204);
+            let foreign = ForeignHost::start();
+            seed_pushed_event(&pool, 1, &foreign.url("/x.ics")).await;
+            seed_pushed_event(&pool, 2, &foreign.url("/y.ics")).await;
+
+            // Weg beim Loeschen eines Termins.
+            let removed = crate::commands::events::try_delete_pushed_event_copy(&pool, 1)
+                .await
+                .expect("helper");
+            let via_copy = foreign.connections();
+            // Direkter Aufruf, ohne resolve_url.
+            let client = caldav::client::build_caldav_client().expect("client");
+            let direct =
+                caldav::push::delete_pushed_item(&client, &pool, "user", "secret", "event", 2)
+                    .await;
+            let via_direct = foreign.connections() - via_copy;
+
+            assert_eq!(
+                (via_copy, via_direct),
+                (0, 0),
+                "Verbindungen zum fremden Host (Kopie loeschen, direkt)"
+            );
+            assert!(!removed, "nichts abgeraeumt");
+            let err = direct.expect_err("fremder Host muss ein Fehler sein");
+            assert!(
+                err.contains("gehört nicht zum verbundenen Kalenderserver"),
+                "{err}"
+            );
+            assert!(!err.contains("secret"), "{err}");
+            assert_eq!(event_push_log_rows(&pool).await, 2, "beide Zeilen bleiben");
+
+            // Gegenprobe: eigene Adressen werden geloescht, die Zeile verschwindet.
+            // Relativ, weil resolve_url das absolute http:// des Fakes ablehnt.
+            seed_pushed_event(&pool, 3, "/cal/uid-3.ics").await;
+            seed_pushed_event(&pool, 4, &format!("{}/cal/uid-4.ics", fake.base_url())).await;
+            assert!(
+                crate::commands::events::try_delete_pushed_event_copy(&pool, 3)
+                    .await
+                    .expect("helper"),
+                "eigener relativer href"
+            );
+            caldav::push::delete_pushed_item(&client, &pool, "user", "secret", "event", 4)
+                .await
+                .expect("eigener absoluter href");
+            assert_eq!(fake_delete_count(&fake), 2);
+            assert_eq!(
+                event_push_log_rows(&pool).await,
+                2,
+                "nur die fremden bleiben"
+            );
+        });
+    }
 }
