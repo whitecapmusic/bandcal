@@ -2612,6 +2612,79 @@ mod tests {
         });
     }
 
+    // --- SEC-07/D-09: Prüfung an einer Wegwerfkopie ---
+
+    /// Kern von `import_database` und `restore_backup` bis vor das Schließen.
+    async fn sec07_prepare(
+        source: &std::path::Path,
+        db_path: &std::path::Path,
+        _probe_root: &std::path::Path,
+        expected_version: i64,
+    ) -> Result<std::path::PathBuf> {
+        validate_import_source(source, expected_version).await?;
+        stage_import_source(source, db_path)
+            .await
+            .map_err(|e| AppError::Other(e.to_string()))
+    }
+
+    #[test]
+    fn sec07_missing_table_is_rejected_before_replace() {
+        block_on(async {
+            let root = int10_dir("sec07_missing_table");
+            let probe_root = root.join("daten");
+            std::fs::create_dir_all(&probe_root).expect("create probe root");
+            let db_path = root.join("bandcal.sqlite");
+            let source = root.join("quelle.sqlite");
+            let version = make_migrated_db(&db_path).await;
+            make_migrated_db(&source).await;
+
+            // Gegenprobe: eine unveränderte Datenbank wird vorbereitet.
+            let part = sec07_prepare(&source, &db_path, &probe_root, version)
+                .await
+                .expect("unveränderte Datenbank wird angenommen");
+            assert_eq!(part, part_path_for(&db_path));
+            std::fs::remove_file(&part).expect("remove part");
+
+            let pool = raw_file_pool(&source).await;
+            sqlx::query("DROP TABLE blockers")
+                .execute(&pool)
+                .await
+                .expect("drop blockers");
+            pool.close().await;
+            let running = raw_file_pool(&db_path).await;
+            let source_before = std::fs::read(&source).expect("read source");
+            let db_before = std::fs::read(&db_path).expect("read db");
+
+            let error = sec07_prepare(&source, &db_path, &probe_root, version)
+                .await
+                .expect_err("Datenbank ohne `blockers` muss abgelehnt werden")
+                .to_string();
+
+            assert!(error.contains("passt nicht zu BandCal"), "Meldung: {error}");
+            assert!(error.contains("blockers"), "Detail fehlt: {error}");
+            assert!(
+                std::fs::read(&source).expect("read source") == source_before,
+                "Quelle verändert"
+            );
+            assert!(!part_path_for(&db_path).exists(), ".part muss weg sein");
+            assert_eq!(
+                std::fs::read_dir(&probe_root).expect("probe root").count(),
+                0,
+                "kein Probeordner darf liegen bleiben"
+            );
+            assert!(
+                std::fs::read(&db_path).expect("read db") == db_before,
+                "laufende Datenbank verändert"
+            );
+            sqlx::query("SELECT COUNT(*) FROM blockers")
+                .fetch_one(&running)
+                .await
+                .expect("laufende Datenbank bleibt offen und vollständig");
+            running.close().await;
+            let _ = std::fs::remove_dir_all(&root);
+        });
+    }
+
     // ---------------------------------------------------------------------
     // M-15: passwords are never serialized to the renderer; a dedicated
     // allow-listed reveal command returns a single secret on demand.
