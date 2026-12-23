@@ -50,7 +50,8 @@ pub struct ICloudEventRow {
 /// Result of select_caldav_calendar (camelCase for frontend).
 /// BE-ERR-01 / D-06 (Phase 15): `ok` is always true on success;
 /// `sync_warning` carries the (non-fatal) error message of the post-select
-/// sync_caldav_inner attempt, if any. Settings are persisted regardless (D-08).
+/// sync_caldav_inner attempt, if any, or else the non-fatal warnings of a
+/// successful one, joined with `; `. Settings are persisted regardless (D-08).
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectCalendarResponse {
@@ -2618,7 +2619,9 @@ pub(crate) async fn select_caldav_calendar_inner(
     // sync_warning an das Frontend zurueckgereicht (Quick-56-Pattern).
     let sync_result = sync_caldav_inner(db, cancel).await;
     let sync_warning = match sync_result {
-        Ok(_) => None,
+        // D-09: sonst erfuehre man erst beim naechsten Sync, welche Termine nicht
+        // uebertragen werden.
+        Ok(response) => Some(response.warnings.join("; ")).filter(|w| !w.is_empty()),
         Err(e) => {
             log::warn!(
                 "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
