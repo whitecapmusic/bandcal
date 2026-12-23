@@ -5653,6 +5653,11 @@ mod tests {
     const MAYBE_ARRIVED: &str = "möglicherweise schon angekommen";
     const NOT_SENT_DEAD: &str = "Nicht gesendet, weil der Mailserver zuvor nicht geantwortet hat.";
 
+    /// Die `sec13_`-Tests halten `SEND_LOCK` sekundenlang. Nacheinander steht
+    /// höchstens einer davon in der Schlange, sonst liefe ein Bestandstest mit
+    /// begrenzter Wartezeit auf die Sperre (`guards.rs`, 15 s) in sein Limit.
+    static SEC13_ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn fake_smtp_settings(server: &SmtpFake) -> crate::commands::settings::Settings {
         let mut s = unreachable_smtp_settings();
         s.smtp_port = i64::from(server.port());
@@ -5724,6 +5729,7 @@ mod tests {
     #[test]
     fn sec13_timeout_marks_only_the_started_mail() {
         block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
             let pool = mem_pool().await;
             three_recipient_fixture(&pool).await;
             let (uid, sequence): (String, i64) =
@@ -5774,6 +5780,7 @@ mod tests {
     #[test]
     fn sec13_silent_server_fails_the_gate() {
         block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
             let pool = mem_pool().await;
             invitation_fixture(&pool).await;
             let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
@@ -5807,6 +5814,7 @@ mod tests {
     #[test]
     fn sec13_cancel_timeout_is_failed_and_retried() {
         block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
             let pool = mem_pool().await;
             invitation_fixture(&pool).await;
             for member_id in [1, 2] {
@@ -5914,6 +5922,7 @@ mod tests {
     #[test]
     fn sec13_shared_dead_mailer_fails_fast() {
         block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
             let pool = mem_pool().await;
             invitation_fixture(&pool).await;
             insert_event(&pool, 2, "CONFIRMED", 1).await;
@@ -5950,6 +5959,7 @@ mod tests {
     #[test]
     fn sec13_rejected_recipient_keeps_transport_usable() {
         block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
             let pool = mem_pool().await;
             three_recipient_fixture(&pool).await;
             let emit = |_: &SendProgress| {};
@@ -5975,6 +5985,7 @@ mod tests {
     #[test]
     fn sec13_unconfirmed_check_is_an_error() {
         block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
             let pool = mem_pool().await;
             invitation_fixture(&pool).await;
             let emit = |_: &SendProgress| {};
