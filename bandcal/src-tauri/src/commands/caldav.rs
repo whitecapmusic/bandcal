@@ -20215,4 +20215,105 @@ mod tests {
             assert_eq!(int11_delete_requests(&fake), 3);
         });
     }
+
+    /// Jede Schreibweise: `Ok(())` angenommen, `Err(Meldung)` abgelehnt. Ohne
+    /// Netz; ein angenommener Pfad muss beim eigenen Host landen.
+    #[test]
+    fn sec06_select_edge_cases() {
+        const HOST: &str = "p34-caldav.icloud.com";
+        const SERVER: &str = "https://p34-caldav.icloud.com/1/";
+
+        async fn set_server(pool: &sqlx::SqlitePool, server_url: &str) {
+            sqlx::query("UPDATE settings SET caldav_server_url = ? WHERE id = 1")
+                .bind(server_url)
+                .execute(pool)
+                .await
+                .expect("server url");
+        }
+
+        block_on(async {
+            let pool = setup_pool().await;
+            set_server(&pool, SERVER).await;
+
+            let own = Ok(());
+            let foreign = Err(FOREIGN_CALENDAR_TEXT);
+            for (path, expected) in [
+                // Eigener Host, absolut und relativ
+                (
+                    "https://p34-caldav.icloud.com/1/calendars/band/",
+                    own.clone(),
+                ),
+                (
+                    "https://p34-caldav.icloud.com:443/1/calendars/band/",
+                    own.clone(),
+                ),
+                ("/1/calendars/band/", own.clone()),
+                // Sieht fremd aus, ist aber ein Pfad auf dem eigenen Host
+                ("//evil.example/x", own.clone()),
+                ("@evil.example/x", own.clone()),
+                // Wirklich fremd
+                (
+                    "https://p34-caldav.icloud.com@evil.example/x",
+                    foreign.clone(),
+                ),
+                ("https://evil.example/x", foreign.clone()),
+                (
+                    "https://p35-caldav.icloud.com/1/calendars/band/",
+                    foreign.clone(),
+                ),
+                (
+                    "https://p34-caldav.icloud.com:8443/1/calendars/band/",
+                    foreign.clone(),
+                ),
+                (
+                    "http://p34-caldav.icloud.com/1/calendars/band/",
+                    foreign.clone(),
+                ),
+                ("", foreign.clone()),
+            ] {
+                let result = ensure_own_calendar_path(&pool, path)
+                    .await
+                    .map_err(|e| e.to_string());
+                assert_eq!(
+                    result.as_ref().map_err(String::as_str).copied(),
+                    expected,
+                    "{path}"
+                );
+                if expected.is_ok() {
+                    let url = caldav::client::resolve_url(SERVER, path).expect(path);
+                    let parsed = reqwest::Url::parse(&url).expect(path);
+                    assert_eq!(parsed.host_str(), Some(HOST), "{path}");
+                }
+            }
+
+            // Derselbe fremde Pfad steht schon in den Einstellungen: Auch die
+            // erneute Wahl wird abgelehnt, vor der frühen Rückkehr.
+            sqlx::query(
+                "UPDATE settings SET caldav_blocker_calendar_path = 'https://evil.example/x', \
+                 caldav_blocker_calendar_name = 'Alt' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed foreign path");
+            let again =
+                select_caldav_blocker_calendar_inner(&pool, "https://evil.example/x", "Neu").await;
+            assert_eq!(
+                again.err().map(|e| e.to_string()).as_deref(),
+                Some(FOREIGN_CALENDAR_TEXT),
+                "erneut gewählt"
+            );
+            assert_eq!(
+                sc6_setting(&pool, "caldav_blocker_calendar_name").await,
+                "Alt"
+            );
+
+            // Nicht verbunden
+            set_server(&pool, "").await;
+            let result = ensure_own_calendar_path(&pool, "/1/calendars/band/").await;
+            assert_eq!(
+                result.err().map(|e| e.to_string()).as_deref(),
+                Some("Es ist kein Kalender-Konto verbunden.")
+            );
+        });
+    }
 }
