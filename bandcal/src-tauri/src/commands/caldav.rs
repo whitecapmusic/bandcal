@@ -19830,6 +19830,48 @@ mod tests {
         });
     }
 
+    /// Die beiden anderen Request-Funktionen. Die Push- und Pull-Wege halten
+    /// eine fremde Adresse schon vorher auf, deshalb hier direkt an der Grenze.
+    #[test]
+    fn sec06_request_boundary_covers_read_and_put() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let foreign = ForeignHost::start();
+            let client = caldav_home_client(&pool).await.expect("client");
+
+            let read =
+                caldav::client::fetch_ctag(&client, &foreign.url("/cal/"), "user", "secret").await;
+            let via_read = foreign.connections();
+            let put = caldav::client::caldav_put(
+                &client,
+                &foreign.url("/x.ics"),
+                "user",
+                "secret",
+                "BEGIN:VCALENDAR",
+                None,
+            )
+            .await;
+            let via_put = foreign.connections() - via_read;
+
+            assert_eq!(
+                (via_read, via_put),
+                (0, 0),
+                "Verbindungen zum fremden Host (lesen, PUT)"
+            );
+            assert!(
+                matches!(read, Err(caldav::client::CaldavError::ForeignAddress(_))),
+                "{read:?}"
+            );
+            let err = put.expect_err("fremder Host muss ein Fehler sein");
+            assert!(
+                err.contains("gehört nicht zum verbundenen Kalenderserver"),
+                "{err}"
+            );
+        });
+    }
+
     #[test]
     fn sec06_zombie_cascade_foreign_href_keeps_row() {
         block_on(async {
