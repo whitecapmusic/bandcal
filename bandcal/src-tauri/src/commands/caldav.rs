@@ -19808,4 +19808,187 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn sec06_zombie_cascade_foreign_href_keeps_row() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let foreign = ForeignHost::start();
+            seed_pushed_event(&pool, 1, &foreign.url("/uid-1.ics")).await;
+            let s = chrono::Utc::now() + chrono::Duration::days(30);
+            let start = berlin(s);
+            let end = berlin(s + chrono::Duration::hours(2));
+            insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+            insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            fake.set_ctag(Some("c1"));
+            fake.set_delete_status(204);
+            fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
+
+            sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+            assert_eq!(foreign.connections(), 0, "kein DELETE an den fremden Host");
+            assert_eq!(fake_delete_count(&fake), 0);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED", "wie bisher");
+            assert_eq!(event_push_log_rows(&pool).await, 1, "Zeile bleibt");
+        });
+    }
+
+    #[test]
+    fn sec06_foreign_tombstone_stays() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            fake.set_delete_status(204);
+            let foreign = ForeignHost::start();
+            int03_seed_tombstone(&pool, "src-f", &foreign.url("/cal/src-f.ics")).await;
+
+            assert_eq!(retry_source_tombstones(&pool).await.expect("retry"), 1);
+            assert_eq!(foreign.connections(), 0);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 1);
+
+            // Kalenderpfad und Tombstone auf demselben Fremdhost.
+            sqlx::query("UPDATE settings SET caldav_calendar_path = ? WHERE id = 1")
+                .bind(foreign.url("/cal/"))
+                .execute(&pool)
+                .await
+                .expect("foreign calendar path");
+            let err = read_caldav_push_settings(&pool, "event")
+                .await
+                .expect_err("fremde Kalenderadresse");
+            assert!(
+                err.to_string()
+                    .contains("gehört nicht zum verbundenen Kalenderserver"),
+                "{err}"
+            );
+            assert_eq!(retry_source_tombstones(&pool).await.expect("retry 2"), 1);
+            assert_eq!(foreign.connections(), 0);
+            assert_eq!(fake_delete_count(&fake), 0);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 1);
+        });
+    }
+
+    #[test]
+    fn sec06_foreign_calendar_path_stops_before_purge() {
+        /// Ergebnis eines Laufs als Text: die Fehlermeldung oder "Ok".
+        fn outcome<T>(result: Result<T>) -> String {
+            match result {
+                Ok(_) => "Ok".to_string(),
+                Err(e) => e.to_string(),
+            }
+        }
+        async fn push_log_rows(pool: &sqlx::SqlitePool, item_type: &str) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM caldav_push_log WHERE item_type = ?")
+                .bind(item_type)
+                .fetch_one(pool)
+                .await
+                .expect("count push_log")
+        }
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let foreign = ForeignHost::start();
+            // Eigene hrefs: Gegen eine fremde Kalenderadresse entfernte die
+            // Praefix-Loeschung genau diese Zeilen.
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
+                 VALUES ('blocker_segment', 77, 'seg-77@bandcal.app', ?)",
+            )
+            .bind(format!("{}/block/bandcal-segment-77.ics", fake.base_url()))
+            .execute(&pool)
+            .await
+            .expect("segment row");
+            let mut observed: Vec<(&str, String, i64)> = Vec::new();
+
+            sqlx::query("UPDATE settings SET caldav_calendar_path = ? WHERE id = 1")
+                .bind(foreign.url("/cal/"))
+                .execute(&pool)
+                .await
+                .expect("foreign event path");
+            let result = push_events_to_caldav_inner(&pool, &no_cancel(), None).await;
+            observed.push((
+                "Event-Push",
+                outcome(result),
+                push_log_rows(&pool, "event").await,
+            ));
+            let mut pending = Vec::new();
+            let result =
+                sync_caldav_run_at(&pool, &no_cancel(), chrono::Utc::now(), &mut pending).await;
+            observed.push((
+                "Event-Pull",
+                outcome(result),
+                push_log_rows(&pool, "event").await,
+            ));
+
+            sqlx::query("UPDATE settings SET caldav_blocker_calendar_path = ? WHERE id = 1")
+                .bind(foreign.url("/block/"))
+                .execute(&pool)
+                .await
+                .expect("foreign blocker path");
+            let result = push_blockers_to_caldav_inner(&pool, &no_cancel(), None).await;
+            observed.push((
+                "Blocker-Push",
+                outcome(result),
+                push_log_rows(&pool, "blocker_segment").await,
+            ));
+            let result = sync_caldav_blockers_inner(&pool, &no_cancel()).await;
+            observed.push((
+                "Blocker-Pull",
+                outcome(result),
+                push_log_rows(&pool, "blocker_segment").await,
+            ));
+
+            for (run, message, rows) in &observed {
+                assert!(
+                    message.contains("gehört nicht zum verbundenen Kalenderserver")
+                        && message.contains("127.0.0.1")
+                        && !message.contains("secret")
+                        && *rows == 1,
+                    "{run}: {observed:?}"
+                );
+            }
+            assert_eq!(foreign.connections(), 0);
+        });
+    }
+
+    #[test]
+    fn sec06_explicit_default_port_keeps_rows() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let server_url = "https://p34-caldav.icloud.com:443/1/calendars/";
+            sqlx::query(
+                "UPDATE settings SET caldav_connected = 1, caldav_server_url = ?, \
+                 caldav_calendar_path = '/1/calendars/band/', caldav_username = 'user', \
+                 caldav_password = 'secret' WHERE id = 1",
+            )
+            .bind(server_url)
+            .execute(&pool)
+            .await
+            .expect("seed settings");
+            let href = "https://p34-caldav.icloud.com:443/1/calendars/band/uid-1.ics";
+            seed_pushed_event(&pool, 1, href).await;
+
+            let (calendar_url, _, _) = read_caldav_push_settings(&pool, "event")
+                .await
+                .expect("eigene Adresse")
+                .expect("verbunden");
+            let base = caldav::push::normalize_calendar_base(&calendar_url);
+            purge_stale_event_push_log(&pool, &base).await;
+            assert_eq!(event_push_log_rows(&pool).await, 1, "Zeile bleibt");
+
+            let scope = caldav::client::CredentialScope::Home {
+                server_url: server_url.to_string(),
+            };
+            for url in [
+                href,
+                "https://p34-caldav.icloud.com/1/calendars/band/uid-1.ics",
+            ] {
+                assert!(scope.check(url).is_ok(), "{url}");
+            }
+        });
+    }
 }

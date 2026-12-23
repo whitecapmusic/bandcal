@@ -68,23 +68,23 @@ pub enum CredentialScope {
 }
 
 /// HTTP-Client samt erlaubtem Bereich. Beide Felder sind privat: Wer eine
-/// Anfrage mit Zugangsdaten senden will, kommt an [`CalDavClient::check`] nicht
+/// Anfrage mit Zugangsdaten senden will, kommt an [`CredentialScope::check`] nicht
 /// vorbei (D-05).
 pub struct CalDavClient {
     http: reqwest::Client,
     scope: CredentialScope,
 }
 
-impl CalDavClient {
-    /// Prüft `url` gegen den Bereich. Steht als erste Anweisung in jeder
-    /// Funktion, die eine Anfrage mit Zugangsdaten sendet.
-    fn check(&self, url: &str) -> Result<(), CaldavError> {
+impl CredentialScope {
+    /// Darf eine Anfrage mit Zugangsdaten an `url` gehen? Dieselbe Regel gilt an
+    /// der Request-Grenze und bei der Prüfung der Kalenderadresse.
+    pub(crate) fn check(&self, url: &str) -> Result<(), CaldavError> {
         let rejected = || CaldavError::ForeignAddress(foreign_address_message(url));
         let parsed = reqwest::Url::parse(url).map_err(|_| rejected())?;
         if parsed.scheme() != "https" && !is_test_loopback_http(&parsed) {
             return Err(rejected());
         }
-        let allowed = match &self.scope {
+        let allowed = match self {
             CredentialScope::Discovery { entered_url } => {
                 validate_discovered_url(entered_url, url).is_ok()
             }
@@ -208,7 +208,7 @@ pub async fn caldav_request(
     body: &str,
     depth: &str,
 ) -> Result<String, CaldavError> {
-    client.check(url)?;
+    client.scope.check(url)?;
     log::info!("CalDAV {} {} (Depth: {})", method, url, depth);
     log::debug!("CalDAV Request-Body:\n{}", body);
 
@@ -880,7 +880,7 @@ pub async fn caldav_put(
     ics_body: &str,
     etag: Option<&str>,
 ) -> Result<Option<String>, String> {
-    client.check(resource_url)?;
+    client.scope.check(resource_url)?;
     log::info!("CalDAV PUT {}", resource_url);
     log::debug!("CalDAV PUT Body:\n{}", ics_body);
 
@@ -969,7 +969,7 @@ pub async fn caldav_delete(
     password: &str,
     etag: Option<&str>,
 ) -> Result<(), String> {
-    client.check(resource_url)?;
+    client.scope.check(resource_url)?;
     log::info!("CalDAV DELETE {}", resource_url);
 
     let auth = auth_header(username, password);
