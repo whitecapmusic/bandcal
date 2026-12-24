@@ -70,11 +70,19 @@ pub(crate) struct SmtpTarget {
 }
 
 impl SmtpTarget {
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
     /// `None`, wenn das Ziel unvollständig ist oder der Versand es ablehnt.
     pub(crate) fn new(host: &str, port: i64, encryption: &str) -> Option<Self> {
         // Derselbe Schnitt wie im Transport (`commands::mail`).
         let port = port as u16;
-        if port == 0 || !matches!(encryption, "SSL" | "STARTTLS" | "NONE") {
+        if port == 0 || !is_smtp_encryption(encryption) {
             return None;
         }
         Some(Self {
@@ -87,7 +95,7 @@ impl SmtpTarget {
 
 /// Getrimmt, klein und als Punycode. Nur ein reiner Hostname oder eine IP:
 /// Sonst stünde hier ein anderer Host als der, den der Transport bekommt.
-fn smtp_host(host: &str) -> Option<String> {
+pub(crate) fn smtp_host(host: &str) -> Option<String> {
     let host = host.trim();
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Some(ip.to_string());
@@ -101,7 +109,7 @@ fn smtp_host(host: &str) -> Option<String> {
 }
 
 /// Je Kanal höchstens ein Ziel; eine neue Bestätigung ersetzt es.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Confirmed {
     caldav: Option<CaldavTarget>,
     smtp: Option<SmtpTarget>,
@@ -121,9 +129,10 @@ pub(crate) struct Store {
     /// `None`, wenn der lokale Datenordner nicht ermittelbar war: dann weder
     /// Marker noch Übernahme, und kein DB-Wechsel.
     marker: Option<PathBuf>,
-    /// Das letzte Schreiben der Datei ist gescheitert. Sie enthält beide Kanäle,
-    /// ein späteres Schreiben holt also alles nach.
-    unsaved: bool,
+    /// Der Stand, der in der Datei steht. Weicht ein Kanal davon ab, gilt seine
+    /// Bestätigung nur bis zum Beenden. Die Datei enthält beide Kanäle, ein
+    /// späteres Schreiben holt also alles nach.
+    saved: Box<Confirmed>,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -183,7 +192,7 @@ pub(crate) fn require_caldav_entered(caldav_url: &str) -> Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CaldavServerState {
+pub enum ServerState {
     /// Keine Verbindung.
     Unset,
     Confirmed,
@@ -195,7 +204,7 @@ pub enum CaldavServerState {
 /// Rohtext könnte mit Userinfo einen anderen Host vortäuschen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CaldavServerStatus {
-    pub state: CaldavServerState,
+    pub state: ServerState,
     pub entered: Option<String>,
     pub home: Option<String>,
     /// Der Verbindungstest läuft ohne `server_confirmed`.
@@ -204,14 +213,95 @@ pub struct CaldavServerStatus {
     pub session_only: bool,
 }
 
+/// Was die Oberfläche über den Mailserver zeigt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SmtpServerStatus {
+    /// `Unset` bei leerem Host.
+    pub state: ServerState,
+    /// Punycode; ein ungültiger Host erscheint maskiert.
+    pub host: String,
+    /// Der Port, den der Versand benutzt.
+    pub port: i64,
+    pub encryption: String,
+    pub host_valid: bool,
+    /// Die Bestätigung ließ sich nicht speichern und gilt bis zum Beenden.
+    pub session_only: bool,
+}
+
+pub(crate) fn smtp_status(settings: &Settings) -> SmtpServerStatus {
+    let host = smtp_host(&settings.smtp_host);
+    // Dieselbe Regel wie `require_smtp`.
+    let target = SmtpTarget::new(
+        &settings.smtp_host,
+        settings.smtp_port,
+        &settings.smtp_encryption,
+    );
+    let (matches, session_only) = with_store(|state| match state {
+        State::Loaded(store) => {
+            let matches = target.is_some() && store.confirmed.smtp == target;
+            (matches, matches && store.saved.smtp != store.confirmed.smtp)
+        }
+        State::Uninitialized => (false, false),
+    });
+    SmtpServerStatus {
+        state: if settings.smtp_host.trim().is_empty() {
+            ServerState::Unset
+        } else if matches {
+            ServerState::Confirmed
+        } else {
+            ServerState::Unconfirmed
+        },
+        host_valid: host.is_some(),
+        host: host.unwrap_or_else(|| masked_host(&settings.smtp_host)),
+        port: i64::from(settings.smtp_port as u16),
+        encryption: settings.smtp_encryption.clone(),
+        session_only,
+    }
+}
+
+/// Ein ungültiger Host für die Anzeige: Zeichen, mit denen er einen anderen
+/// vortäuschen könnte, sind ersetzt, die Länge ist begrenzt.
+fn masked_host(host: &str) -> String {
+    host.trim()
+        .chars()
+        .take(80)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// Der Host des bestätigten Mailziels.
+pub(crate) fn confirmed_smtp_host() -> Option<String> {
+    with_store(|state| match state {
+        State::Loaded(store) => store.confirmed.smtp.as_ref().map(|t| t.host.clone()),
+        State::Uninitialized => None,
+    })
+}
+
+/// Leert das bestätigte Mailziel (leerer Host).
+pub(crate) fn clear_smtp() {
+    if let Some(e) = change_store(|confirmed| confirmed.smtp = None) {
+        log::warn!(
+            "Bestätigte Server: Leeren nicht gespeichert ({:?}), das alte Mailziel gilt \
+             nach einem Neustart wieder",
+            e
+        );
+    }
+}
+
 pub(crate) fn caldav_status(settings: &Settings) -> CaldavServerStatus {
     let entered = origin(&settings.caldav_url);
     let home = origin(&settings.caldav_server_url);
     let target = CaldavTarget::new(&settings.caldav_url, &settings.caldav_server_url);
     with_store(|state| {
-        let (confirmed, unsaved) = match state {
-            State::Loaded(store) => (store.confirmed.caldav.as_ref(), store.unsaved),
-            State::Uninitialized => (None, false),
+        let (confirmed, saved) = match state {
+            State::Loaded(store) => (store.confirmed.caldav.as_ref(), store.saved.caldav.as_ref()),
+            State::Uninitialized => (None, None),
         };
         // Dieselben Regeln wie `require_caldav` und `require_caldav_entered`.
         let matches = target.is_some() && confirmed == target.as_ref();
@@ -220,14 +310,14 @@ pub(crate) fn caldav_status(settings: &Settings) -> CaldavServerStatus {
             .is_some_and(|(known, url)| known.knows(url));
         CaldavServerStatus {
             state: match (settings.caldav_connected, matches) {
-                (0, _) => CaldavServerState::Unset,
-                (_, true) => CaldavServerState::Confirmed,
-                (_, false) => CaldavServerState::Unconfirmed,
+                (0, _) => ServerState::Unset,
+                (_, true) => ServerState::Confirmed,
+                (_, false) => ServerState::Unconfirmed,
             },
             entered,
             home,
             entered_confirmed,
-            session_only: matches && unsaved,
+            session_only: matches && saved != confirmed,
         }
     })
 }
@@ -262,6 +352,32 @@ pub(crate) fn require_caldav_home(caldav_server_url: &str) -> Result<()> {
     })
 }
 
+/// SEC-13 / D-25: Vor Passwort und Transport. Liefert das Ziel aus `settings`,
+/// wenn es bestätigt ist; der Transport nimmt Host und Port daraus.
+pub(crate) fn require_smtp(settings: &Settings) -> Result<SmtpTarget> {
+    let encryption = settings.smtp_encryption.as_str();
+    // Ein unbekannter Wert lässt sich nicht bestätigen, die Meldung nennt ihn.
+    if !is_smtp_encryption(encryption) {
+        return Err(unknown_smtp_encryption(encryption));
+    }
+    let target = SmtpTarget::new(&settings.smtp_host, settings.smtp_port, encryption)
+        .ok_or(AppError::MailServerNotConfirmed)?;
+    require(|confirmed| confirmed.smtp.as_ref() == Some(&target))
+        .map_err(|_| AppError::MailServerNotConfirmed)?;
+    Ok(target)
+}
+
+fn is_smtp_encryption(encryption: &str) -> bool {
+    matches!(encryption, "SSL" | "STARTTLS" | "NONE")
+}
+
+pub(crate) fn unknown_smtp_encryption(encryption: &str) -> AppError {
+    AppError::Other(format!(
+        "Unbekannte SMTP-Verschlüsselung: '{}'. Erlaubt: SSL, STARTTLS, NONE",
+        encryption
+    ))
+}
+
 /// Fehlende, kaputte oder nicht lesbare Datei bestätigt nichts und bleibt, wie
 /// sie ist.
 fn load(data_dir: &Path, local_dir: Option<&Path>) -> Store {
@@ -282,10 +398,10 @@ fn load(data_dir: &Path, local_dir: Option<&Path>) -> Store {
         }
     };
     Store {
+        saved: Box::new(confirmed.clone()),
         confirmed,
         file,
         marker: local_dir.map(|dir| dir.join(MARKER_FILE)),
-        unsaved: false,
     }
 }
 
@@ -340,7 +456,9 @@ fn change_store(change: impl FnOnce(&mut Confirmed)) -> Option<std::io::ErrorKin
         };
         change(&mut store.confirmed);
         let error = save(&store.file, &store.confirmed).err().map(|e| e.kind());
-        store.unsaved = error.is_some();
+        if error.is_none() {
+            *store.saved = store.confirmed.clone();
+        }
         error
     })
 }
@@ -485,6 +603,34 @@ pub(crate) mod testing {
             State::Loaded(store) => store.confirmed.caldav.clone(),
             State::Uninitialized => None,
         }
+    }
+
+    /// Lässt `future` mit einem echten Speicher im Temp-Ordner laufen, in dem
+    /// höchstens `smtp` bestätigt ist.
+    pub(crate) async fn with_smtp<F: std::future::Future>(
+        smtp: Option<super::SmtpTarget>,
+        future: F,
+    ) -> F::Output {
+        let dir = temp_dir("smtp");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let output = scoped(uninitialized(), async {
+            super::init(&dir, None);
+            if let Some(target) = smtp {
+                super::confirm_smtp(target);
+            }
+            future.await
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(dir);
+        output
+    }
+
+    /// Das im Speicher der laufenden Task bestätigte Mailziel.
+    pub(crate) fn current_smtp() -> Option<super::SmtpTarget> {
+        super::with_store(|state| match state {
+            State::Loaded(store) => store.confirmed.smtp.clone(),
+            State::Uninitialized => None,
+        })
     }
 
     /// Noch nicht angelegter Ordner unter %TEMP%.
@@ -934,5 +1080,143 @@ mod tests {
         assert!(at("server_trust::adopt_on_first_start(") < at("app.manage(AppState{"));
         at("letfallback=force_default||outcome.fallback_from.is_some();");
         at("app_local_data_dir()");
+    }
+
+    // ----- D-25: Mailziel -----
+
+    #[test]
+    fn trust_smtp_host_forms() {
+        use super::testing::with_smtp;
+        use crate::commands::settings::get_settings_inner;
+        let db = block_on(database(Stored::default()));
+        // Vorab geladen: in `with_smtp` läuft schon ein `block_on`.
+        let load = || block_on(get_settings_inner(&db)).expect("settings");
+        let at = |host: &str| {
+            let mut s = load();
+            s.smtp_host = host.to_string();
+            s
+        };
+
+        for host in ["::1", "2001:db8::1"] {
+            let target = SmtpTarget::new(host, 25, "NONE").expect(host);
+            assert_eq!(target.host(), host);
+            let settings = at(host);
+            block_on(with_smtp(Some(target), async {
+                assert!(require_smtp(&settings).is_ok(), "{host}");
+            }));
+        }
+
+        // Selbst wenn der nackte Name bestätigt ist.
+        let confirmed = SmtpTarget::new("mail.example", 25, "NONE").expect("plain");
+        let plain = at("mail.example");
+        let others = ["mail.example:25", "user@mail.example", "mail.example/x"].map(|h| (h, at(h)));
+        block_on(with_smtp(Some(confirmed), async {
+            assert!(require_smtp(&plain).is_ok(), "Gegenprobe");
+            for (host, settings) in &others {
+                assert_eq!(SmtpTarget::new(host, 25, "NONE"), None, "{host}");
+                assert!(
+                    matches!(
+                        require_smtp(settings),
+                        Err(AppError::MailServerNotConfirmed)
+                    ),
+                    "{host}"
+                );
+            }
+        }));
+    }
+
+    #[test]
+    fn trust_smtp_status_in_settings() {
+        use super::testing::with_smtp;
+        use crate::commands::settings::{get_settings_inner, SettingsPublic};
+        let db = block_on(database(Stored::default()));
+        let status = |host: &str, port: i64, encryption: &str| {
+            let mut s = block_on(get_settings_inner(&db)).expect("settings");
+            s.smtp_host = host.to_string();
+            s.smtp_port = port;
+            s.smtp_encryption = encryption.to_string();
+            s
+        };
+        let unset = status("  ", 587, "SSL");
+        let masked = status("mail.example@evil example", 587, "SSL");
+        let confirmed = status(" Bücher.example ", 587 + 65_536, "SSL");
+        let other_port = status("bücher.example", 465, "SSL");
+        let odd = status("bücher.example", 587, "TLS");
+        let target = SmtpTarget::new("xn--bcher-kva.example", 587, "SSL").expect("target");
+
+        block_on(with_smtp(Some(target), async {
+            let got = |s: crate::commands::settings::Settings| SettingsPublic::from(s).smtp_server;
+
+            let s = got(unset);
+            assert_eq!(s.state, ServerState::Unset);
+            assert!(!s.host_valid);
+            assert_eq!(s.host, "");
+
+            let s = got(masked);
+            assert_eq!(s.state, ServerState::Unconfirmed);
+            assert!(!s.host_valid);
+            assert_eq!(s.host, "mail.example?evil?example");
+
+            assert_eq!(
+                got(confirmed),
+                SmtpServerStatus {
+                    state: ServerState::Confirmed,
+                    host: "xn--bcher-kva.example".to_string(),
+                    port: 587,
+                    encryption: "SSL".to_string(),
+                    host_valid: true,
+                    session_only: false,
+                }
+            );
+            assert_eq!(got(other_port).state, ServerState::Unconfirmed);
+            // Ein gültiger Host bleibt gültig, auch wenn das Ziel es nicht ist.
+            let s = got(odd);
+            assert_eq!(s.state, ServerState::Unconfirmed);
+            assert!(s.host_valid);
+        }));
+    }
+
+    #[test]
+    fn trust_smtp_session_only_per_channel() {
+        use crate::commands::settings::get_settings_inner;
+        let db = block_on(database(Stored::default()));
+        let settings = || {
+            let mut s = block_on(get_settings_inner(&db)).expect("settings");
+            s.caldav_connected = 1;
+            s
+        };
+        let (first, second) = (settings(), settings());
+        let flags = |s: &Settings| (caldav_status(s).session_only, smtp_status(s).session_only);
+        // Ein Ordner an der Stelle der Zwischendatei lässt jedes Schreiben scheitern.
+        let blocked = |dir: &Path| dir.join(STORE_FILE).with_extension("json.part");
+
+        for (fail_smtp, settings, expected) in
+            [(true, first, (false, true)), (false, second, (true, false))]
+        {
+            let dir = temp_dir("per-channel");
+            std::fs::create_dir_all(&dir).expect("dir");
+            block_on(scoped(uninitialized(), async {
+                init(&dir, None);
+                if fail_smtp {
+                    confirm_caldav(target());
+                } else {
+                    confirm_smtp(mail_target());
+                }
+                assert_eq!(flags(&settings), (false, false), "gespeichert");
+                std::fs::create_dir(blocked(&dir)).expect("blocker");
+                if fail_smtp {
+                    confirm_smtp(mail_target());
+                } else {
+                    confirm_caldav(target());
+                }
+                assert_eq!(flags(&settings), expected, "fail_smtp={fail_smtp}");
+
+                // Das nächste gelungene Schreiben holt beide Kanäle nach.
+                std::fs::remove_dir(blocked(&dir)).expect("unblock");
+                confirm_smtp(mail_target());
+                assert_eq!(flags(&settings), (false, false), "nachgeholt");
+            }));
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
     }
 }

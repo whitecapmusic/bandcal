@@ -374,7 +374,8 @@ pub(crate) fn error_for_log(error: &crate::error::AppError) -> String {
         | AppError::Email(_)
         | AppError::EventCancelled
         | AppError::EventGone
-        | AppError::ServerNotConfirmed => error.to_string(),
+        | AppError::ServerNotConfirmed
+        | AppError::MailServerNotConfirmed => error.to_string(),
         AppError::Address(_) => "Adressfehler".to_string(),
         AppError::Smtp(e) => error_text_for_log(&e.to_string()),
         AppError::Other(text) => error_text_for_log(text),

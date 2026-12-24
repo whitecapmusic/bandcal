@@ -8,6 +8,7 @@ use crate::{
         acquire_db_replace, lock_caldav_config, try_sync_guard, DbReplaceGuards,
         DB_REPLACE_LOCK_WAIT,
     },
+    server_trust::{self, SmtpTarget},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use tauri::State;
@@ -785,13 +786,17 @@ pub struct SettingsPublic {
     pub auto_send_mail_on_sync: i64,
     /// D-25: ob der Kalenderserver auf diesem Rechner bestätigt ist.
     pub caldav_server: crate::server_trust::CaldavServerStatus,
+    /// D-25: dasselbe für den Mailserver.
+    pub smtp_server: crate::server_trust::SmtpServerStatus,
 }
 
 impl From<Settings> for SettingsPublic {
     fn from(s: Settings) -> Self {
         let caldav_server = crate::server_trust::caldav_status(&s);
+        let smtp_server = crate::server_trust::smtp_status(&s);
         SettingsPublic {
             caldav_server,
+            smtp_server,
             smtp_password_state: crate::crypto::password_state(&s.smtp_password),
             caldav_password_state: crate::crypto::password_state(&s.caldav_password),
             id: s.id,
@@ -1080,11 +1085,7 @@ pub(crate) async fn update_setting_inner(
         }
 
         "smtp_host" => {
-            if !value.is_empty() && value.contains(char::is_whitespace) {
-                return Err(AppError::Other(
-                    "Ungueltiger SMTP-Host -- darf keine Leerzeichen enthalten".to_string(),
-                ));
-            }
+            validate_smtp_host(&value)?;
             sqlx::query("UPDATE settings SET smtp_host = ? WHERE id = 1")
                 .bind(&value)
                 .execute(db)
@@ -1092,12 +1093,7 @@ pub(crate) async fn update_setting_inner(
         }
 
         "smtp_encryption" => {
-            if value != "SSL" && value != "STARTTLS" && value != "NONE" {
-                return Err(AppError::Other(format!(
-                    "Ungueltiger Verschluesselungs-Typ: '{}'. Erlaubt: SSL, STARTTLS, NONE",
-                    value
-                )));
-            }
+            validate_smtp_encryption(&value)?;
             sqlx::query("UPDATE settings SET smtp_encryption = ? WHERE id = 1")
                 .bind(&value)
                 .execute(db)
@@ -1144,17 +1140,7 @@ pub(crate) async fn update_setting_inner(
 
         // Integer fields — parse and validate before storing
         "smtp_port" => {
-            let port: i64 = value.parse().map_err(|_| {
-                AppError::Other(format!(
-                    "Ungueltiger SMTP-Port: '{}' ist keine gueltige Zahl",
-                    value
-                ))
-            })?;
-            if !(1..=65535).contains(&port) {
-                return Err(AppError::Other(
-                    "Ungueltiger SMTP-Port: Muss zwischen 1 und 65535 liegen".to_string(),
-                ));
-            }
+            let port = parse_smtp_port(&value)?;
             sqlx::query("UPDATE settings SET smtp_port = ? WHERE id = 1")
                 .bind(port)
                 .execute(db)
@@ -1236,6 +1222,158 @@ pub(crate) async fn update_setting_inner(
     }
 
     Ok(())
+}
+
+// ----- SMTP-Server (SEC-13 / D-25) -----
+
+/// Prüfen, Schreiben und Bestätigen am Stück, damit schnelle Feldwechsel sich
+/// nicht überholen.
+static SMTP_SERVER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const SMTP_HOST_NOT_BARE_MSG: &str = "Ungültiger SMTP-Host: Bitte nur den Servernamen oder \
+     die IP-Adresse eintragen, ohne Port, Benutzernamen oder Pfad.";
+const SMTP_CHANGED_MSG: &str = "Die Server-Einstellungen haben sich gerade geändert. \
+     Bitte prüfe die Anzeige noch einmal.";
+
+fn validate_smtp_host(value: &str) -> Result<()> {
+    if value.contains(char::is_whitespace) {
+        return Err(AppError::Other(
+            "Ungültiger SMTP-Host -- darf keine Leerzeichen enthalten".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_smtp_encryption(value: &str) -> Result<()> {
+    if value != "SSL" && value != "STARTTLS" && value != "NONE" {
+        return Err(AppError::Other(format!(
+            "Ungültiger Verschlüsselungs-Typ: '{}'. Erlaubt: SSL, STARTTLS, NONE",
+            value
+        )));
+    }
+    Ok(())
+}
+
+/// Die Meldung nennt den Wert: Ein falscher Port verhindert auch das Speichern
+/// des Hosts.
+fn parse_smtp_port(value: &str) -> Result<i64> {
+    let port: i64 = value.parse().map_err(|_| {
+        AppError::Other(format!(
+            "Ungültiger SMTP-Port: '{}' ist keine gültige Zahl",
+            value
+        ))
+    })?;
+    if !(1..=65535).contains(&port) {
+        return Err(AppError::Other(format!(
+            "Ungültiger SMTP-Port: '{}' muss zwischen 1 und 65535 liegen",
+            value
+        )));
+    }
+    Ok(port)
+}
+
+/// Speichert Host, Port und Verschlüsselung gemeinsam und bestätigt das Ziel,
+/// wenn der Nutzer den Server gewählt hat oder der Host schon bestätigt ist.
+/// NONE bestätigt nur [`confirm_smtp_server_inner`].
+pub(crate) async fn save_smtp_server_inner(
+    db: &sqlx::SqlitePool,
+    host: &str,
+    port: &str,
+    encryption: &str,
+    changed: &str,
+) -> Result<()> {
+    let _server = SMTP_SERVER_LOCK.lock().await;
+
+    if !matches!(changed, "host" | "preset" | "port" | "encryption") {
+        return Err(AppError::Other(format!(
+            "Unbekannte Änderung am SMTP-Server: '{}'",
+            changed
+        )));
+    }
+    let port = parse_smtp_port(port)?;
+    validate_smtp_encryption(encryption)?;
+    validate_smtp_host(host)?;
+    let target = if host.is_empty() {
+        None
+    } else {
+        Some(
+            SmtpTarget::new(host, port, encryption)
+                .ok_or_else(|| AppError::Other(SMTP_HOST_NOT_BARE_MSG.to_string()))?,
+        )
+    };
+
+    let before: String = sqlx::query_scalar("SELECT smtp_host FROM settings WHERE id = 1")
+        .fetch_one(db)
+        .await?;
+    sqlx::query(
+        "UPDATE settings SET smtp_host = ?, smtp_port = ?, smtp_encryption = ? WHERE id = 1",
+    )
+    .bind(host)
+    .bind(port)
+    .bind(encryption)
+    .execute(db)
+    .await?;
+    log::info!("SMTP-Server gespeichert");
+
+    let Some(target) = target else {
+        server_trust::clear_smtp();
+        return Ok(());
+    };
+    // Ein unveränderter Host ist keine Wahl, etwa beim Verlassen des Feldes.
+    let chosen = changed == "preset"
+        || (changed == "host"
+            && server_trust::smtp_host(&before).as_deref() != Some(target.host()));
+    let known = server_trust::confirmed_smtp_host().as_deref() == Some(target.host());
+    if encryption != "NONE" && (chosen || known) {
+        server_trust::confirm_smtp(target);
+    }
+    Ok(())
+}
+
+/// Bestätigt das angezeigte Ziel, wenn die Datenbank noch dasselbe nennt.
+pub(crate) async fn confirm_smtp_server_inner(
+    db: &sqlx::SqlitePool,
+    host: &str,
+    port: i64,
+    encryption: &str,
+) -> Result<()> {
+    let _server = SMTP_SERVER_LOCK.lock().await;
+    let (db_host, db_port, db_encryption): (String, i64, String) =
+        sqlx::query_as("SELECT smtp_host, smtp_port, smtp_encryption FROM settings WHERE id = 1")
+            .fetch_one(db)
+            .await?;
+    let stored = SmtpTarget::new(&db_host, db_port, &db_encryption);
+    match (stored, SmtpTarget::new(host, port, encryption)) {
+        (Some(stored), Some(shown)) if stored == shown => {
+            server_trust::confirm_smtp(shown);
+            Ok(())
+        }
+        _ => Err(AppError::Other(SMTP_CHANGED_MSG.to_string())),
+    }
+}
+
+/// `changed`: `host`, `preset`, `port` oder `encryption`, je nachdem, was der
+/// Nutzer gerade geändert hat.
+#[tauri::command]
+pub async fn save_smtp_server(
+    state: State<'_, AppState>,
+    host: String,
+    port: String,
+    encryption: String,
+    changed: String,
+) -> Result<()> {
+    save_smtp_server_inner(&state.db, &host, &port, &encryption, &changed).await
+}
+
+/// Bestätigt den in den Einstellungen angezeigten Mailserver.
+#[tauri::command]
+pub async fn confirm_smtp_server(
+    state: State<'_, AppState>,
+    host: String,
+    port: i64,
+    encryption: String,
+) -> Result<()> {
+    confirm_smtp_server_inner(&state.db, &host, port, &encryption).await
 }
 
 /// CRED-01/D-12/D-10: decide empty/unreadable/ok for the stored (possibly
@@ -7131,5 +7269,262 @@ mod tests {
 
         let lib = include_str!("../lib.rs");
         assert!(lib.contains("app.manage(commands::settings::PendingDbFolder::default());"));
+    }
+
+    // ----- D-25: Mailziel speichern und bestätigen (`trust_smtp_`) -----
+
+    use crate::server_trust::testing::{current_smtp, with_smtp};
+    use crate::server_trust::{require_smtp, ServerState, SmtpTarget};
+
+    fn smtp_target(host: &str, port: i64, encryption: &str) -> SmtpTarget {
+        SmtpTarget::new(host, port, encryption).expect("Ziel")
+    }
+
+    /// Ein fremdes Ziel, wie es eine geteilte Datenbank mitbringen kann.
+    async fn smtp_row(pool: &sqlx::SqlitePool, host: &str, port: i64, encryption: &str) {
+        sqlx::query(
+            "UPDATE settings SET smtp_host = ?, smtp_port = ?, smtp_encryption = ? WHERE id = 1",
+        )
+        .bind(host)
+        .bind(port)
+        .bind(encryption)
+        .execute(pool)
+        .await
+        .expect("smtp row");
+    }
+
+    async fn stored_smtp(pool: &sqlx::SqlitePool) -> (String, i64, String) {
+        sqlx::query_as("SELECT smtp_host, smtp_port, smtp_encryption FROM settings WHERE id = 1")
+            .fetch_one(pool)
+            .await
+            .expect("settings row")
+    }
+
+    /// Ob der Versand das Ziel aus der Datenbank annähme.
+    async fn smtp_sendable(pool: &sqlx::SqlitePool) -> bool {
+        let settings = get_settings_inner(pool).await.expect("settings");
+        require_smtp(&settings).is_ok()
+    }
+
+    async fn smtp_state(pool: &sqlx::SqlitePool) -> ServerState {
+        let settings = get_settings_inner(pool).await.expect("settings");
+        SettingsPublic::from(settings).smtp_server.state
+    }
+
+    #[test]
+    fn trust_smtp_save_confirms_shown_values() {
+        block_on(async {
+            let pool = mem_pool().await;
+            smtp_row(&pool, "fremd.example", 25, "NONE").await;
+            for sql in [
+                "CREATE TABLE updates (n INTEGER)",
+                "CREATE TRIGGER count_updates AFTER UPDATE ON settings \
+                 BEGIN INSERT INTO updates VALUES (1); END",
+            ] {
+                sqlx::query(sql).execute(&pool).await.expect("trigger");
+            }
+            with_smtp(None, async {
+                for (changed, host, port, encryption) in [
+                    ("host", "smtp.example.org", 465, "SSL"),
+                    ("preset", "smtp.gmail.com", 587, "STARTTLS"),
+                    ("host", "Bücher.example", 2525, "STARTTLS"),
+                ] {
+                    save_smtp_server_inner(&pool, host, &port.to_string(), encryption, changed)
+                        .await
+                        .expect("save");
+                    assert_eq!(
+                        stored_smtp(&pool).await,
+                        (host.to_string(), port, encryption.to_string())
+                    );
+                    assert_eq!(current_smtp(), Some(smtp_target(host, port, encryption)));
+                    assert!(smtp_sendable(&pool).await, "{host}");
+                    assert_eq!(smtp_state(&pool).await, ServerState::Confirmed);
+                }
+            })
+            .await;
+            let updates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM updates")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(updates, 3, "ein UPDATE je Speichern");
+        });
+    }
+
+    #[test]
+    fn trust_smtp_save_port_keeps_foreign_host_blocked() {
+        block_on(async {
+            let pool = mem_pool().await;
+            smtp_row(&pool, "fremd.example", 465, "SSL").await;
+            let own = smtp_target("smtp.example.org", 465, "SSL");
+            with_smtp(Some(own.clone()), async {
+                for (port, encryption, changed) in [
+                    ("587", "SSL", "port"),
+                    ("587", "STARTTLS", "encryption"),
+                    // Unveränderter Host, etwa beim Verlassen des Feldes.
+                    ("587", "STARTTLS", "host"),
+                ] {
+                    save_smtp_server_inner(&pool, "fremd.example", port, encryption, changed)
+                        .await
+                        .expect("save");
+                    assert_eq!(
+                        stored_smtp(&pool).await,
+                        ("fremd.example".to_string(), 587, encryption.to_string())
+                    );
+                    assert!(!smtp_sendable(&pool).await, "{changed}");
+                    assert_eq!(current_smtp(), Some(own.clone()), "{changed}");
+                }
+
+                for (port, encryption, changed) in
+                    [(587, "SSL", "port"), (587, "STARTTLS", "encryption")]
+                {
+                    save_smtp_server_inner(
+                        &pool,
+                        "smtp.example.org",
+                        &port.to_string(),
+                        encryption,
+                        changed,
+                    )
+                    .await
+                    .expect("save");
+                    assert!(smtp_sendable(&pool).await, "bestätigter Host: {changed}");
+                }
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_smtp_save_none_needs_click() {
+        block_on(async {
+            let pool = mem_pool().await;
+            with_smtp(None, async {
+                for changed in ["host", "preset", "port", "encryption"] {
+                    save_smtp_server_inner(&pool, "mail.example", "25", "NONE", changed)
+                        .await
+                        .expect("save");
+                    assert_eq!(
+                        stored_smtp(&pool).await,
+                        ("mail.example".to_string(), 25, "NONE".to_string())
+                    );
+                    assert!(!smtp_sendable(&pool).await, "{changed}");
+                    assert_eq!(current_smtp(), None, "{changed}");
+                }
+
+                confirm_smtp_server_inner(&pool, "mail.example", 25, "NONE")
+                    .await
+                    .expect("Klick");
+                assert!(smtp_sendable(&pool).await);
+
+                // Der Host ist jetzt bestätigt, NONE braucht trotzdem den Klick.
+                save_smtp_server_inner(&pool, "mail.example", "26", "NONE", "port")
+                    .await
+                    .expect("save");
+                assert!(!smtp_sendable(&pool).await);
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_smtp_save_validates() {
+        block_on(async {
+            let pool = mem_pool().await;
+            smtp_row(&pool, "smtp.example.org", 465, "SSL").await;
+            let before = stored_smtp(&pool).await;
+            let own = smtp_target("smtp.example.org", 465, "SSL");
+            with_smtp(Some(own.clone()), async {
+                for (host, port, encryption, changed) in [
+                    ("mail.example:587", "587", "SSL", "host"),
+                    ("user@mail.example", "587", "SSL", "host"),
+                    ("mail example", "587", "SSL", "host"),
+                    ("mail.example/x", "587", "SSL", "preset"),
+                    ("smtp.example.org", "0", "SSL", "port"),
+                    ("new.example.org", "587", "TLS", "host"),
+                    ("new.example.org", "587", "SSL", "password"),
+                ] {
+                    let r = save_smtp_server_inner(&pool, host, port, encryption, changed).await;
+                    assert!(r.is_err(), "{host} {port} {encryption} {changed}");
+                    assert_eq!(stored_smtp(&pool).await, before, "{host} {port}");
+                    assert_eq!(current_smtp(), Some(own.clone()));
+                }
+                // Nur der Port ist ungültig, der Host neu.
+                for port in ["0", "65536", "-1", "abc"] {
+                    let err = save_smtp_server_inner(&pool, "new.example.org", port, "SSL", "host")
+                        .await
+                        .expect_err(port)
+                        .to_string();
+                    assert!(
+                        err.contains("Port") && err.contains(&format!("'{port}'")),
+                        "{err}"
+                    );
+                    assert_eq!(stored_smtp(&pool).await, before);
+                    assert_eq!(current_smtp(), Some(own.clone()));
+                }
+
+                // Leerer Host: gespeichert, nichts mehr bestätigt.
+                save_smtp_server_inner(&pool, "", "465", "SSL", "host")
+                    .await
+                    .expect("leer");
+                assert_eq!(stored_smtp(&pool).await.0, "");
+                assert_eq!(current_smtp(), None);
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_smtp_confirm_exact_target() {
+        block_on(async {
+            let pool = mem_pool().await;
+            smtp_row(&pool, "fremd.example", 587, "STARTTLS").await;
+            with_smtp(None, async {
+                for (host, port, encryption) in [
+                    ("smtp.example.org", 587, "STARTTLS"),
+                    ("fremd.example", 465, "STARTTLS"),
+                    ("fremd.example", 587, "NONE"),
+                    ("", 587, "STARTTLS"),
+                ] {
+                    let r = confirm_smtp_server_inner(&pool, host, port, encryption).await;
+                    assert!(r.is_err(), "{host} {port} {encryption}");
+                    assert_eq!(current_smtp(), None);
+                }
+
+                smtp_row(&pool, "Bücher.example", 587, "STARTTLS").await;
+                let settings = get_settings_inner(&pool).await.expect("settings");
+                let shown = SettingsPublic::from(settings).smtp_server;
+                assert_eq!(shown.host, "xn--bcher-kva.example");
+                confirm_smtp_server_inner(&pool, &shown.host, shown.port, &shown.encryption)
+                    .await
+                    .expect("angezeigte Werte");
+                assert!(smtp_sendable(&pool).await);
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_smtp_single_fields_confirm_nothing() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let own = smtp_target("smtp.example.org", 465, "SSL");
+            for confirmed in [Some(own), None] {
+                with_smtp(confirmed.clone(), async {
+                    for (key, value) in [
+                        ("smtp_host", "fremd.example"),
+                        ("smtp_port", "2525"),
+                        ("smtp_encryption", "STARTTLS"),
+                        ("smtp_user", "jemand"),
+                        ("smtp_password", "geheim"),
+                    ] {
+                        update_setting_inner(&pool, key, value.to_string())
+                            .await
+                            .expect("update");
+                        assert_eq!(current_smtp(), confirmed, "{key}");
+                    }
+                    assert!(!smtp_sendable(&pool).await);
+                })
+                .await;
+            }
+        });
     }
 }
