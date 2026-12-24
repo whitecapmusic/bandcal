@@ -486,6 +486,66 @@ describe('EmailTab: Mailserver speichern und bestätigen', () => {
     },
   );
 
+  describe('nach einem nicht lesbar geladenen Host', () => {
+    const broken = (value: string): Settings => ({
+      ...foreign({ host_valid: false, host: 'fremd?example' }),
+      smtp_host: value,
+    });
+    const changedAt = (index: number) => mockSaveSmtpServer.mock.calls[index]?.[3] as string;
+
+    it.each(['fremd .example', 'smtp://fremd.example'])(
+      '„%s“ zu reparieren sendet nie „host“',
+      async (loaded) => {
+        render(tab(broken(loaded)));
+        edit(host(), 'fremd.example');
+        await calls(1);
+        expect(changedAt(0)).toBe('port');
+      },
+    );
+
+    it('das gilt auch nach einem Reiterwechsel', async () => {
+      render(tab(broken('fremd .example'))).unmount();
+      render(tab({ ...mockSettings, smtp_host: '' }));
+      edit(host(), 'fremd.example');
+      await calls(1);
+      expect(changedAt(0)).toBe('port');
+    });
+
+    it('die Anbieterwahl braucht keinen Zusatzklick', async () => {
+      render(tab(broken('fremd .example')));
+      fireEvent.change(selects()[0], { target: { value: 'T-Online' } });
+      await calls(1);
+      expect(changedAt(0)).toBe('preset');
+    });
+
+    it('ein leerer Host sperrt nichts', async () => {
+      render(tab({ ...foreign({ state: 'unset', host: '', host_valid: false }), smtp_host: '' }));
+      edit(host(), 'smtp.eigen.example');
+      await calls(1);
+      expect(changedAt(0)).toBe('host');
+    });
+
+    it('die sichtbare Bestätigung macht den Host frei, andere nicht', async () => {
+      const view = render(tab(broken('fremd .example')));
+      edit(host(), 'fremd.example');
+      await calls(1);
+      view.rerender(tab(foreign({ host: 'fremd.example' })));
+      view.rerender(tab({ ...foreign({ host: 'fremd.example' }), smtp_host: 'fremd.example' }));
+      fireEvent.click(confirmButton()!);
+      await waitFor(() => expect(mockConfirmSmtpServer).toHaveBeenCalled());
+      await act(() => Promise.resolve());
+
+      view.unmount();
+      render(tab({ ...mockSettings }));
+      edit(host(), 'dritter.example');
+      await calls(2);
+      expect(changedAt(1)).toBe('port');
+      edit(host(), 'fremd.example');
+      await calls(3);
+      expect(changedAt(2)).toBe('host');
+    });
+  });
+
   it('erkennt eine IPv6-Adresse auch in anderer Schreibweise wieder', async () => {
     const loaded = foreign({ host: '::1' });
     render(tab({ ...loaded, smtp_host: '::1' }));

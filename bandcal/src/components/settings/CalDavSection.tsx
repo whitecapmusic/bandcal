@@ -7,7 +7,13 @@ import { api, type Settings, type CalendarInfo } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSettings } from '@/hooks/useSettings';
 import { settingsPatchFor } from '@/lib/settingsPatch';
-import { untrustedHosts } from '@/lib/untrustedHosts';
+import {
+  freeHost,
+  ownCaldavSaves,
+  rememberUnreadable,
+  rememberUntrustedHost,
+  untrustedSnapshot,
+} from '@/lib/untrustedHosts';
 import { ServerConfirmBox } from './ServerConfirmBox';
 
 // MED-041: server-supplied calendar colors are rendered via inline backgroundColor.
@@ -46,17 +52,23 @@ function serverOrigin(url: string): string | null {
   return parsed?.protocol === 'https:' ? parsed.origin : null;
 }
 
-/** Der Host ohne Port und Schlusspunkt: was derselbe Server bleibt. */
+/**
+ * Der Host ohne Port und Schlusspunkt: was derselbe Server bleibt. Nur bei http(s): Bei
+ * anderen Schemata normalisiert der Parser den Host nicht, sie gelten als nicht lesbar.
+ */
 function serverHost(url: string): string | null {
-  return parseUrl(url)?.hostname.replace(/\.+$/, '') || null;
+  const parsed = parseUrl(url);
+  if (parsed?.protocol !== 'https:' && parsed?.protocol !== 'http:') return null;
+  return parsed.hostname.replace(/\.+$/, '') || null;
 }
 
-/** D-25: merkt den Host einer geladenen, nicht bestätigten Adresse. */
-function rememberUntrusted(settings: Settings, ownSaved: ReadonlySet<string>) {
+/** D-25: merkt eine geladene, nicht bestätigte und nicht selbst gespeicherte Adresse. */
+function rememberUntrusted(settings: Settings) {
   const url = settings.caldav_url;
-  if (settings.caldav_server.entered_confirmed || ownSaved.has(url)) return;
+  if (settings.caldav_server.entered_confirmed || ownCaldavSaves.has(url) || !url.trim()) return;
   const host = serverHost(url);
-  if (host) untrustedHosts.caldav.add(host);
+  if (host) rememberUntrustedHost('caldav', host);
+  else rememberUnreadable('caldav');
 }
 
 interface CalDavSectionProps {
@@ -95,10 +107,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   const loadCountRef = useRef(0);
   // D-25: die selbst getippte Adresse und die Hosts, die nie als eigene Eingabe gelten.
   const [typedUrl, setTypedUrl] = useState<string | null>(null);
-  const ownSavedRef = useRef(new Set<string>());
-  const [untrusted, setUntrusted] = useState<ReadonlySet<string>>(() => {
-    rememberUntrusted(settings, new Set());
-    return new Set(untrustedHosts.caldav);
+  const [untrusted, setUntrusted] = useState(() => {
+    rememberUntrusted(settings);
+    return untrustedSnapshot('caldav');
   });
 
   function setCaldavUrl(value: string) {
@@ -128,8 +139,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setCaldavUrlState(currentRef.current.url);
     setUsernameState(currentRef.current.username);
     baseRef.current = loaded;
-    rememberUntrusted(settings, ownSavedRef.current);
-    setUntrusted(new Set(untrustedHosts.caldav));
+    rememberUntrusted(settings);
+    setUntrusted(untrustedSnapshot('caldav'));
   }, [settings, isConnected]);
 
   // Test state — split per async flow so concurrent runs (event-cal test +
@@ -202,7 +213,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     try {
       await api.confirmCaldavServer(server.entered, server.home);
       const host = serverHost(server.entered);
-      if (host) untrustedHosts.caldav.delete(host);
+      if (host) freeHost('caldav', host);
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Server konnte nicht bestätigt werden';
       toast.error(msg, { duration: Infinity });
@@ -214,12 +225,16 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     const field = key === 'caldav_url' ? 'url' : 'username';
     if (!dirtyRef.current[field] || value === baseRef.current[field]) return false;
     const loads = loadCountRef.current;
-    if (field === 'url') {
-      const host = serverHost(value);
-      // Schon vor dem Speichern: ein Nachladen dazwischen soll sie nicht als fremd merken.
-      if (host && !untrustedHosts.caldav.has(host)) ownSavedRef.current.add(value);
+    const host = field === 'url' ? serverHost(value) : null;
+    // Schon vor dem Speichern: ein Nachladen dazwischen soll sie nicht als fremd merken.
+    const own = field === 'url' && !(host && untrustedSnapshot('caldav').has(host));
+    if (own) ownCaldavSaves.add(value);
+    try {
+      await api.updateSetting(key, value);
+    } catch (err) {
+      if (own) ownCaldavSaves.delete(value);
+      throw err;
     }
-    await api.updateSetting(key, value);
     applyLocalSettingsPatch(settingsPatchFor(key, value));
     markSaved(field, value, loads);
     void reloadSettings();
@@ -262,7 +277,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       // Der Test hat diese Zugangsdaten gespeichert und das Ziel bestätigt.
       markSaved('url', caldavUrl, loads);
       markSaved('username', username, loads);
-      if (needsConfirm && visibleHost) untrustedHosts.caldav.delete(visibleHost);
+      if (needsConfirm && visibleHost) freeHost('caldav', visibleHost);
       void reloadSettings();
       // Filter to only calendars that support VEVENT
       const veventCalendars = result.filter((c) => c.supportsVevent);

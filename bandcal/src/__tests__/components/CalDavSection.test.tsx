@@ -758,6 +758,84 @@ describe('CalDavSection: Server bestätigen', () => {
     expect(mockRefreshSettings).toHaveBeenCalled();
   });
 
+  // Aus einer nicht lesbaren Adresse lässt sich kein Host merken: Dann braucht jede
+  // Adresse außer der von Apple die sichtbare Bestätigung.
+  describe('nach einer nicht lesbar geladenen Adresse', () => {
+    const broken = (caldav_url: string): Settings => ({
+      ...withUrl(caldav_url),
+      caldav_server: { ...form.caldav_server, entered: null, home: null },
+    });
+    const mount = (settings: Settings) =>
+      render(<CalDavSection settings={settings} onRefresh={vi.fn()} />);
+
+    it.each([
+      ['fremd.example/dav', 'https://fremd.example/dav', 'https://fremd.example'],
+      ['htps://FREMD.example/dav', 'https://fremd.example/dav', 'https://fremd.example'],
+      ['https://fremd.example:99999/', 'https://fremd.example:9999/', 'https://fremd.example:9999'],
+    ])('„%s“ zu reparieren braucht die Bestätigung', (loaded, repaired, origin) => {
+      mount(broken(loaded));
+      typeUrl(repaired);
+      expectUnseenBlocked(origin);
+    });
+
+    it.each(['', 'https://anders.example/'])(
+      'das gilt auch nach einem Reiterwechsel (danach geladen: „%s“)',
+      (later) => {
+        mount(broken('fremd.example/dav')).unmount();
+        mount(withUrl(later));
+        typeUrl('https://fremd.example/dav');
+        expectUnseenBlocked('https://fremd.example');
+      },
+    );
+
+    it('die Apple-Adresse braucht keinen Zusatzklick', async () => {
+      mount(broken('fremd.example/dav'));
+      typeUrl('https://caldav.icloud.com');
+      expect(box()).not.toBeInTheDocument();
+      await clickTest();
+      expect(mockTestCaldavConnection.mock.calls[0][3]).toBe(true);
+    });
+
+    it('eine leere Adresse sperrt nichts', async () => {
+      mount(broken(''));
+      typeUrl('https://eigen.example/');
+      expect(box()).not.toBeInTheDocument();
+      await clickTest();
+      expect(mockTestCaldavConnection.mock.calls[0][3]).toBe(true);
+    });
+
+    it('eine selbst getippte, gespeicherte kaputte Adresse sperrt nichts', async () => {
+      const first = mount(broken(''));
+      typeUrl('https://eigen .example');
+      save();
+      await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalled());
+      first.rerender(
+        <CalDavSection settings={broken('https://eigen .example')} onRefresh={vi.fn()} />,
+      );
+      first.unmount();
+      mount(broken('https://eigen .example'));
+      typeUrl('https://eigen.example/');
+      expect(box()).not.toBeInTheDocument();
+      expect(labelled()).not.toBeInTheDocument();
+    });
+
+    it('die sichtbare Bestätigung macht den Host frei, andere nicht', async () => {
+      const view = mount(broken('fremd.example/dav'));
+      typeUrl('https://fremd.example/dav');
+      fireEvent.click(labelled()!);
+      await screen.findByRole('button', { name: /Bandkalender verbinden/ });
+      expect(mockTestCaldavConnection.mock.calls[0][3]).toBe(true);
+
+      view.unmount();
+      mount(withUrl(''));
+      typeUrl('https://fremd.example/anderer/pfad');
+      expect(box()).not.toBeInTheDocument();
+      expect(labelled()).not.toBeInTheDocument();
+      typeUrl('https://dritter.example/');
+      expectUnseenBlocked('https://dritter.example');
+    });
+  });
+
   it('Standardadresse: Test übergibt true, ohne Hinweis', async () => {
     render(<CalDavSection settings={{ ...form, caldav_url: '' }} onRefresh={vi.fn()} />);
 

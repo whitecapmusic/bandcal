@@ -5,7 +5,12 @@ import { Settings, api, type SmtpChange, type SmtpEncryption } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSettings } from '@/hooks/useSettings';
 import { settingsPatchFor } from '@/lib/settingsPatch';
-import { untrustedHosts } from '@/lib/untrustedHosts';
+import {
+  freeHost,
+  rememberUnreadable,
+  rememberUntrustedHost,
+  untrustedSnapshot,
+} from '@/lib/untrustedHosts';
 import { SettingsField } from './SettingsField';
 import { ServerConfirmBox } from './ServerConfirmBox';
 import { smtpPresets } from './SmtpPresets';
@@ -60,8 +65,10 @@ function rememberUntrusted(settings: Settings) {
   if (settings.smtp_server.state !== 'unconfirmed') return;
   for (const host of [settings.smtp_host, settings.smtp_server.host]) {
     const name = normalizedHost(host);
-    if (name) untrustedHosts.smtp.add(name);
+    if (name) rememberUntrustedHost('smtp', name);
   }
+  // Ein ungültiger Host lässt sich nicht sicher wiedererkennen.
+  if (!settings.smtp_server.host_valid) rememberUnreadable('smtp');
 }
 
 const KEYS = ['host', 'port', 'encryption'] as const;
@@ -203,7 +210,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
       if (pending && sameServer(values, pending)) changed = 'preset';
       else if (edited('host')) {
         // D-25: ein unbestätigt geladener Host wird durch Zurücktippen nicht zur Wahl.
-        changed = untrustedHosts.smtp.has(normalizedHost(values.host)) ? 'port' : 'host';
+        changed = untrustedSnapshot('smtp').has(normalizedHost(values.host)) ? 'port' : 'host';
       } else if (trigger === 'host') changed = edited('port') ? 'port' : 'encryption';
     }
 
@@ -289,8 +296,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   async function handleConfirmServer() {
     try {
       await api.confirmSmtpServer(server.host, server.port, server.encryption);
-      untrustedHosts.smtp.delete(normalizedHost(server.host));
-      untrustedHosts.smtp.delete(normalizedHost(settings.smtp_host));
+      freeHost('smtp', normalizedHost(server.host));
+      freeHost('smtp', normalizedHost(settings.smtp_host));
     } catch (err) {
       showApiError(err, 'Server konnte nicht bestätigt werden');
     }
