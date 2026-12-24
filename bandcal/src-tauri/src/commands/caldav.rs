@@ -9735,6 +9735,13 @@ mod tests {
             self.state.lock().unwrap().report_body = Self::report(entries);
         }
 
+        /// D-24: brauchbare Eintraege plus beliebige weitere `response`-Elemente.
+        fn set_report_with_extra(&self, good: &[(&str, &str)], extra: &str) {
+            let body =
+                Self::report(good).replace("</d:multistatus>", &format!("{extra}</d:multistatus>"));
+            self.state.lock().unwrap().report_body = body;
+        }
+
         /// REPORT-Body mit (kennung, komplette ICS)-Paaren (07-02): href
         /// `/cal/{id}.ics`, etag `"e-{id}"`, gleiche multistatus-Huelle wie
         /// [`FakeCaldav::report`]. Die ICS darf weder `<` noch `&` enthalten
@@ -20881,5 +20888,330 @@ mod tests {
                 "fehlt im Log: {expected}\n{log}"
             );
         }
+    }
+
+    // ----- D-24: Eintraege ohne Kalenderdaten setzen die Loescherkennung aus -----
+
+    /// Eine `response` mit href und genau einem propstat.
+    fn d24_entry(href: &str, prop: &str, status: &str) -> String {
+        format!(
+            "<d:response><d:href>{href}</d:href><d:propstat><d:prop>{prop}</d:prop>\
+             <d:status>HTTP/1.1 {status}</d:status></d:propstat></d:response>"
+        )
+    }
+
+    /// Eine `response` mit Status direkt darunter (ohne propstat).
+    fn d24_status_entry(href: &str, status: &str) -> String {
+        format!(
+            "<d:response><d:href>{href}</d:href>\
+             <d:status>HTTP/1.1 {status}</d:status></d:response>"
+        )
+    }
+
+    const D24_ETAG: &str = "<d:getetag>\"x\"</d:getetag>";
+
+    /// Die Formen, die eine lueckenhafte Antwort annehmen kann. `resource` ist der
+    /// href des Eintrags, dessen Daten fehlen.
+    fn d24_bad_entries(resource: &str) -> Vec<(&'static str, String)> {
+        let etag = D24_ETAG;
+        vec![
+            (
+                "leere calendar-data",
+                d24_entry(
+                    resource,
+                    &format!("{etag}<c:calendar-data></c:calendar-data>"),
+                    "200 OK",
+                ),
+            ),
+            (
+                "nur Leerraum",
+                d24_entry(
+                    resource,
+                    &format!("{etag}<c:calendar-data>\n   </c:calendar-data>"),
+                    "200 OK",
+                ),
+            ),
+            (
+                "calendar-data im 404-propstat",
+                format!(
+                    "<d:response><d:href>{resource}</d:href><d:propstat><d:prop>{etag}</d:prop>\
+                     <d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop>\
+                     <c:calendar-data/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status>\
+                     </d:propstat></d:response>"
+                ),
+            ),
+            ("calendar-data fehlt", d24_entry(resource, etag, "200 OK")),
+            (
+                "Status 404 an der response",
+                d24_status_entry(resource, "404 Not Found"),
+            ),
+            (
+                "507 an der response des Kalenderordners",
+                d24_status_entry("/cal/", "507 Insufficient Storage"),
+            ),
+            (
+                "507 im propstat des Kalenderordners",
+                d24_entry("/cal/", etag, "507 Insufficient Storage"),
+            ),
+        ]
+    }
+
+    struct D24Run {
+        response: SyncCaldavResponse,
+        status: String,
+        push_rows: i64,
+        ctag: Option<String>,
+        deletes: usize,
+        reports: usize,
+    }
+
+    /// Gepushter Termin 1 steht in keinem brauchbaren Eintrag; dazu 19 brauchbare
+    /// fremde Eintraege (1 von 20 liegt unter der 10-%-Sperre) und `extra`. Der
+    /// Sync laeuft `runs`-mal mit unveraendertem CTag.
+    async fn d24_pushed_run(extra: &str, runs: usize) -> D24Run {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        // Absolut wie nach einem echten PUT: nur so zaehlt die Zeile zum Kalender.
+        let href = format!("{}/cal/uid-1.ics", fake.base_url());
+        seed_pushed_event(&pool, 1, &href).await;
+        fake.set_ctag(Some("c1"));
+        let uids: Vec<String> = (1..=19).map(|i| format!("ev-{i:02}")).collect();
+        let good: Vec<(&str, &str)> = uids.iter().map(|u| (u.as_str(), "Fremd")).collect();
+        let extra = extra.replace("{base}", &fake.base_url());
+        fake.set_report_with_extra(&good, &extra);
+
+        let mut response = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+        for _ in 1..runs {
+            response = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+        }
+        let ctag = load_ctag(&pool, CtagKind::Events)
+            .await
+            .unwrap()
+            .map(|c| c.ctag);
+        D24Run {
+            response,
+            status: event_status(&pool, 1).await,
+            push_rows: event_push_log_rows(&pool).await,
+            ctag,
+            deletes: fake_delete_count(&fake),
+            reports: fake.counts().1,
+        }
+    }
+
+    #[test]
+    fn d24_entry_without_data_never_cancels_pushed_event() {
+        block_on(async {
+            for (name, extra) in d24_bad_entries("/cal/uid-1.ics") {
+                let run = d24_pushed_run(&extra, 1).await;
+                assert_ne!(run.status, "CANCELLED", "{name}");
+                assert_eq!(run.push_rows, 1, "{name}: push_log bleibt");
+                assert_eq!(run.ctag, None, "{name}: kein neuer CTag");
+                assert_eq!(run.deletes, 0, "{name}");
+                assert!(
+                    run.response.errors.is_empty(),
+                    "{name}: {:?}",
+                    run.response.errors
+                );
+                assert_eq!(run.response.synced, 19, "{name}: brauchbare uebernommen");
+                let warning = run.response.sync_warning.unwrap_or_default();
+                assert!(
+                    warning.contains("Lösch-Erkennung für diesen Lauf ausgesetzt")
+                        && warning.contains("1 Eintrag ohne Daten"),
+                    "{name}: {warning}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn d24_next_run_checks_again() {
+        block_on(async {
+            let (_, extra) = d24_bad_entries("/cal/uid-1.ics").remove(0);
+            let run = d24_pushed_run(&extra, 2).await;
+            assert_eq!(run.reports, 2, "der zweite Lauf zieht wieder voll");
+            assert_ne!(run.status, "CANCELLED");
+        });
+    }
+
+    /// Gegenproben: eine vollstaendige Antwort ohne den Termin sagt ihn weiter ab,
+    /// auch wenn der Kalenderordner selbst ohne Daten mitkommt -- in jeder
+    /// Schreibweise seines href.
+    #[test]
+    fn d24_complete_report_still_cancels() {
+        block_on(async {
+            let etag = D24_ETAG;
+            let mut cases = vec![("ohne Zusatz".to_string(), String::new())];
+            for href in ["/cal/", "/cal", "{base}/cal/", "{base}/cal", "/%63al/"] {
+                for (form, extra) in [
+                    ("200", d24_entry(href, etag, "200 OK")),
+                    ("404-propstat", d24_entry(href, etag, "404 Not Found")),
+                    ("404-response", d24_status_entry(href, "404 Not Found")),
+                ] {
+                    cases.push((format!("Ordner {href} {form}"), extra));
+                }
+            }
+            for (name, extra) in cases {
+                let run = d24_pushed_run(&extra, 1).await;
+                assert_eq!(run.status, "CANCELLED", "{name}");
+                assert_eq!(run.push_rows, 0, "{name}");
+                assert_eq!(run.ctag.as_deref(), Some("c1"), "{name}");
+                assert_eq!(run.response.sync_warning, None, "{name}");
+            }
+        });
+    }
+
+    /// Weitergeleiteter iCloud-Termin, dessen Quelle ohne Daten geliefert wird:
+    /// keine Zombie-Kaskade.
+    #[test]
+    fn d24_empty_source_entry_keeps_forward() {
+        block_on(async {
+            for (name, extra) in d24_bad_entries("/cal/src-x.ics") {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                seed_caldav_settings(&pool, &fake).await;
+                seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await;
+                let s = chrono::Utc::now() + chrono::Duration::days(30);
+                let start = berlin(s);
+                let end = berlin(s + chrono::Duration::hours(2));
+                insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
+                insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+                fake.set_ctag(Some("c1"));
+                fake.set_delete_status(204);
+                fake.set_report_with_extra(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")], &extra);
+
+                let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+                assert_ne!(event_status(&pool, 1).await, "CANCELLED", "{name}");
+                assert_eq!(fake_delete_count(&fake), 0, "{name}: kein DELETE");
+                assert_eq!(event_push_log_rows(&pool).await, 1, "{name}");
+                assert!(
+                    icloud_uids(&pool).await.contains(&"src-x".to_string()),
+                    "{name}: Quelle bleibt"
+                );
+                let forwards: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM icloud_event_forwards")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(forwards, 1, "{name}: Weiterleitung bleibt");
+                assert!(resp.sync_warning.is_some(), "{name}");
+            }
+        });
+    }
+
+    async fn d24_blocker_count(pool: &sqlx::SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM blockers")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Erster Lauf importiert blk-1 und blk-2, dann liefert der zweite blk-1 und
+    /// `extra`. Liefert (Antwort, Sperrtermine, Push-Log-Zeilen, CTag, DELETEs).
+    async fn d24_blocker_run(
+        extra: &str,
+        keep_good: bool,
+    ) -> (SyncCaldavResponse, i64, i64, String, usize) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        sqlx::query(
+            "INSERT INTO members (id, name, email, active) VALUES (1, 'Max Muster', 'max@example.com', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        fake.set_ctag(Some("b1"));
+        fake.set_report(&[("blk-1", "MM"), ("blk-2", "MM")]);
+        sync_caldav_blockers_inner(&pool, &no_cancel())
+            .await
+            .expect("erster pull");
+        assert_eq!(d24_blocker_count(&pool).await, 2, "Ausgangslage");
+        sqlx::query(
+            "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href, caldav_etag) \
+             VALUES ('blocker_segment', 1, 'bandcal-segment-1@bandcal.app', '/block/seg-1.ics', 'e')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        fake.set_ctag(Some("b2"));
+        let good: &[(&str, &str)] = if keep_good { &[("blk-1", "MM")] } else { &[] };
+        fake.set_report_with_extra(good, extra);
+        let resp = sync_caldav_blockers_inner(&pool, &no_cancel())
+            .await
+            .expect("zweiter pull");
+        let segments: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM caldav_push_log WHERE item_type = 'blocker_segment'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let ctag = load_ctag(&pool, CtagKind::Blockers)
+            .await
+            .unwrap()
+            .map(|c| c.ctag)
+            .unwrap_or_default();
+        let blockers = d24_blocker_count(&pool).await;
+        (resp, blockers, segments, ctag, fake_delete_count(&fake))
+    }
+
+    #[test]
+    fn d24_blocker_pull_keeps_blockers_on_entry_without_data() {
+        block_on(async {
+            let mut cases = d24_bad_entries("/block/blk-2.ics");
+            // Der Ordner des Sperrkalenders ist /block/, nicht /cal/.
+            for (_, extra) in cases.iter_mut() {
+                *extra = extra.replace(">/cal/<", ">/block/<");
+            }
+            for (name, extra) in cases {
+                for keep_good in [true, false] {
+                    let (resp, blockers, segments, ctag, deletes) =
+                        d24_blocker_run(&extra, keep_good).await;
+                    assert_eq!(blockers, 2, "{name}/{keep_good}: nichts geloescht");
+                    assert_eq!(segments, 1, "{name}: eigenes Segment bleibt");
+                    assert_eq!(deletes, 0, "{name}");
+                    assert!(ctag.starts_with("b1|"), "{name}: kein neuer CTag ({ctag})");
+                    let warning = resp.sync_warning.unwrap_or_default();
+                    assert!(warning.contains("ohne Daten"), "{name}: {warning}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn d24_blocker_pull_complete_report_still_deletes() {
+        block_on(async {
+            for extra in [
+                String::new(),
+                d24_entry("/block/", D24_ETAG, "200 OK"),
+                d24_status_entry("/block", "404 Not Found"),
+            ] {
+                let (resp, blockers, _, ctag, _) = d24_blocker_run(&extra, true).await;
+                assert_eq!(blockers, 1, "{extra}: blk-2 geloescht");
+                assert!(ctag.starts_with("b2|"), "{extra}: {ctag}");
+                assert_eq!(resp.sync_warning, None, "{extra}");
+            }
+        });
+    }
+
+    /// Der erste Sync nach der Kalenderauswahl zeigt den Hinweis ebenfalls.
+    #[test]
+    fn d24_initial_sync_after_selection_shows_hint() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let (_, extra) = d24_bad_entries("/cal/uid-1.ics").remove(0);
+            fake.set_report_with_extra(&[("ev-a", "A")], &extra);
+
+            let selected = select_caldav_calendar_inner(&pool, &no_cancel(), "/cal/", "Band")
+                .await
+                .expect("Auswahl");
+
+            let warning = selected.sync_warning.unwrap_or_default();
+            assert!(warning.contains("ohne Daten"), "{warning}");
+        });
     }
 }
