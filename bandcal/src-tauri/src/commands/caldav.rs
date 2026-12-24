@@ -776,6 +776,43 @@ fn deletion_detection_suspended(raw_count: usize, parsed_count: usize) -> bool {
     skip_ratio > 0.10
 }
 
+/// Nutzerhinweis, wenn die Loesch-Erkennung dieses Laufs aussetzen muss: mehr als
+/// 10 % unlesbare Eintraege (D-08) oder mindestens ein Eintrag ohne Kalenderdaten
+/// (D-24, `empty_count`). `None` = der Lauf darf Loeschungen erkennen.
+fn deletion_suspension_warning(
+    raw_count: usize,
+    parsed_count: usize,
+    empty_count: usize,
+) -> Option<String> {
+    let reason = if deletion_detection_suspended(raw_count, parsed_count) {
+        format!(
+            "{} von {} Kalendereinträgen nicht lesbar",
+            raw_count - parsed_count,
+            raw_count
+        )
+    } else if empty_count > 0 {
+        let noun = if empty_count == 1 {
+            "Eintrag"
+        } else {
+            "Einträge"
+        };
+        format!(
+            "der Kalenderserver hat unvollständig geantwortet ({empty_count} {noun} ohne Daten)"
+        )
+    } else {
+        return None;
+    };
+    log::warn!(
+        "CalDAV: Loesch-Erkennung ausgesetzt, {} von {} Eintraegen nicht lesbar, {} ohne Daten",
+        raw_count - parsed_count,
+        raw_count,
+        empty_count
+    );
+    Some(format!(
+        "Lösch-Erkennung für diesen Lauf ausgesetzt — {reason}"
+    ))
+}
+
 /// CAL-05: persistierter CTag-Zustand eines Kalenders (`caldav_sync_state`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredCtag {
@@ -1118,27 +1155,15 @@ async fn pull_and_reconcile_events(
         }
     };
 
-    // D-08/D-09 (CAL-03): decide up-front whether this run's deletion-detection
-    // must be suspended (raw parse-skip ratio > 10%), and build the user-visible
-    // warning once so every SyncCaldavResponse constructed below can carry it.
+    // D-08/D-09 (CAL-03), D-24: decide up-front whether this run's
+    // deletion-detection must be suspended (raw parse-skip ratio > 10% or an
+    // entry without data), and build the user-visible warning once so every
+    // SyncCaldavResponse constructed below can carry it.
     let raw_count = fetch_result.raw_count;
     let parsed_count = fetch_result.parsed_count;
-    let suspend_deletion_detection = deletion_detection_suspended(raw_count, parsed_count);
-    let sync_warning: Option<String> = if suspend_deletion_detection {
-        let msg = format!(
-            "Lösch-Erkennung für diesen Lauf ausgesetzt — {} von {} Kalendereinträgen nicht lesbar",
-            raw_count - parsed_count,
-            raw_count
-        );
-        log::warn!(
-            "CalDAV: Loesch-Erkennung ausgesetzt, {} von {} Eintraegen nicht lesbar",
-            raw_count - parsed_count,
-            raw_count
-        );
-        Some(msg)
-    } else {
-        None
-    };
+    let sync_warning =
+        deletion_suspension_warning(raw_count, parsed_count, fetch_result.empty_count);
+    let suspend_deletion_detection = sync_warning.is_some();
 
     let events = fetch_result.events;
     let raw_uids = fetch_result.raw_uids;
@@ -1310,12 +1335,11 @@ async fn pull_and_reconcile_events(
     // D-08 (CAL-03): while deletion-detection is suspended for this run, skip
     // BOTH the remote-deletion-loop AND the zombie-forward-lookup/Step-A/B
     // cleanup below entirely -- neither may infer "deleted on iCloud" from a
-    // REPORT whose parse-skip ratio exceeded the 10% threshold.
+    // REPORT whose parse-skip ratio exceeded the 10% threshold or that carried
+    // an entry without data (D-24).
     if suspend_deletion_detection {
         log::warn!(
-            "CalDAV Sync: Loesch-Erkennung ausgesetzt ({} von {} Eintraegen nicht parsebar) - Remote-Loeschungs-Erkennung und Zombie-Cleanup uebersprungen",
-            raw_count - parsed_count,
-            raw_count
+            "CalDAV Sync: Loesch-Erkennung ausgesetzt - Remote-Loeschungs-Erkennung und Zombie-Cleanup uebersprungen"
         );
     } else if fetched_uids.is_empty() {
         log::warn!("CalDAV Sync: Keine Events im REPORT - ueberspringe Zombie-Cleanup");
@@ -2666,8 +2690,16 @@ pub(crate) async fn select_caldav_calendar_inner(
     let sync_result = sync_caldav_inner(db, cancel).await;
     let sync_warning = match sync_result {
         // D-09: sonst erfuehre man erst beim naechsten Sync, welche Termine nicht
-        // uebertragen werden.
-        Ok(response) => Some(response.warnings.join("; ")).filter(|w| !w.is_empty()),
+        // uebertragen werden. D-24: auch die ausgesetzte Loesch-Erkennung.
+        Ok(response) => Some(
+            response
+                .sync_warning
+                .into_iter()
+                .chain(response.warnings)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+        .filter(|w| !w.is_empty()),
         Err(e) => {
             // SEC-08: Der Text kann die Serverantwort zitieren (XML-Parser),
             // deshalb nur Fehlerart und Statuscode.
@@ -3187,13 +3219,17 @@ fn merge_blocker_entries(
 /// Treffer: weder Stempel noch Delete.
 pub(crate) async fn ingest_blocker_events(
     db: &sqlx::SqlitePool,
-    entries: Vec<crate::caldav::client::RawEntry>,
+    report: impl Into<crate::caldav::client::CalendarEntries>,
     members: &[(i64, String)],
     window_start: chrono::DateTime<chrono_tz::Tz>,
     window_end: chrono::DateTime<chrono_tz::Tz>,
     budget: &crate::commands::blockers::MappingBudget,
     cancel: &AtomicBool,
 ) -> Result<BlockerPullOutcome> {
+    let crate::caldav::client::CalendarEntries {
+        entries,
+        empty_count,
+    } = report.into();
     let raw_count = entries.len();
 
     // Alle Lesezugriffe VOR der Transaktion (Testpool: eine Verbindung).
@@ -3224,25 +3260,11 @@ pub(crate) async fn ingest_blocker_events(
     let skipped_uids = merged.skipped_uids;
     let skipped_uidless = merged.skipped_uidless;
 
-    // D-08/D-09 (CAL-03): Ueberspringquote wie im Event-Pull.
-    let suspend_deletion_detection = deletion_detection_suspended(raw_count, parsed_count);
-    let mut sync_warning: Option<String> = if suspend_deletion_detection {
-        let msg = format!(
-            "Lösch-Erkennung für diesen Lauf ausgesetzt — {} von {} Kalendereinträgen nicht lesbar",
-            raw_count - parsed_count,
-            raw_count
-        );
-        log::warn!(
-            "CalDAV: Loesch-Erkennung ausgesetzt, {} von {} Eintraegen nicht lesbar",
-            raw_count - parsed_count,
-            raw_count
-        );
-        Some(msg)
-    } else {
-        None
-    };
+    // D-08/D-09 (CAL-03), D-24: Sperre wie im Event-Pull.
+    let mut sync_warning = deletion_suspension_warning(raw_count, parsed_count, empty_count);
+    let suspend_deletion_detection = sync_warning.is_some();
     // F1a: ein uebersprungener Eintrag ohne gewinnbare UID sperrt den Delete; das
-    // muss sichtbar sein. Der Text der >10-%-Loeschsperre hat Vorrang.
+    // muss sichtbar sein. Der Text der Loesch-Sperre (>10 %, D-24) hat Vorrang.
     if skipped_uidless > 0 && sync_warning.is_none() {
         sync_warning = Some(
             "Ein iCloud-Sperrtermin ohne lesbare UID wurde übersprungen; Löschabgleich für diesen Lauf ausgesetzt."
@@ -3561,7 +3583,7 @@ pub async fn sync_caldav_blockers_inner(
 
     // 07-03: rohe REPORT-Eintraege (Serien, Ausnahmen, Absagen brauchen das volle
     // ICS jedes Eintrags) statt vorgeparster Einzel-Events.
-    let entries = match caldav::client::fetch_calendar_entries(
+    let report = match caldav::client::fetch_calendar_entries(
         &client,
         &calendar_url,
         &username,
@@ -3608,7 +3630,7 @@ pub async fn sync_caldav_blockers_inner(
 
     let outcome = ingest_blocker_events(
         db,
-        entries,
+        report,
         &members,
         window_start,
         window_end,
@@ -21089,11 +21111,12 @@ mod tests {
                     icloud_uids(&pool).await.contains(&"src-x".to_string()),
                     "{name}: Quelle bleibt"
                 );
-                let forwards: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM icloud_event_forwards")
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
+                let forwards: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM icloud_event_forwards WHERE icloud_event_id = 5",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
                 assert_eq!(forwards, 1, "{name}: Weiterleitung bleibt");
                 assert!(resp.sync_warning.is_some(), "{name}");
             }

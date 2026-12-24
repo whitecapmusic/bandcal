@@ -353,10 +353,25 @@ pub fn parse_ctag(xml: &str) -> Option<String> {
     None
 }
 
+/// Ergebnis von [`parse_calendar_events`].
+#[derive(Debug)]
+pub struct ParsedReport {
+    /// `(href, etag, calendar_data)` je Eintrag mit Kalenderdaten.
+    pub events: Vec<(String, String, String)>,
+    /// D-24: Eintraege, die keine Kalenderdaten geliefert haben, gekuerzte
+    /// Antworten (507) eingeschlossen. Groesser als 0 heisst: aus dem Fehlen
+    /// eines Termins darf in diesem Lauf nichts geschlossen werden.
+    pub empty_count: usize,
+}
+
 /// Parse calendar event data from a REPORT multistatus response.
 ///
-/// Returns a list of `(href, etag, calendar_data)` tuples.
-/// `calendar_data` contains the full VCALENDAR/VEVENT ICS text.
+/// `calendar_url` ist der abgefragte Kalender: `calendar_data` enthaelt den
+/// vollen VCALENDAR/VEVENT-Text. Ein `response` ohne Daten zaehlt als leer,
+/// auch mit Status 404 direkt darunter: "nicht vorhanden" bedeutet er laut
+/// RFC 4918 nur bei multiget/sync-collection, BandCal fragt nur mit
+/// calendar-query. Nicht gezaehlt wird der Kalenderordner selbst, ausser bei
+/// 507 (Antwort gekuerzt).
 ///
 /// Per RFC 4918 each `<response>` can carry several `<propstat>` blocks, each
 /// with its own `<status>` (e.g. a `200 OK` block holding the data and a
@@ -365,9 +380,12 @@ pub fn parse_ctag(xml: &str) -> Option<String> {
 /// a non-2xx block are ignored (M-1). A hard XML parse error is propagated as
 /// `Err` so the caller can surface "CalDAV-XML kaputt" instead of silently
 /// seeing an empty calendar (M-2).
-pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>, String> {
+pub fn parse_calendar_events(xml: &str, calendar_url: &str) -> Result<ParsedReport, String> {
     let mut reader = Reader::from_str(xml);
     let mut events = Vec::new();
+    let mut empty_count = 0usize;
+    // Offene Elemente: am Ende groesser 0 = Antwort mitten im XML abgebrochen.
+    let mut depth = 0usize;
 
     let mut in_response = false;
     let mut in_propstat = false;
@@ -380,11 +398,15 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
     let mut propstat_etag = String::new();
     let mut propstat_data = String::new();
     let mut propstat_status = String::new();
+    // Status direkt unter <response> und "507 irgendwo in diesem <response>".
+    let mut response_status = String::new();
+    let mut truncated = false;
     let mut current_tag = String::new();
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                depth += 1;
                 let local = local_name(&e);
                 current_tag = local.clone();
                 match local.as_str() {
@@ -393,6 +415,8 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                         current_href.clear();
                         current_etag.clear();
                         current_data.clear();
+                        response_status.clear();
+                        truncated = false;
                     }
                     "propstat" => {
                         in_propstat = true;
@@ -415,6 +439,7 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                     "getetag" if in_propstat => propstat_etag.push_str(&text),
                     "calendar-data" if in_propstat => propstat_data.push_str(&text),
                     "status" if in_propstat => propstat_status.push_str(&text),
+                    "status" => response_status.push_str(&text),
                     _ => {}
                 }
             }
@@ -435,6 +460,7 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                 }
             }
             Ok(Event::End(e)) => {
+                depth = depth.saturating_sub(1);
                 current_tag.clear();
                 let local = local_name_end(&e);
                 match local.as_str() {
@@ -448,6 +474,7 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                             current_etag.push_str(propstat_etag.trim());
                             current_data.push_str(&propstat_data);
                         }
+                        truncated |= is_insufficient_storage(status);
                         in_propstat = false;
                     }
                     "response" if in_response => {
@@ -457,16 +484,19 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
                             current_etag.len(),
                             current_data.len()
                         );
-                        if !current_href.is_empty() && !current_data.is_empty() {
+                        let usable = !current_href.is_empty() && !current_data.trim().is_empty();
+                        if usable {
                             events.push((
                                 current_href.clone(),
                                 current_etag.clone(),
                                 current_data.clone(),
                             ));
-                        } else if !current_href.is_empty() {
-                            log::warn!(
-                                "CalDAV XML: Eintrag mit leerer calendar-data (uebersprungen)"
-                            );
+                        }
+                        if truncated
+                            || is_insufficient_storage(&response_status)
+                            || (!usable && !is_calendar_itself(calendar_url, &current_href))
+                        {
+                            empty_count += 1;
                         }
                         in_response = false;
                     }
@@ -485,7 +515,71 @@ pub fn parse_calendar_events(xml: &str) -> Result<Vec<(String, String, String)>,
         }
     }
 
-    Ok(events)
+    if depth > 0 {
+        empty_count += 1;
+    }
+    if empty_count > 0 {
+        log::warn!(
+            "CalDAV XML: {} Eintraege ohne Kalenderdaten oder Antwort unvollstaendig",
+            empty_count
+        );
+    }
+
+    Ok(ParsedReport {
+        events,
+        empty_count,
+    })
+}
+
+/// "HTTP/1.1 507 Insufficient Storage": der Server hat die Antwort gekuerzt.
+fn is_insufficient_storage(status_line: &str) -> bool {
+    status_line.split_whitespace().nth(1) == Some("507")
+}
+
+/// Meint `href` den abgefragten Kalenderordner selbst? Verglichen werden nur die
+/// Pfade: absolute und relative hrefs, mit und ohne Schlussstrich,
+/// Prozentkodierung egal. Im Zweifel `false` (der Eintrag zaehlt dann).
+fn is_calendar_itself(calendar_url: &str, href: &str) -> bool {
+    // Ein leerer href loeste sich sonst zum Kalender selbst auf.
+    if href.is_empty() {
+        return false;
+    }
+    let Ok(base) = reqwest::Url::parse(calendar_url) else {
+        return false;
+    };
+    let Ok(target) = base.join(href) else {
+        return false;
+    };
+    comparable_path(base.path()) == comparable_path(target.path())
+}
+
+/// Pfad in Vergleichsform: Prozentkodierung aufgeloest, ohne Schlussstrich.
+fn comparable_path(path: &str) -> Vec<u8> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    while out.last() == Some(&b'/') {
+        out.pop();
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -543,6 +637,44 @@ fn push_ref(buf: &mut String, entity: &BytesRef<'_>) {
 mod tests {
     use super::*;
 
+    const CAL: &str = "https://caldav.example.com/123/calendars/band%40x/";
+
+    /// D-24: jede Schreibweise des Kalenderordners, aber keine seiner Ressourcen.
+    #[test]
+    fn d24_calendar_itself_is_recognised_in_any_spelling() {
+        for href in [
+            "/123/calendars/band%40x/",
+            "/123/calendars/band%40x",
+            "/123/calendars/band@x/",
+            "/123/calendars/%62and%40x",
+            "https://caldav.example.com/123/calendars/band@x/",
+            "https://p01-caldav.example.com:443/123/calendars/band%40x",
+        ] {
+            assert!(is_calendar_itself(CAL, href), "{href}");
+        }
+        for href in [
+            "",
+            "/123/calendars/",
+            "/123/calendars/band@x/a.ics",
+            "/123/calendars/band@x2/",
+            "/123/calendars/Band@x/",
+        ] {
+            assert!(!is_calendar_itself(CAL, href), "{href}");
+        }
+    }
+
+    /// D-24: eine mitten im XML abgebrochene Antwort ist nicht vollstaendig.
+    #[test]
+    fn d24_unterminated_multistatus_counts_as_incomplete() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/a.ics</d:href>"#;
+        let report = parse_calendar_events(xml, CAL).expect("quick-xml meldet hier keinen Fehler");
+        assert!(report.events.is_empty());
+        assert_eq!(report.empty_count, 1);
+
+        let complete = r#"<d:multistatus xmlns:d="DAV:"></d:multistatus>"#;
+        assert_eq!(parse_calendar_events(complete, CAL).unwrap().empty_count, 0);
+    }
+
     #[test]
     fn parse_calendar_events_extracts_ok_propstat() {
         let xml = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -562,7 +694,9 @@ END:VCALENDAR</c:calendar-data>
     </d:propstat>
   </d:response>
 </d:multistatus>"#;
-        let events = parse_calendar_events(xml).expect("valid XML must parse");
+        let events = parse_calendar_events(xml, CAL)
+            .expect("valid XML must parse")
+            .events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].0, "/cal/event1.ics");
         assert_eq!(events[0].1, "\"etag-1\"");
@@ -585,7 +719,9 @@ END:VCALENDAR</c:calendar-data>
     </d:propstat>
   </d:response>
 </d:multistatus>"#;
-        let events = parse_calendar_events(xml).expect("well-formed XML must parse");
+        let events = parse_calendar_events(xml, CAL)
+            .expect("well-formed XML must parse")
+            .events;
         assert!(
             events.is_empty(),
             "data from a 404 propstat must not be committed, got {:?}",
@@ -620,7 +756,9 @@ END:VCALENDAR</c:calendar-data>
     </d:propstat>
   </d:response>
 </d:multistatus>"#;
-        let events = parse_calendar_events(xml).expect("well-formed XML must parse");
+        let events = parse_calendar_events(xml, CAL)
+            .expect("well-formed XML must parse")
+            .events;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].1, "\"etag-2\"");
         assert!(events[0].2.contains("UID:two"));
@@ -631,7 +769,7 @@ END:VCALENDAR</c:calendar-data>
     fn parse_calendar_events_errors_on_malformed_xml() {
         // Mismatched end tag -> quick_xml (check_end_names default) returns Err.
         let xml = "<d:multistatus><d:response></d:nope>";
-        let result = parse_calendar_events(xml);
+        let result = parse_calendar_events(xml, CAL);
         assert!(
             result.is_err(),
             "malformed XML must return Err, got {:?}",
@@ -749,7 +887,7 @@ END:VCALENDAR</c:calendar-data>
 <c:calendar-data>BEGIN:VEVENT&#13;\nSUMMARY:Fish &amp; Chips &lt;3&#13;\nDESCRIPTION:caf&#xE9; &#233;&#13;\nEND:VEVENT</c:calendar-data>\n\
 </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>\n\
 </d:response></d:multistatus>";
-        let events = parse_calendar_events(xml).unwrap();
+        let events = parse_calendar_events(xml, CAL).unwrap().events;
         assert_eq!(events.len(), 1);
         let (href, etag, data) = &events[0];
         assert_eq!(href, "/cal/a&b.ics");
