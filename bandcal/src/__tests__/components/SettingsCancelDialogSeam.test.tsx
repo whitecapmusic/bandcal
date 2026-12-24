@@ -17,6 +17,7 @@ import type { BandEvent, EventSendStatus, Settings } from '@/lib/api';
 
 const mockGetSettings = vi.fn();
 const mockUpdateSetting = vi.fn();
+const mockSaveSmtpServer = vi.fn();
 let fakeDb: Settings;
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -27,6 +28,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       ...original.api,
       getSettings: (...args: unknown[]) => mockGetSettings(...args) as Promise<unknown>,
       updateSetting: (...args: unknown[]) => mockUpdateSetting(...args) as Promise<unknown>,
+      saveSmtpServer: (...args: unknown[]) => mockSaveSmtpServer(...args) as Promise<unknown>,
       getBandLogo: () => Promise.resolve(null),
     },
   };
@@ -121,6 +123,15 @@ describe('Nahttest: Einstellungen -> CancelDialog-Variante ohne Neustart (G-05-2
         key === 'smtp_port' ? Number(value) : value;
       return Promise.resolve();
     });
+    mockSaveSmtpServer.mockImplementation((host: string, port: string, encryption: string) => {
+      fakeDb = {
+        ...fakeDb,
+        smtp_host: host,
+        smtp_port: Number(port),
+        smtp_encryption: encryption,
+      };
+      return Promise.resolve();
+    });
   });
 
   async function mountAndWaitForProvider() {
@@ -133,14 +144,16 @@ describe('Nahttest: Einstellungen -> CancelDialog-Variante ohne Neustart (G-05-2
     return view;
   }
 
-  it('SMTP-Host leeren -> V2, wieder eintragen -> V1a (beide Richtungen, Provider einmal geladen)', async () => {
+  it('SMTP-Host leeren -> V2, wieder eintragen -> V1a (beide Richtungen, Provider nie neu gemountet)', async () => {
     const view = await mountAndWaitForProvider();
 
     const host = screen.getByLabelText('SMTP-Host');
     focusField(host);
     fireEvent.change(host, { target: { value: '' } });
     fireEvent.blur(host);
-    await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalledWith('smtp_host', ''));
+    await waitFor(() =>
+      expect(mockSaveSmtpServer).toHaveBeenCalledWith('', '587', 'STARTTLS', 'host'),
+    );
 
     view.rerender(<Harness dialogOpen />);
     expect(await screen.findByText(V2_TEXT)).toBeInTheDocument();
@@ -150,13 +163,17 @@ describe('Nahttest: Einstellungen -> CancelDialog-Variante ohne Neustart (G-05-2
     focusField(host);
     fireEvent.change(host, { target: { value: 'smtp.neu.de' } });
     fireEvent.blur(host);
-    await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalledWith('smtp_host', 'smtp.neu.de'));
+    await waitFor(() =>
+      expect(mockSaveSmtpServer).toHaveBeenCalledWith('smtp.neu.de', '587', 'STARTTLS', 'host'),
+    );
 
     view.rerender(<Harness dialogOpen />);
     expect(await screen.findByText(SYNC_TEXT)).toBeInTheDocument();
     expect(screen.queryByText(V2_TEXT)).not.toBeInTheDocument();
 
-    expect(mockGetSettings).toHaveBeenCalledTimes(1);
+    // Öffnen und zwei Speicherungen.
+    expect(mockSaveSmtpServer).toHaveBeenCalledTimes(2);
+    expect(mockGetSettings).toHaveBeenCalledTimes(3);
   });
 
   it('Termin-Typ Probe abwählen -> V1b, wieder anhaken -> V1a (beide Richtungen, Provider einmal geladen)', async () => {

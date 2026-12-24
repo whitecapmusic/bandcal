@@ -1,8 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, act } from '@testing-library/react';
+import { useSyncExternalStore } from 'react';
+import { render, screen, act, fireEvent, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router';
 import { Dialog } from 'radix-ui';
 import AppShell from '@/components/layout/AppShell';
+import SettingsPage from '@/routes/Settings';
+import { mockSettings } from '@/__tests__/fixtures/fixtures';
+import type { Settings } from '@/lib/api';
 
 // Seam-Test UI-01: echter AppShell-keydown-Handler + echter Radix Dialog +
 // Memory-Router. Nur Sidebar/Header (irrelevant) und der Sync-Hook (Spy fuer
@@ -15,10 +19,43 @@ vi.mock('@/components/layout/Header', () => ({ default: () => null }));
 vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }));
 
 const mockTriggerFullSync = vi.fn();
+const sync = vi.hoisted(() => ({ running: false, listeners: new Set<() => void>() }));
 vi.mock('@/hooks/useSyncState', () => ({
   SyncProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
-  useSyncState: () => ({ triggerFullSync: mockTriggerFullSync }),
+  useSyncState: () => ({
+    triggerFullSync: mockTriggerFullSync,
+    isSyncing: useSyncExternalStore(
+      (listener) => {
+        sync.listeners.add(listener);
+        return () => sync.listeners.delete(listener);
+      },
+      () => sync.running,
+    ),
+  }),
 }));
+function setSyncing(running: boolean) {
+  act(() => {
+    sync.running = running;
+    sync.listeners.forEach((listener) => listener());
+  });
+}
+
+const mockGetSettings = vi.fn();
+const mockConfirmCaldavServer = vi.fn();
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      getSettings: () => mockGetSettings() as Promise<unknown>,
+      confirmCaldavServer: (...args: unknown[]) =>
+        mockConfirmCaldavServer(...args) as Promise<unknown>,
+      getStartupStatus: () => Promise.reject(new Error('nicht verfügbar')),
+    },
+  };
+});
+vi.mock('@/components/icloud/IcloudTransferDialog', () => ({ IcloudTransferDialog: () => null }));
 
 function LocationProbe() {
   const loc = useLocation();
@@ -50,6 +87,7 @@ function renderShell(dialogOpen: boolean) {
           { index: true, element: <HomePage open={dialogOpen} /> },
           { path: 'members', element: <LocationProbe /> },
           { path: 'events', element: <LocationProbe /> },
+          { path: 'settings', element: <SettingsPage /> },
         ],
       },
     ],
@@ -70,6 +108,7 @@ function pressCtrl(key: string): KeyboardEvent {
 describe('AppShell Tastenkuerzel (UI-01)', () => {
   beforeEach(() => {
     mockTriggerFullSync.mockReset();
+    mockGetSettings.mockRejectedValue('nicht verfügbar');
   });
 
   it('(a) Ctrl+2 navigiert nicht, solange ein Dialog offen ist', async () => {
@@ -111,5 +150,115 @@ describe('AppShell Tastenkuerzel (UI-01)', () => {
     await screen.findByText('Test-Dialog');
     pressCtrl('n');
     expect(router.state.location.pathname).toBe('/');
+  });
+});
+
+// D-25 (Plan 11-17): dauerhafter Hinweis, solange ein gespeichertes Passwort an einen
+// nicht bestätigten Server ginge.
+describe('AppShell: Hinweis zum unbestätigten Server', () => {
+  const calendar: Settings = {
+    ...mockSettings,
+    caldav_connected: 1,
+    caldav_url: 'https://dav.fremd.example/geheim',
+    caldav_password_state: 'set',
+    caldav_server: {
+      state: 'unconfirmed',
+      entered: 'https://dav.fremd.example',
+      home: 'https://p7.dav.fremd.example',
+      entered_confirmed: false,
+      session_only: false,
+    },
+  };
+  const both: Settings = {
+    ...calendar,
+    smtp_server: {
+      state: 'unconfirmed',
+      host: 'mail.fremd.example',
+      port: 25,
+      encryption: 'NONE',
+      host_valid: true,
+      session_only: false,
+    },
+  };
+  let db: Settings;
+  const hints = () => screen.queryByRole('status', { name: 'Server noch nicht bestätigt' });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sync.running = false;
+    db = mockSettings;
+    mockGetSettings.mockImplementation(() => Promise.resolve({ ...db }));
+    mockConfirmCaldavServer.mockImplementation(() => {
+      db = { ...db, caldav_server: { ...db.caldav_server, state: 'confirmed' } };
+      return Promise.resolve();
+    });
+  });
+
+  async function mount() {
+    const router = renderShell(false);
+    await waitFor(() => expect(mockGetSettings).toHaveBeenCalled());
+    await act(() => Promise.resolve());
+    return router;
+  }
+
+  it('nennt beide Server und dass nichts gesendet wurde', async () => {
+    db = both;
+    await mount();
+    expect(hints()).toHaveTextContent('https://dav.fremd.example');
+    expect(hints()).toHaveTextContent('https://p7.dav.fremd.example');
+    expect(hints()).toHaveTextContent('mail.fremd.example · Port 25');
+    expect(hints()).toHaveTextContent('nichts gesendet');
+    expect(hints()?.textContent).not.toContain('geheim');
+    expect(within(hints()!).getAllByRole('button', { name: 'Server prüfen' })).toHaveLength(2);
+  });
+
+  it.each(['unset', 'unreadable'] as const)('kein Hinweis bei Passwort „%s“', async (state) => {
+    db = { ...both, caldav_password_state: state, smtp_password_state: state };
+    await mount();
+    expect(hints()).not.toBeInTheDocument();
+  });
+
+  it('erscheint nach einem Sync ohne Neustart', async () => {
+    await mount();
+    expect(hints()).not.toBeInTheDocument();
+    db = calendar;
+    setSyncing(true);
+    setSyncing(false);
+    await waitFor(() => expect(hints()).toBeInTheDocument());
+  });
+
+  it('„Server prüfen“ lädt auch den Hinweis neu', async () => {
+    db = calendar;
+    await mount();
+    db = {
+      ...calendar,
+      caldav_server: { ...calendar.caldav_server, entered: 'https://neu.example' },
+    };
+    fireEvent.click(within(hints()!).getByRole('button', { name: 'Server prüfen' }));
+    await waitFor(() => expect(hints()).toHaveTextContent('https://neu.example'));
+  });
+
+  it('„Server prüfen“ öffnet den Reiter, auch wenn die Einstellungen offen sind; Bestätigen räumt ab', async () => {
+    db = both;
+    const router = await mount();
+    const check = (index: number) =>
+      fireEvent.click(within(hints()!).getAllByRole('button', { name: 'Server prüfen' })[index]);
+
+    check(0);
+    const tab = (name: string) => screen.getByRole('tab', { name });
+    await waitFor(() => expect(tab('iCloud')).toHaveAttribute('aria-selected', 'true'));
+    expect(router.state.location.pathname).toBe('/settings');
+
+    check(1);
+    await waitFor(() => expect(tab('E-Mail')).toHaveAttribute('aria-selected', 'true'));
+    expect(
+      await screen.findByRole('group', { name: 'Server noch nicht bestätigt' }),
+    ).toHaveTextContent('mail.fremd.example · Port 25');
+
+    check(0);
+    await waitFor(() => expect(tab('iCloud')).toHaveAttribute('aria-selected', 'true'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Server bestätigen' }));
+    await waitFor(() => expect(hints()).not.toHaveTextContent('dav.fremd.example'));
+    expect(hints()).toHaveTextContent('mail.fremd.example');
   });
 });

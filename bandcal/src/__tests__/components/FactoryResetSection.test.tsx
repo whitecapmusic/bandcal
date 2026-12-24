@@ -259,6 +259,18 @@ describe('FactoryResetSection', () => {
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
   });
 
+  // D-25: eine behaltene Datenbank wird später nur nach neuer Bestätigung bedient.
+  it('nennt beim Häkchen die erneute Bestätigung der Server', async () => {
+    useCustomDb();
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(await screen.findByRole('checkbox')).toHaveAccessibleDescription(
+      /fragt BandCal einmal nach, ob es den eingetragenen Servern deine Passwörter senden darf\./,
+    );
+  });
+
   // Bei 600 px Fensterhöhe (minHeight) müssen Eingabe und Knöpfe erreichbar sein.
   it('begrenzt die Höhe des Dialogs und lässt ihn scrollen', async () => {
     render(<FactoryResetSection />);

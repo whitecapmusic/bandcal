@@ -37,6 +37,21 @@ export const mockSettings: Settings = {
   band_logo: '',
   enabled_event_types: 'gig,probe',
   auto_send_mail_on_sync: 1,
+  caldav_server: {
+    state: 'confirmed',
+    entered: 'https://caldav.icloud.com',
+    home: 'https://p01-caldav.icloud.com',
+    entered_confirmed: true,
+    session_only: false,
+  },
+  smtp_server: {
+    state: 'confirmed',
+    host: 'smtp.testband.de',
+    port: 587,
+    encryption: 'STARTTLS',
+    host_valid: true,
+    session_only: false,
+  },
 };
 
 export const mockMember: Member = {

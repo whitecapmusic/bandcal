@@ -2561,6 +2561,8 @@ pub async fn test_caldav_connection(
     test_caldav_connection_inner(&state, &caldav_url, &username, &password, server_confirmed).await
 }
 
+const CALDAV_USERINFO_MSG: &str = "Die Adresse darf keine Benutzerangaben vor dem „@“ enthalten. BandCal hat nichts gesendet. Trage nur die Server-Adresse ein, den Benutzernamen im Feld darunter.";
+
 /// Body of `test_caldav_connection` (without the Tauri State wrapper, testable).
 pub(crate) async fn test_caldav_connection_inner(
     state: &AppState,
@@ -2570,6 +2572,12 @@ pub(crate) async fn test_caldav_connection_inner(
     server_confirmed: Option<bool>,
 ) -> Result<Vec<CalendarInfoResponse>> {
     log::info!("CalDAV Verbindungstest gestartet");
+    // D-25: Benutzerangaben tarnen den Zielhost (`https://bekannt@fremd/`). Vor jedem Byte.
+    if reqwest::Url::parse(caldav_url)
+        .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+    {
+        return Err(AppError::Other(CALDAV_USERINFO_MSG.to_string()));
+    }
     ensure_no_sync_for_connection_test(state).await?;
 
     // NOTE: credentials are persisted only AFTER a successful test (see below).
@@ -21829,6 +21837,41 @@ mod tests {
                     .await
                     .expect_err("kein TLS");
                 assert!(count() > after_flag, "bestätigte Origin");
+            })
+            .await;
+            assert_eq!(sc6_setting(&state.db, "caldav_password").await, "");
+        });
+    }
+
+    /// Benutzerangaben in der Adresse tarnen den Zielhost: nie ein Byte dorthin,
+    /// auch nicht mit Kennzeichen oder an eine bestätigte Origin.
+    #[test]
+    fn trust_userinfo_rejected_before_any_byte() {
+        block_on(async {
+            let foreign = ForeignHost::start();
+            let state = int10_app_state(setup_pool().await);
+            let store = trust_empty_store().await;
+
+            trust::scoped(store, async {
+                server_trust::confirm_caldav(trust_pair(&foreign.url("/"), TRUST_HOME_A));
+                for userinfo in ["caldav.icloud.com@", "user:geheim@", ":geheim@"] {
+                    let url = format!("https://{userinfo}127.0.0.1:{}/", foreign.port);
+                    for flag in [None, Some(true)] {
+                        let err = test_caldav_connection_inner(&state, &url, "user", "pw", flag)
+                            .await
+                            .expect_err("Benutzerangaben");
+                        assert_eq!(err.to_string(), CALDAV_USERINFO_MSG, "{userinfo} {flag:?}");
+                        assert_eq!(foreign.connections(), 0, "{userinfo} {flag:?}");
+                    }
+                }
+
+                // Status und Bestätigung nennen nur die Origin.
+                let target = trust_pair("https://a:b@dav.example/x", "https://c@p1.dav.example/");
+                assert_eq!(
+                    target,
+                    trust_pair("https://dav.example", "https://p1.dav.example")
+                );
+                assert!(!format!("{target:?}").contains('@'));
             })
             .await;
             assert_eq!(sc6_setting(&state.db, "caldav_password").await, "");

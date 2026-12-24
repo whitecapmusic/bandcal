@@ -151,6 +151,8 @@ export function BatchForwardDialog({
     let failed = 0;
     let failedMails = 0;
     const errors: string[] = [];
+    // Derselbe Grund (etwa ein nicht bestätigter Server) steht nur einmal in der Meldung.
+    const sendFailures = new Map<string, string[]>();
 
     for (let i = 0; i < events.length; i++) {
       const ev = events[i];
@@ -187,9 +189,8 @@ export function BatchForwardDialog({
             }
           } catch (err) {
             // M-7: surface the concrete reason instead of a generic message.
-            errors.push(
-              `Versand für "${ev.title}" fehlgeschlagen: ${typeof err === 'string' ? err : 'Fehler'}`,
-            );
+            const reason = typeof err === 'string' ? err : 'Fehler';
+            sendFailures.set(reason, [...(sendFailures.get(reason) ?? []), `"${ev.title}"`]);
           }
         }
 
@@ -203,6 +204,9 @@ export function BatchForwardDialog({
     }
 
     setForwarding(false);
+    for (const [reason, titles] of sendFailures) {
+      errors.push(`Versand für ${titles.join(', ')} fehlgeschlagen: ${reason}`);
+    }
 
     if (failed === 0 && failedMails === 0 && errors.length === 0) {
       toast.success(`${succeeded} Termine weitergeleitet`, { duration: 4000 });

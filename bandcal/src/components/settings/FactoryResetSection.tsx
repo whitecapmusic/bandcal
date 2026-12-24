@@ -369,7 +369,11 @@ export function FactoryResetSection() {
                       className="text-xs text-muted-foreground ml-7"
                     >
                       Ohne Häkchen bleiben diese Datenbank und die Sicherungen daneben erhalten —
-                      sie können auch von einem anderen Bandmitglied genutzt werden.
+                      sie können auch von einem anderen Bandmitglied genutzt werden.{' '}
+                      <span>
+                        Öffnest du sie später wieder, fragt BandCal einmal nach, ob es den
+                        eingetragenen Servern deine Passwörter senden darf.
+                      </span>
                     </p>
                   </div>
                 )}

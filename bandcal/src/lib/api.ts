@@ -44,6 +44,32 @@ export type SettingKey =
  */
 export type PasswordState = 'unset' | 'set' | 'unreadable';
 
+/** D-25: `unset` = keine Verbindung bzw. kein Host. */
+export type ServerState = 'unset' | 'confirmed' | 'unconfirmed';
+
+/** Bestätigter CalDAV-Server; `entered`/`home` sind Origins ohne Benutzer und Pfad. */
+export interface CaldavServerStatus {
+  state: ServerState;
+  entered: string | null;
+  home: string | null;
+  entered_confirmed: boolean;
+  /** Die Bestätigung ließ sich nicht speichern und gilt nur bis zum Beenden. */
+  session_only: boolean;
+}
+
+export interface SmtpServerStatus {
+  state: ServerState;
+  host: string;
+  port: number;
+  encryption: string;
+  host_valid: boolean;
+  session_only: boolean;
+}
+
+export type SmtpEncryption = 'SSL' | 'STARTTLS' | 'NONE';
+/** Was der Nutzer gerade geändert hat; entscheidet im Backend über die Bestätigung. */
+export type SmtpChange = 'host' | 'preset' | 'port' | 'encryption';
+
 export interface Settings {
   id: number;
   theme: string;
@@ -77,6 +103,8 @@ export interface Settings {
   band_logo: string;
   enabled_event_types: string;
   auto_send_mail_on_sync: number;
+  caldav_server: CaldavServerStatus;
+  smtp_server: SmtpServerStatus;
 }
 
 export interface Member {
@@ -814,7 +842,20 @@ export const api = {
     caldavUrl: string,
     username: string,
     password: string,
-  ): Promise<CalendarInfo[]> => invoke('test_caldav_connection', { caldavUrl, username, password }),
+    /** D-25: nur aus dem sichtbaren Verbindungsformular. */
+    serverConfirmed?: boolean,
+  ): Promise<CalendarInfo[]> =>
+    invoke('test_caldav_connection', { caldavUrl, username, password, serverConfirmed }),
+  confirmCaldavServer: (entered: string, home: string): Promise<void> =>
+    invoke('confirm_caldav_server', { entered, home }),
+  confirmSmtpServer: (host: string, port: number, encryption: string): Promise<void> =>
+    invoke('confirm_smtp_server', { host, port, encryption }),
+  saveSmtpServer: (
+    host: string,
+    port: string,
+    encryption: SmtpEncryption,
+    changed: SmtpChange,
+  ): Promise<void> => invoke('save_smtp_server', { host, port, encryption, changed }),
   selectCaldavCalendar: (
     calendarPath: string,
     calendarName: string,

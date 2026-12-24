@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { Cloud, Check, Loader2, ExternalLink, Unplug, Upload, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
@@ -6,6 +6,15 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type Settings, type CalendarInfo } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSettings } from '@/hooks/useSettings';
+import { settingsPatchFor } from '@/lib/settingsPatch';
+import {
+  freeHost,
+  ownCaldavSaves,
+  rememberUnreadable,
+  rememberUntrustedHost,
+  untrustedSnapshot,
+} from '@/lib/untrustedHosts';
+import { ServerConfirmBox } from './ServerConfirmBox';
 
 // MED-041: server-supplied calendar colors are rendered via inline backgroundColor.
 // Reject anything that isn't a strict 6-digit hex and fall back to a neutral grey
@@ -27,36 +36,112 @@ function remainingText(remaining: number): string {
   return `${subject} im alten Sperrtermin-Kalender nicht gelöscht werden. Bitte dort bei Bedarf von Hand entfernen.`;
 }
 
+const DEFAULT_CALDAV_URL = 'https://caldav.icloud.com';
+
+function parseUrl(url: string): URL | null {
+  try {
+    return new URL(url);
+  } catch {
+    return null;
+  }
+}
+
+/** Nur Schema, Host und Port: ohne Benutzer, Passwort und Pfad. `null` ohne https. */
+function serverOrigin(url: string): string | null {
+  const parsed = parseUrl(url);
+  return parsed?.protocol === 'https:' ? parsed.origin : null;
+}
+
+/**
+ * Der Host ohne Port und Schlusspunkt: was derselbe Server bleibt. Nur bei http(s): Bei
+ * anderen Schemata normalisiert der Parser den Host nicht, sie gelten als nicht lesbar.
+ */
+function serverHost(url: string): string | null {
+  const parsed = parseUrl(url);
+  if (parsed?.protocol !== 'https:' && parsed?.protocol !== 'http:') return null;
+  return parsed.hostname.replace(/\.+$/, '') || null;
+}
+
+/** D-25: merkt eine geladene, nicht bestätigte und nicht selbst gespeicherte Adresse. */
+function rememberUntrusted(settings: Settings) {
+  const url = settings.caldav_url;
+  if (settings.caldav_server.entered_confirmed || ownCaldavSaves.has(url) || !url.trim()) return;
+  const host = serverHost(url);
+  if (host) rememberUntrustedHost('caldav', host);
+  else rememberUnreadable('caldav');
+}
+
 interface CalDavSectionProps {
   settings: Settings;
   onRefresh: () => void;
+}
+
+/** D-25: die Bestätigung ließ sich nicht in die Datei schreiben. */
+function SessionOnlyNote() {
+  return (
+    <p className="text-xs text-amber-700 dark:text-amber-300">
+      Die Bestätigung ließ sich nicht speichern und gilt nur bis zum Beenden von BandCal.
+    </p>
+  );
 }
 
 export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   // AUD-017: patch the global SettingsContext directly after a successful
   // connect/disconnect so Header.tsx's autoSendEnabled-Memo reflects
   // caldav_connected without an app restart.
-  const { applyLocalSettingsPatch } = useSettings();
+  const { applyLocalSettingsPatch, refreshSettings } = useSettings();
 
   const isConnected = settings.caldav_connected === 1;
 
   // Local state for input fields (not-connected mode).
   // M-15: the plaintext password is no longer sent with settings; start empty
   // and rely on settings.caldav_password_state (eye-click / handleTest reveal it).
-  const [caldavUrl, setCaldavUrl] = useState(settings.caldav_url || 'https://caldav.icloud.com');
-  const [username, setUsername] = useState(settings.caldav_username);
+  const [caldavUrl, setCaldavUrlState] = useState(settings.caldav_url || DEFAULT_CALDAV_URL);
+  const [username, setUsernameState] = useState(settings.caldav_username);
   const [password, setPassword] = useState('');
+  // Aktueller Stand der Felder und der zuletzt geladene oder gespeicherte.
+  const currentRef = useRef({ url: caldavUrl, username });
+  const baseRef = useRef({ url: caldavUrl, username });
+  // Nur echte Eingabe setzt den Merker; die Basis allein sagt nichts darüber.
+  const dirtyRef = useRef({ url: false, username: false });
+  const loadCountRef = useRef(0);
+  // D-25: die selbst getippte Adresse und die Hosts, die nie als eigene Eingabe gelten.
+  const [typedUrl, setTypedUrl] = useState<string | null>(null);
+  const [untrusted, setUntrusted] = useState(() => {
+    rememberUntrusted(settings);
+    return untrustedSnapshot('caldav');
+  });
 
-  // [FE-BUG-01 / D-03] Re-sync local input state when settings prop refreshes —
-  // only when not connected, so an active connect/test flow doesn't lose user input
-  // mid-edit. Connected view doesn't use these states for display. The password is
-  // intentionally NOT synced here (M-15: not present in the payload).
+  function setCaldavUrl(value: string) {
+    currentRef.current.url = value;
+    setCaldavUrlState(value);
+  }
+
+  function setUsername(value: string) {
+    currentRef.current.username = value;
+    setUsernameState(value);
+  }
+
+  // [FE-BUG-01 / D-03] Re-sync local input state when settings reload. Ein Wert wird
+  // nur übernommen, wenn keine ungespeicherte Eingabe im Feld steht. Hängt am ganzen
+  // Objekt: auch ein alter Einzelwert ist nach einem Speichern ein neuer Stand.
+  // The password is intentionally NOT synced here (M-15: not present in the payload).
   useEffect(() => {
-    if (!isConnected) {
-      setCaldavUrl(settings.caldav_url || 'https://caldav.icloud.com');
-      setUsername(settings.caldav_username);
+    loadCountRef.current += 1;
+    const loaded = {
+      url: settings.caldav_url || DEFAULT_CALDAV_URL,
+      username: settings.caldav_username,
+    };
+    for (const key of ['url', 'username'] as const) {
+      if (isConnected || currentRef.current[key] === loaded[key]) dirtyRef.current[key] = false;
+      if (!dirtyRef.current[key]) currentRef.current[key] = loaded[key];
     }
-  }, [settings.caldav_url, settings.caldav_username, isConnected]);
+    setCaldavUrlState(currentRef.current.url);
+    setUsernameState(currentRef.current.username);
+    baseRef.current = loaded;
+    rememberUntrusted(settings);
+    setUntrusted(untrustedSnapshot('caldav'));
+  }, [settings, isConnected]);
 
   // Test state — split per async flow so concurrent runs (event-cal test +
   // blocker-cal load) cannot unlock one button while the other is still in
@@ -94,6 +179,74 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     }
   }
 
+  // ---- D-25: Server sehen und bestätigen ----
+
+  const server = settings.caldav_server;
+  const unconfirmed = isConnected && server.state === 'unconfirmed';
+  // Beide Origins, wenn sie sich unterscheiden, sonst eine.
+  const servers = [...new Set([server.entered, server.home].filter((s): s is string => !!s))];
+
+  // Verbindungsformular: Ohne Rückfrage geht das Passwort nur an Apple oder an eine
+  // getippte Adresse, deren Host nicht unbestätigt aus der Datenbank kam. Ein Zeichen
+  // mehr oder ein anderer Pfad macht eine geladene Adresse nicht zur eigenen.
+  const visibleOrigin = serverOrigin(caldavUrl);
+  const visibleHost = serverHost(caldavUrl);
+  const ownAddress =
+    visibleOrigin !== null &&
+    (visibleOrigin === DEFAULT_CALDAV_URL ||
+      (caldavUrl === typedUrl && visibleHost !== null && !untrusted.has(visibleHost)));
+  const storedConfirmed =
+    server.entered_confirmed &&
+    visibleOrigin !== null &&
+    visibleOrigin === serverOrigin(settings.caldav_url);
+  // Ohne lesbare https-Adresse gibt es nichts anzuzeigen und damit nichts zu bestätigen.
+  const needsConfirm = !ownAddress && !storedConfirmed && visibleOrigin !== null;
+  const unreadableAddress = visibleOrigin === null && caldavUrl !== typedUrl;
+
+  async function reloadSettings() {
+    onRefresh();
+    await refreshSettings();
+  }
+
+  async function handleConfirmServer() {
+    if (!server.entered || !server.home) return;
+    try {
+      await api.confirmCaldavServer(server.entered, server.home);
+      const host = serverHost(server.entered);
+      if (host) freeHost('caldav', host);
+    } catch (err) {
+      const msg = typeof err === 'string' ? err : 'Server konnte nicht bestätigt werden';
+      toast.error(msg, { duration: Infinity });
+    }
+    await reloadSettings();
+  }
+
+  async function saveLoginField(key: 'caldav_url' | 'caldav_username', value: string) {
+    const field = key === 'caldav_url' ? 'url' : 'username';
+    if (!dirtyRef.current[field] || value === baseRef.current[field]) return false;
+    const loads = loadCountRef.current;
+    const host = field === 'url' ? serverHost(value) : null;
+    // Schon vor dem Speichern: ein Nachladen dazwischen soll sie nicht als fremd merken.
+    const own = field === 'url' && !(host && untrustedSnapshot('caldav').has(host));
+    if (own) ownCaldavSaves.add(value);
+    try {
+      await api.updateSetting(key, value);
+    } catch (err) {
+      if (own) ownCaldavSaves.delete(value);
+      throw err;
+    }
+    applyLocalSettingsPatch(settingsPatchFor(key, value));
+    markSaved(field, value, loads);
+    void reloadSettings();
+    return true;
+  }
+
+  /** Nach einem Speichern: die Basis nur setzen, wenn seitdem nichts nachgeladen wurde. */
+  function markSaved(field: 'url' | 'username', value: string, loads: number) {
+    if (currentRef.current[field] === value) dirtyRef.current[field] = false;
+    if (loadCountRef.current === loads) baseRef.current[field] = value;
+  }
+
   // ---- Not connected: test + connect flow ----
 
   async function handleTest() {
@@ -101,6 +254,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     // stored secret on demand rather than requiring a re-type.
     // Die Sperre der Felder muss schon vor dem ersten await greifen.
     setIsTestingEventCal(true);
+    // D-25: gilt für die Adresse, die beim Klick sichtbar ist.
+    const serverConfirmed = ownAddress || needsConfirm;
+    const loads = loadCountRef.current;
     let pw = password;
     if (!pw.trim() && settings.caldav_password_state === 'set') {
       try {
@@ -117,7 +273,12 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setSelectedCalendar(null);
 
     try {
-      const result = await api.testCaldavConnection(caldavUrl, username, pw);
+      const result = await api.testCaldavConnection(caldavUrl, username, pw, serverConfirmed);
+      // Der Test hat diese Zugangsdaten gespeichert und das Ziel bestätigt.
+      markSaved('url', caldavUrl, loads);
+      markSaved('username', username, loads);
+      if (needsConfirm && visibleHost) freeHost('caldav', visibleHost);
+      void reloadSettings();
       // Filter to only calendars that support VEVENT
       const veventCalendars = result.filter((c) => c.supportsVevent);
       setCalendars(veventCalendars);
@@ -127,6 +288,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Verbindung fehlgeschlagen';
       toast.error(msg, { duration: Infinity });
+      // Lehnt das Backend den Server ab, erscheint so sofort der Kasten.
+      void reloadSettings();
     } finally {
       setIsTestingEventCal(false);
     }
@@ -151,7 +314,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       } else {
         toast.success(`Bandkalender "${cal.displayName}" verbunden`, { duration: 5000 });
       }
-      onRefresh();
+      await reloadSettings();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Kalender konnte nicht verbunden werden';
       toast.error(msg, { duration: Infinity });
@@ -184,7 +347,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       setShowBlockerPicker(false);
       setSelectedBlockerCalendar(null);
       setDisconnectOpen(false);
-      onRefresh();
+      await reloadSettings();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Trennen fehlgeschlagen';
       toast.error(msg, { duration: Infinity });
@@ -224,9 +387,12 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       );
       const veventCalendars = result.filter((c) => c.supportsVevent);
       setCalendars(veventCalendars);
+      // Der Test kann einen neu gefundenen Home-Server bestätigt haben.
+      void reloadSettings();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';
       toast.error(msg, { duration: Infinity });
+      void reloadSettings();
     } finally {
       setIsTestingEventCal(false);
     }
@@ -258,10 +424,12 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         caldavPassword,
       );
       setCalendars(result); // all calendars -- VEVENT filter removed for blocker picker
+      void reloadSettings();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';
       toast.error(msg, { duration: Infinity });
       setShowBlockerPicker(false);
+      void reloadSettings();
     } finally {
       setIsTestingBlockerCal(false);
     }
@@ -372,6 +540,22 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         /* CONNECTED STATE                                                  */
         /* ================================================================ */
         <div className="max-w-lg space-y-6">
+          {unconfirmed && (
+            <ServerConfirmBox
+              servers={servers}
+              note={
+                server.entered && server.home
+                  ? undefined
+                  : 'Die gespeicherte Adresse ist nicht lesbar. Trenne die Verbindung und richte sie neu ein.'
+              }
+              onConfirm={server.entered && server.home ? handleConfirmServer : undefined}
+              exitLabel="Verbindung trennen"
+              onExit={() => setDisconnectOpen(true)}
+              exitDisabled={isTestingConnection}
+            />
+          )}
+          {server.session_only && <SessionOnlyNote />}
+
           {/* ---- D-10: 'unreadable' App-Passwort — Sackgassen-Fix (UI-SPEC S3) ---- */}
           {settings.caldav_password_state === 'unreadable' && (
             <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-4 py-3 space-y-3">
@@ -385,6 +569,19 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                   Synchronisierung und Kalenderwechsel funktionieren erst wieder nach einer
                   Neueingabe.
                 </p>
+              </div>
+              {/* D-25: vor der Eingabe steht immer da, wohin das Passwort geht. */}
+              <div data-testid="caldav-password-target" className="text-xs text-foreground">
+                <p>Dein Passwort geht an:</p>
+                {servers.length > 0 ? (
+                  servers.map((s) => (
+                    <p key={s} className="font-mono text-sm break-all">
+                      {s}
+                    </p>
+                  ))
+                ) : (
+                  <p>Kein lesbarer Server hinterlegt.</p>
+                )}
               </div>
               <SettingsField
                 label="App-Passwort"
@@ -637,6 +834,14 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         /* NOT CONNECTED STATE                                              */
         /* ================================================================ */
         <div className="max-w-sm space-y-4">
+          {needsConfirm && visibleOrigin && <ServerConfirmBox servers={[visibleOrigin]} />}
+          {unreadableAddress && (
+            <p className="text-xs text-amber-700 dark:text-amber-300">
+              Die gespeicherte Adresse ist nicht lesbar. Bitte trage die Adresse neu ein.
+            </p>
+          )}
+          {server.session_only && <SessionOnlyNote />}
+
           {/* CalDAV URL */}
           <SettingsField
             label="CalDAV-URL"
@@ -644,7 +849,10 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             value={caldavUrl}
             placeholder="https://caldav.icloud.com"
             readOnly={isTestingConnection}
+            save={(value) => saveLoginField('caldav_url', value)}
             onValueChange={(value) => {
+              setTypedUrl(value);
+              dirtyRef.current.url = true;
               setCaldavUrl(value);
               // Die geladene Liste gehört zum bisherigen Konto.
               setCalendars(null);
@@ -658,7 +866,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             value={username}
             placeholder="name@icloud.com"
             readOnly={isTestingConnection}
+            save={(value) => saveLoginField('caldav_username', value)}
             onValueChange={(value) => {
+              dirtyRef.current.username = true;
               setUsername(value);
               // Die geladene Liste gehört zum bisherigen Konto.
               setCalendars(null);
@@ -699,6 +909,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                 <Loader2 size={15} className="animate-spin" />
                 Verbinde...
               </span>
+            ) : needsConfirm ? (
+              'Server bestätigen und Verbindung testen'
             ) : (
               'Verbindung testen'
             )}
