@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { api, type BandEvent, type EventSendStatus, type SendProgress } from '@/lib/api';
 import { useSettings } from '@/hooks/useSettings';
 import { showApiError } from '@/lib/errors';
+import { sendErrorText } from '@/lib/sendErrors';
 
 interface CancelDialogProps {
   open: boolean;
@@ -229,11 +230,12 @@ export function CancelDialog({
           `Absage abgeschlossen: ${succeeded} von ${total} erfolgreich, ${failed} fehlgeschlagen`,
         );
         toast.warning(`${succeeded}/${total} Absagen gesendet, ${failed} fehlgeschlagen`, {
+          description: sendErrorText(errors),
           duration: Infinity,
         });
       } else {
         setLiveStatus(`Absage fehlgeschlagen: 0 von ${total}`);
-        toast.error(`Absage fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
+        toast.error(`Absage fehlgeschlagen: ${sendErrorText(errors)}`, {
           duration: Infinity,
         });
       }

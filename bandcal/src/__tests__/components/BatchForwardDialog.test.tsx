@@ -77,6 +77,9 @@ function icloudEvent(id: number, title: string): ICloudEvent {
   };
 }
 
+const MAYBE =
+  'Bert: Zeitüberschreitung beim Senden nach 60 Sekunden. Die E-Mail ist möglicherweise schon angekommen.';
+
 // Stabile Referenz: der Dialog setzt seinen Zustand bei jedem neuen Array zurueck.
 const events = [icloudEvent(11, 'Stadtfest'), icloudEvent(12, 'Clubabend')];
 
@@ -109,7 +112,12 @@ describe('BatchForwardDialog', () => {
     ]);
     mocks.createEvent.mockResolvedValue(7);
     mocks.createEventFromIcloud.mockResolvedValueOnce(101).mockResolvedValueOnce(102);
-    mocks.sendEventInvitation.mockResolvedValue(undefined);
+    mocks.sendEventInvitation.mockResolvedValue({
+      succeeded: 2,
+      failed: 0,
+      skipped: 0,
+      errors: [],
+    });
   });
 
   it('legt jeden Termin mit genau einem Command an (D-23)', async () => {
@@ -162,6 +170,39 @@ describe('BatchForwardDialog', () => {
     expect(mocks.sendEventInvitation.mock.calls).toEqual([[101], [102]]);
     expect(mocks.toast.warning).toHaveBeenCalledWith(
       '2 von 2 Termine weitergeleitet — Versand für "Stadtfest" fehlgeschlagen: SMTP error: Verbindung abgelehnt',
+      { duration: Infinity },
+    );
+  });
+
+  // SEC-13 / D-23: failed > 0 im Ergebnis ist kein Erfolg. Termine und Mails
+  // werden getrennt gezählt.
+  it('warnt mit Grund, wenn Mails im Ergebnis gescheitert sind', async () => {
+    mocks.sendEventInvitation.mockResolvedValueOnce({
+      succeeded: 0,
+      failed: 2,
+      skipped: 0,
+      errors: [MAYBE, 'Cora: abgelehnt'],
+    });
+
+    await forwardAll({ sendImmediately: true });
+
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      `2 von 2 Termine weitergeleitet, 2 E-Mails fehlgeschlagen — Versand für "Stadtfest": ${MAYBE} (und 1 weiterer Fehler)`,
+      { duration: Infinity },
+    );
+  });
+
+  // D-23: Der Hinweis darf nicht hinter dem Fehler eines früheren Termins verschwinden.
+  it('nennt den Grund je Termin, auch wenn ein früherer Termin sicher scheiterte', async () => {
+    mocks.sendEventInvitation
+      .mockResolvedValueOnce({ succeeded: 0, failed: 1, skipped: 0, errors: ['Anna: abgelehnt'] })
+      .mockResolvedValueOnce({ succeeded: 0, failed: 1, skipped: 0, errors: [MAYBE] });
+
+    await forwardAll({ sendImmediately: true });
+
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      `2 von 2 Termine weitergeleitet, 2 E-Mails fehlgeschlagen — Versand für "Stadtfest": Anna: abgelehnt; Versand für "Clubabend": ${MAYBE}`,
       { duration: Infinity },
     );
   });

@@ -207,6 +207,30 @@ describe('useSyncState (full_sync)', () => {
     expect(options.description).toContain('gepusht');
   });
 
+  // SEC-13 / D-23: Auch ein Abbruch verschluckt keine gescheiterten Mails.
+  it('SEC-13: Abbruch nach gescheiterter Mail warnt mit dem Grund', async () => {
+    const { result } = await renderSyncState();
+    mockFullSync.mockResolvedValueOnce(
+      makeFullSyncResult({
+        cancelled: true,
+        success: false,
+        newEmailsSent: 1,
+        emailErrors: ['Bert: möglicherweise schon angekommen'],
+      }),
+    );
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.warning).toHaveBeenCalledWith('Sync abgebrochen', {
+      id: 'sync',
+      description: '1 E-Mail bereits versendet\nE-Mail: Bert: möglicherweise schon angekommen',
+      duration: Infinity,
+    });
+    expect(mockToast.info).not.toHaveBeenCalledWith('Sync abgebrochen', expect.anything());
+  });
+
   it('Test 3 (SYNC-07/D-12 Teilfehler): emailErrors nicht leer setzt "Letzter Sync" NICHT', async () => {
     const { result } = await renderSyncState();
     localStorage.removeItem(LS_KEY);

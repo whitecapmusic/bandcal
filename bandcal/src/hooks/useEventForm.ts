@@ -11,7 +11,9 @@ import {
 } from '@/lib/api';
 import { useConflicts } from '@/hooks/useConflicts';
 import { useModalForm } from '@/hooks/useModalForm';
+import { toast } from 'sonner';
 import { showApiError } from '@/lib/errors';
+import { sendErrorText } from '@/lib/sendErrors';
 import { parseLocalISO, parseTimeFromISO, buildLocalISO } from '@/lib/dates';
 
 /** Pre-fill data from an iCloud event for the forward flow */
@@ -113,6 +115,16 @@ export interface UseEventFormReturn {
 
 function getDefaultDate(): Date {
   return addDays(new Date(), 1);
+}
+
+/**
+ * Weiche zwischen hartem Löschen und "Absagen und löschen". `last_sent_at` kennt nur
+ * aktuelle Mitglieder; `has_sent_request` auch ausgetragene, deren Einladung gesendet
+ * wurde oder möglicherweise angekommen ist (D-22). Dann lehnt das Backend das harte
+ * Löschen ab.
+ */
+function wasInvited(status: EventSendStatus | null | undefined): boolean {
+  return !!status && (status.has_sent_request || !!status.last_sent_at);
 }
 
 export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
@@ -501,7 +513,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     let hasBeenSent: boolean;
     try {
       const fresh = await api.getEventSendStatus(event.id);
-      hasBeenSent = !!fresh.last_sent_at;
+      hasBeenSent = wasInvited(fresh);
     } catch (err) {
       console.warn(
         '[useEventForm] getEventSendStatus failed at delete time, defaulting to cancel-and-delete',
@@ -511,7 +523,16 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     }
     try {
       if (hasBeenSent) {
-        await api.cancelAndDeleteEvent(event.id);
+        const { failed, errors } = await api.cancelAndDeleteEvent(event.id);
+        if (failed > 0) {
+          // D-23: der Termin ist abgesagt, aber nicht alle wissen es. Der Toast ist global
+          // und bleibt nach dem Schliessen des Dialogs stehen.
+          const count = failed === 1 ? '1 Absage' : `${failed} Absagen`;
+          toast.warning(`Termin abgesagt, aber ${count} fehlgeschlagen`, {
+            description: `${sendErrorText(errors)}\nAm abgesagten Termin lässt sich die Absage über „Absage senden“ wiederholen.`,
+            duration: Infinity,
+          });
+        }
       } else {
         await api.deleteEvent(event.id);
       }
@@ -557,7 +578,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   //   - resolved + sent      → true  ("Absagen und löschen")
   //   - resolved + not sent  → false ("Löschen")
   //   - not yet loaded/failed → true  (fail-safe: handleDelete will cancel-and-delete)
-  const deleteIsCancelAndDelete = sendStatusLoaded ? !!sendStatus?.last_sent_at : true;
+  const deleteIsCancelAndDelete = sendStatusLoaded ? wasInvited(sendStatus) : true;
 
   return {
     isEdit,

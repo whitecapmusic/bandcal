@@ -1,5 +1,5 @@
 use crate::caldav;
-use crate::commands::mail::{send_cancel_core, MailSender, SendProgress};
+use crate::commands::mail::{send_cancel_core, MailSender, SendProgress, SendResult};
 use crate::commands::settings::Settings;
 use crate::dateutil::normalize_datetime_to_canonical;
 use crate::{db::AppState, error::Result};
@@ -506,8 +506,8 @@ pub async fn get_event_members_batch(
 /// source event from the CalDAV server and cleans up tracking entries.
 ///
 /// Guard (Phase post-19, Bug delete-event-no-cancel-mails):
-/// If the event has any successfully sent REQUEST in `event_send_log`, this
-/// command refuses with an error that asks the user to use the "Termin
+/// If the event has any REQUEST in `event_send_log` that was sent or may have
+/// arrived (D-22), this command refuses with an error that asks the user to use the "Termin
 /// absagen und löschen" action instead. The frontend routes the button to
 /// `cancel_and_delete_event` automatically when REQUEST mails have been sent;
 /// the guard here is the backend safety net. Der Guard sitzt in
@@ -520,8 +520,8 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     delete_event_hard_inner(&state.db, id).await
 }
 
-/// Anzahl erfolgreich versendeter REQUEST-Mails eines Termins (Guard-Abfrage von
-/// `delete_event`).
+/// Anzahl der REQUEST-Mails eines Termins, die angekommen sind oder sein können
+/// (Guard-Abfrage von `delete_event`, `reached_recipient_sql`, D-22).
 ///
 /// H-2: DB-Fehler werden mit `?` weitergereicht (fail-closed). Ein verschluckter
 /// Fehler (frueher `.unwrap_or(0)`) wuerde als "0 Mails versendet" gelesen und
@@ -532,10 +532,11 @@ async fn count_sent_requests<'e, E>(executor: E, event_id: i64) -> Result<i64>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
-    let count: i64 = sqlx::query_scalar(
+    let count: i64 = sqlx::query_scalar(concat!(
         "SELECT COUNT(*) FROM event_send_log \
-         WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'",
-    )
+         WHERE event_id = ? AND method = 'REQUEST' AND ",
+        crate::commands::mail::reached_recipient_sql!("event_send_log")
+    ))
     .bind(event_id)
     .fetch_one(executor)
     .await?;
@@ -956,7 +957,7 @@ pub async fn cancel_and_delete_event(
     app: tauri::AppHandle,
     id: i64,
     reason: Option<String>,
-) -> Result<()> {
+) -> Result<SendResult> {
     use tauri::Emitter;
 
     let emit = |p: &SendProgress| {
@@ -980,7 +981,7 @@ pub(crate) async fn cancel_and_delete_core(
     settings: Option<&Settings>,
     id: i64,
     reason: Option<String>,
-) -> Result<()> {
+) -> Result<SendResult> {
     let _db_use = crate::guards::enter_db_use().await;
 
     log::info!("Termin absagen und loeschen: {}", id);
@@ -1038,7 +1039,8 @@ pub(crate) async fn cancel_and_delete_core(
     // FK + icloud_event_forwards FK + suppression marker). The frontend
     // already styles CANCELLED events distinctively.
 
-    Ok(())
+    // D-23: die Oberfläche meldet gescheiterte Absagen.
+    Ok(send_result)
 }
 
 /// Get all member IDs that ever received a REQUEST mail for this event.

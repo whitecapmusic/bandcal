@@ -39,9 +39,10 @@ pub struct EventSendStatus {
     pub has_pending_update: bool,
     pub recipients: Vec<RecipientStatus>,
     pub method: Option<String>,
-    /// WR-01 (Phase 05 review): true iff a REQUEST with status 'sent' exists for
-    /// the event, for ANY member (also since-removed or deactivated ones). This
-    /// is exactly the invitation condition the cancel paths use (sync.rs
+    /// WR-01 (Phase 05 review): true iff a REQUEST that reached the recipient,
+    /// or may have (`reached_recipient_sql`, D-22), exists for the event, for ANY
+    /// member (also since-removed or deactivated ones). This is exactly the
+    /// invitation condition the cancel paths use (sync.rs
     /// catch-up EXISTS, direct cancel recipient expansion), unlike `recipients`,
     /// which only lists current active non-manager assignees with their latest
     /// row. The CancelDialog derives "invited" from it. snake_case like the rest
@@ -209,6 +210,7 @@ fn build_subject(method: &str, event_type: &str, title: &str, is_update: bool) -
 /// row is missing, the next sync re-sends the same mail. So a lost INSERT must
 /// never be silently swallowed — callers treat an `Err` here as a per-recipient
 /// failure even though the SMTP send already happened (K-7).
+#[allow(clippy::too_many_arguments)]
 async fn insert_send_log(
     db: &sqlx::SqlitePool,
     event_id: i64,
@@ -217,13 +219,14 @@ async fn insert_send_log(
     method: &str,
     status: &str,
     error: Option<&str>,
+    maybe_delivered: bool,
 ) -> std::result::Result<(), String> {
     let mut attempt: u32 = 0;
     loop {
         let res = sqlx::query(
             "INSERT INTO event_send_log \
-             (event_id, member_id, sequence_sent, method, status, error) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+             (event_id, member_id, sequence_sent, method, status, error, maybe_delivered) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(event_id)
         .bind(member_id)
@@ -231,6 +234,7 @@ async fn insert_send_log(
         .bind(method)
         .bind(status)
         .bind(error)
+        .bind(maybe_delivered)
         .execute(db)
         .await;
 
@@ -294,16 +298,41 @@ pub(crate) async fn recipient_already_sent(
     Ok(count > 0)
 }
 
-/// INT-05 / D-05: the ONE definition of "the last sent row of the pair
-/// (event, member) is a REQUEST", i.e. the member holds an invitation that no
-/// later CANCEL has revoked — an open CANCEL obligation.
+/// SEC-13 / D-22: the ONE definition of "this `event_send_log` row reached the
+/// recipient, or may have": it is `sent`, or it is a REQUEST that ran into the
+/// send timeout (`maybe_delivered`, status stays `failed`). A timed-out CANCEL
+/// does not count, so it stays open. `$row` is the table alias or name.
+/// Parenthesised, so it can stand next to other `AND` conditions.
+///
+/// Not for "is the current state already sent?": that stays `status = 'sent'`
+/// (`recipient_already_sent`, `SENT_CURRENT_REQUEST_SQL`), so a timed-out
+/// invitation is sent again (D-08).
+macro_rules! reached_recipient_sql {
+    ($row:literal) => {
+        concat!(
+            "(",
+            $row,
+            ".status = 'sent' OR (",
+            $row,
+            ".method = 'REQUEST' AND ",
+            $row,
+            ".maybe_delivered = 1))"
+        )
+    };
+}
+pub(crate) use reached_recipient_sql;
+
+/// INT-05 / D-05 / D-22: the ONE definition of "the last row of the pair
+/// (event, member) that reached the recipient is a REQUEST", i.e. the member
+/// holds an invitation that no later CANCEL has revoked — an open CANCEL
+/// obligation.
 ///
 /// Written against the fixed alias `l` (table `event_send_log`); the inner
-/// subquery uses `l2`. Row `l` must be a `REQUEST`/`sent` row AND carry the
-/// highest `id` among all `sent` rows of the same (event_id, member_id) pair.
-/// The tie-break is `id`, never `sent_at` (second resolution, see MAIL-07).
-/// `failed`/`pending` rows are invisible to it: a failed CANCEL does not end
-/// the obligation.
+/// subquery uses `l2`. Row `l` must be a `REQUEST` that counts per
+/// `reached_recipient_sql` AND carry the highest `id` among all counting rows of
+/// the same (event_id, member_id) pair. The tie-break is `id`, never `sent_at`
+/// (second resolution, see MAIL-07). Other `failed`/`pending` rows are invisible
+/// to it: a failed CANCEL does not end the obligation.
 ///
 /// Usage variants (follow-up plans stick to them):
 /// 1. with a "no `event_members` row" clause — removed-member selection of
@@ -313,10 +342,14 @@ pub(crate) async fn recipient_already_sent(
 ///
 /// The guard in `partition_recipients` is the inverse (`last_sent_method`
 /// is `CANCEL` -> done).
-pub(crate) const LAST_SENT_IS_REQUEST_SQL: &str = "\
-l.method = 'REQUEST' AND l.status = 'sent' AND l.id = (\
-SELECT MAX(l2.id) FROM event_send_log l2 \
-WHERE l2.event_id = l.event_id AND l2.member_id = l.member_id AND l2.status = 'sent')";
+pub(crate) const LAST_SENT_IS_REQUEST_SQL: &str = concat!(
+    "l.method = 'REQUEST' AND ",
+    reached_recipient_sql!("l"),
+    " AND l.id = (SELECT MAX(l2.id) FROM event_send_log l2 \
+     WHERE l2.event_id = l.event_id AND l2.member_id = l.member_id AND ",
+    reached_recipient_sql!("l2"),
+    ")"
+);
 
 /// INT-08 / D-19 (variant 3 of `LAST_SENT_IS_REQUEST_SQL`): the ONE definition
 /// of "this CANCELLED event still owes a CANCEL mail", shared by the sync
@@ -324,8 +357,8 @@ WHERE l2.event_id = l.event_id AND l2.member_id = l.member_id AND l2.status = 's
 /// (`has_pending_update` of CANCELLED events, D-21).
 ///
 /// A boolean SQL expression correlated on the alias `e` (table `events`): it
-/// holds when at least one non-Manager member's last *sent* row for the event
-/// is a REQUEST. No membership clause (the members of a cancelled event stay in
+/// holds when at least one non-Manager member holds an invitation for the event
+/// (`LAST_SENT_IS_REQUEST_SQL`). No membership clause (the members of a cancelled event stay in
 /// `event_members`), no `m.active` filter and no sequence comparison; the role
 /// filter mirrors `expanded_cancel_recipients_and_attendees`. The fragment
 /// declares its own `l`/`m` aliases inside the `EXISTS`, so it can be embedded
@@ -400,8 +433,10 @@ pub(crate) fn event_has_current_recipient_sql() -> String {
 /// (pending member) OR at least one no-longer-assigned member's last sent row is
 /// a REQUEST (open CANCEL obligation, `LAST_SENT_IS_REQUEST_SQL`, no role/active
 /// filter, as in the updated selector). It is New ∪ Updated without type and
-/// time filters: the open CANCEL obligation presupposes a sent REQUEST, so
-/// New = owes AND NOT invited, Updated = owes AND invited.
+/// time filters: New = owes AND NOT invited, Updated = owes AND invited, where
+/// invited means a *sent* REQUEST. A CANCEL obligation can also stem from a
+/// timed-out REQUEST only (D-22); such an event counts as New, and the invitation
+/// core sends the CANCEL there as well.
 ///
 /// The type and time filters deliberately stay in the selectors, not here:
 /// (1) enabled types and auto-send are sync settings, not a state of the event,
@@ -423,19 +458,20 @@ pub(crate) fn active_event_owes_mail_sql() -> String {
     )
 }
 
-/// INT-05 / D-05: method (`REQUEST` or `CANCEL`) of the last *sent* row of the
-/// pair (event, member), picked by highest `id`; `None` without any sent row.
+/// INT-05 / D-05 / D-22: method (`REQUEST` or `CANCEL`) of the last row of the
+/// pair (event, member) that reached the recipient (`reached_recipient_sql`),
+/// picked by highest `id`; `None` without any such row.
 /// The `Result` is NOT collapsed (fail-closed, like `recipient_already_sent`).
 pub(crate) async fn last_sent_method(
     db: &sqlx::SqlitePool,
     event_id: i64,
     member_id: i64,
 ) -> std::result::Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT method FROM event_send_log \
-         WHERE event_id = ? AND member_id = ? AND status = 'sent' \
-         ORDER BY id DESC LIMIT 1",
-    )
+    sqlx::query_scalar(concat!(
+        "SELECT method FROM event_send_log WHERE event_id = ? AND member_id = ? AND ",
+        reached_recipient_sql!("event_send_log"),
+        " ORDER BY id DESC LIMIT 1"
+    ))
     .bind(event_id)
     .bind(member_id)
     .fetch_optional(db)
@@ -1088,9 +1124,12 @@ pub(crate) async fn get_event_send_status_inner(
         }
     };
 
-    let has_sent_request: bool = sqlx::query_scalar(
-        "SELECT EXISTS (            SELECT 1 FROM event_send_log            WHERE event_id = ? AND method = 'REQUEST' AND status = 'sent'          )",
-    )
+    let has_sent_request: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM event_send_log \
+         WHERE event_id = ? AND method = 'REQUEST' AND ",
+        reached_recipient_sql!("event_send_log"),
+        ")"
+    ))
     .bind(event_id)
     .fetch_one(db)
     .await?;
@@ -1259,12 +1298,15 @@ pub(crate) async fn get_send_statuses_batch_inner(
         pending_member_map.insert(eid, pending_member);
     }
 
-    // --- Query 3: events with a sent REQUEST for ANY member (WR-01) ---
+    // --- Query 3: events with a REQUEST held by ANY member (WR-01, D-22) ---
     let sql_sent_request = format!(
-        "SELECT DISTINCT event_id FROM event_send_log          WHERE event_id IN ({placeholders}) AND method = 'REQUEST' AND status = 'sent'",
+        "SELECT DISTINCT event_id FROM event_send_log \
+         WHERE event_id IN ({placeholders}) AND method = 'REQUEST' AND {reached}",
+        reached = reached_recipient_sql!("event_send_log"),
         placeholders = placeholders,
     );
-    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID); alle IDs werden gebunden.
+    // AssertSqlSafe: `placeholders` besteht nur aus `?`-Platzhaltern (eine pro ID), `reached` ist eine
+    // Konstante; alle IDs werden gebunden.
     let mut q3 = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql_sent_request));
     for &id in &event_ids {
         q3 = q3.bind(id);
@@ -1586,6 +1628,15 @@ pub(crate) async fn build_mailer_from_db(db: &sqlx::SqlitePool) -> Result<TimedM
     build_mailer(&settings)
 }
 
+/// Ein gescheiterter Versand, wie ihn die Sendeschleifen protokollieren.
+#[derive(Debug)]
+pub(crate) struct SendFailure {
+    /// Text für Versandprotokoll und Oberfläche.
+    pub(crate) message: String,
+    /// Die Mail lief ins Sende-Zeitlimit und ist möglicherweise angekommen.
+    pub(crate) maybe_delivered: bool,
+}
+
 /// Transport seam of the send cores (INT-09 / D-03): production sends through
 /// the SMTP transport, tests observe the messages through a recording fake.
 /// Deliberately narrow (one method, string error) so a fake can fail single
@@ -1595,6 +1646,23 @@ pub(crate) trait MailSender: Send + Sync {
         &'a self,
         msg: lettre::Message,
     ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>>;
+
+    /// Wie [`Self::send`], sagt aber zusätzlich, ob die Mail angekommen sein
+    /// kann. Die Sendeschleifen rufen nur diese Methode. Ohne eigene
+    /// Implementierung gilt ein Fehlschlag als sicher nicht angekommen; wer
+    /// wirklich über SMTP sendet, muss sie überschreiben.
+    fn send_tracked<'a>(
+        &'a self,
+        msg: lettre::Message,
+    ) -> futures::future::BoxFuture<'a, std::result::Result<(), SendFailure>> {
+        let sending = self.send(msg);
+        Box::pin(async move {
+            sending.await.map_err(|message| SendFailure {
+                message,
+                maybe_delivered: false,
+            })
+        })
+    }
 }
 
 impl MailSender for TimedMailer {
@@ -1602,8 +1670,62 @@ impl MailSender for TimedMailer {
         &'a self,
         msg: lettre::Message,
     ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
-        Box::pin(async move { self.deliver(msg).await.map_err(|e| e.to_string()) })
+        Box::pin(async move { self.send_tracked(msg).await.map_err(|e| e.message) })
     }
+
+    fn send_tracked<'a>(
+        &'a self,
+        msg: lettre::Message,
+    ) -> futures::future::BoxFuture<'a, std::result::Result<(), SendFailure>> {
+        Box::pin(async move {
+            self.deliver(msg).await.map_err(|e| SendFailure {
+                maybe_delivered: matches!(e, MailFailure::SendTimeout(_)),
+                message: e.to_string(),
+            })
+        })
+    }
+}
+
+/// Ob der gescheiterte Versand angekommen sein kann.
+fn maybe_delivered(result: &std::result::Result<(), SendFailure>) -> bool {
+    matches!(
+        result,
+        Err(SendFailure {
+            maybe_delivered: true,
+            ..
+        })
+    )
+}
+
+/// Nimmt den Fehler eines Empfängers in die Liste auf. Möglicherweise
+/// angekommene Mails stehen vorn, denn die Dialoge zeigen nur den ersten Fehler
+/// (D-23). `maybe_listed` zählt sie.
+fn list_send_error(
+    errors: &mut Vec<String>,
+    maybe_listed: &mut usize,
+    member_name: &str,
+    failure: &SendFailure,
+) {
+    let text = format!("{member_name}: {}", failure.message);
+    if failure.maybe_delivered {
+        errors.insert(*maybe_listed, text);
+        *maybe_listed += 1;
+    } else {
+        errors.push(text);
+    }
+}
+
+/// Der Versand scheiterte UND liess sich nicht protokollieren. Ohne Zeile weiss
+/// BandCal nichts von einer möglicherweise angekommenen Mail, deshalb erfährt es
+/// der Nutzer. Das Log nennt nur IDs.
+fn unlogged_failure(member_name: &str, member_id: i64, event_id: i64, log_err: &str) -> String {
+    log::error!(
+        "Send-Log INSERT nach Versandfehler fehlgeschlagen (Termin {}, Mitglied {}): {}",
+        event_id,
+        member_id,
+        crate::logging::error_text_for_log(log_err)
+    );
+    format!("{member_name}: Versand-Protokoll konnte nicht gespeichert werden.")
 }
 
 /// Send event invitations (METHOD:REQUEST) to all non-Manager active members.
@@ -1853,6 +1975,7 @@ pub(crate) async fn send_invitation_core(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut maybe_listed = 0usize;
     // Running progress counter: every processed recipient emits exactly one
     // send_progress, so `done` reaches `total` exactly once.
     let mut done = 0usize;
@@ -1980,8 +2103,11 @@ pub(crate) async fn send_invitation_core(
             &ics,
             "CANCEL",
         ) {
-            Ok(email) => mailer.send(email).await,
-            Err(e) => Err(e.to_string()),
+            Ok(email) => mailer.send_tracked(email).await,
+            Err(e) => Err(SendFailure {
+                message: e.to_string(),
+                maybe_delivered: false,
+            }),
         };
 
         let (log_status, log_error) = match &send_result {
@@ -1993,7 +2119,7 @@ pub(crate) async fn send_invitation_core(
                 );
                 ("sent", None)
             }
-            Err(e) => {
+            Err(SendFailure { message: e, .. }) => {
                 log::error!(
                     "Removed-member CANCEL Fehler fuer Mitglied {} (Termin {}): {}",
                     member_id,
@@ -2012,6 +2138,7 @@ pub(crate) async fn send_invitation_core(
             "CANCEL",
             log_status,
             log_error.as_deref(),
+            maybe_delivered(&send_result),
         )
         .await;
 
@@ -2032,9 +2159,12 @@ pub(crate) async fn send_invitation_core(
                     member_name, log_err
                 ));
             }
-            (Err(e), _) => {
+            (Err(e), log_result) => {
                 failed += 1;
-                errors.push(format!("{}: {}", member_name, e));
+                list_send_error(&mut errors, &mut maybe_listed, &member_name, e);
+                if let Err(log_err) = log_result {
+                    errors.push(unlogged_failure(&member_name, member_id, event_id, log_err));
+                }
             }
         }
 
@@ -2137,8 +2267,11 @@ pub(crate) async fn send_invitation_core(
             &ics,
             "REQUEST",
         ) {
-            Ok(email) => mailer.send(email).await,
-            Err(e) => Err(e.to_string()),
+            Ok(email) => mailer.send_tracked(email).await,
+            Err(e) => Err(SendFailure {
+                message: e.to_string(),
+                maybe_delivered: false,
+            }),
         };
 
         let (log_status, log_error) = match &send_result {
@@ -2150,7 +2283,7 @@ pub(crate) async fn send_invitation_core(
                 );
                 ("sent", None)
             }
-            Err(e) => {
+            Err(SendFailure { message: e, .. }) => {
                 log::error!(
                     "E-Mail-Fehler fuer Mitglied {} (Termin {}): {}",
                     member_id,
@@ -2172,6 +2305,7 @@ pub(crate) async fn send_invitation_core(
             "REQUEST",
             log_status,
             log_error.as_deref(),
+            maybe_delivered(&send_result),
         )
         .await;
 
@@ -2193,9 +2327,12 @@ pub(crate) async fn send_invitation_core(
                     member_name, log_err
                 ));
             }
-            (Err(e), _) => {
+            (Err(e), log_result) => {
                 failed += 1;
-                errors.push(format!("{}: {}", member_name, e));
+                list_send_error(&mut errors, &mut maybe_listed, &member_name, e);
+                if let Err(log_err) = log_result {
+                    errors.push(unlogged_failure(&member_name, member_id, event_id, log_err));
+                }
             }
         }
 
@@ -2254,19 +2391,20 @@ async fn expanded_cancel_recipients_and_attendees(
     use crate::ics::AttendeeInfo;
     use sqlx::Row;
 
-    // MAIL-02: the REQUEST send-log is the sole source of truth for who must
+    // MAIL-02 / D-22: the REQUEST send-log is the sole source of truth for who must
     // receive a CANCEL — deliberately NO `event_members` JOIN and NO
     // `m.active = 1` filter. A member who was later deactivated or removed
     // from event_members still received the original invite and must be
     // told it is off, otherwise their calendar keeps a stale entry (D-01
     // analog for MAIL-01, applied to the cancel path).
-    let members = sqlx::query(
+    let members = sqlx::query(concat!(
         "SELECT DISTINCT m.id, m.name, m.email, m.role \
          FROM members m \
          JOIN event_send_log esl ON esl.member_id = m.id \
          WHERE esl.event_id = ? AND m.role != 'Manager' \
-           AND esl.method = 'REQUEST' AND esl.status = 'sent'",
-    )
+           AND esl.method = 'REQUEST' AND ",
+        reached_recipient_sql!("esl")
+    ))
     .bind(event_id)
     .fetch_all(db)
     .await?;
@@ -2602,6 +2740,7 @@ pub(crate) async fn send_cancel_core(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut maybe_listed = 0usize;
     let mut done = 0usize;
 
     let reason_str = cancel_reason.as_deref();
@@ -2683,8 +2822,11 @@ pub(crate) async fn send_cancel_core(
             &ics,
             "CANCEL",
         ) {
-            Ok(email) => mailer.send(email).await,
-            Err(e) => Err(e.to_string()),
+            Ok(email) => mailer.send_tracked(email).await,
+            Err(e) => Err(SendFailure {
+                message: e.to_string(),
+                maybe_delivered: false,
+            }),
         };
 
         let (log_status, log_error) = match &send_result {
@@ -2696,7 +2838,7 @@ pub(crate) async fn send_cancel_core(
                 );
                 ("sent", None)
             }
-            Err(e) => {
+            Err(SendFailure { message: e, .. }) => {
                 log::error!(
                     "Absage-E-Mail-Fehler fuer Mitglied {} (Termin {}): {}",
                     member_id,
@@ -2715,6 +2857,7 @@ pub(crate) async fn send_cancel_core(
             "CANCEL",
             log_status,
             log_error.as_deref(),
+            maybe_delivered(&send_result),
         )
         .await;
 
@@ -2735,9 +2878,12 @@ pub(crate) async fn send_cancel_core(
                     member_name, log_err
                 ));
             }
-            (Err(e), _) => {
+            (Err(e), log_result) => {
                 failed += 1;
-                errors.push(format!("{}: {}", member_name, e));
+                list_send_error(&mut errors, &mut maybe_listed, &member_name, e);
+                if let Err(log_err) = log_result {
+                    errors.push(unlogged_failure(&member_name, member_id, event_id, log_err));
+                }
             }
         }
 
@@ -3250,14 +3396,14 @@ mod tests {
             // Active member, still in event_members: baseline "normal" recipient.
             insert_member(&pool, 1, "Anna Aktiv", "anna@band.de", "Musiker", 1).await;
             insert_event_member(&pool, 1, 1).await;
-            insert_send_log(&pool, 1, 1, 0, "REQUEST", "sent", None)
+            insert_send_log(&pool, 1, 1, 0, "REQUEST", "sent", None, false)
                 .await
                 .expect("insert send log (active member)");
 
             // Removed member: got the original REQUEST, then was taken out of
             // event_members entirely (e.g. no longer plays this gig).
             insert_member(&pool, 2, "Bert Entfernt", "bert@band.de", "Musiker", 1).await;
-            insert_send_log(&pool, 1, 2, 0, "REQUEST", "sent", None)
+            insert_send_log(&pool, 1, 2, 0, "REQUEST", "sent", None, false)
                 .await
                 .expect("insert send log (removed member)");
             // Deliberately no insert_event_member for member 2.
@@ -3265,7 +3411,7 @@ mod tests {
             // Deactivated member: still in event_members, but `active = 0`.
             insert_member(&pool, 3, "Clara Inaktiv", "clara@band.de", "Musiker", 0).await;
             insert_event_member(&pool, 1, 3).await;
-            insert_send_log(&pool, 1, 3, 0, "REQUEST", "sent", None)
+            insert_send_log(&pool, 1, 3, 0, "REQUEST", "sent", None, false)
                 .await
                 .expect("insert send log (deactivated member)");
 
@@ -3394,7 +3540,7 @@ mod tests {
         let decision = guard_decision(recipient_already_sent(&pool, 1, 1, 1, "REQUEST").await);
         if decision == GuardDecision::Send {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            insert_send_log(&pool, 1, 1, 1, "REQUEST", "sent", None)
+            insert_send_log(&pool, 1, 1, 1, "REQUEST", "sent", None, false)
                 .await
                 .expect("insert_send_log");
         }
@@ -3607,9 +3753,11 @@ mod tests {
                 .find("partition_recipients(")
                 .unwrap_or_else(|| panic!("{entry} must run the duplicate guard"));
             // rustfmt splits `mailer.send(..)` over two lines, so match the call
-            // itself (`.send(email)`), never a `mailer.send` literal — that would
+            // itself (`.send_tracked(email)`), never a `mailer.send_tracked` literal — that would
             // only ever match this test's own source text.
-            let send = body.find(".send(email)").expect("SMTP send present");
+            let send = body
+                .find(".send_tracked(email)")
+                .expect("SMTP send present");
             assert!(
                 lock < guard,
                 "{entry}: lock must precede the duplicate guard"
@@ -3647,7 +3795,9 @@ mod tests {
                 "{wrapper_fn} must delegate to {core_call}"
             );
             assert!(
-                !wrapper.contains(".send(email)") && !wrapper.contains("partition_recipients("),
+                !wrapper.contains(".send(email)")
+                    && !wrapper.contains(".send_tracked(email)")
+                    && !wrapper.contains("partition_recipients("),
                 "{wrapper_fn} must not send or guard on its own"
             );
         }
@@ -6532,5 +6682,506 @@ mod tests {
         ] {
             assert!(!log.contains(secret), "{secret} steht im Log:\n{log}");
         }
+    }
+
+    // ----- SEC-13 / D-22: möglicherweise angekommene Einladungen -----
+
+    const ANNA: &str = "anna@band.de";
+    /// Vor dem Termin der Fixtures, damit die Sync-Selektoren ihn sehen.
+    const BEFORE_EVENT: &str = "2026-07-01T00:00:00.000Z";
+
+    fn all_types() -> Vec<String> {
+        ["gig", "probe", "meeting", "sonstiges"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    /// Einladung des Termins 1 gegen einen Server im Modus `mode`, mit 1 s
+    /// Sende-Limit und 1 s Test-Limit.
+    async fn invite_against(pool: &sqlx::SqlitePool, mode: Mode) -> (SmtpFake, SendResult) {
+        let server = SmtpFake::start(mode);
+        let settings = fake_smtp_settings(&server);
+        let limits = SmtpLimits {
+            send: Duration::from_secs(1),
+            test: Duration::from_secs(1),
+            ..smtp_limits()
+        };
+        let mailer = build_mailer_with_limits(&settings, limits).expect("mailer");
+        let emit = |_: &SendProgress| {};
+        let result = within(send_invitation_core(
+            pool,
+            &emit,
+            1,
+            Some(&mailer),
+            Some(&settings),
+        ))
+        .await
+        .expect("Ergebnis je Empfänger");
+        (server, result)
+    }
+
+    /// Termin 1 (CONFIRMED, SEQUENCE 1) mit Anna, deren Einladung ins
+    /// Sende-Zeitlimit lief. Liefert dazu UID und SEQUENCE der Einladung.
+    async fn maybe_invited() -> (sqlx::SqlitePool, (String, i64)) {
+        let pool = mem_pool().await;
+        insert_event(&pool, 1, "CONFIRMED", 1).await;
+        insert_member(&pool, 1, "Anna", ANNA, "Musiker", 1).await;
+        insert_event_member(&pool, 1, 1).await;
+        let (server, result) = invite_against(&pool, Mode::SilentAfterData).await;
+        assert_eq!(
+            (result.succeeded, result.failed),
+            (0, 1),
+            "{:?}",
+            result.errors
+        );
+        assert!(
+            result.errors[0].contains(MAYBE_ARRIVED),
+            "{:?}",
+            result.errors
+        );
+        let invitation = ics_uid_and_sequence(&server.messages()[0]);
+        (pool, invitation)
+    }
+
+    async fn cancel_against(
+        pool: &sqlx::SqlitePool,
+        server: &SmtpFake,
+        mutate: bool,
+    ) -> SendResult {
+        let settings = fake_smtp_settings(server);
+        let limits = SmtpLimits {
+            send: Duration::from_secs(1),
+            ..smtp_limits()
+        };
+        let mailer = build_mailer_with_limits(&settings, limits).expect("mailer");
+        let emit = |_: &SendProgress| {};
+        within(send_cancel_core(
+            pool,
+            &emit,
+            1,
+            None,
+            mutate,
+            Some(&mailer),
+            Some(&settings),
+        ))
+        .await
+        .expect("Absage")
+    }
+
+    fn assert_one_cancel_to_anna(server: &SmtpFake, invitation: &(String, i64)) {
+        assert_eq!(server.recipients(), [ANNA]);
+        let messages = server.messages();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("method=CANCEL"), "{}", messages[0]);
+        let (uid, sequence) = ics_uid_and_sequence(&messages[0]);
+        assert_eq!(uid, invitation.0);
+        assert!(sequence >= invitation.1, "{sequence}");
+    }
+
+    /// (a) Absagen. Vorher meldet der Status beiden Lesern „eingeladen“, sonst
+    /// böte der CancelDialog nur eine Absage ohne Mail an.
+    #[test]
+    fn sec13_maybe_invitation_is_cancelled_on_cancel() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, invitation) = maybe_invited().await;
+
+            let single = get_event_send_status_inner(&pool, 1).await.expect("Status");
+            let batch = get_send_statuses_batch_inner(&pool, vec![1])
+                .await
+                .expect("Status (Batch)");
+            assert!(single.has_sent_request, "Einzelabfrage");
+            assert!(batch[&1].has_sent_request, "Sammelabfrage");
+            assert!(!single.has_current_recipient, "nicht sicher angekommen");
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let r = cancel_against(&pool, &healthy, true).await;
+
+            assert_eq!((r.succeeded, r.failed), (1, 0), "{:?}", r.errors);
+            assert_one_cancel_to_anna(&healthy, &invitation);
+        });
+    }
+
+    /// (b) Absagen und löschen.
+    #[test]
+    fn sec13_maybe_invitation_is_cancelled_on_cancel_and_delete() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, invitation) = maybe_invited().await;
+            let healthy = SmtpFake::start(Mode::Normal);
+            let settings = fake_smtp_settings(&healthy);
+            let emit = |_: &SendProgress| {};
+
+            within(crate::commands::events::cancel_and_delete_core(
+                &pool,
+                &emit,
+                None,
+                Some(&settings),
+                1,
+                None,
+            ))
+            .await
+            .expect("Absagen und löschen");
+
+            assert_one_cancel_to_anna(&healthy, &invitation);
+        });
+    }
+
+    /// (c) Austragen und aktualisieren. Schuldet der Termin nur noch diese
+    /// Absage, wählt ihn auch der Komplett-Sync.
+    #[test]
+    fn sec13_maybe_invitation_is_cancelled_after_unassigning() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, invitation) = maybe_invited().await;
+            sqlx::query("DELETE FROM event_members WHERE event_id = 1 AND member_id = 1")
+                .execute(&pool)
+                .await
+                .expect("austragen");
+            let selected = crate::commands::sync::select_new_mail_event_ids_at(
+                &pool,
+                &all_types(),
+                BEFORE_EVENT,
+            )
+            .await
+            .expect("Auswahl");
+            assert_eq!(selected, [1]);
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let settings = fake_smtp_settings(&healthy);
+            let emit = |_: &SendProgress| {};
+            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
+                .await
+                .expect("Update");
+
+            assert_eq!((r.succeeded, r.failed), (1, 0), "{:?}", r.errors);
+            assert_one_cancel_to_anna(&healthy, &invitation);
+        });
+    }
+
+    /// (d) Komplett-Sync: ein abgesagter Termin wird gewählt und beliefert.
+    #[test]
+    fn sec13_maybe_invitation_is_selected_for_cancelled_events() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, invitation) = maybe_invited().await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED', sequence = 2 WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("absagen");
+            let selected =
+                crate::commands::sync::select_cancelled_mail_event_ids(&pool, &all_types())
+                    .await
+                    .expect("Auswahl");
+            assert_eq!(selected, [1]);
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let r = cancel_against(&pool, &healthy, false).await;
+
+            assert_eq!((r.succeeded, r.failed), (1, 0), "{:?}", r.errors);
+            assert_one_cancel_to_anna(&healthy, &invitation);
+        });
+    }
+
+    /// D-08: Der Termin bleibt, also geht die Einladung unverändert noch einmal
+    /// raus, ohne als Aktualisierung zu gelten.
+    #[test]
+    fn sec13_maybe_invitation_is_sent_again() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, invitation) = maybe_invited().await;
+            let selected = crate::commands::sync::select_new_mail_event_ids_at(
+                &pool,
+                &all_types(),
+                BEFORE_EVENT,
+            )
+            .await
+            .expect("Auswahl");
+            assert_eq!(selected, [1]);
+
+            let (healthy, r) = invite_against(&pool, Mode::Normal).await;
+
+            assert_eq!(
+                (r.succeeded, r.failed, r.skipped),
+                (1, 0, 0),
+                "{:?}",
+                r.errors
+            );
+            let message = &healthy.messages()[0];
+            assert!(message.contains("method=REQUEST"));
+            assert!(!message.contains("AKTUALISIERT"), "{message}");
+            assert_eq!(ics_uid_and_sequence(message), invitation);
+        });
+    }
+
+    /// Sicher nicht gesendet heisst keine Absage: „Nicht gesendet, weil …“,
+    /// Verbindungs-Zeitlimit und 550.
+    #[test]
+    fn sec13_maybe_not_for_mail_that_was_surely_not_sent() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+
+            // Zwei Sende-Zeitlimits sperren; Cora wird nie angeschrieben.
+            let pool = mem_pool().await;
+            three_recipient_fixture(&pool).await;
+            let (_server, first) = invite_against(&pool, Mode::SilentAfterData).await;
+            assert_eq!(first.failed, 3, "{:?}", first.errors);
+            assert!(
+                first.errors[2].contains(NOT_SENT_DEAD),
+                "{:?}",
+                first.errors
+            );
+            let healthy = SmtpFake::start(Mode::Normal);
+            let r = cancel_against(&pool, &healthy, true).await;
+            assert_eq!((r.succeeded, r.failed), (2, 0), "{:?}", r.errors);
+            assert_eq!(healthy.recipients(), [ANNA, "bert@band.de"]);
+
+            for mode in [Mode::SilentAfterConnect, Mode::Reject(ANNA.to_string())] {
+                let pool = mem_pool().await;
+                insert_event(&pool, 1, "CONFIRMED", 1).await;
+                insert_member(&pool, 1, "Anna", ANNA, "Musiker", 1).await;
+                insert_event_member(&pool, 1, 1).await;
+                let (_server, first) = invite_against(&pool, mode.clone()).await;
+                assert_eq!(first.failed, 1, "{mode:?}: {:?}", first.errors);
+                assert!(
+                    !first.errors[0].contains(MAYBE_ARRIVED),
+                    "{:?}",
+                    first.errors
+                );
+                let status = get_event_send_status_inner(&pool, 1).await.expect("Status");
+                assert!(!status.has_sent_request, "{mode:?}");
+
+                let healthy = SmtpFake::start(Mode::Normal);
+                let r = cancel_against(&pool, &healthy, true).await;
+                assert_eq!((r.succeeded, r.failed), (0, 0), "{mode:?}: {:?}", r.errors);
+                assert!(healthy.recipients().is_empty(), "{mode:?}");
+                crate::commands::events::delete_event_hard_inner(&pool, 1)
+                    .await
+                    .expect("nie eingeladen: hartes Löschen erlaubt");
+            }
+        });
+    }
+
+    /// Auch nach einer zugestellten Absage entsteht durch eine neue, nur
+    /// möglicherweise angekommene Einladung wieder eine Absage-Pflicht.
+    #[test]
+    fn sec13_maybe_invitation_after_a_delivered_cancel_is_cancelled_again() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(&pool, 1, "Anna", ANNA, "Musiker", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            insert_log_row(&pool, 1, 1, 0, "REQUEST", "sent", "2026-06-01 10:00:00").await;
+            insert_log_row(&pool, 1, 1, 0, "CANCEL", "sent", "2026-06-02 10:00:00").await;
+            let (server, first) = invite_against(&pool, Mode::SilentAfterData).await;
+            assert_eq!(first.failed, 1, "{:?}", first.errors);
+            let invitation = ics_uid_and_sequence(&server.messages()[0]);
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let r = cancel_against(&pool, &healthy, true).await;
+
+            assert_eq!((r.succeeded, r.skipped), (1, 0), "{:?}", r.errors);
+            assert_one_cancel_to_anna(&healthy, &invitation);
+        });
+    }
+
+    /// Eine Absage im Zeitlimit bleibt offen; nach der bestätigten ist Schluss.
+    #[test]
+    fn sec13_maybe_cancel_stays_open_until_confirmed() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, invitation) = maybe_invited().await;
+
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            let r = cancel_against(&pool, &hanging, true).await;
+            assert_eq!((r.succeeded, r.failed), (0, 1), "{:?}", r.errors);
+            assert_eq!(hanging.messages().len(), 1);
+            let selected =
+                crate::commands::sync::select_cancelled_mail_event_ids(&pool, &all_types())
+                    .await
+                    .expect("Auswahl");
+            assert_eq!(selected, [1], "Absage bleibt offen");
+
+            let healthy = SmtpFake::start(Mode::Normal);
+            let r = cancel_against(&pool, &healthy, false).await;
+            assert_eq!((r.succeeded, r.failed), (1, 0), "{:?}", r.errors);
+            assert_one_cancel_to_anna(&healthy, &invitation);
+
+            let after = SmtpFake::start(Mode::Normal);
+            let r = cancel_against(&pool, &after, false).await;
+            assert_eq!((r.succeeded, r.skipped), (0, 1), "{:?}", r.errors);
+            assert!(after.recipients().is_empty());
+            let selected =
+                crate::commands::sync::select_cancelled_mail_event_ids(&pool, &all_types())
+                    .await
+                    .expect("Auswahl");
+            assert!(selected.is_empty());
+        });
+    }
+
+    /// Das Backend lehnt das harte Löschen ab wie bei einer gesendeten
+    /// Einladung, auch wenn das Mitglied inzwischen ausgetragen ist.
+    #[test]
+    fn sec13_maybe_invitation_blocks_hard_delete() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, _) = maybe_invited().await;
+            sqlx::query("DELETE FROM event_members WHERE event_id = 1")
+                .execute(&pool)
+                .await
+                .expect("austragen");
+
+            let err = crate::commands::events::delete_event_hard_inner(&pool, 1)
+                .await
+                .expect_err("hartes Löschen");
+
+            assert!(
+                err.to_string().contains("bereits versendet"),
+                "unerwartet: {err}"
+            );
+            let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("zählen");
+            assert_eq!(left, 1);
+        });
+    }
+
+    /// Scheitert der Versand und lässt er sich nicht protokollieren, fehlt die
+    /// Grundlage für die spätere Absage. Das erfährt der Nutzer.
+    #[test]
+    fn sec13_maybe_unlogged_failure_is_reported() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(&pool, 1, "Anna", ANNA, "Musiker", 1).await;
+            insert_event_member(&pool, 1, 1).await;
+            sqlx::query(
+                "CREATE TRIGGER kein_protokoll BEFORE INSERT ON event_send_log \
+                 BEGIN SELECT RAISE(ABORT, 'voll'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let (_server, result) = invite_against(&pool, Mode::SilentAfterData).await;
+
+            assert_eq!(result.failed, 1, "{:?}", result.errors);
+            assert_eq!(result.errors.len(), 2, "{:?}", result.errors);
+            assert!(result.errors[0].contains(MAYBE_ARRIVED));
+            assert!(
+                result.errors[1].contains("Versand-Protokoll konnte nicht gespeichert werden"),
+                "{:?}",
+                result.errors
+            );
+        });
+    }
+
+    /// D-23: Die Oberfläche zeigt nur den ersten Fehler. Eine möglicherweise
+    /// angekommene Mail steht deshalb vorn, auch nach einer Ablehnung.
+    #[test]
+    fn sec13_maybe_error_is_listed_first() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            three_recipient_fixture(&pool).await;
+            let mode = Mode::Hang {
+                recipients: vec!["bert@band.de".to_string(), "cora@band.de".to_string()],
+                late_reply: None,
+                reject: Some(ANNA.to_string()),
+            };
+
+            let (_server, result) = invite_against(&pool, mode).await;
+
+            assert_eq!(result.failed, 3, "{:?}", result.errors);
+            assert!(
+                result.errors[0].starts_with("Bert: ") && result.errors[0].contains(MAYBE_ARRIVED),
+                "{:?}",
+                result.errors
+            );
+            assert!(
+                result.errors[1].starts_with("Cora: "),
+                "{:?}",
+                result.errors
+            );
+            assert!(
+                result.errors[2].starts_with("Anna: "),
+                "{:?}",
+                result.errors
+            );
+        });
+    }
+
+    /// D-23: Absagen und löschen gibt das Ergebnis der Absagen an die Oberfläche.
+    #[test]
+    fn sec13_maybe_cancel_and_delete_returns_the_send_result() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, _) = maybe_invited().await;
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            let settings = fake_smtp_settings(&hanging);
+            let mailer = short_send_mailer(&settings);
+            let emit = |_: &SendProgress| {};
+
+            let result = within(crate::commands::events::cancel_and_delete_core(
+                &pool,
+                &emit,
+                Some(&mailer),
+                Some(&settings),
+                1,
+                None,
+            ))
+            .await
+            .expect("Absagen und löschen");
+
+            assert_eq!(
+                (result.succeeded, result.failed),
+                (0, 1),
+                "{:?}",
+                result.errors
+            );
+            assert!(
+                result.errors[0].contains(MAYBE_ARRIVED),
+                "{:?}",
+                result.errors
+            );
+        });
+    }
+
+    /// Bestehende Zeilen gelten nach der Migration als sicher nicht angekommen.
+    #[test]
+    fn sec13_maybe_migration_defaults_existing_rows_to_zero() {
+        const VERSION: i64 = 20261224120000;
+        block_on(async {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .expect("in-memory sqlite");
+            let mut migrator = sqlx::migrate!("./migrations");
+            let older: Vec<_> = migrator
+                .iter()
+                .filter(|m| m.version < VERSION)
+                .cloned()
+                .collect();
+            migrator.migrations = std::borrow::Cow::Owned(older);
+            migrator.run(&pool).await.expect("alte Migrationen");
+            insert_event(&pool, 1, "CONFIRMED", 1).await;
+            insert_member(&pool, 1, "Anna", ANNA, "Musiker", 1).await;
+            insert_log_row(&pool, 1, 1, 1, "REQUEST", "failed", "2026-06-01 10:00:00").await;
+
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("alle Migrationen");
+
+            let value: i64 = sqlx::query_scalar("SELECT maybe_delivered FROM event_send_log")
+                .fetch_one(&pool)
+                .await
+                .expect("Spalte");
+            assert_eq!(value, 0);
+        });
     }
 }

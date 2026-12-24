@@ -185,8 +185,8 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 /// Per BEH01/BEH02 (.planning/todos/pending/59 + 60), guard reworked by
 /// INT-07 / D-08 / D-20:
 /// - **Guard (BEH01, INT-07):** Refuses the delete while the member has an open
-///   obligation in any event, i.e. for some event the LAST sent row of the pair
-///   (event, member) is a `REQUEST` (`LAST_SENT_IS_REQUEST_SQL`, D-05, variant 2:
+///   obligation in any event, i.e. for some event the member holds an invitation,
+///   sent or possibly delivered (D-22; `LAST_SENT_IS_REQUEST_SQL`, D-05, variant 2:
 ///   no membership clause, no time filter). This contains the old BEH01 case
 ///   (still enrolled, REQUEST sent) and the case the old guard missed: a member
 ///   already removed from the event whose CANCEL is still owed — the DELETE
@@ -1034,6 +1034,43 @@ mod tests {
                     .await
                     .expect("count");
             assert_eq!(ghosts, 0, "no blocker row for the deleted id may exist");
+        });
+    }
+
+    /// SEC-13 / D-22: Eine nur möglicherweise angekommene Einladung ist eine
+    /// offene Pflicht; das Mitglied darf nicht gelöscht werden.
+    #[test]
+    fn sec13_maybe_invitation_blocks_member_delete() {
+        tauri::async_runtime::block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query("INSERT INTO members (id, name, email) VALUES (1, 'Anna', 'a@x.de')")
+                .execute(&pool)
+                .await
+                .expect("member");
+            sqlx::query(
+                "INSERT INTO events (id, uid, title, start_at, end_at) VALUES \
+                 (1, 'uid-1', 'Test', '2026-08-01T18:00:00.000Z', '2026-08-01T20:00:00.000Z')",
+            )
+            .execute(&pool)
+            .await
+            .expect("event");
+            sqlx::query(
+                "INSERT INTO event_send_log \
+                 (event_id, member_id, method, status, maybe_delivered) \
+                 VALUES (1, 1, 'REQUEST', 'failed', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("log row");
+
+            let err = delete_member_inner(&pool, 1)
+                .await
+                .expect_err("offene Pflicht");
+
+            assert!(
+                err.to_string().contains("offene Einladungen"),
+                "unerwartet: {err}"
+            );
         });
     }
 }

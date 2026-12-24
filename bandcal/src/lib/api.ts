@@ -296,8 +296,9 @@ export interface EventSendStatus {
   recipients: RecipientStatus[];
   method: string | null; // 'REQUEST' | 'CANCEL' | null
   /**
-   * true = für den Termin existiert eine gesendete Einladung (REQUEST, status sent)
-   * an IRGENDEIN Mitglied, auch an später entfernte oder deaktivierte. Spiegelt die
+   * true = für den Termin existiert eine Einladung (REQUEST), die gesendet wurde oder
+   * möglicherweise angekommen ist (Sende-Zeitlimit, D-22), an IRGENDEIN Mitglied, auch an
+   * später entfernte oder deaktivierte. Spiegelt die
    * Bedingung der Absage-Wege (Sync-Nachholweg, Direktversand); `recipients` zeigt
    * dagegen nur aktuelle aktive Zugewiesene mit ihrer letzten Zeile.
    */
@@ -805,7 +806,7 @@ export const api = {
    * iCloud source. The events row stays as CANCELLED for audit trail.
    * Use this whenever event_send_log already has a REQUEST entry.
    */
-  cancelAndDeleteEvent: (id: number, reason?: string): Promise<void> =>
+  cancelAndDeleteEvent: (id: number, reason?: string): Promise<SendResult> =>
     invoke('cancel_and_delete_event', { id, reason: reason ?? null }),
 
   // CalDAV / iCloud commands
