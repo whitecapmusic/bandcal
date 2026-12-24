@@ -10,10 +10,8 @@ export function FactoryResetSection() {
   const [isResetting, setIsResetting] = useState(false);
   const [counts, setCounts] = useState<ResetCounts | null>(null);
   const [countsError, setCountsError] = useState<string | null>(null);
-  // D-15: only offered when a custom DB path is actually configured -- a
-  // failed lookup is not a blocker, the checkbox is simply not offered
-  // (conservative: nothing extra gets deleted without a known path).
-  const [customDbPath, setCustomDbPath] = useState<string | null>(null);
+  // D-15: default AUS, die eigene Datenbank außerhalb des App-Datenordners
+  // wird nur nach ausdrücklichem Klick gelöscht.
   const [deleteCustomDb, setDeleteCustomDb] = useState(false);
   // SEC-09/D-18: das Häkchen erscheint erst mit geladener Liste, damit niemand
   // Dateien löscht, die er nicht gesehen hat.
@@ -34,7 +32,6 @@ export function FactoryResetSection() {
       setCounts(null);
       setCountsError(null);
       setDeleteCustomDb(false);
-      setCustomDbPath(null);
       setResetFiles(null);
       setFilesError(null);
       setFatalError(null);
@@ -46,13 +43,6 @@ export function FactoryResetSection() {
         .catch((err) =>
           setCountsError(typeof err === 'string' ? err : 'Zähler konnten nicht geladen werden.'),
         );
-
-      api
-        .getDbPath()
-        .then((info) => {
-          if (info.isCustom) setCustomDbPath(info.path);
-        })
-        .catch(() => {});
 
       api
         .getResetFiles()
@@ -123,19 +113,26 @@ export function FactoryResetSection() {
   const canReset = confirmText === 'RESET' && !isResetting;
 
   const inDataDir = resetFiles?.customDbInDataDir ?? false;
-  // Die eigene Datenbank in Benutzung. `getDbPath` zählt nur, solange oder falls
-  // die Dateiliste fehlt.
-  const usedDbPath = resetFiles ? resetFiles.customDbPath : customDbPath;
-  const keptDbPath = inDataDir || deleteCustomDb ? null : usedDbPath;
+  // Die eigene Datenbank in Benutzung, falls sie den Reset übersteht. Ohne
+  // geladene Liste ist offen, ob sie im App-Datenordner liegt: dann wird nichts
+  // zugesagt.
+  const keptDbPath = inDataDir || deleteCustomDb ? null : (resetFiles?.customDbPath ?? null);
   // SEC-09/D-21: was nach dem Reset sicher noch da ist.
   const preservedDbPath = resetFiles?.fallbackDbPath ?? keptDbPath;
   // Die Zähler stammen aus der Datenbank in Benutzung; bleibt sie erhalten,
   // werden sie nicht gelöscht.
-  const countsHeading = !keptDbPath
-    ? 'Es werden gelöscht:'
-    : resetFiles
+  const countsHeading = !resetFiles
+    ? 'Inhalt der aktuellen Datenbank:'
+    : keptDbPath
       ? 'Nur mit dem Häkchen werden gelöscht:'
-      : 'In deiner eigenen Datenbank bleiben erhalten:';
+      : 'Es werden gelöscht:';
+  // CR-B1: verschwindet mit dem App-Datenordner, obwohl es erhalten scheinen
+  // könnte.
+  const previousDbPath = resetFiles?.previousDbPath ?? null;
+  const dataDirLosses = [
+    ...(previousDbPath ? [previousDbPath] : []),
+    ...(resetFiles?.dataDirBackups ?? []),
+  ];
 
   return (
     <>
@@ -321,13 +318,14 @@ export function FactoryResetSection() {
                   <div className="mt-4 text-xs">
                     <p className="text-red-400">{filesError}</p>
                     <p className="text-muted-foreground">
-                      Eine eigene Datenbank und ihre Sicherungen werden deshalb nicht gelöscht.
+                      Eine eigene Datenbank außerhalb des App-Datenordners und die Sicherungen
+                      daneben werden deshalb nicht gelöscht.
                     </p>
                   </div>
                 )}
                 {resetFiles?.customDbPath && inDataDir && (
                   <p className="mt-4 text-xs text-foreground break-all">
-                    {`Deine eigene Datenbank unter „${resetFiles.customDbPath}“ liegt im App-Datenordner und wird in jedem Fall gelöscht.`}
+                    {`Deine eigene Datenbank unter „${resetFiles.customDbPath}“ liegt im App-Datenordner und wird in jedem Fall gelöscht, die Sicherungen daneben ebenfalls.`}
                   </p>
                 )}
                 {resetFiles?.fallbackDbPath && (
@@ -370,16 +368,46 @@ export function FactoryResetSection() {
                       id="delete-custom-db-explainer"
                       className="text-xs text-muted-foreground ml-7"
                     >
-                      Standardmäßig bleiben Datenbank und Sicherungen erhalten — sie können auch von
-                      einem anderen Bandmitglied genutzt werden.
+                      Ohne Häkchen bleiben diese Datenbank und die Sicherungen daneben erhalten —
+                      sie können auch von einem anderen Bandmitglied genutzt werden.
                     </p>
                   </div>
                 )}
 
+                {/* CR-B1: der Hinweis steht auch da, wenn die Liste fehlt. */}
+                <div className="mt-4 text-xs text-foreground">
+                  {dataDirLosses.length > 0 && (
+                    <>
+                      <p className="font-medium">
+                        Im App-Datenordner werden in jedem Fall gelöscht:
+                      </p>
+                      <ul
+                        aria-label="Dateien im App-Datenordner"
+                        className={`my-1 font-mono break-all${
+                          dataDirLosses.length >= 8 ? ' max-h-32 overflow-y-auto' : ''
+                        }`}
+                      >
+                        {dataDirLosses.map((file) => (
+                          <li key={file}>{file}</li>
+                        ))}
+                      </ul>
+                    </>
+                  )}
+                  {previousDbPath && (
+                    <p className="mb-1 text-red-400 break-all">
+                      {`Die frühere Datenbank unter „${previousDbPath}“ ist gerade nicht in Benutzung, kann aber eigene Daten enthalten. Wenn du sie behalten willst, kopiere sie vorher in einen anderen Ordner.`}
+                    </p>
+                  )}
+                  <p>
+                    Der App-Datenordner wird beim Zurücksetzen immer gelöscht, samt automatischen
+                    Sicherungen und allem, was du selbst dort abgelegt hast.
+                  </p>
+                </div>
+
                 {/* D-20: gilt immer. */}
                 <p className="mt-4 text-xs text-muted-foreground">
-                  Datenbanken in früheren Ordnern und exportierte Sicherungen bleiben erhalten.
-                  BandCal kennt ihre Speicherorte nicht.
+                  Andere Datenbanken und exportierte Sicherungen außerhalb des App-Datenordners
+                  bleiben erhalten. BandCal kennt ihre Speicherorte nicht.
                 </p>
 
                 {/* Typed confirmation input */}

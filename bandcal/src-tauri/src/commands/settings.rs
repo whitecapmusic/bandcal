@@ -223,8 +223,76 @@ fn lies_within(path: &std::path::Path, dir: &std::path::Path) -> bool {
         .all(|d| parts.next().is_some_and(|p| fold(p) == fold(d)))
 }
 
+/// `true` für eine normale Datei. Einem Link wird nicht gefolgt: der Reset
+/// entfernt nur ihn, nicht sein Ziel.
+fn is_regular_file(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// CR-B1: Namen der Sicherungen, die BandCal selbst in den App-Datenordner
+/// legt: `bandcal.sqlite.bak-<ts>` und die Prä-0.4-Sicherung aus `db.rs`.
+fn data_dir_backup_names(data_dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut paths: Vec<std::path::PathBuf> = collect_backup_files(data_dir)?
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .collect();
+    let pre04 = data_dir
+        .join("bandcal.sqlite")
+        .with_extension("pre-0.4.bak.sqlite");
+    if is_regular_file(&pre04)? {
+        paths.push(pre04);
+    }
+    let mut names: Vec<String> = paths
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// Kern von `get_reset_files`, ohne `AppHandle`. Liest nur.
 pub(crate) fn reset_files_preview(
+    db_path: &std::path::Path,
+    fallback_from: Option<&std::path::Path>,
+    data_dir: &std::path::Path,
+) -> Result<ResetFiles> {
+    let unreadable = |e: std::io::Error| {
+        AppError::Other(format!(
+            "Der App-Datenordner konnte nicht gelesen werden: {}",
+            e
+        ))
+    };
+
+    // Im Ausweichmodus läuft BandCal auf der Standard-Datenbank. Aufgelöst
+    // verglichen: eine andere Schreibweise ist keine frühere Datenbank.
+    let default_db = data_dir.join("bandcal.sqlite");
+    let default_in_use = fallback_from.is_some()
+        || !is_custom_db_path(db_path, data_dir)
+        || matches!(
+            (
+                std::fs::canonicalize(db_path),
+                std::fs::canonicalize(&default_db)
+            ),
+            (Ok(used), Ok(default)) if used == default
+        );
+    let previous_db_path = (!default_in_use && is_regular_file(&default_db).map_err(unreadable)?)
+        .then(|| default_db.to_string_lossy().into_owned());
+
+    Ok(ResetFiles {
+        previous_db_path,
+        data_dir_backups: data_dir_backup_names(data_dir).map_err(unreadable)?,
+        ..custom_db_preview(db_path, fallback_from, data_dir)?
+    })
+}
+
+/// D-18/D-21: die Angaben zur eigenen Datenbank. Die Felder zum
+/// App-Datenordner füllt `reset_files_preview`.
+fn custom_db_preview(
     db_path: &std::path::Path,
     fallback_from: Option<&std::path::Path>,
     data_dir: &std::path::Path,
