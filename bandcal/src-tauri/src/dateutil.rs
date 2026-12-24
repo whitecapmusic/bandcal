@@ -157,12 +157,12 @@ pub fn resolve_tzid_in_source_zone(
     let berlin = chrono_tz::Europe::Berlin;
 
     let Ok(source_tz) = tzid.parse::<chrono_tz::Tz>() else {
-        // Der Name stammt aus dem Feed und kann beliebig lang sein.
-        let shown: String = tzid.chars().take(64).collect();
+        // Fürs Log nur die Länge: Der Name stammt aus dem Feed und kann frei
+        // benannt sein (SEC-08).
+        let chars = tzid.chars().count();
         log::warn!(
-            "Unbekannte TZID '{}' -- Fallback auf Berlin-Wallclock (evtl. Windows-Zeitzonenname \
-             statt IANA-Name, z.B. Outlook 'W. Europe Standard Time')",
-            shown
+            "Unbekannte TZID ({chars} Zeichen) -- Fallback auf Berlin-Wallclock (evtl. \
+             Windows-Zeitzonenname statt IANA-Name, z.B. Outlook 'W. Europe Standard Time')"
         );
         return berlin
             .from_local_datetime(&naive)

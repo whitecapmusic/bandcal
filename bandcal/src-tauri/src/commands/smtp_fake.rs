@@ -7,7 +7,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Verhalten des Servers gegenüber jeder Verbindung.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +22,13 @@ pub(crate) enum Mode {
     Reject(String),
     /// Beantwortet NOOP mit einem Fehler.
     RejectNoop,
+    /// Antwortet auf die Nachricht an eine Adresse aus `recipients` nie, mit
+    /// `late_reply` erst nach dieser Zeit. `reject` wird mit 550 abgelehnt.
+    Hang {
+        recipients: Vec<String>,
+        late_reply: Option<Duration>,
+        reject: Option<String>,
+    },
 }
 
 #[derive(Default)]
@@ -29,6 +36,8 @@ struct Record {
     connections: usize,
     first_connection: Option<Instant>,
     recipients: Vec<String>,
+    /// (Nummer der Verbindung, Adresse) je `RCPT TO`.
+    by_connection: Vec<(usize, String)>,
     messages: Vec<String>,
     /// Klone aller Sockets, damit `Drop` die lesenden Threads wecken kann.
     streams: Vec<TcpStream>,
@@ -49,7 +58,7 @@ impl SmtpFake {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                {
+                let connection = {
                     let mut r = shared.lock().unwrap();
                     if r.stopped {
                         break;
@@ -57,12 +66,13 @@ impl SmtpFake {
                     r.connections += 1;
                     r.first_connection.get_or_insert_with(Instant::now);
                     r.streams.push(stream.try_clone().expect("clone socket"));
-                }
+                    r.connections
+                };
                 let mode = mode.clone();
                 let record = Arc::clone(&shared);
                 std::thread::spawn(move || {
                     // Ein abgebrochener Socket beendet nur diese Verbindung.
-                    let _ = serve(stream, &mode, &record);
+                    let _ = serve(stream, connection, &mode, &record);
                 });
             }
         });
@@ -86,6 +96,11 @@ impl SmtpFake {
     /// Jede Adresse aus einem `RCPT TO`, auch abgelehnte.
     pub(crate) fn recipients(&self) -> Vec<String> {
         self.record.lock().unwrap().recipients.clone()
+    }
+
+    /// Wie [`Self::recipients`], dazu die Nummer der Verbindung.
+    pub(crate) fn recipients_by_connection(&self) -> Vec<(usize, String)> {
+        self.record.lock().unwrap().by_connection.clone()
     }
 
     /// Jede vollständig über `DATA` empfangene Nachricht.
@@ -119,7 +134,12 @@ fn stay_silent(reader: &mut impl BufRead) -> std::io::Result<()> {
     }
 }
 
-fn serve(stream: TcpStream, mode: &Mode, record: &Mutex<Record>) -> std::io::Result<()> {
+fn serve(
+    stream: TcpStream,
+    connection: usize,
+    mode: &Mode,
+    record: &Mutex<Record>,
+) -> std::io::Result<()> {
     let mut out = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     if *mode == Mode::SilentAfterConnect {
@@ -129,6 +149,7 @@ fn serve(stream: TcpStream, mode: &Mode, record: &Mutex<Record>) -> std::io::Res
     reply("220 fake ESMTP")?;
 
     let mut line = String::new();
+    let mut recipient = String::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -153,11 +174,20 @@ fn serve(stream: TcpStream, mode: &Mode, record: &Mutex<Record>) -> std::io::Res
                 .and_then(|(_, rest)| rest.split_once('>'))
                 .map_or("", |(address, _)| address)
                 .to_string();
-            record.lock().unwrap().recipients.push(address.clone());
+            {
+                let mut r = record.lock().unwrap();
+                r.recipients.push(address.clone());
+                r.by_connection.push((connection, address.clone()));
+            }
+            recipient.clone_from(&address);
             match mode {
                 Mode::Reject(rejected) if *rejected == address => {
                     reply(&format!("550 5.1.1 <{address}> unbekannt"))?
                 }
+                Mode::Hang {
+                    reject: Some(rejected),
+                    ..
+                } if *rejected == address => reply(&format!("550 5.1.1 <{address}> unbekannt"))?,
                 _ => reply("250 ok")?,
             }
         } else if upper == "DATA" {
@@ -177,6 +207,19 @@ fn serve(stream: TcpStream, mode: &Mode, record: &Mutex<Record>) -> std::io::Res
             record.lock().unwrap().messages.push(message);
             if *mode == Mode::SilentAfterData {
                 return stay_silent(&mut reader);
+            }
+            if let Mode::Hang {
+                recipients,
+                late_reply,
+                ..
+            } = mode
+            {
+                if recipients.contains(&recipient) {
+                    match late_reply {
+                        Some(delay) => std::thread::sleep(*delay),
+                        None => return stay_silent(&mut reader),
+                    }
+                }
             }
             reply("250 2.0.0 angenommen")?;
         } else if upper == "NOOP" && *mode == Mode::RejectNoop {
