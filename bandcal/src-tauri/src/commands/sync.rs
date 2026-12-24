@@ -785,9 +785,9 @@ EXISTS ( \
 /// NEUE Events: aktivierter Typ, NICHT CANCELLED, Ende in der Zukunft, noch kein
 /// erfolgreicher REQUEST-Versand im Event und der Termin schuldet eine Mail
 /// (`active_event_owes_mail_sql`, D-09 pro Mitglied statt eventweit; G-09-1:
-/// dieselbe Definition wie die Statusanzeige). Ohne gesendeten REQUEST kann keine
-/// CANCEL-Pflicht offen sein, "schuldet" heisst hier also: ein ausstehendes
-/// Mitglied. Berlin-kanonisches "jetzt" (IN-01): die
+/// dieselbe Definition wie die Statusanzeige). "Schuldet" heisst hier: ein
+/// ausstehendes Mitglied, oder eine Absage an ein ausgetragenes Mitglied, dessen
+/// Einladung nur moeglicherweise ankam (D-22). Berlin-kanonisches "jetzt" (IN-01): die
 /// SQLite-Uhrzeitfunktion lieferte UTC mit Leerzeichen und sortierte am selben
 /// Tag falsch gegen `end_at`.
 pub(crate) async fn select_new_mail_event_ids(
@@ -832,8 +832,8 @@ pub(crate) async fn select_new_mail_event_ids_at(
 /// (`active_event_owes_mail_sql`, G-09-1: dieselbe Definition wie die
 /// Statusanzeige): ein ausstehendes Mitglied (D-09: auch nachtraeglich
 /// Zugeordnete und frueher gescheiterte Empfaenger) ODER eine offene CANCEL-Pflicht
-/// (D-07, D-05: die letzte gesendete Zeile eines Mitglieds ist ein REQUEST und das
-/// Mitglied ist nicht mehr zugeordnet; so wird auch das Austragen des letzten
+/// (D-07, D-05: ein Mitglied haelt eine Einladung (`LAST_SENT_IS_REQUEST_SQL`) und
+/// ist nicht mehr zugeordnet; so wird auch das Austragen des letzten
 /// Mitglieds ausgeloest). Kein Rollen-/Aktiv-Filter auf der Pflicht, der
 /// Versandkern filtert Ausgetragene ebenfalls nicht. Berlin-kanonisches "jetzt".
 pub(crate) async fn select_updated_mail_event_ids(
@@ -874,7 +874,7 @@ pub(crate) async fn select_updated_mail_event_ids_at(
 
 /// CANCELLED Events aktivierter Typen, die noch eine CANCEL-Mail schulden
 /// (INT-08 / D-19). Pro Mitglied: gewaehlt wird ein Termin, wenn fuer mindestens
-/// ein Nicht-Manager-Mitglied die letzte gesendete Zeile ein REQUEST ist
+/// ein Nicht-Manager-Mitglied eine Einladung haelt (`LAST_SENT_IS_REQUEST_SQL`)
 /// (`cancelled_event_owes_cancel_sql`, dieselbe Definition wie die
 /// Statusanzeige). Ein teilweise gescheitertes CANCEL bleibt damit bis zum
 /// letzten Empfaenger gewaehlt; kein Sequenzvergleich, kein JOIN auf
@@ -1107,7 +1107,7 @@ mod tests {
                 "{entry}"
             );
             let partition = core.rfind("partition_recipients(").expect("recipients");
-            let send = core.find(".send(email)").expect("SMTP send");
+            let send = core.find(".send_tracked(email)").expect("SMTP send");
             assert!(partition < at, "{entry}: Marker nach den Empfaengern");
             assert!(at < send, "{entry}: Marker vor dem ersten Versand");
         }

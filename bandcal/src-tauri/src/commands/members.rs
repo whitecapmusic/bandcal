@@ -185,8 +185,8 @@ pub async fn delete_member(state: State<'_, AppState>, id: i64) -> Result<()> {
 /// Per BEH01/BEH02 (.planning/todos/pending/59 + 60), guard reworked by
 /// INT-07 / D-08 / D-20:
 /// - **Guard (BEH01, INT-07):** Refuses the delete while the member has an open
-///   obligation in any event, i.e. for some event the LAST sent row of the pair
-///   (event, member) is a `REQUEST` (`LAST_SENT_IS_REQUEST_SQL`, D-05, variant 2:
+///   obligation in any event, i.e. for some event the member holds an invitation,
+///   sent or possibly delivered (D-22; `LAST_SENT_IS_REQUEST_SQL`, D-05, variant 2:
 ///   no membership clause, no time filter). This contains the old BEH01 case
 ///   (still enrolled, REQUEST sent) and the case the old guard missed: a member
 ///   already removed from the event whose CANCEL is still owed — the DELETE
