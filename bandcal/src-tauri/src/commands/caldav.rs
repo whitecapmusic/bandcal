@@ -21528,6 +21528,13 @@ mod tests {
         seed_pushed_event(pool, 20, &format!("{}/cal/uid-20.ics", fake.base_url())).await;
         int11_seed_own_rows(pool, fake).await;
         int03_seed_tombstone(pool, "src-t", "/cal/src-t.ics").await;
+        // Eine geänderte Quelle im Sync-Fenster: Liefe Apply, änderten sich
+        // Titel und SEQUENCE des Termins.
+        let soon = chrono::Utc::now() + chrono::Duration::days(30);
+        let (start, end) = (berlin(soon), berlin(soon + chrono::Duration::hours(2)));
+        insert_event(pool, 30, "CONFIRMED", "Alt", &start, &end, 0).await;
+        insert_icloud(pool, 30, "uid-neu", "Neu", &start, &end, "etag-neu").await;
+        insert_forward(pool, 30, 30, "Alt", &start, &end, "etag-alt", false).await;
         for sql in [
             "INSERT INTO icloud_event_forwards_detached \
              (icloud_uid, bandcal_event_id, detached_at) VALUES ('uid-d', 20, datetime('now'))",
