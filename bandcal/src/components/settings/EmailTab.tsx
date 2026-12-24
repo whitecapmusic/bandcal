@@ -5,6 +5,7 @@ import { Settings, api, type SmtpChange, type SmtpEncryption } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSettings } from '@/hooks/useSettings';
 import { settingsPatchFor } from '@/lib/settingsPatch';
+import { untrustedHosts } from '@/lib/untrustedHosts';
 import { SettingsField } from './SettingsField';
 import { ServerConfirmBox } from './ServerConfirmBox';
 import { smtpPresets } from './SmtpPresets';
@@ -41,6 +42,30 @@ function serverValues(settings: Settings): SmtpServerValues {
   };
 }
 
+/** Schreibweisen desselben Hosts zusammenfassen (Großschreibung, Punycode, Schlusspunkt). */
+function normalizedHost(host: string): string {
+  let name = host.trim().toLowerCase();
+  // IPv6 mit und ohne Klammern ist derselbe Host.
+  if (name.includes(':') && !name.startsWith('[')) name = `[${name}]`;
+  try {
+    name = new URL(`http://${name}`).hostname;
+  } catch {
+    // Ungültige Eingabe: Text vergleichen.
+  }
+  return name.replace(/\.+$/, '');
+}
+
+/** D-25: merkt geladene, nicht bestätigte Mailserver. */
+function rememberUntrusted(settings: Settings) {
+  if (settings.smtp_server.state !== 'unconfirmed') return;
+  for (const host of [settings.smtp_host, settings.smtp_server.host]) {
+    const name = normalizedHost(host);
+    if (name) untrustedHosts.smtp.add(name);
+  }
+}
+
+const KEYS = ['host', 'port', 'encryption'] as const;
+
 function sameServer(a: SmtpServerValues, b: SmtpServerValues): boolean {
   return a.host === b.host && a.port === b.port && a.encryption === b.encryption;
 }
@@ -65,31 +90,41 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   // Local mirror of SMTP fields — updated by preset selection and onValueChange callbacks.
   // D-25: die Refs tragen den sichtbaren Stand (current) und den zuletzt geladenen oder
   // gespeicherten (base). Gesendet wird immer der sichtbare.
-  const [shown, setShown] = useState(() => serverValues(settings));
+  const [shown, setShown] = useState(() => {
+    rememberUntrusted(settings);
+    return serverValues(settings);
+  });
   const { host: smtpHost, port: smtpPort, encryption: smtpEncryption } = shown;
   const currentRef = useRef(shown);
   const baseRef = useRef(shown);
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  // Nur echte Eingabe, Anbieter- oder Verschlüsselungswahl setzt den Merker.
+  const dirtyRef = useRef({ host: false, port: false, encryption: false });
+  const loadCountRef = useRef(0);
+  // Zählt gelungene Saves; die Felder verwerfen dann ihre alte Fehlermeldung.
+  const [savedCount, setSavedCount] = useState(0);
   // Gewählter Anbieter, dessen Speichern noch nicht gelungen ist.
   const pendingPresetRef = useRef<SmtpServerValues | null>(null);
 
   function show(patch: Partial<SmtpServerValues>) {
+    for (const key of KEYS) if (key in patch) dirtyRef.current[key] = true;
     currentRef.current = { ...currentRef.current, ...patch };
     setShown(currentRef.current);
   }
 
   // Neu geladene Werte erscheinen je Feld, außer dort steht eine ungespeicherte Eingabe.
   useEffect(() => {
+    loadCountRef.current += 1;
+    rememberUntrusted(settings);
     const loaded = serverValues(settings);
-    const current = currentRef.current;
-    const base = baseRef.current;
-    currentRef.current = {
-      host: current.host === base.host ? loaded.host : current.host,
-      port: current.port === base.port ? loaded.port : current.port,
-      encryption: current.encryption === base.encryption ? loaded.encryption : current.encryption,
-    };
+    const next = { ...currentRef.current };
+    for (const key of KEYS) {
+      if (next[key] === loaded[key]) dirtyRef.current[key] = false;
+      if (!dirtyRef.current[key]) next[key] = loaded[key];
+    }
+    currentRef.current = next;
     baseRef.current = loaded;
-    setShown(currentRef.current);
+    setShown(next);
   }, [settings]);
   // Track user/password to determine if test button should be enabled.
   // M-15: the plaintext password is no longer sent with settings; start empty
@@ -157,25 +192,34 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   /** `false`: nichts zu speichern. */
   async function persistServer(values: SmtpServerValues, trigger: SmtpChange): Promise<boolean> {
     const base = baseRef.current;
+    const edited = (key: (typeof KEYS)[number]) =>
+      dirtyRef.current[key] && values[key] !== base[key];
     // Ohne echte Änderung nichts senden: sonst bestätigte ein Fokuswechsel fremde Werte.
-    if (trigger !== 'preset' && sameServer(values, base)) return false;
+    if (trigger !== 'preset' && !KEYS.some(edited)) return false;
 
     const pending = pendingPresetRef.current;
     let changed: SmtpChange = trigger;
     if (trigger !== 'preset') {
       if (pending && sameServer(values, pending)) changed = 'preset';
-      else if (values.host !== base.host) changed = 'host';
-      else if (trigger === 'host') changed = values.port !== base.port ? 'port' : 'encryption';
+      else if (edited('host')) {
+        // D-25: ein unbestätigt geladener Host wird durch Zurücktippen nicht zur Wahl.
+        changed = untrustedHosts.smtp.has(normalizedHost(values.host)) ? 'port' : 'host';
+      } else if (trigger === 'host') changed = edited('port') ? 'port' : 'encryption';
     }
 
+    const loads = loadCountRef.current;
     await api.saveSmtpServer(
       values.host,
       values.port,
       values.encryption as SmtpEncryption,
       changed,
     );
-    baseRef.current = values;
+    for (const key of KEYS) {
+      if (currentRef.current[key] === values[key]) dirtyRef.current[key] = false;
+    }
+    if (loadCountRef.current === loads) baseRef.current = values;
     pendingPresetRef.current = null;
+    setSavedCount((n) => n + 1);
     void refreshBoth();
     return true;
   }
@@ -216,7 +260,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   async function handleEncryptionChange(enc: string) {
     // Auto-suggest port based on encryption
     const port = enc === 'SSL' ? '465' : enc === 'STARTTLS' ? '587' : currentRef.current.port;
-    show({ encryption: enc, port });
+    show(port === currentRef.current.port ? { encryption: enc } : { encryption: enc, port });
     try {
       await saveServer('encryption');
     } catch (err) {
@@ -245,6 +289,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   async function handleConfirmServer() {
     try {
       await api.confirmSmtpServer(server.host, server.port, server.encryption);
+      untrustedHosts.smtp.delete(normalizedHost(server.host));
+      untrustedHosts.smtp.delete(normalizedHost(settings.smtp_host));
     } catch (err) {
       showApiError(err, 'Server konnte nicht bestätigt werden');
     }
@@ -301,6 +347,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
         friendly = raw;
       }
       setTestStatus({ phase: 'error', message: friendly });
+      // Lehnt das Backend den Server ab, erscheint so sofort der Kasten.
+      void refreshBoth();
     }
   }
 
@@ -395,6 +443,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             placeholder="z.B. smtp.gmail.com"
             onValueChange={(host) => show({ host })}
             save={() => saveServer('host')}
+            resetErrorKey={savedCount}
           />
 
           {/* Encryption */}
@@ -421,6 +470,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             placeholder="587"
             onValueChange={(port) => show({ port })}
             save={() => saveServer('port')}
+            resetErrorKey={savedCount}
           />
 
           {/* SMTP User */}

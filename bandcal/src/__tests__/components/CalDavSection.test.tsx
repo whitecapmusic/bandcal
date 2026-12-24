@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { toast } from 'sonner';
 import { CalDavSection } from '@/components/settings/CalDavSection';
+import { resetUntrustedHosts } from '@/lib/untrustedHosts';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { CalendarInfo, Settings } from '@/lib/api';
 
@@ -509,6 +510,7 @@ describe('CalDavSection: Server bestätigen', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetUntrustedHosts();
     mockRevealPassword.mockResolvedValue('app-specific-password');
     mockTestCaldavConnection.mockResolvedValue([testCalendar]);
     mockConfirmCaldavServer.mockResolvedValue(undefined);
@@ -656,6 +658,102 @@ describe('CalDavSection: Server bestätigen', () => {
 
     typeUrl('https://eigen.example/');
     act(() => urlField().blur());
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect(mockRefreshSettings).toHaveBeenCalled();
+  });
+
+  const labelled = () =>
+    screen.queryByRole('button', { name: 'Server bestätigen und Verbindung testen' });
+  const withUrl = (caldav_url: string): Settings => ({ ...form, caldav_url });
+
+  function save() {
+    act(() => urlField().blur());
+  }
+
+  function expectUnseenBlocked(origin = ENTERED) {
+    expect(box()).toHaveTextContent(origin);
+    expect(labelled()).toBeInTheDocument();
+  }
+
+  it.each([
+    ['Zeichen tippen und löschen', FULL_URL, [`${FULL_URL}x`, FULL_URL]],
+    ['nur „/“ anhängen', ENTERED, [`${ENTERED}/`]],
+    ['Pfad anhängen', FULL_URL, [`${FULL_URL}mehr/`]],
+    [
+      'iCloud als Benutzerangabe',
+      'https://caldav.icloud.com@dav.fremd.example/',
+      ['https://caldav.icloud.com@dav.fremd.example/pfad'],
+    ],
+    ['anderer Port', FULL_URL, ['https://dav.fremd.example:8443/']],
+    ['Punkt und Großschreibung', FULL_URL, ['https://DAV.Fremd.example./']],
+  ])('die geladene Adresse wird durch %s nicht zur eigenen', (_name, loaded, typed) => {
+    render(<CalDavSection settings={withUrl(loaded)} onRefresh={vi.fn()} />);
+    for (const value of typed) typeUrl(value);
+    expect(box()).toHaveTextContent(/dav\.fremd\.example/i);
+    expect(labelled()).toBeInTheDocument();
+  });
+
+  it('andere Adresse tippen ist frei, zurück zur geladenen bringt den Kasten wieder', () => {
+    render(<CalDavSection settings={form} onRefresh={vi.fn()} />);
+    typeUrl('https://eigen.example/');
+    expect(box()).not.toBeInTheDocument();
+    expect(labelled()).not.toBeInTheDocument();
+    typeUrl(`${ENTERED}/`);
+    expectUnseenBlocked();
+  });
+
+  it('Speichern dazwischen wäscht die geladene Adresse nicht', async () => {
+    const view = render(<CalDavSection settings={form} onRefresh={vi.fn()} />);
+    typeUrl('https://dav.fremd.exampl/');
+    save();
+    await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalled());
+    view.rerender(
+      <CalDavSection settings={withUrl('https://dav.fremd.exampl/')} onRefresh={vi.fn()} />,
+    );
+    typeUrl(`${ENTERED}/`);
+    expectUnseenBlocked();
+  });
+
+  it('ein Reiterwechsel dazwischen wäscht die geladene Adresse nicht', () => {
+    const first = render(<CalDavSection settings={form} onRefresh={vi.fn()} />);
+    first.unmount();
+    render(<CalDavSection settings={withUrl('https://dav.fremd.exampl/')} onRefresh={vi.fn()} />);
+    typeUrl(`${ENTERED}/`);
+    expectUnseenBlocked();
+  });
+
+  it('bringt ein Nachladen eine andere Adresse, bleibt die Eingabe und die alte gesperrt', () => {
+    const view = render(<CalDavSection settings={form} onRefresh={vi.fn()} />);
+    typeUrl(`${ENTERED}/pfad`);
+    view.rerender(
+      <CalDavSection settings={withUrl('https://anders.example/')} onRefresh={vi.fn()} />,
+    );
+    expect(urlField()).toHaveValue(`${ENTERED}/pfad`);
+    expectUnseenBlocked();
+
+    typeUrl('https://anders.example/x');
+    expectUnseenBlocked('https://anders.example');
+  });
+
+  it.each(['dav.eigen.example', 'http://eigen.example/', 'kein server'])(
+    'nicht lesbare oder unverschlüsselte Eingabe „%s“ übergibt nie true',
+    async (value) => {
+      render(<CalDavSection settings={form} onRefresh={vi.fn()} />);
+      typeUrl(value);
+      await clickTest();
+      expect(mockTestCaldavConnection.mock.calls[0][3]).toBe(false);
+    },
+  );
+
+  it.each([
+    ['Verbindung testen', { ...form, caldav_url: '' }],
+    ['Kalender wechseln', connected],
+    ['Kalender auswählen', connected],
+  ])('gescheitertes „%s“ lädt die Einstellungen neu', async (name, settings) => {
+    mockTestCaldavConnection.mockRejectedValue('nicht bestätigt');
+    const onRefresh = vi.fn();
+    render(<CalDavSection settings={settings} onRefresh={onRefresh} />);
+    fireEvent.click(screen.getByRole('button', { name }));
     await waitFor(() => expect(onRefresh).toHaveBeenCalled());
     expect(mockRefreshSettings).toHaveBeenCalled();
   });

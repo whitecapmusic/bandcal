@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { EmailTab } from '@/components/settings/EmailTab';
+import { resetUntrustedHosts } from '@/lib/untrustedHosts';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { Settings } from '@/lib/api';
 
@@ -207,6 +208,7 @@ describe('EmailTab: Mailserver speichern und bestätigen', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetUntrustedHosts();
     mockSaveSmtpServer.mockResolvedValue(undefined);
     mockConfirmSmtpServer.mockResolvedValue(undefined);
     mockUpdateSetting.mockResolvedValue(undefined);
@@ -426,6 +428,74 @@ describe('EmailTab: Mailserver speichern und bestätigen', () => {
 
     view.rerender(tab({ ...mockSettings, smtp_host: 'danach.example' }));
     expect(host()).toHaveValue('danach.example');
+  });
+
+  it('Nachladen während eines Saves: bloßes Verlassen sendet den neuen Host nicht', async () => {
+    let finish: () => void = () => {};
+    mockSaveSmtpServer.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    const view = render(tab({ ...mockSettings }));
+    edit(port(), '2525');
+    await calls(1);
+    view.rerender(tab(foreign()));
+    await act(() => Promise.resolve(finish()));
+
+    for (const field of [host(), port()]) {
+      act(() => field.focus());
+      leave(field);
+    }
+    await act(() => Promise.resolve());
+    expect(mockSaveSmtpServer).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['direkt', false],
+    ['nach einem Reiterwechsel', true],
+  ])(
+    'zurückgetippter unbestätigter Host wird nie als „host“ gesendet (%s)',
+    async (_n, remount) => {
+      let view = render(tab(foreign()));
+      edit(host(), 'mail.fremd.exampl');
+      await calls(1);
+      if (remount) {
+        view.unmount();
+        view = render(tab({ ...mockSettings, smtp_host: 'mail.fremd.exampl' }));
+      }
+      edit(host(), 'MAIL.Fremd.example.');
+      await calls(2);
+      expect(mockSaveSmtpServer.mock.calls[1][3]).toBe('port');
+    },
+  );
+
+  it('erkennt eine IPv6-Adresse auch in anderer Schreibweise wieder', async () => {
+    const loaded = foreign({ host: '::1' });
+    render(tab({ ...loaded, smtp_host: '::1' }));
+    edit(host(), '::2');
+    await calls(1);
+    edit(host(), '[0:0:0:0:0:0:0:1]');
+    await calls(2);
+    expect(mockSaveSmtpServer.mock.calls[1][3]).toBe('port');
+  });
+
+  it('der Portfehler am Host-Feld verschwindet nach korrigiertem Port', async () => {
+    mockSaveSmtpServer.mockRejectedValueOnce('Ungültiger SMTP-Port');
+    render(tab());
+    edit(host(), 'smtp.neu.de');
+    expect(await screen.findByText('Ungültiger SMTP-Port')).toBeInTheDocument();
+
+    edit(port(), '2525');
+    await calls(2);
+    await waitFor(() => expect(screen.queryByText('Ungültiger SMTP-Port')).not.toBeInTheDocument());
+  });
+
+  it('gescheiterte Test-E-Mail lädt die Einstellungen neu', async () => {
+    mockSendTestEmail.mockRejectedValue('nicht bestätigt');
+    const refresh = vi.fn();
+    render(tab(mockSettings, refresh));
+    fireEvent.click(testButton());
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    expect(mockRefreshSettings).toHaveBeenCalled();
   });
 
   it('Passwort speichern ruft weder saveSmtpServer noch eine Bestätigung auf', async () => {

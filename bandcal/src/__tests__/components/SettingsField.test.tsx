@@ -71,6 +71,42 @@ describe('SettingsField: Nachladen', () => {
     expect(mockUpdateSetting).toHaveBeenLastCalledWith('band_name', 'Getippt');
   });
 
+  // Sonst zeigte das Feld einen anderen Wert, als die Elternkomponente sendet.
+  it('mit eigener save-Funktion folgt das Feld dem Wert auch im Fokus', () => {
+    const field_ = (value: string) => (
+      <SettingsField
+        label="Host"
+        settingsKey="smtp_host"
+        value={value}
+        onValueChange={() => {}}
+        save={() => Promise.resolve(false)}
+      />
+    );
+    const view = render(field_('alt'));
+    act(() => field('Host').focus());
+    fireEvent.change(field('Host'), { target: { value: 'getippt' } });
+    view.rerender(field_('geladen'));
+    expect(field('Host')).toHaveValue('geladen');
+  });
+
+  it('nach einem Save mit Nachladen dazwischen wird nicht erneut gespeichert', async () => {
+    let finish: () => void = () => {};
+    mockUpdateSetting.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    const view = render(name('Alt'));
+    act(() => field('Bandname').focus());
+    fireEvent.change(field('Bandname'), { target: { value: 'Getippt' } });
+    act(() => field('Bandname').blur());
+    view.rerender(name('Fremd'));
+    await act(() => Promise.resolve(finish()));
+
+    act(() => field('Bandname').focus());
+    act(() => field('Bandname').blur());
+    await act(() => Promise.resolve());
+    expect(mockUpdateSetting).toHaveBeenCalledTimes(1);
+  });
+
   it('ohne ungespeicherte Eingabe erscheint der neue Wert, auch im fokussierten Feld', () => {
     const view = render(name('Alt'));
     view.rerender(name('Neu'));
