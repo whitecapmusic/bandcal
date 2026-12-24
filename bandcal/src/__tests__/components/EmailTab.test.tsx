@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { EmailTab } from '@/components/settings/EmailTab';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
+import type { Settings } from '@/lib/api';
 
 // AUD-017: EmailTab must patch the global SettingsContext directly after a
 // successful api.updateSetting call so Header.tsx's autoSendEnabled-Memo does
@@ -10,6 +11,9 @@ import { mockSettings } from '@/__tests__/fixtures/fixtures';
 const mockUpdateSetting = vi.fn();
 const mockSendTestEmail = vi.fn();
 const mockApplyLocalSettingsPatch = vi.fn();
+const mockRefreshSettings = vi.fn();
+const mockSaveSmtpServer = vi.fn();
+const mockConfirmSmtpServer = vi.fn();
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -19,12 +23,17 @@ vi.mock('@/lib/api', async (importOriginal) => {
       ...original.api,
       updateSetting: (...args: unknown[]) => mockUpdateSetting(...args) as Promise<unknown>,
       sendTestEmail: (...args: unknown[]) => mockSendTestEmail(...args) as Promise<unknown>,
+      saveSmtpServer: (...args: unknown[]) => mockSaveSmtpServer(...args) as Promise<unknown>,
+      confirmSmtpServer: (...args: unknown[]) => mockConfirmSmtpServer(...args) as Promise<unknown>,
     },
   };
 });
 
 vi.mock('@/hooks/useSettings', () => ({
-  useSettings: () => ({ applyLocalSettingsPatch: mockApplyLocalSettingsPatch }),
+  useSettings: () => ({
+    applyLocalSettingsPatch: mockApplyLocalSettingsPatch,
+    refreshSettings: mockRefreshSettings,
+  }),
 }));
 
 // Radix-Select ist in jsdom nicht stabil bedienbar: native Elemente stattdessen.
@@ -131,54 +140,6 @@ describe('EmailTab', () => {
       mockUpdateSetting.mockImplementation((key: string) =>
         key === failingKey ? Promise.reject(new Error('Fehler')) : Promise.resolve(undefined),
       );
-    const selects = () => screen.getAllByRole('combobox');
-
-    it('Preset T-Online patcht smtp_host, smtp_port (Zahl) und smtp_encryption', async () => {
-      render(<EmailTab settings={mockSettings} refresh={vi.fn()} />);
-      fireEvent.change(selects()[0], { target: { value: 'T-Online' } });
-
-      await waitFor(() => expect(mockApplyLocalSettingsPatch).toHaveBeenCalledTimes(3));
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({
-        smtp_host: 'securesmtp.t-online.de',
-      });
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({ smtp_port: 465 });
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({ smtp_encryption: 'SSL' });
-    });
-
-    it('Preset: abgelehnter smtp_port-Save wird nicht gepatcht, Host und Verschlüsselung schon', async () => {
-      failOnly('smtp_port');
-      render(<EmailTab settings={mockSettings} refresh={vi.fn()} />);
-      fireEvent.change(selects()[0], { target: { value: 'T-Online' } });
-
-      await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalledTimes(3));
-      await waitFor(() => expect(mockApplyLocalSettingsPatch).toHaveBeenCalledTimes(2));
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({
-        smtp_host: 'securesmtp.t-online.de',
-      });
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({ smtp_encryption: 'SSL' });
-      expect(patchedKeys()).not.toContain('smtp_port');
-    });
-
-    it('Verschlüsselung SSL patcht smtp_encryption und den vorgeschlagenen smtp_port', async () => {
-      render(<EmailTab settings={mockSettings} refresh={vi.fn()} />);
-      fireEvent.change(selects()[1], { target: { value: 'SSL' } });
-
-      await waitFor(() => expect(mockApplyLocalSettingsPatch).toHaveBeenCalledTimes(2));
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({ smtp_encryption: 'SSL' });
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({ smtp_port: 465 });
-    });
-
-    it('Verschlüsselung: abgelehnter smtp_encryption-Save wird nicht gepatcht, nur der Port', async () => {
-      failOnly('smtp_encryption');
-      render(<EmailTab settings={mockSettings} refresh={vi.fn()} />);
-      fireEvent.change(selects()[1], { target: { value: 'SSL' } });
-
-      await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalledTimes(2));
-      await waitFor(() => expect(mockApplyLocalSettingsPatch).toHaveBeenCalledTimes(1));
-      expect(mockApplyLocalSettingsPatch).toHaveBeenCalledWith({ smtp_port: 465 });
-      expect(patchedKeys()).not.toContain('smtp_encryption');
-    });
-
     it('Testmail patcht smtp_last_test_at (String) und smtp_last_test_ok: 1', async () => {
       mockSendTestEmail.mockResolvedValue('Gesendet');
       render(<EmailTab settings={mockSettings} refresh={vi.fn()} />);
@@ -201,5 +162,263 @@ describe('EmailTab', () => {
       await waitFor(() => expect(mockApplyLocalSettingsPatch).toHaveBeenCalledTimes(1));
       expect(patchedKeys()).toEqual(['smtp_last_test_at']);
     });
+  });
+});
+
+// D-25 (Plan 11-17): Host, Port und Verschlüsselung werden gemeinsam gespeichert.
+describe('EmailTab: Mailserver speichern und bestätigen', () => {
+  const HOST = 'smtp.testband.de';
+  const selects = () => screen.getAllByRole('combobox');
+  const host = () => screen.getByLabelText('SMTP-Host');
+  const port = () => screen.getByLabelText('Port');
+  const box = () => screen.queryByRole('group', { name: 'Server noch nicht bestätigt' });
+  const confirmButton = () => screen.queryByRole('button', { name: 'Server bestätigen' });
+  const testButton = () => screen.getByRole('button', { name: /Test-E-Mail senden/ });
+
+  function type(el: HTMLElement, value: string) {
+    act(() => el.focus());
+    fireEvent.change(el, { target: { value } });
+  }
+  function leave(el: HTMLElement) {
+    act(() => el.blur());
+  }
+  function edit(el: HTMLElement, value: string) {
+    type(el, value);
+    leave(el);
+  }
+
+  const foreign = (patch: Partial<Settings['smtp_server']> = {}): Settings => ({
+    ...mockSettings,
+    smtp_host: 'mail.fremd.example',
+    smtp_server: {
+      state: 'unconfirmed',
+      host: 'mail.fremd.example',
+      port: 587,
+      encryption: 'STARTTLS',
+      host_valid: true,
+      session_only: false,
+      ...patch,
+    },
+  });
+
+  const tab = (settings: Settings = mockSettings, refresh = vi.fn()) => (
+    <EmailTab settings={settings} refresh={refresh} />
+  );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockSaveSmtpServer.mockResolvedValue(undefined);
+    mockConfirmSmtpServer.mockResolvedValue(undefined);
+    mockUpdateSetting.mockResolvedValue(undefined);
+  });
+
+  async function calls(n: number) {
+    await waitFor(() => expect(mockSaveSmtpServer).toHaveBeenCalledTimes(n));
+    await act(() => Promise.resolve());
+  }
+
+  it('Host verlassen sendet alle drei Werte als „host“ und frischt beide Stände auf', async () => {
+    const refresh = vi.fn();
+    render(tab(mockSettings, refresh));
+    edit(host(), 'smtp.neu.de');
+
+    await calls(1);
+    expect(mockSaveSmtpServer).toHaveBeenCalledWith('smtp.neu.de', '587', 'STARTTLS', 'host');
+    expect(mockUpdateSetting).not.toHaveBeenCalled();
+    expect(mockRefreshSettings).toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalled();
+  });
+
+  it('Port und Verschlüsselung senden das passende changed', async () => {
+    render(tab());
+    edit(port(), '2525');
+    await calls(1);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith(HOST, '2525', 'STARTTLS', 'port');
+
+    fireEvent.change(selects()[1], { target: { value: 'SSL' } });
+    await calls(2);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith(HOST, '465', 'SSL', 'encryption');
+    expect(mockUpdateSetting).not.toHaveBeenCalled();
+  });
+
+  it('Anbieterwahl sendet die Preset-Werte als „preset“, „Benutzerdefiniert“ nichts', async () => {
+    render(tab());
+    fireEvent.change(selects()[0], { target: { value: 'T-Online' } });
+    await calls(1);
+    expect(mockSaveSmtpServer).toHaveBeenCalledWith(
+      'securesmtp.t-online.de',
+      '465',
+      'SSL',
+      'preset',
+    );
+
+    fireEvent.change(selects()[0], { target: { value: 'Benutzerdefiniert' } });
+    await act(() => Promise.resolve());
+    expect(mockSaveSmtpServer).toHaveBeenCalledTimes(1);
+    expect(mockUpdateSetting).not.toHaveBeenCalled();
+  });
+
+  it('bloßer Fokuswechsel speichert nichts', async () => {
+    render(tab(foreign()));
+    act(() => host().focus());
+    leave(host());
+    act(() => port().focus());
+    leave(port());
+    await act(() => Promise.resolve());
+    expect(mockSaveSmtpServer).not.toHaveBeenCalled();
+  });
+
+  it('gescheitert: Text bleibt, nichts gilt als gespeichert, weiter „host“', async () => {
+    mockSaveSmtpServer.mockRejectedValue(
+      'Ungültiger SMTP-Port: 0 muss zwischen 1 und 65535 liegen',
+    );
+    render(tab());
+    edit(host(), 'smtp.neu.de');
+
+    expect(await screen.findByText(/Ungültiger SMTP-Port/)).toBeInTheDocument();
+    expect(host()).toHaveValue('smtp.neu.de');
+    expect(mockRefreshSettings).not.toHaveBeenCalled();
+    expect(mockApplyLocalSettingsPatch).not.toHaveBeenCalled();
+
+    mockSaveSmtpServer.mockResolvedValue(undefined);
+    edit(port(), '2525');
+    await calls(2);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith('smtp.neu.de', '2525', 'STARTTLS', 'host');
+
+    // Der Port-Save hat den Host mitgenommen: Verlassen des Host-Felds sendet nichts mehr.
+    act(() => host().focus());
+    leave(host());
+    await act(() => Promise.resolve());
+    expect(mockSaveSmtpServer).toHaveBeenCalledTimes(2);
+  });
+
+  it('gescheiterte Anbieterwahl lässt sich wiederholen und bleibt „preset“', async () => {
+    mockSaveSmtpServer.mockRejectedValueOnce('Datenbank gesperrt');
+    render(tab());
+    fireEvent.change(selects()[0], { target: { value: 'T-Online' } });
+    await calls(1);
+    expect(selects()[0]).toHaveValue('Benutzerdefiniert');
+    expect(mockRefreshSettings).not.toHaveBeenCalled();
+
+    fireEvent.change(selects()[0], { target: { value: 'T-Online' } });
+    await calls(2);
+    expect(mockSaveSmtpServer.mock.calls[1][3]).toBe('preset');
+  });
+
+  it('nach gescheiterter Anbieterwahl und geändertem Port gilt „host“', async () => {
+    mockSaveSmtpServer.mockRejectedValueOnce('Datenbank gesperrt');
+    render(tab());
+    fireEvent.change(selects()[0], { target: { value: 'T-Online' } });
+    await calls(1);
+
+    edit(port(), '2525');
+    await calls(2);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith(
+      'securesmtp.t-online.de',
+      '2525',
+      'SSL',
+      'host',
+    );
+  });
+
+  it('Host und gleich danach Port: zwei Aufrufe nacheinander', async () => {
+    let finish: () => void = () => {};
+    mockSaveSmtpServer.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    render(tab());
+    edit(host(), 'smtp.neu.de');
+    edit(port(), '2525');
+    await act(() => Promise.resolve());
+    expect(mockSaveSmtpServer).toHaveBeenCalledTimes(1);
+
+    await act(() => Promise.resolve(finish()));
+    await calls(2);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith('smtp.neu.de', '2525', 'STARTTLS', 'port');
+  });
+
+  it('zeigt den Server und bestätigt die Werte aus smtp_server, nicht die Felder', async () => {
+    mockSaveSmtpServer.mockRejectedValue('nein');
+    const refresh = vi.fn();
+    render(tab(foreign(), refresh));
+    edit(host(), 'anders.example');
+    await calls(1);
+
+    expect(box()).toHaveTextContent('mail.fremd.example');
+    expect(box()).toHaveTextContent('Port 587');
+    expect(box()).toHaveTextContent('STARTTLS');
+    expect(box()).not.toHaveTextContent('lesbar durchs Netz');
+    fireEvent.click(confirmButton()!);
+    await waitFor(() =>
+      expect(mockConfirmSmtpServer).toHaveBeenCalledWith('mail.fremd.example', 587, 'STARTTLS'),
+    );
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    expect(mockRefreshSettings).toHaveBeenCalled();
+  });
+
+  it('gescheitertes Bestätigen lädt neu und behält den Hinweis', async () => {
+    mockConfirmSmtpServer.mockRejectedValue('geändert');
+    const refresh = vi.fn();
+    render(tab(foreign(), refresh));
+    fireEvent.click(confirmButton()!);
+    await waitFor(() => expect(refresh).toHaveBeenCalled());
+    expect(box()).toBeInTheDocument();
+  });
+
+  it('ohne Verschlüsselung steht die Warnung dabei', () => {
+    render(tab(foreign({ encryption: 'NONE' })));
+    expect(box()).toHaveTextContent(
+      'Ohne Verschlüsselung gehen Passwort und E-Mails lesbar durchs Netz.',
+    );
+    expect(confirmButton()).toBeInTheDocument();
+  });
+
+  it.each([
+    [{ host_valid: false }, /Hostname ist ungültig/],
+    [{ port: 0 }, /Port neu ein/],
+    [{ encryption: 'TLS9' }, /Verschlüsselung unten neu/],
+  ])('nicht bestätigbar (%o): kein Knopf, aber ein Ausweg', (patch, reason) => {
+    render(tab(foreign(patch)));
+    expect(box()).toHaveTextContent(reason);
+    expect(confirmButton()).not.toBeInTheDocument();
+    fireEvent.click(within(box()!).getByRole('button', { name: 'Einstellungen ändern' }));
+    expect(host()).toHaveFocus();
+  });
+
+  it('sperrt die Test-E-Mail bei unbestätigtem Server und nennt den Grund', () => {
+    render(tab(foreign()));
+    expect(testButton()).toBeDisabled();
+    expect(screen.getByText(/Mailserver ist noch nicht bestätigt/)).toBeInTheDocument();
+  });
+
+  it('zeigt neue Werte, außer bei ungespeicherter Eingabe; gesendet wird das Sichtbare', async () => {
+    mockSaveSmtpServer.mockRejectedValueOnce('nein');
+    const view = render(tab({ ...mockSettings }));
+    edit(host(), 'getippt.example');
+    await calls(1);
+
+    view.rerender(tab({ ...mockSettings, smtp_host: 'neu.example', smtp_port: 2525 }));
+    expect(host()).toHaveValue('getippt.example');
+    expect(port()).toHaveValue(2525);
+
+    edit(port(), '2526');
+    await calls(2);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith(
+      'getippt.example',
+      '2526',
+      'STARTTLS',
+      'host',
+    );
+
+    view.rerender(tab({ ...mockSettings, smtp_host: 'danach.example' }));
+    expect(host()).toHaveValue('danach.example');
+  });
+
+  it('Passwort speichern ruft weder saveSmtpServer noch eine Bestätigung auf', async () => {
+    render(tab(foreign()));
+    edit(screen.getByLabelText('Passwort'), 'neu');
+    await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalledWith('smtp_password', 'neu'));
+    expect(mockSaveSmtpServer).not.toHaveBeenCalled();
+    expect(mockConfirmSmtpServer).not.toHaveBeenCalled();
   });
 });

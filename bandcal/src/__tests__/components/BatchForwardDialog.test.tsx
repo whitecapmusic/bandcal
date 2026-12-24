@@ -174,6 +174,17 @@ describe('BatchForwardDialog', () => {
     );
   });
 
+  it('nennt denselben Fehlertext nur einmal, mit allen betroffenen Terminen', async () => {
+    mocks.sendEventInvitation.mockRejectedValue('Der Mailserver ist nicht bestätigt.');
+
+    await forwardAll({ sendImmediately: true });
+
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      '2 von 2 Termine weitergeleitet — Versand für "Stadtfest", "Clubabend" fehlgeschlagen: Der Mailserver ist nicht bestätigt.',
+      { duration: Infinity },
+    );
+  });
+
   // SEC-13 / D-23: failed > 0 im Ergebnis ist kein Erfolg. Termine und Mails
   // werden getrennt gezählt.
   it('warnt mit Grund, wenn Mails im Ergebnis gescheitert sind', async () => {

@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef } from 'react';
 import { Check, Info, Loader2 } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { Settings, api } from '@/lib/api';
+import { Settings, api, type SmtpChange, type SmtpEncryption } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSettings } from '@/hooks/useSettings';
 import { settingsPatchFor } from '@/lib/settingsPatch';
 import { SettingsField } from './SettingsField';
+import { ServerConfirmBox } from './ServerConfirmBox';
 import { smtpPresets } from './SmtpPresets';
 import {
   Select,
@@ -18,6 +19,31 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Button } from '@/components/ui/button';
 import { showApiError } from '@/lib/errors';
+
+/** Die drei Werte, die gemeinsam gespeichert und bestätigt werden. */
+interface SmtpServerValues {
+  host: string;
+  port: string;
+  encryption: string;
+}
+
+const ENCRYPTION_NAMES: Record<string, string> = {
+  SSL: 'SSL/TLS',
+  STARTTLS: 'STARTTLS',
+  NONE: 'ohne Verschlüsselung',
+};
+
+function serverValues(settings: Settings): SmtpServerValues {
+  return {
+    host: settings.smtp_host,
+    port: String(settings.smtp_port),
+    encryption: settings.smtp_encryption,
+  };
+}
+
+function sameServer(a: SmtpServerValues, b: SmtpServerValues): boolean {
+  return a.host === b.host && a.port === b.port && a.encryption === b.encryption;
+}
 
 interface EmailTabProps {
   settings: Settings;
@@ -34,12 +60,37 @@ type TestStatus =
 export function EmailTab({ settings, refresh }: EmailTabProps) {
   // AUD-017: patch the global SettingsContext directly after a successful save so
   // Header.tsx's autoSendEnabled-Memo reflects the new state without an app restart.
-  const { applyLocalSettingsPatch } = useSettings();
+  const { applyLocalSettingsPatch, refreshSettings } = useSettings();
 
-  // Local mirror of SMTP fields — updated by preset selection and onValueChange callbacks
-  const [smtpHost, setSmtpHost] = useState(settings.smtp_host);
-  const [smtpPort, setSmtpPort] = useState(String(settings.smtp_port));
-  const [smtpEncryption, setSmtpEncryption] = useState(settings.smtp_encryption);
+  // Local mirror of SMTP fields — updated by preset selection and onValueChange callbacks.
+  // D-25: die Refs tragen den sichtbaren Stand (current) und den zuletzt geladenen oder
+  // gespeicherten (base). Gesendet wird immer der sichtbare.
+  const [shown, setShown] = useState(() => serverValues(settings));
+  const { host: smtpHost, port: smtpPort, encryption: smtpEncryption } = shown;
+  const currentRef = useRef(shown);
+  const baseRef = useRef(shown);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  // Gewählter Anbieter, dessen Speichern noch nicht gelungen ist.
+  const pendingPresetRef = useRef<SmtpServerValues | null>(null);
+
+  function show(patch: Partial<SmtpServerValues>) {
+    currentRef.current = { ...currentRef.current, ...patch };
+    setShown(currentRef.current);
+  }
+
+  // Neu geladene Werte erscheinen je Feld, außer dort steht eine ungespeicherte Eingabe.
+  useEffect(() => {
+    const loaded = serverValues(settings);
+    const current = currentRef.current;
+    const base = baseRef.current;
+    currentRef.current = {
+      host: current.host === base.host ? loaded.host : current.host,
+      port: current.port === base.port ? loaded.port : current.port,
+      encryption: current.encryption === base.encryption ? loaded.encryption : current.encryption,
+    };
+    baseRef.current = loaded;
+    setShown(currentRef.current);
+  }, [settings]);
   // Track user/password to determine if test button should be enabled.
   // M-15: the plaintext password is no longer sent with settings; start empty
   // and rely on settings.smtp_password_state to know a secret is already stored.
@@ -74,6 +125,7 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
 
   // Is the test button enabled?
   const canTest =
+    settings.smtp_server.state !== 'unconfirmed' &&
     smtpHost.trim() !== '' &&
     smtpPort.trim() !== '' &&
     smtpUserLocal.trim() !== '' &&
@@ -97,45 +149,101 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     }
   }
 
+  async function refreshBoth() {
+    refresh();
+    await refreshSettings();
+  }
+
+  async function persistServer(values: SmtpServerValues, trigger: SmtpChange) {
+    const base = baseRef.current;
+    // Ohne echte Änderung nichts senden: sonst bestätigte ein Fokuswechsel fremde Werte.
+    if (trigger !== 'preset' && sameServer(values, base)) return;
+
+    const pending = pendingPresetRef.current;
+    let changed: SmtpChange = trigger;
+    if (trigger !== 'preset') {
+      if (pending && sameServer(values, pending)) changed = 'preset';
+      else if (values.host !== base.host) changed = 'host';
+      else if (trigger === 'host') changed = values.port !== base.port ? 'port' : 'encryption';
+    }
+
+    await api.saveSmtpServer(
+      values.host,
+      values.port,
+      values.encryption as SmtpEncryption,
+      changed,
+    );
+    baseRef.current = values;
+    pendingPresetRef.current = null;
+    void refreshBoth();
+  }
+
+  // Eine Kette, damit sich die Aufrufe nicht überholen. Die Werte gelten vom Zeitpunkt
+  // der Nutzeraktion, nicht vom Zeitpunkt der Ausführung.
+  function saveServer(trigger: SmtpChange): Promise<void> {
+    const values = currentRef.current;
+    const run = saveChainRef.current.then(() => persistServer(values, trigger));
+    saveChainRef.current = run.catch(() => {});
+    return run;
+  }
+
   async function handlePresetChange(presetName: string) {
     setSelectedPreset(presetName);
     const preset = smtpPresets.find((p) => p.name === presetName);
     if (!preset || preset.name === 'Benutzerdefiniert') return;
 
-    setSmtpHost(preset.host);
-    setSmtpPort(String(preset.port));
-    setSmtpEncryption(preset.encryption);
-
-    // Persist to DB
-    await api
-      .updateSetting('smtp_host', preset.host)
-      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_host', preset.host)))
-      .catch((err) => showApiError(err, 'SMTP-Host konnte nicht gespeichert werden'));
-    await api
-      .updateSetting('smtp_port', String(preset.port))
-      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_port', String(preset.port))))
-      .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
-    await api
-      .updateSetting('smtp_encryption', preset.encryption)
-      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_encryption', preset.encryption)))
-      .catch((err) => showApiError(err, 'Verschlüsselung konnte nicht gespeichert werden'));
-    refresh();
+    const values = {
+      host: preset.host,
+      port: String(preset.port),
+      encryption: preset.encryption,
+    };
+    show(values);
+    pendingPresetRef.current = values;
+    try {
+      await saveServer('preset');
+    } catch (err) {
+      // Zurücksetzen, damit derselbe Anbieter erneut gewählt werden kann.
+      setSelectedPreset('Benutzerdefiniert');
+      showApiError(err, 'SMTP-Server konnte nicht gespeichert werden');
+    }
   }
 
   async function handleEncryptionChange(enc: string) {
-    setSmtpEncryption(enc);
     // Auto-suggest port based on encryption
-    const suggestedPort = enc === 'SSL' ? '465' : enc === 'STARTTLS' ? '587' : smtpPort;
-    setSmtpPort(suggestedPort);
-    await api
-      .updateSetting('smtp_encryption', enc)
-      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_encryption', enc)))
-      .catch((err) => showApiError(err, 'Verschlüsselung konnte nicht gespeichert werden'));
-    await api
-      .updateSetting('smtp_port', suggestedPort)
-      .then(() => applyLocalSettingsPatch(settingsPatchFor('smtp_port', suggestedPort)))
-      .catch((err) => showApiError(err, 'SMTP-Port konnte nicht gespeichert werden'));
-    refresh();
+    const port = enc === 'SSL' ? '465' : enc === 'STARTTLS' ? '587' : currentRef.current.port;
+    show({ encryption: enc, port });
+    try {
+      await saveServer('encryption');
+    } catch (err) {
+      showApiError(err, 'SMTP-Server konnte nicht gespeichert werden');
+    }
+  }
+
+  // ---- D-25: Server sehen und bestätigen ----
+
+  const server = settings.smtp_server;
+  const unconfirmed = server.state === 'unconfirmed';
+  const portValid = server.port >= 1 && server.port <= 65535;
+  const encryptionValid = server.encryption in ENCRYPTION_NAMES;
+  const confirmable = server.host_valid && portValid && encryptionValid;
+  const serverNote = [
+    server.encryption === 'NONE' &&
+      'Ohne Verschlüsselung gehen Passwort und E-Mails lesbar durchs Netz.',
+    !server.host_valid && 'Der Hostname ist ungültig. Bitte trage ihn unten neu ein.',
+    !portValid && `Der Port ${server.port} ist ungültig. Bitte trage den Port neu ein.`,
+    !encryptionValid &&
+      'Die Verschlüsselung ist unbekannt. Bitte wähle die Verschlüsselung unten neu.',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  async function handleConfirmServer() {
+    try {
+      await api.confirmSmtpServer(server.host, server.port, server.encryption);
+    } catch (err) {
+      showApiError(err, 'Server konnte nicht bestätigt werden');
+    }
+    await refreshBoth();
   }
 
   async function handleSendTest() {
@@ -235,6 +343,25 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
         </h3>
 
         <div className="max-w-sm space-y-4">
+          {unconfirmed && (
+            <ServerConfirmBox
+              servers={[
+                `${server.host} · Port ${server.port} · ${
+                  ENCRYPTION_NAMES[server.encryption] ?? server.encryption
+                }`,
+              ]}
+              note={serverNote || undefined}
+              onConfirm={confirmable ? handleConfirmServer : undefined}
+              exitLabel="Einstellungen ändern"
+              onExit={() => document.getElementById('field-smtp_host')?.focus()}
+            />
+          )}
+          {server.session_only && (
+            <p className="text-xs text-amber-700 dark:text-amber-300">
+              Die Bestätigung ließ sich nicht speichern und gilt nur bis zum Beenden von BandCal.
+            </p>
+          )}
+
           {/* Preset selector */}
           <div className="space-y-1.5">
             <Label className="text-sm font-medium text-foreground">E-Mail-Anbieter</Label>
@@ -261,7 +388,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             settingsKey="smtp_host"
             value={smtpHost}
             placeholder="z.B. smtp.gmail.com"
-            onValueChange={setSmtpHost}
+            onValueChange={(host) => show({ host })}
+            save={() => saveServer('host')}
           />
 
           {/* Encryption */}
@@ -286,7 +414,8 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
             value={smtpPort}
             type="number"
             placeholder="587"
-            onValueChange={setSmtpPort}
+            onValueChange={(port) => show({ port })}
+            save={() => saveServer('port')}
           />
 
           {/* SMTP User */}
@@ -403,7 +532,12 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
 
           {/* Hint when button is disabled */}
           {!canTest &&
-            (settings.smtp_password_state === 'unreadable' && smtpPasswordLocal.trim() === '' ? (
+            (unconfirmed ? (
+              <p className="text-xs text-muted-foreground">
+                Der Mailserver ist noch nicht bestätigt. Bitte bestätige ihn oben, um eine
+                Test-E-Mail zu senden.
+              </p>
+            ) : settings.smtp_password_state === 'unreadable' && smtpPasswordLocal.trim() === '' ? (
               <p className="text-xs text-muted-foreground">
                 Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. Bitte neu
                 eingeben, um eine Test-E-Mail zu senden.
