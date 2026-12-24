@@ -442,6 +442,9 @@ pub struct FetchEventsResult {
     pub raw_count: usize,
     /// Number of raw entries that parsed into an `ICloudEvent` (== `events.len()`).
     pub parsed_count: usize,
+    /// D-24: Eintraege ohne Kalenderdaten, siehe [`CalendarEntries`]. Weder in
+    /// `raw_count` noch in `raw_uids` enthalten.
+    pub empty_count: usize,
 }
 
 /// Extract the UID from a raw ICS VEVENT fragment without requiring a full
@@ -487,8 +490,27 @@ pub struct RawEntry {
     pub uid: Option<String>,
 }
 
+/// Antwort eines Kalender-REPORTs.
+pub struct CalendarEntries {
+    /// Alle Eintraege mit Kalenderdaten, auch unlesbare (D-02).
+    pub entries: Vec<RawEntry>,
+    /// D-24: Eintraege ohne Kalenderdaten (ohne UID, keinem Termin zuzuordnen).
+    pub empty_count: usize,
+}
+
+/// Vollstaendige Antwort aus fertigen Eintraegen (Tests des Blocker-Pulls).
+impl From<Vec<RawEntry>> for CalendarEntries {
+    fn from(entries: Vec<RawEntry>) -> Self {
+        CalendarEntries {
+            entries,
+            empty_count: 0,
+        }
+    }
+}
+
 /// REPORT a calendar within a time range and return every response entry raw
 /// (href, etag, ICS text, unfolded UID) -- unparsable entries included (D-02).
+/// Entries without calendar data are only counted (D-24).
 ///
 /// `calendar_url` is the full URL to the calendar resource
 /// (e.g., `https://p34-caldav.icloud.com/12345/calendars/ABC-DEF/`).
@@ -500,7 +522,7 @@ pub async fn fetch_calendar_entries(
     password: &str,
     start_utc: &str,
     end_utc: &str,
-) -> Result<Vec<RawEntry>, CaldavError> {
+) -> Result<CalendarEntries, CaldavError> {
     let query_body = xml::build_calendar_query(start_utc, end_utc);
 
     let resp = caldav_request(
@@ -514,8 +536,9 @@ pub async fn fetch_calendar_entries(
     )
     .await?;
 
-    let raw_events = xml::parse_calendar_events(&resp).map_err(CaldavError::Other)?;
-    Ok(raw_events
+    let report = xml::parse_calendar_events(&resp, calendar_url).map_err(CaldavError::Other)?;
+    let entries = report
+        .events
         .into_iter()
         .map(|(href, etag, ics)| RawEntry {
             uid: extract_uid_from_ics(&ics),
@@ -523,7 +546,11 @@ pub async fn fetch_calendar_entries(
             etag,
             ics,
         })
-        .collect())
+        .collect();
+    Ok(CalendarEntries {
+        entries,
+        empty_count: report.empty_count,
+    })
 }
 
 /// Fetch events from a specific calendar within a time range.
@@ -544,9 +571,11 @@ pub async fn fetch_events(
     start_utc: &str,
     end_utc: &str,
 ) -> Result<FetchEventsResult, CaldavError> {
-    let entries =
-        fetch_calendar_entries(client, calendar_url, username, password, start_utc, end_utc)
-            .await?;
+    let CalendarEntries {
+        entries,
+        empty_count,
+    } = fetch_calendar_entries(client, calendar_url, username, password, start_utc, end_utc)
+        .await?;
     let raw_count = entries.len();
 
     // D-07: every raw entry contributes an identifier to raw_uids regardless
@@ -592,6 +621,7 @@ pub async fn fetch_events(
         events,
         raw_uids,
         raw_count,
+        empty_count,
     })
 }
 
