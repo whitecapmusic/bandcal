@@ -395,7 +395,7 @@ export function FactoryResetSection() {
                   )}
                   {previousDbPath && (
                     <p className="mb-1 text-red-400 break-all">
-                      {`Die frühere Datenbank unter „${previousDbPath}“ ist gerade nicht in Benutzung, kann aber eigene Daten enthalten. Wenn du sie behalten willst, kopiere sie vorher in einen anderen Ordner.`}
+                      {`Die frühere Datenbank unter „${previousDbPath}“ ist gerade nicht in Benutzung, kann aber eigene Daten enthalten. Wenn du sie behalten willst, kopiere sie vorher in einen anderen Ordner, zusammen mit allen Dateien daneben, die mit „bandcal.sqlite-“ beginnen. Darin können die letzten Änderungen stehen.`}
                     </p>
                   )}
                   <p>
