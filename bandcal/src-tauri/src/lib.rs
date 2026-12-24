@@ -344,6 +344,8 @@ pub fn run() {
             commands::settings::reveal_password,
             commands::settings::update_setting,
             commands::settings::send_test_email,
+            commands::settings::save_smtp_server,
+            commands::settings::confirm_smtp_server,
             commands::members::list_members,
             commands::members::create_member,
             commands::members::update_member,
