@@ -396,6 +396,10 @@ export interface ResetFiles {
   customDbInDataDir: boolean;
   /** Ausweichmodus (D-21): die konfigurierte, gerade unbenutzte Datenbank. */
   fallbackDbPath: string | null;
+  /** CR-B1: unbenutzte Datenbank am Standardort, verschwindet in jedem Fall. */
+  previousDbPath: string | null;
+  /** CR-B1: automatische Sicherungen im App-Datenordner. */
+  dataDirBackups: string[];
 }
 
 /** SEC-09: mirrors `commands::settings::FactoryResetReport`. */

@@ -143,6 +143,11 @@ pub struct ResetFiles {
     pub custom_db_in_data_dir: bool,
     /// Ausweichmodus (D-21): die konfigurierte, gerade unbenutzte Datenbank.
     pub fallback_db_path: Option<String>,
+    /// CR-B1: Datenbank am Standardort, die gerade nicht in Benutzung ist und
+    /// mit dem App-Datenordner verschwindet.
+    pub previous_db_path: Option<String>,
+    /// CR-B1: Namen der automatischen Sicherungen im App-Datenordner.
+    pub data_dir_backups: Vec<String>,
 }
 
 /// Windows unterscheidet die Schreibweise von Dateinamen nicht.
@@ -218,8 +223,76 @@ fn lies_within(path: &std::path::Path, dir: &std::path::Path) -> bool {
         .all(|d| parts.next().is_some_and(|p| fold(p) == fold(d)))
 }
 
+/// `true` für eine normale Datei. Einem Link wird nicht gefolgt: der Reset
+/// entfernt nur ihn, nicht sein Ziel.
+fn is_regular_file(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// CR-B1: Namen der Sicherungen, die BandCal selbst in den App-Datenordner
+/// legt: `bandcal.sqlite.bak-<ts>` und die Prä-0.4-Sicherung aus `db.rs`.
+fn data_dir_backup_names(data_dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut paths: Vec<std::path::PathBuf> = collect_backup_files(data_dir)?
+        .into_iter()
+        .map(|(path, _, _)| path)
+        .collect();
+    let pre04 = data_dir
+        .join("bandcal.sqlite")
+        .with_extension("pre-0.4.bak.sqlite");
+    if is_regular_file(&pre04)? {
+        paths.push(pre04);
+    }
+    let mut names: Vec<String> = paths
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
 /// Kern von `get_reset_files`, ohne `AppHandle`. Liest nur.
 pub(crate) fn reset_files_preview(
+    db_path: &std::path::Path,
+    fallback_from: Option<&std::path::Path>,
+    data_dir: &std::path::Path,
+) -> Result<ResetFiles> {
+    let unreadable = |e: std::io::Error| {
+        AppError::Other(format!(
+            "Der App-Datenordner konnte nicht gelesen werden: {}",
+            e
+        ))
+    };
+
+    // Im Ausweichmodus läuft BandCal auf der Standard-Datenbank. Aufgelöst
+    // verglichen: eine andere Schreibweise ist keine frühere Datenbank.
+    let default_db = data_dir.join("bandcal.sqlite");
+    let default_in_use = fallback_from.is_some()
+        || !is_custom_db_path(db_path, data_dir)
+        || matches!(
+            (
+                std::fs::canonicalize(db_path),
+                std::fs::canonicalize(&default_db)
+            ),
+            (Ok(used), Ok(default)) if used == default
+        );
+    let previous_db_path = (!default_in_use && is_regular_file(&default_db).map_err(unreadable)?)
+        .then(|| default_db.to_string_lossy().into_owned());
+
+    Ok(ResetFiles {
+        previous_db_path,
+        data_dir_backups: data_dir_backup_names(data_dir).map_err(unreadable)?,
+        ..custom_db_preview(db_path, fallback_from, data_dir)?
+    })
+}
+
+/// D-18/D-21: die Angaben zur eigenen Datenbank. Die Felder zum
+/// App-Datenordner füllt `reset_files_preview`.
+fn custom_db_preview(
     db_path: &std::path::Path,
     fallback_from: Option<&std::path::Path>,
     data_dir: &std::path::Path,
@@ -230,6 +303,8 @@ pub(crate) fn reset_files_preview(
         files: Vec::new(),
         custom_db_in_data_dir: false,
         fallback_db_path: None,
+        previous_db_path: None,
+        data_dir_backups: Vec::new(),
     };
 
     // D-21: im Ausweichmodus läuft BandCal auf der Standard-Datenbank. Den
@@ -3755,14 +3830,91 @@ mod tests {
             .collect();
         assert_eq!(deleted, preview.files);
 
-        // Ohne eigene Datenbank gibt es keine Vorschau, auch wenn daneben
-        // Sicherungen liegen.
+        // Ohne eigene Datenbank gibt es kein Häkchen; die Sicherung im
+        // App-Datenordner wird trotzdem genannt.
         let dirs = ResetDirs::new();
         std::fs::write(dirs.data.join("bandcal.sqlite.bak-20260101-120000"), b"x").expect("backup");
         let preview = reset_files_preview(&dirs.data.join("bandcal.sqlite"), None, &dirs.data)
             .expect("preview");
         assert_eq!(preview.custom_db_path, None);
         assert!(preview.files.is_empty());
+        assert_eq!(
+            preview.data_dir_backups,
+            ["bandcal.sqlite.bak-20260101-120000"]
+        );
+    }
+
+    /// Automatische Sicherungen, die BandCal im App-Datenordner anlegt.
+    const DATA_DIR_BACKUPS: [&str; 3] = [
+        "bandcal.pre-0.4.bak.sqlite",
+        "bandcal.sqlite.bak-20260101-120000",
+        "bandcal.sqlite.bak-20260201-120000",
+    ];
+
+    /// CR-B1: der App-Datenordner verschwindet immer. Die Vorschau nennt, was
+    /// darin erhalten scheinen könnte, in jedem der vier Fälle.
+    #[test]
+    fn sec09_preview_names_data_dir_losses() {
+        let dirs = ResetDirs::new();
+        let default_db = dirs.data.join("bandcal.sqlite");
+        let inner = dirs.data.join("eigene");
+        std::fs::create_dir_all(&inner).expect("Ordner");
+        let inner_db = inner.join("band.sqlite");
+        for path in [&default_db, &inner_db] {
+            std::fs::write(path, b"db").expect("db");
+        }
+        for name in DATA_DIR_BACKUPS.iter().chain(&[
+            "config.json",
+            "bandcal.sqlite.bak-alt",
+            "bandcal.sqlite.part",
+        ]) {
+            std::fs::write(dirs.data.join(name), b"x").expect(name);
+        }
+        std::fs::create_dir(dirs.data.join("bandcal.sqlite.bak-20260301-120000")).expect("dir");
+
+        let previous = Some(default_db.to_string_lossy().into_owned());
+        // Dieselbe Datei, anders geschrieben.
+        let respelled = inner.join("..").join("bandcal.sqlite");
+        let cases = [
+            ("eigene DB außerhalb", &dirs.db, None, &previous),
+            ("eigene DB darin", &inner_db, None, &previous),
+            ("Standard", &default_db, None, &None),
+            ("Ausweichmodus", &default_db, Some(&dirs.db), &None),
+            ("andere Schreibweise", &respelled, None, &None),
+        ];
+        for (case, used, fallback, expected) in cases {
+            let preview =
+                reset_files_preview(used, fallback.map(|p| p.as_path()), &dirs.data).expect(case);
+            assert_eq!(&preview.previous_db_path, expected, "{case}");
+            assert_eq!(preview.data_dir_backups, DATA_DIR_BACKUPS, "{case}");
+        }
+
+        let preview = reset_files_preview(&dirs.db, None, &dirs.data).expect("preview");
+        let json = serde_json::to_value(&preview).expect("json");
+        assert_eq!(json["previousDbPath"], serde_json::json!(previous));
+        assert_eq!(json["dataDirBackups"], serde_json::json!(DATA_DIR_BACKUPS));
+
+        // Alles Genannte entfernt der Reset auch ohne Häkchen, die Datenbank in
+        // Benutzung bleibt.
+        let mut named: Vec<std::path::PathBuf> = preview
+            .data_dir_backups
+            .iter()
+            .map(|name| dirs.data.join(name))
+            .collect();
+        named.push(preview.previous_db_path.expect("previous").into());
+        assert!(named.iter().all(|path| path.is_file()), "{named:?}");
+        perform_factory_reset_fs(&dirs.data, None).expect("reset");
+        assert!(named.iter().all(|path| !path.exists()), "{named:?}");
+        assert!(dirs.db.exists());
+    }
+
+    /// Ohne alte Datenbank und Sicherungen wird nichts genannt.
+    #[test]
+    fn sec09_preview_of_clean_data_dir_names_nothing() {
+        let dirs = ResetDirs::new();
+        let preview = reset_files_preview(&dirs.db, None, &dirs.data).expect("preview");
+        assert_eq!(preview.previous_db_path, None);
+        assert!(preview.data_dir_backups.is_empty());
     }
 
     /// Offen ohne Löschfreigabe: `remove_file` scheitert, solange der Handle lebt.

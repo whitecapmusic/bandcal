@@ -329,7 +329,8 @@ async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
     check_migrated(pool).await
 }
 
-/// Integrität, die nötigen Tabellen und die Versionsgrenze. Liest nur.
+/// Integrität, die nötigen Tabellen, die Versionsgrenze und außer Tabellen und
+/// Indizes keine Schema-Objekte. Liest nur.
 async fn check_readable(pool: &SqlitePool, expected_version: i64) -> Result<()> {
     let findings: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
         .fetch_all(pool)
@@ -365,6 +366,21 @@ async fn check_readable(pool: &SqlitePool, expected_version: i64) -> Result<()> 
             expected_version, found
         )));
     }
+
+    // IN-B1: Trigger liefen beim ersten Schreiben, lange vor dem
+    // Strukturvergleich. Keine Migration legt Trigger oder Views an, jeder
+    // Fund ist also fremd. Positivliste, weil SQLite auch `TRIGGER` in der
+    // Spalte `type` als Trigger lädt. Nach der Versionsgrenze, damit eine
+    // neuere Fassung ihre eigene Meldung behält.
+    let shape = objects(pool)
+        .await
+        .map_err(|_| rejected("keine lesbare Datenbank"))?;
+    if let Some((_, label)) = shape
+        .keys()
+        .find(|(rank, _)| !matches!(*rank, TABLE | INDEX))
+    {
+        return Err(rejected(format!("{label} ist nicht vorgesehen")));
+    }
     Ok(())
 }
 
@@ -395,6 +411,10 @@ async fn check_migrated(pool: &SqlitePool) -> Result<()> {
 /// Bezeichnung eines Teils der Struktur (mit Rang für die Reihenfolge der
 /// Meldung) und sein Inhalt.
 type Shape = BTreeMap<(u8, String), String>;
+
+/// Ränge der einzigen Objekte, die eine BandCal-Datenbank enthält.
+const TABLE: u8 = 0;
+const INDEX: u8 = 3;
 
 /// Das Soll kommt aus dem eingebetteten Migrator, nicht aus einer festen Liste.
 async fn compare_structure(pool: &SqlitePool) -> Result<()> {
@@ -1725,6 +1745,220 @@ mod tests {
                     .unwrap_or_else(|e| panic!("Start: {e:?}"));
                 pool.close().await;
                 assert_eq!(dir.leftovers(), 0);
+            }
+        });
+    }
+
+    /// Führt Schema-Objekte aus `sqlite_master` auf, die beim Schreiben oder
+    /// Lesen fremdes SQL ausführen.
+    async fn triggers_and_views(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type IN ('trigger', 'view')")
+            .fetch_all(pool)
+            .await
+            .expect("sqlite_master")
+    }
+
+    /// IN-B1: Voraussetzung dafür, jeden Trigger und jede View abzulehnen. Nach
+    /// jeder Migration geprüft, denn ältere Sicherungen stehen auf einem
+    /// Zwischenstand.
+    #[test]
+    fn sec07_migrations_create_no_triggers_or_views() {
+        block_on(async {
+            let dir = Dir::new("ohne_trigger");
+            for count in 1..=migrator().migrations.len() {
+                let path = dir.file(&format!("stand{count}.sqlite"));
+                database_at(&path, count).await;
+                let pool = open(&path).await;
+                assert!(
+                    triggers_and_views(&pool).await.is_empty(),
+                    "nach Migration {count}"
+                );
+                pool.close().await;
+            }
+        });
+    }
+
+    async fn traces(path: &Path) -> i64 {
+        let pool = open(path).await;
+        let rows = sqlx::query_scalar("SELECT COUNT(*) FROM spur")
+            .fetch_one(&pool)
+            .await
+            .expect("spur");
+        pool.close().await;
+        rows
+    }
+
+    async fn execute(path: &Path, statement: &'static str) {
+        let pool = open(path).await;
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+        pool.close().await;
+    }
+
+    /// IN-B1: Import und Wiederherstellen. Die Prüfsummen weichen wegen der
+    /// Zeilenenden ab, ohne Ablehnung würde also in die `.part` geschrieben.
+    #[test]
+    fn sec07_trigger_on_migration_table_never_runs() {
+        block_on(async {
+            let dir = Dir::new("trigger_migrationen");
+            let part = dir.file("quelle.sqlite.part");
+            database(&part, &["CREATE TABLE spur (x INTEGER)"]).await;
+            flip_checksums(&part, 1).await;
+            // Zuletzt angelegt, damit die Vorbereitung selbst keine Spur legt.
+            execute(
+                &part,
+                "CREATE TRIGGER sqlx_spur AFTER UPDATE ON _sqlx_migrations \
+                 BEGIN INSERT INTO spur VALUES (1); END",
+            )
+            .await;
+            assert_eq!(traces(&part).await, 0);
+            let before = std::fs::read(&part).expect("read part");
+
+            let error = check_staged_part(&part, &dir.probe_root, latest())
+                .await
+                .expect_err("muss abgelehnt werden")
+                .to_string();
+
+            assert_eq!(traces(&part).await, 0, "Trigger ist gelaufen");
+            assert!(
+                std::fs::read(&part).expect("read part") == before,
+                ".part verändert"
+            );
+            assert!(
+                error.contains("Trigger „sqlx_spur“ ist nicht vorgesehen"),
+                "{error}"
+            );
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// IN-B1: der Trigger auf `settings` darf auch in der Prüfkopie nicht
+    /// laufen. Die Verschlüsselung des Klartext-Passworts löste ihn aus.
+    #[test]
+    fn sec07_trigger_on_settings_never_runs() {
+        const PASSWORD: &str = "UPDATE settings SET smtp_password = 'geheim' WHERE id = 1";
+        block_on(async {
+            let dir = Dir::new("trigger_einstellungen");
+            let path = dir.file("quelle.sqlite");
+            database(
+                &path,
+                &[
+                    "CREATE TABLE spur (x INTEGER)",
+                    PASSWORD,
+                    "CREATE TRIGGER settings_spur AFTER UPDATE ON settings \
+                     BEGIN INSERT INTO spur VALUES (1); END",
+                ],
+            )
+            .await;
+            assert_eq!(traces(&path).await, 0);
+
+            // Am offenen Pool, weil die Prüfkopie danach verschwunden ist.
+            let pool = open(&path).await;
+            let result = check_pool(&pool, latest()).await;
+            pool.close().await;
+
+            assert_eq!(traces(&path).await, 0, "Trigger ist gelaufen");
+            let error = result.expect_err("muss abgelehnt werden").to_string();
+            assert!(
+                error.contains("Trigger „settings_spur“ ist nicht vorgesehen"),
+                "{error}"
+            );
+
+            // Die Wege von „Übernehmen“ und vom Import: liefe der Trigger,
+            // stünde sein Fehlertext in der Meldung.
+            let loud = dir.file("laut.sqlite");
+            database(
+                &loud,
+                &[
+                    PASSWORD,
+                    "CREATE TRIGGER laut AFTER UPDATE ON settings \
+                     BEGIN SELECT RAISE(ABORT, 'trigger-ist-gelaufen'); END",
+                ],
+            )
+            .await;
+            let adopt = rejection(&dir, &loud).await;
+            let import = stage(&dir, &loud, &dir.file("bandcal.sqlite"))
+                .await
+                .expect_err("muss abgelehnt werden")
+                .to_string();
+            for error in [adopt, import] {
+                assert!(!error.contains("trigger-ist-gelaufen"), "{error}");
+                assert!(
+                    error.contains("Trigger „laut“ ist nicht vorgesehen"),
+                    "{error}"
+                );
+            }
+            assert_eq!(dir.leftovers(), 0);
+        });
+    }
+
+    /// IN-B1: eine View wird ebenfalls vor jedem Schreibzugriff abgelehnt.
+    #[test]
+    fn sec07_view_is_rejected_before_any_write() {
+        block_on(async {
+            let dir = Dir::new("view_frueh");
+            let part = dir.file("quelle.sqlite.part");
+            database(&part, &["CREATE VIEW fremd_view AS SELECT id FROM members"]).await;
+            flip_checksums(&part, 1).await;
+            let before = std::fs::read(&part).expect("read part");
+
+            let error = check_staged_part(&part, &dir.probe_root, latest())
+                .await
+                .expect_err("muss abgelehnt werden")
+                .to_string();
+
+            assert!(
+                std::fs::read(&part).expect("read part") == before,
+                ".part verändert"
+            );
+            assert!(
+                error.contains("View „fremd_view“ ist nicht vorgesehen"),
+                "{error}"
+            );
+        });
+    }
+
+    /// IN-B1: SQLite vergleicht `type` beim Lesen des Schemas ohne
+    /// Groß-/Kleinschreibung, ein so eingetragener Trigger läuft. Eine ganz
+    /// andere Art liest SQLite dagegen gar nicht erst.
+    #[test]
+    fn sec07_disguised_trigger_never_runs() {
+        block_on(async {
+            for disguise in [
+                "UPDATE sqlite_master SET type = 'TRIGGER' WHERE name = 'getarnt'",
+                "UPDATE sqlite_master SET type = 'Trigger' WHERE name = 'getarnt'",
+                "UPDATE sqlite_master SET type = 'index' WHERE name = 'getarnt'",
+                "UPDATE sqlite_master SET type = 'table' WHERE name = 'getarnt'",
+            ] {
+                let dir = Dir::new("getarnt");
+                let part = dir.file("quelle.sqlite.part");
+                database(&part, &["CREATE TABLE spur (x INTEGER)"]).await;
+                flip_checksums(&part, 1).await;
+                execute(
+                    &part,
+                    "CREATE TRIGGER getarnt AFTER UPDATE ON _sqlx_migrations \
+                     BEGIN INSERT INTO spur VALUES (1); END",
+                )
+                .await;
+                let pool = open(&part).await;
+                sqlx::query("PRAGMA writable_schema = ON")
+                    .execute(&pool)
+                    .await
+                    .expect("writable_schema");
+                sqlx::query(disguise).execute(&pool).await.expect("tarnen");
+                pool.close().await;
+                let before = std::fs::read(&part).expect("read part");
+
+                check_staged_part(&part, &dir.probe_root, latest())
+                    .await
+                    .expect_err("muss abgelehnt werden");
+
+                assert!(
+                    std::fs::read(&part).expect("read part") == before,
+                    "{disguise}: .part verändert"
+                );
             }
         });
     }
