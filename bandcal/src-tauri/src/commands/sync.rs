@@ -12,7 +12,7 @@
 use crate::commands::blockers::{sync_all_feeds_inner, SyncError};
 use crate::commands::caldav::{
     apply_icloud_changes_inner_at, push_blockers_to_caldav_inner, push_events_to_caldav_inner,
-    sync_caldav_blockers_inner, sync_caldav_run_at, PushCaldavResponse,
+    sync_caldav_blockers_inner, sync_caldav_run_at, unconfirmed_caldav_server, PushCaldavResponse,
 };
 use crate::commands::mail::{send_cancel_inner, send_invitation_inner};
 use crate::commands::settings::get_settings_inner;
@@ -335,19 +335,10 @@ pub(crate) async fn full_sync_inner(
         None,
     );
 
-    // INT-02 (D-05): EIN `now` je full_sync-Lauf fuer Pull (Fenster, Cleanup)
-    // und Apply -- beide leiten ihre Berlin-Pseudo-UTC-Grenzen daraus ab.
-    let now = chrono::Utc::now();
-
-    // Kritischer Zusatzfund #1 (Pitfall 3/D-10): match statt `?` -- ein nackter
-    // Err wuerde die bereits gelaufene Feed-Phase kommentarlos verschlucken.
-    let mut tombstone_warnings: Vec<String> = Vec::new();
-    let run = sync_caldav_run_at(db, cancel, now, &mut tombstone_warnings).await;
-    // G-08-3: nach einem Err verwarf dieser Pfad sonst die Tombstone-Warnung
-    // ("Loeschung in iCloud steht aus"). Bei Ok ist der Vektor leer (mem::take),
-    // die Warnung kommt dann ueber `sync_result.warnings`.
-    result.icloud_warnings.append(&mut tombstone_warnings);
-    let sync_result = match run {
+    // SEC-06 / D-25: Ein nicht bestätigter Kalenderserver überspringt die ganze
+    // Phase, samt Apply und Re-Push-Flag. Kein `?`, die Feed-Phase ist gelaufen.
+    let rejected = match unconfirmed_caldav_server(db).await {
+        Ok(rejected) => rejected,
         Err(e) => {
             log::warn!(
                 "full_sync: iCloud-Import fehlgeschlagen: {}",
@@ -356,132 +347,159 @@ pub(crate) async fn full_sync_inner(
             result.fatal_error = Some(format!("iCloud-Import fehlgeschlagen: {}", e));
             return Ok(result);
         }
-        Ok(r) => r,
     };
-    result.icloud_synced = sync_result.synced as i64;
-    result.icloud_sync_warning = sync_result.sync_warning;
-    // D-13 (INT-03): nicht-fatale Event-Pull-Hinweise ("Loeschung in iCloud steht
-    // aus") nach icloud_warnings durchreichen -- nur diese Liste zeigt das
-    // Frontend. Bewusst NICHT in icloud_errors/sync_errors, sonst kippt success
-    // (Muster und Begruendung wie beim Blocker-Pull, "CAL-08/Gegencheck B8").
-    result.icloud_warnings.extend(sync_result.warnings);
-    // B6/M11: nicht-fatale Per-Event-CalDAV-Fehler aus sync_caldav_inner in
-    // sync_errors uebernehmen (M11-Seeding-Muster). Ohne dieses Seeding waere
-    // ein Lauf mit stillen Per-Event-Fehlern faelschlich "fehlerfrei"
-    // (AUD-049-Klasse).
-    result.sync_errors.extend(
-        sync_result
-            .errors
-            .into_iter()
-            .map(|e| format!("Sync: {}", e)),
-    );
-    if sync_result.cancelled {
-        log::info!("full_sync: nach iCloud-Import abgebrochen");
-        result.cancelled = true;
-        return Ok(result);
-    }
+    if let Some(e) = rejected {
+        log::warn!("full_sync: Kalenderserver nicht bestätigt, iCloud-Phase übersprungen");
+        result.icloud_errors.push(e.to_string());
+    } else {
+        // INT-02 (D-05): EIN `now` je full_sync-Lauf fuer Pull (Fenster, Cleanup)
+        // und Apply -- beide leiten ihre Berlin-Pseudo-UTC-Grenzen daraus ab.
+        let now = chrono::Utc::now();
 
-    // Apply iCloud changes to forwarded BandCal events (non-fatal, D-09).
-    match apply_icloud_changes_inner_at(db, now).await {
-        Ok((modified, cancelled_count, apply_warnings)) => {
-            if modified > 0 || cancelled_count > 0 {
-                log::info!(
-                    "full_sync: {} Events aktualisiert, {} abgesagt",
-                    modified,
-                    cancelled_count
-                );
-            }
-            // INT-09 (D-13): abgelehnte Absagen erreichen den Nutzer ueber
-            // icloud_errors (Sync gilt damit nicht als fehlerfrei).
-            // Die Quelle protokolliert jede Warnung mit der Termin-ID.
-            if !apply_warnings.is_empty() {
+        // Kritischer Zusatzfund #1 (Pitfall 3/D-10): match statt `?` -- ein nackter
+        // Err wuerde die bereits gelaufene Feed-Phase kommentarlos verschlucken.
+        let mut tombstone_warnings: Vec<String> = Vec::new();
+        let run = sync_caldav_run_at(db, cancel, now, &mut tombstone_warnings).await;
+        // G-08-3: nach einem Err verwarf dieser Pfad sonst die Tombstone-Warnung
+        // ("Loeschung in iCloud steht aus"). Bei Ok ist der Vektor leer (mem::take),
+        // die Warnung kommt dann ueber `sync_result.warnings`.
+        result.icloud_warnings.append(&mut tombstone_warnings);
+        let sync_result = match run {
+            Err(e) => {
                 log::warn!(
-                    "full_sync: {} Apply-Changes-Warnung(en)",
-                    apply_warnings.len()
+                    "full_sync: iCloud-Import fehlgeschlagen: {}",
+                    error_for_log(&e)
                 );
-            }
-            for w in apply_warnings {
-                result.icloud_errors.push(format!("Apply-Changes: {}", w));
-            }
-        }
-        Err(e) => {
-            log::warn!("full_sync: Apply-Changes-Fehler: {}", error_for_log(&e));
-            result.icloud_errors.push(format!("Apply-Changes: {}", e));
-        }
-    }
-
-    // Push events to iCloud (non-fatal, D-09) + cancel propagation.
-    let events_push = push_events_to_caldav_inner(db, cancel, app).await;
-    // D-06: vor dem Verbrauch des Ergebnisses festhalten, ob der Schritt
-    // durchgelaufen ist (Ok und nicht abgebrochen).
-    let events_push_completed = push_step_completed(&events_push);
-    match events_push {
-        Ok(r) => {
-            if apply_events_push(&mut result, r) {
-                log::info!("full_sync: Event-Push abgebrochen");
+                result.fatal_error = Some(format!("iCloud-Import fehlgeschlagen: {}", e));
                 return Ok(result);
             }
-        }
-        Err(e) => {
-            log::warn!("full_sync: Event-Push-Fehler: {}", error_for_log(&e));
-            result.icloud_errors.push(format!("Event-Push: {}", e));
-        }
-    }
-
-    // Push blockers to iCloud (non-fatal, D-09) + cancel propagation.
-    let blockers_push = push_blockers_to_caldav_inner(db, cancel, app).await;
-    let blockers_push_completed = push_step_completed(&blockers_push);
-    match blockers_push {
-        Ok(r) => {
-            if apply_blockers_push(&mut result, r) {
-                log::info!("full_sync: Blocker-Push abgebrochen");
-                return Ok(result);
-            }
-        }
-        Err(e) => {
-            log::warn!("full_sync: Blocker-Push-Fehler: {}", error_for_log(&e));
-            result.icloud_errors.push(format!("Blocker-Push: {}", e));
-        }
-    }
-
-    // D-06: Re-Push-Hinweis erst nach einem vollstaendig durchgelaufenen,
-    // nicht abgebrochenen Push beider Schritte zuruecksetzen. Ein Abbruch oder
-    // ein als Ganzes fehlgeschlagener Schritt hat oben schon per `return`
-    // verlassen bzw. liefert hier `false` -- das Flag bleibt dann 1. Ein
-    // inzwischen gesetztes Cancel-Flag zaehlt ebenfalls als Abbruch (der Push
-    // kann ohne Konfiguration trivial durchlaufen, ohne es zu pruefen).
-    let not_cancelled = !cancel.load(Ordering::SeqCst);
-    if let Err(e) = clear_repush_pending_if_completed(
-        db,
-        events_push_completed && not_cancelled,
-        blockers_push_completed && not_cancelled,
-    )
-    .await
-    {
-        log::warn!(
-            "full_sync: Re-Push-Flag konnte nicht zurückgesetzt werden: {}",
-            error_for_log(&e)
+            Ok(r) => r,
+        };
+        result.icloud_synced = sync_result.synced as i64;
+        result.icloud_sync_warning = sync_result.sync_warning;
+        // D-13 (INT-03): nicht-fatale Event-Pull-Hinweise ("Loeschung in iCloud steht
+        // aus") nach icloud_warnings durchreichen -- nur diese Liste zeigt das
+        // Frontend. Bewusst NICHT in icloud_errors/sync_errors, sonst kippt success
+        // (Muster und Begruendung wie beim Blocker-Pull, "CAL-08/Gegencheck B8").
+        result.icloud_warnings.extend(sync_result.warnings);
+        // B6/M11: nicht-fatale Per-Event-CalDAV-Fehler aus sync_caldav_inner in
+        // sync_errors uebernehmen (M11-Seeding-Muster). Ohne dieses Seeding waere
+        // ein Lauf mit stillen Per-Event-Fehlern faelschlich "fehlerfrei"
+        // (AUD-049-Klasse).
+        result.sync_errors.extend(
+            sync_result
+                .errors
+                .into_iter()
+                .map(|e| format!("Sync: {}", e)),
         );
-    }
+        if sync_result.cancelled {
+            log::info!("full_sync: nach iCloud-Import abgebrochen");
+            result.cancelled = true;
+            return Ok(result);
+        }
 
-    // Pull blockers from iCloud blocker calendar (non-fatal, D-09).
-    match sync_caldav_blockers_inner(db, cancel).await {
-        Ok(r) => {
-            result.blockers_pulled = r.synced;
-            result.icloud_deleted += r.deleted;
-            result.icloud_errors.extend(r.errors);
-            // CAL-08/Gegencheck B8: SyncCaldavResponse.warnings (Plan 03-04)
-            // durchreichen -- NICHT in icloud_errors (wuerde compute_success
-            // bei jedem Sync mit einem fremden iCloud-Termin ohne Kuerzel
-            // kippen, D-12-Regression).
-            result.icloud_warnings.extend(r.warnings);
-            if result.icloud_sync_warning.is_none() {
-                result.icloud_sync_warning = r.sync_warning;
+        // Apply iCloud changes to forwarded BandCal events (non-fatal, D-09).
+        match apply_icloud_changes_inner_at(db, now).await {
+            Ok((modified, cancelled_count, apply_warnings)) => {
+                if modified > 0 || cancelled_count > 0 {
+                    log::info!(
+                        "full_sync: {} Events aktualisiert, {} abgesagt",
+                        modified,
+                        cancelled_count
+                    );
+                }
+                // INT-09 (D-13): abgelehnte Absagen erreichen den Nutzer ueber
+                // icloud_errors (Sync gilt damit nicht als fehlerfrei).
+                // Die Quelle protokolliert jede Warnung mit der Termin-ID.
+                if !apply_warnings.is_empty() {
+                    log::warn!(
+                        "full_sync: {} Apply-Changes-Warnung(en)",
+                        apply_warnings.len()
+                    );
+                }
+                for w in apply_warnings {
+                    result.icloud_errors.push(format!("Apply-Changes: {}", w));
+                }
+            }
+            Err(e) => {
+                log::warn!("full_sync: Apply-Changes-Fehler: {}", error_for_log(&e));
+                result.icloud_errors.push(format!("Apply-Changes: {}", e));
             }
         }
-        Err(e) => {
-            log::warn!("full_sync: Blocker-Pull-Fehler: {}", error_for_log(&e));
-            result.icloud_errors.push(format!("Blocker-Pull: {}", e));
+
+        // Push events to iCloud (non-fatal, D-09) + cancel propagation.
+        let events_push = push_events_to_caldav_inner(db, cancel, app).await;
+        // D-06: vor dem Verbrauch des Ergebnisses festhalten, ob der Schritt
+        // durchgelaufen ist (Ok und nicht abgebrochen).
+        let events_push_completed = push_step_completed(&events_push);
+        match events_push {
+            Ok(r) => {
+                if apply_events_push(&mut result, r) {
+                    log::info!("full_sync: Event-Push abgebrochen");
+                    return Ok(result);
+                }
+            }
+            Err(e) => {
+                log::warn!("full_sync: Event-Push-Fehler: {}", error_for_log(&e));
+                result.icloud_errors.push(format!("Event-Push: {}", e));
+            }
+        }
+
+        // Push blockers to iCloud (non-fatal, D-09) + cancel propagation.
+        let blockers_push = push_blockers_to_caldav_inner(db, cancel, app).await;
+        let blockers_push_completed = push_step_completed(&blockers_push);
+        match blockers_push {
+            Ok(r) => {
+                if apply_blockers_push(&mut result, r) {
+                    log::info!("full_sync: Blocker-Push abgebrochen");
+                    return Ok(result);
+                }
+            }
+            Err(e) => {
+                log::warn!("full_sync: Blocker-Push-Fehler: {}", error_for_log(&e));
+                result.icloud_errors.push(format!("Blocker-Push: {}", e));
+            }
+        }
+
+        // D-06: Re-Push-Hinweis erst nach einem vollstaendig durchgelaufenen,
+        // nicht abgebrochenen Push beider Schritte zuruecksetzen. Ein Abbruch oder
+        // ein als Ganzes fehlgeschlagener Schritt hat oben schon per `return`
+        // verlassen bzw. liefert hier `false` -- das Flag bleibt dann 1. Ein
+        // inzwischen gesetztes Cancel-Flag zaehlt ebenfalls als Abbruch (der Push
+        // kann ohne Konfiguration trivial durchlaufen, ohne es zu pruefen).
+        let not_cancelled = !cancel.load(Ordering::SeqCst);
+        if let Err(e) = clear_repush_pending_if_completed(
+            db,
+            events_push_completed && not_cancelled,
+            blockers_push_completed && not_cancelled,
+        )
+        .await
+        {
+            log::warn!(
+                "full_sync: Re-Push-Flag konnte nicht zurückgesetzt werden: {}",
+                error_for_log(&e)
+            );
+        }
+
+        // Pull blockers from iCloud blocker calendar (non-fatal, D-09).
+        match sync_caldav_blockers_inner(db, cancel).await {
+            Ok(r) => {
+                result.blockers_pulled = r.synced;
+                result.icloud_deleted += r.deleted;
+                result.icloud_errors.extend(r.errors);
+                // CAL-08/Gegencheck B8: SyncCaldavResponse.warnings (Plan 03-04)
+                // durchreichen -- NICHT in icloud_errors (wuerde compute_success
+                // bei jedem Sync mit einem fremden iCloud-Termin ohne Kuerzel
+                // kippen, D-12-Regression).
+                result.icloud_warnings.extend(r.warnings);
+                if result.icloud_sync_warning.is_none() {
+                    result.icloud_sync_warning = r.sync_warning;
+                }
+            }
+            Err(e) => {
+                log::warn!("full_sync: Blocker-Pull-Fehler: {}", error_for_log(&e));
+                result.icloud_errors.push(format!("Blocker-Pull: {}", e));
+            }
         }
     }
 

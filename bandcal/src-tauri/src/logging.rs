@@ -370,9 +370,11 @@ pub(crate) fn error_for_log(error: &crate::error::AppError) -> String {
     use crate::error::AppError;
     match error {
         // SQLite nennt Tabellen, Spalten und Codes; dazu feste eigene Texte.
-        AppError::Db(_) | AppError::Email(_) | AppError::EventCancelled | AppError::EventGone => {
-            error.to_string()
-        }
+        AppError::Db(_)
+        | AppError::Email(_)
+        | AppError::EventCancelled
+        | AppError::EventGone
+        | AppError::ServerNotConfirmed => error.to_string(),
         AppError::Address(_) => "Adressfehler".to_string(),
         AppError::Smtp(e) => error_text_for_log(&e.to_string()),
         AppError::Other(text) => error_text_for_log(text),

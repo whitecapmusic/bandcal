@@ -15,6 +15,7 @@ mod native_dialog;
 mod net_safety;
 pub mod recurrence;
 mod send_activity;
+mod server_trust;
 
 use db::{setup_db, AppState, StartupError};
 use native_dialog::StartupChoice;
@@ -274,6 +275,26 @@ pub fn run() {
                     }
                 }
             };
+
+            // SEC-06 / D-25: bestätigte Server laden, bevor ein Command läuft.
+            // Ohne App-Datenordner bleibt alles gesperrt.
+            // Beim ersten Start nach dem Update übernimmt BandCal die vorhandenen
+            // Ziele ohne Rückfrage.
+            match app.path().app_data_dir() {
+                Ok(data_dir) => {
+                    let local_dir = app.path().app_local_data_dir().ok();
+                    if local_dir.is_none() {
+                        log::warn!("Bestätigte Server: kein lokaler Datenordner");
+                    }
+                    server_trust::init(&data_dir, local_dir.as_deref());
+                    let fallback = force_default || outcome.fallback_from.is_some();
+                    tauri::async_runtime::block_on(server_trust::adopt_on_first_start(
+                        &outcome.pool,
+                        fallback,
+                    ));
+                }
+                Err(_) => log::warn!("Bestätigte Server: kein App-Datenordner"),
+            }
 
             // Register the database pool in Tauri's managed state so all commands can access it
             app.manage(AppState {

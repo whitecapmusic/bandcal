@@ -28,6 +28,11 @@ pub enum AppError {
     #[error("Termin wurde gelöscht — es wird keine Einladung mehr verschickt")]
     EventGone,
 
+    /// SEC-06 / D-25: Das Ziel aus der Datenbank ist auf diesem Rechner nicht
+    /// bestätigt. Ohne Host und Benutzernamen.
+    #[error("Der Server ist auf diesem Rechner nicht bestätigt. BandCal hat nichts gesendet. Bitte in den Einstellungen bestätigen.")]
+    ServerNotConfirmed,
+
     #[error("{0}")]
     Other(String),
 }

@@ -102,7 +102,7 @@ impl CredentialScope {
 }
 
 /// Klartext nur im Testbuild und nur zur eigenen Maschine (Fake-Server).
-fn is_test_loopback_http(url: &reqwest::Url) -> bool {
+pub(crate) fn is_test_loopback_http(url: &reqwest::Url) -> bool {
     cfg!(test)
         && url.scheme() == "http"
         && matches!(url_host(url), Some(UrlHost::Ip(ip)) if ip.is_loopback())
@@ -876,7 +876,7 @@ fn registrable_domain(host: &str) -> String {
 /// Accepts the legitimate iCloud partition-host case where the discovery host
 /// (caldav.icloud.com) differs from the calendar-home host (pNN-caldav.icloud.com)
 /// but shares the `icloud.com` registrable domain.
-fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> {
+pub(crate) fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> {
     let no_host = || format!("Discovery-Ziel hat keinen gueltigen Host: {}", candidate);
     let parsed = reqwest::Url::parse(candidate).map_err(|_| no_host())?;
     if parsed.scheme() != "https" {
@@ -1084,6 +1084,14 @@ pub async fn caldav_delete(
 /// iCloud returns partition server URLs in XML content (not via HTTP redirects),
 /// so we handle routing manually.
 pub fn build_caldav_client(scope: CredentialScope) -> Result<CalDavClient, String> {
+    // SEC-06 / D-25: Rückhalt an der engsten Stelle. Ohne Client keine Anfrage.
+    match &scope {
+        CredentialScope::Home { server_url } => {
+            crate::server_trust::require_caldav_home(server_url).map_err(|e| e.to_string())?;
+        }
+        // Den Verbindungstest sperrt erst 11-18.
+        CredentialScope::Discovery { .. } => {}
+    }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         // D-06: ein nicht erreichbarer Server wird früh aufgegeben, das
