@@ -181,7 +181,9 @@ export function BatchForwardDialog({
             const result = await api.sendEventInvitation(newEventId);
             if (result.failed > 0) {
               failedMails += result.failed;
-              errors.push(...result.errors.map((e) => `Versand für "${ev.title}": ${e}`));
+              // Ein Eintrag je Termin: das Backend stellt möglicherweise angekommene
+              // Mails nach vorn, so bleibt der Hinweis bei jedem Termin sichtbar.
+              errors.push(`Versand für "${ev.title}": ${sendErrorText(result.errors)}`);
             }
           } catch (err) {
             // M-7: surface the concrete reason instead of a generic message.
@@ -206,20 +208,20 @@ export function BatchForwardDialog({
       toast.success(`${succeeded} Termine weitergeleitet`, { duration: 4000 });
     } else if (succeeded > 0) {
       // At least one event was forwarded, but some forwards or invitation sends
-      // failed. Surface the first concrete error so it is not silently lost
+      // failed. Surface the concrete errors so none is silently lost
       // (M-7): a send-only failure leaves `failed === 0` but populates `errors`.
       // Termine und Mails werden getrennt gezählt.
       const mails =
         failedMails === 0
           ? ''
           : `, ${failedMails === 1 ? '1 E-Mail' : `${failedMails} E-Mails`} fehlgeschlagen`;
-      const detail = errors.length > 0 ? ` — ${sendErrorText(errors)}` : '';
+      const detail = errors.length > 0 ? ` — ${errors.join('; ')}` : '';
       toast.warning(
         `${succeeded} von ${succeeded + failed} Termine weitergeleitet${mails}${detail}`,
         { duration: Infinity },
       );
     } else {
-      toast.error(`Weiterleitung fehlgeschlagen: ${sendErrorText(errors)}`, {
+      toast.error(`Weiterleitung fehlgeschlagen: ${errors.join('; ')}`, {
         duration: Infinity,
       });
     }

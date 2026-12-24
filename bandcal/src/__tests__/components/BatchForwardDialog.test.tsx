@@ -192,4 +192,18 @@ describe('BatchForwardDialog', () => {
       { duration: Infinity },
     );
   });
+
+  // D-23: Der Hinweis darf nicht hinter dem Fehler eines früheren Termins verschwinden.
+  it('nennt den Grund je Termin, auch wenn ein früherer Termin sicher scheiterte', async () => {
+    mocks.sendEventInvitation
+      .mockResolvedValueOnce({ succeeded: 0, failed: 1, skipped: 0, errors: ['Anna: abgelehnt'] })
+      .mockResolvedValueOnce({ succeeded: 0, failed: 1, skipped: 0, errors: [MAYBE] });
+
+    await forwardAll({ sendImmediately: true });
+
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      `2 von 2 Termine weitergeleitet, 2 E-Mails fehlgeschlagen — Versand für "Stadtfest": Anna: abgelehnt; Versand für "Clubabend": ${MAYBE}`,
+      { duration: Infinity },
+    );
+  });
 });
