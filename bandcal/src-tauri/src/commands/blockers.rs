@@ -2160,6 +2160,8 @@ pub async fn sync_single_member_feed(
     let mut feed_warnings: Vec<String> = Vec::new();
 
     for (idx, feed) in feeds.iter().enumerate() {
+        // Ordnet die Serien-Warnungen aus dem Abruf einem Feed zu.
+        log::info!("Sync Feed {}", feed.id);
         let result = sync_member_feed_inner(&state.db, feed).await;
         let (success, error_msg) = match &result {
             Ok((_, warnings)) => {
@@ -9009,5 +9011,25 @@ END:VCALENDAR
             let found = sec08_log_violations(source);
             assert!(found.is_empty(), "{file}: {found:?}");
         }
+    }
+
+    /// Ohne diese Zeile gehören die Serien-Warnungen eines Einzel-Syncs zu
+    /// keinem Feed. Das Command braucht ein `AppHandle`, deshalb am Quelltext.
+    #[test]
+    fn sec08_feed_single_sync_names_feed_id() {
+        let source = include_str!("blockers.rs").replace("\r\n", "\n");
+        let from = source
+            .find("pub async fn sync_single_member_feed(")
+            .expect("Command");
+        let body = &source[from..];
+        let body = &body[..body.find("\n}\n").expect("Ende")];
+        let fetch = body
+            .find("sync_member_feed_inner(")
+            .expect("Abruf im Command");
+        let loop_start = body.find("for (idx, feed)").expect("Schleife");
+        assert!(
+            body[loop_start..fetch].contains(r#"log::info!("Sync Feed {}", feed.id);"#),
+            "vor dem Abruf fehlt die Zeile mit der Feed-ID"
+        );
     }
 }

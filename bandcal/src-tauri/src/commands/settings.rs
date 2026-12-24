@@ -1226,7 +1226,7 @@ pub(crate) async fn send_test_email_inner(
     db: &sqlx::SqlitePool,
     recipient: &str,
 ) -> Result<String> {
-    log::info!("Test-E-Mail senden an {}", recipient);
+    log::info!("Test-E-Mail senden");
 
     let settings = get_settings_inner(db).await?;
 

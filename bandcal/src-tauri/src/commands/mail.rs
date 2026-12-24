@@ -1648,11 +1648,7 @@ pub(crate) async fn send_invitation_core(
 
     let event_uid: String = event.get("uid");
     let event_title: String = event.get("title");
-    log::info!(
-        "E-Mail-Einladung vorbereiten: Event {} ('{}')",
-        event_id,
-        event_title
-    );
+    log::info!("E-Mail-Einladung vorbereiten: Termin {}", event_id);
     let event_start: String = event.get("start_at");
     let event_end: String = event.get("end_at");
     let event_location: Option<String> = event.get("location");
@@ -1762,7 +1758,10 @@ pub(crate) async fn send_invitation_core(
             // Antwortet der Server langsam, aber jedes Mal, gilt das Limit je
             // Mail und die Sperre hält entsprechend länger.
             owned_mailer.test_connection().await.map_err(|e| {
-                log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+                log::error!(
+                    "SMTP-Verbindungstest fehlgeschlagen: {}",
+                    crate::logging::error_text_for_log(&e.to_string())
+                );
                 AppError::from(e)
             })?;
             &owned_mailer
@@ -1931,14 +1930,19 @@ pub(crate) async fn send_invitation_core(
         let (log_status, log_error) = match &send_result {
             Ok(_) => {
                 log::info!(
-                    "Removed-member CANCEL erfolgreich gesendet an {} (Event {})",
-                    member_email,
+                    "Removed-member CANCEL erfolgreich gesendet an Mitglied {} (Termin {})",
+                    member_id,
                     event_id
                 );
                 ("sent", None)
             }
             Err(e) => {
-                log::error!("Removed-member CANCEL Fehler fuer {}: {}", member_email, e);
+                log::error!(
+                    "Removed-member CANCEL Fehler fuer Mitglied {} (Termin {}): {}",
+                    member_id,
+                    event_id,
+                    crate::logging::error_text_for_log(e)
+                );
                 ("failed", Some(e.clone()))
             }
         };
@@ -2082,11 +2086,20 @@ pub(crate) async fn send_invitation_core(
 
         let (log_status, log_error) = match &send_result {
             Ok(_) => {
-                log::info!("E-Mail erfolgreich gesendet an {}", member_email);
+                log::info!(
+                    "E-Mail erfolgreich gesendet an Mitglied {} (Termin {})",
+                    member_id,
+                    event_id
+                );
                 ("sent", None)
             }
             Err(e) => {
-                log::error!("E-Mail-Fehler fuer {}: {}", member_email, e);
+                log::error!(
+                    "E-Mail-Fehler fuer Mitglied {} (Termin {}): {}",
+                    member_id,
+                    event_id,
+                    crate::logging::error_text_for_log(e)
+                );
                 ("failed", Some(e.clone()))
             }
         };
@@ -2493,7 +2506,10 @@ pub(crate) async fn send_cancel_core(
             // (Some path: gate already ran once in full_sync.)
             // SEC-13: Obergrenze für `SEND_LOCK` wie in `send_invitation_core`.
             owned_mailer.test_connection().await.map_err(|e| {
-                log::error!("SMTP-Verbindungstest fehlgeschlagen: {}", e);
+                log::error!(
+                    "SMTP-Verbindungstest fehlgeschlagen: {}",
+                    crate::logging::error_text_for_log(&e.to_string())
+                );
                 AppError::from(e)
             })?;
             &owned_mailer
@@ -2616,11 +2632,20 @@ pub(crate) async fn send_cancel_core(
 
         let (log_status, log_error) = match &send_result {
             Ok(_) => {
-                log::info!("Absage-E-Mail erfolgreich gesendet an {}", member_email);
+                log::info!(
+                    "Absage-E-Mail erfolgreich gesendet an Mitglied {} (Termin {})",
+                    member_id,
+                    event_id
+                );
                 ("sent", None)
             }
             Err(e) => {
-                log::error!("Absage-E-Mail-Fehler fuer {}: {}", member_email, e);
+                log::error!(
+                    "Absage-E-Mail-Fehler fuer Mitglied {} (Termin {}): {}",
+                    member_id,
+                    event_id,
+                    crate::logging::error_text_for_log(e)
+                );
                 ("failed", Some(e.clone()))
             }
         };
@@ -6035,5 +6060,172 @@ mod tests {
         assert_eq!(SMTP_LIMITS.connect, Duration::from_secs(15));
         assert_eq!(SMTP_LIMITS.test, Duration::from_secs(30));
         assert_eq!(SMTP_LIMITS.send, Duration::from_secs(60));
+    }
+
+    // ----- SEC-08: Versand-Log mit IDs -----
+
+    /// Läuft im Kindprozess: Einladung, Absage an Entfernte, Absage des Termins,
+    /// Testmail und ein nicht erreichbarer Server.
+    async fn sec08_mail_flow() {
+        use crate::commands::settings::send_test_email_inner;
+        const MEMBERS: [(i64, &str, &str); 4] = [
+            (8101, "Wanda Quirl", "wanda.quirl@geheim.example"),
+            (8102, "Bodo Strunz", "bodo.strunz@geheim.example"),
+            (8103, "Cleo Pampel", "cleo.pampel@geheim.example"),
+            (8104, "Dora Dudel", "dora.dudel@geheim.example"),
+        ];
+        let pool = mem_pool().await;
+        let emit = |_: &SendProgress| {};
+        for id in [4711, 4712] {
+            insert_event(&pool, id, "CONFIRMED", 1).await;
+        }
+        sqlx::query("UPDATE events SET title = 'Geheimgig Zwirbel'")
+            .execute(&pool)
+            .await
+            .expect("Titel");
+        for (id, name, email) in MEMBERS {
+            insert_member(&pool, id, name, email, "Musiker", 1).await;
+            insert_event_member(&pool, 4711, id).await;
+        }
+        insert_event_member(&pool, 4712, 8101).await;
+        let unassign = |id: i64| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query("DELETE FROM event_members WHERE event_id = 4711 AND member_id = ?")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("Zuordnung lösen");
+            }
+        };
+
+        // 1. Einladung: Bodo wird mit 550 abgelehnt, der Server nennt die Adresse.
+        let server = SmtpFake::start(Mode::Reject(MEMBERS[1].2.to_string()));
+        let settings = fake_smtp_settings(&server);
+        let r = within(send_invitation_core(
+            &pool,
+            &emit,
+            4711,
+            None,
+            Some(&settings),
+        ))
+        .await
+        .expect("Einladung");
+        assert_eq!((r.succeeded, r.failed), (3, 1), "{:?}", r.errors);
+        let rows = send_log_errors(&pool, 4711).await;
+        let rejected = rows.iter().find(|row| row.0 == 8102).expect("Zeile");
+        assert!(
+            rejected.2.contains(MEMBERS[1].2) && rejected.2.contains("unbekannt"),
+            "die Oberfläche behält den vollen Text: {}",
+            rejected.2
+        );
+
+        // 2. Cleo und Dora entfernt: eine Absage scheitert, eine kommt an.
+        unassign(8103).await;
+        unassign(8104).await;
+        sqlx::query("UPDATE events SET sequence = 2 WHERE id = 4711")
+            .execute(&pool)
+            .await
+            .expect("Sequenz");
+        let server = SmtpFake::start(Mode::Reject(MEMBERS[2].2.to_string()));
+        let settings = fake_smtp_settings(&server);
+        within(send_invitation_core(
+            &pool,
+            &emit,
+            4711,
+            None,
+            Some(&settings),
+        ))
+        .await
+        .expect("Update");
+
+        // 3. Termin absagen: Bodo wird abgelehnt.
+        let server = SmtpFake::start(Mode::Reject(MEMBERS[1].2.to_string()));
+        let settings = fake_smtp_settings(&server);
+        let r = within(send_cancel_core(
+            &pool,
+            &emit,
+            4711,
+            None,
+            true,
+            None,
+            Some(&settings),
+        ))
+        .await
+        .expect("Absage");
+        assert_eq!(r.failed, 1, "{:?}", r.errors);
+
+        // 4. Testmail: abgelehnt und angenommen.
+        let target = "testziel@geheim.example";
+        let server = SmtpFake::start(Mode::Reject(target.to_string()));
+        point_test_mail_at(&pool, &server).await;
+        let err = within(send_test_email_inner(&pool, target))
+            .await
+            .expect_err("abgelehnt");
+        assert!(err.to_string().contains(target), "{err}");
+        let server = SmtpFake::start(Mode::Normal);
+        point_test_mail_at(&pool, &server).await;
+        within(send_test_email_inner(&pool, target))
+            .await
+            .expect("Testmail");
+
+        // 5. Kein Server erreichbar: Einladung und Absage scheitern am Test.
+        let dead = unreachable_smtp_settings();
+        within(send_invitation_core(&pool, &emit, 4712, None, Some(&dead)))
+            .await
+            .expect_err("Einladung ohne Server");
+        within(send_cancel_core(
+            &pool,
+            &emit,
+            4712,
+            None,
+            true,
+            None,
+            Some(&dead),
+        ))
+        .await
+        .expect_err("Absage ohne Server");
+    }
+
+    #[test]
+    fn sec08_mail_log_has_no_recipients() {
+        use crate::logging::log_scan;
+        if log_scan::child_logger() {
+            block_on(sec08_mail_flow());
+            return;
+        }
+        let log = log_scan::run_in_child(
+            "commands::mail::tests::sec08_mail_log_has_no_recipients",
+            &[],
+        );
+        for expected in [
+            "E-Mail-Einladung vorbereiten: Termin 4711",
+            "E-Mail erfolgreich gesendet an Mitglied 8101 (Termin 4711)",
+            "E-Mail-Fehler fuer Mitglied 8102 (Termin 4711): permanent error (550)",
+            "Removed-member CANCEL erfolgreich gesendet an Mitglied 8104 (Termin 4711)",
+            "Removed-member CANCEL Fehler fuer Mitglied 8103 (Termin 4711): permanent error (550)",
+            "Absage-E-Mail erfolgreich gesendet an Mitglied 8101 (Termin 4711)",
+            "Absage-E-Mail-Fehler fuer Mitglied 8102 (Termin 4711): permanent error (550)",
+            "Test-E-Mail senden",
+            "SMTP-Verbindungstest fehlgeschlagen: Connection error",
+        ] {
+            assert!(
+                log.lines().any(|line| line.trim_end().ends_with(expected)),
+                "fehlt im Log: {expected}\n{log}"
+            );
+        }
+        for secret in [
+            "Quirl",
+            "Strunz",
+            "Pampel",
+            "Dudel",
+            "Zwirbel",
+            "geheim",
+            "testziel",
+            "unbekannt",
+            "[E-Mail]",
+        ] {
+            assert!(!log.contains(secret), "{secret} steht im Log:\n{log}");
+        }
     }
 }

@@ -2670,15 +2670,11 @@ pub(crate) async fn select_caldav_calendar_inner(
         Ok(response) => Some(response.warnings.join("; ")).filter(|w| !w.is_empty()),
         Err(e) => {
             // SEC-08: Der Text kann die Serverantwort zitieren (XML-Parser),
-            // deshalb nur Datenbankfehler ausschreiben. Status und XML-Stelle
-            // loggen client.rs und xml.rs selbst.
-            match &e {
-                AppError::Db(_) => log::warn!(
-                    "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
-                    e
-                ),
-                _ => log::warn!("Kalender ausgewaehlt -- initialer Sync fehlgeschlagen"),
-            }
+            // deshalb nur Fehlerart und Statuscode.
+            log::warn!(
+                "Kalender ausgewaehlt -- initialer Sync fehlgeschlagen: {}",
+                crate::logging::error_for_log(&e)
+            );
             Some(format!("Initialer Sync fehlgeschlagen: {}", e))
         }
     };
@@ -20801,6 +20797,89 @@ mod tests {
             "Gepushtes Event von iCloud geloescht (Event 1)",
         ] {
             assert!(log.contains(expected), "fehlt im Log: {expected}\n{log}");
+        }
+    }
+
+    /// Die drei Wege, auf denen ein Fehlertext des Komplett-Syncs ins Log ging:
+    /// iCloud-Import, Blocker-Pull und der erste Sync nach der Kalenderauswahl.
+    async fn sec08_full_sync_error_flow() {
+        use crate::commands::sync::full_sync_inner;
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        let cancel = no_cancel();
+        let broken = |element: &str| {
+            fake.state.lock().unwrap().report_body =
+                format!("<d:multistatus><d:a></d:b {element}>");
+        };
+
+        // Kaputtes XML: Der Parserfehler zitiert Elementnamen der Antwort.
+        broken("geheimimport");
+        let result = full_sync_inner(&pool, None, &cancel, false)
+            .await
+            .expect("full_sync");
+        let fatal = result.fatal_error.expect("Import scheitert");
+        assert!(fatal.contains("geheimimport"), "{fatal}");
+
+        // HTTP-Fehler: Der Status gehört ins Log, der Body nicht.
+        fake.set_error_body("Geheimer Antworttext");
+        fake.set_report_status(502);
+        let result = full_sync_inner(&pool, None, &cancel, false)
+            .await
+            .expect("full_sync");
+        let fatal = result.fatal_error.expect("Import scheitert");
+        assert!(fatal.contains("Geheimer Antworttext"), "{fatal}");
+        fake.set_report_status(207);
+
+        // Ohne Terminkalender erreicht der Lauf den Blocker-Pull.
+        sqlx::query("UPDATE settings SET caldav_calendar_path = ''")
+            .execute(&pool)
+            .await
+            .unwrap();
+        broken("geheimpull");
+        let result = full_sync_inner(&pool, None, &cancel, false)
+            .await
+            .expect("full_sync");
+        assert!(
+            result
+                .icloud_errors
+                .iter()
+                .any(|e| e.contains("geheimpull")),
+            "{:?}",
+            result.icloud_errors
+        );
+
+        broken("geheimauswahl");
+        let selected = select_caldav_calendar_inner(&pool, &cancel, "/cal/", "Band")
+            .await
+            .expect("Auswahl trotz kaputtem XML");
+        let warning = selected.sync_warning.expect("Warnung");
+        assert!(warning.contains("geheimauswahl"), "{warning}");
+    }
+
+    #[test]
+    fn sec08_caldav_sync_errors_log_kind_only() {
+        use crate::logging::log_scan;
+        if log_scan::child_logger() {
+            block_on(sec08_full_sync_error_flow());
+            return;
+        }
+        let log = log_scan::run_in_child(
+            "commands::caldav::tests::sec08_caldav_sync_errors_log_kind_only",
+            &[],
+        );
+        let lower = log.to_lowercase();
+        assert!(!lower.contains("geheim"), "{log}");
+        for expected in [
+            "iCloud-Import fehlgeschlagen: CalDAV-XML konnte nicht geparst werden",
+            "iCloud-Import fehlgeschlagen: CalDAV-Fehler 502",
+            "Blocker-Pull-Fehler: CalDAV-XML konnte nicht geparst werden",
+            "initialer Sync fehlgeschlagen: CalDAV-XML konnte nicht geparst werden",
+        ] {
+            assert!(
+                log.lines().any(|line| line.trim_end().ends_with(expected)),
+                "fehlt im Log: {expected}\n{log}"
+            );
         }
     }
 }

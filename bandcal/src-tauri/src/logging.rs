@@ -139,10 +139,56 @@ fn redact_with_home(text: &str, home: Option<&str>) -> String {
     if let Some(end) = server_answer_start(&line) {
         line.truncate(end);
     }
-    line.split(' ')
-        .map(redact_word)
-        .collect::<Vec<_>>()
-        .join(" ")
+    redact_words(&line)
+}
+
+/// Bereinigt die Zeile Wort für Wort. Ein unkodiertes Leerzeichen in einer
+/// Adresse trennt Pfad und Token ab, deshalb fällt hinter einem Adresswort bis
+/// zum Zeilenende jedes Wort weg, das nach Adresse aussieht. Ein Rest ohne
+/// `/`, `?`, `&` und `=` bleibt stehen.
+fn redact_words(line: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut behind_address = false;
+    for word in line.split(' ') {
+        if behind_address && continues_address(word) {
+            // Mehrfache Leerzeichen gehörten zur Adresse.
+            while out.last().is_some_and(String::is_empty) {
+                out.pop();
+            }
+            // Klammer und Satzzeichen am Ende bleiben.
+            if let Some(last) = out.last_mut() {
+                last.push_str(split_word(word).2);
+            }
+            continue;
+        }
+        behind_address |= is_address(word);
+        out.push(redact_word(word));
+    }
+    out.join(" ")
+}
+
+fn is_address(word: &str) -> bool {
+    let core = split_word(word).1;
+    core.contains("://") || server_path_start(core).is_some()
+}
+
+/// Gehört das Wort noch zur Adresse davor? Weitere Adressen, lokale Pfade und
+/// Zähler wie `1/2` oder `12/2026` zählen nicht.
+fn continues_address(word: &str) -> bool {
+    let core = split_word(word).1;
+    let drive = matches!(
+        core.as_bytes(),
+        [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic()
+    );
+    let counter = core.contains(|c: char| c.is_ascii_digit())
+        && core
+            .split('/')
+            .all(|part| part.len() <= 4 && part.bytes().all(|b| b.is_ascii_digit()));
+    !core.contains("://")
+        && !drive
+        && !counter
+        && !core.starts_with("%USERPROFILE%")
+        && word.contains(['/', '?', '&', '='])
 }
 
 /// Ersetzt den Profilordner ohne Groß-/Kleinschreibung, mit `\`, `/` oder
@@ -233,6 +279,12 @@ fn server_answer_start(line: &str) -> Option<usize> {
 
 /// Bereinigt ein Wort; umgebende Satzzeichen und Klammern bleiben stehen.
 fn redact_word(word: &str) -> String {
+    let (lead, core, tail) = split_word(word);
+    format!("{lead}{}{tail}", redact_core(core))
+}
+
+/// Trennt Klammern und Satzzeichen vom Kern: `(vorn, Kern, hinten)`.
+fn split_word(word: &str) -> (&str, &str, &str) {
     let core_and_tail =
         word.trim_start_matches(['(', '[', '{', '<', '"', '\'', '`', '„', '“', '»', '«']);
     let lead = &word[..word.len() - core_and_tail.len()];
@@ -265,7 +317,7 @@ fn redact_word(word: &str) -> String {
         end -= c.len_utf8();
     }
     let (core, tail) = core_and_tail.split_at(end);
-    format!("{lead}{}{tail}", redact_core(core))
+    (lead, core, tail)
 }
 
 fn redact_core(core: &str) -> String {
@@ -309,6 +361,154 @@ fn server_path_start(core: &str) -> Option<usize> {
         }
     })?;
     (core.len() - start > 1).then_some(start)
+}
+
+/// Fehler fürs Log (D-14, D-15): Fehlerart und Statuscode. Fremde und
+/// zusammengesetzte Texte (Serverantwort, Parserzitat, Kürzel, Adresse) kommen
+/// nicht hinein; die Meldung für die Oberfläche bleibt beim Aufrufer.
+pub(crate) fn error_for_log(error: &crate::error::AppError) -> String {
+    use crate::error::AppError;
+    match error {
+        // SQLite nennt Tabellen, Spalten und Codes; dazu feste eigene Texte.
+        AppError::Db(_) | AppError::Email(_) | AppError::EventCancelled | AppError::EventGone => {
+            error.to_string()
+        }
+        AppError::Address(_) => "Adressfehler".to_string(),
+        AppError::Smtp(e) => error_text_for_log(&e.to_string()),
+        AppError::Other(text) => error_text_for_log(text),
+    }
+}
+
+/// Wie [`error_for_log`] für Fehler, die nur noch als Text vorliegen. Die
+/// Ausgabe besteht allein aus festen Bezeichnungen und Ziffern. Die Zeile sollte
+/// damit enden: der Redaktor schneidet hinter manchen davon ab.
+pub(crate) fn error_text_for_log(text: &str) -> String {
+    if let Some(status) = status_in(text) {
+        return status;
+    }
+    // lettre stellt die Fehlerart an den Anfang.
+    const SMTP_KINDS: [&str; 6] = [
+        "response error",
+        "internal client error",
+        "network error",
+        "Connection error",
+        "tls error",
+        "transport has been shut down",
+    ];
+    if let Some(kind) = SMTP_KINDS.iter().find(|kind| text.starts_with(**kind)) {
+        return (*kind).to_string();
+    }
+    /// (Erkennungsmerkmal, Bezeichnung im Log)
+    const KNOWN: &[(&str, &str)] = &[
+        (
+            "CalDAV-XML konnte nicht geparst werden",
+            "CalDAV-XML konnte nicht geparst werden",
+        ),
+        (
+            "XML-Fehler beim Parsen des Principal",
+            "XML-Fehler beim Parsen des Principal",
+        ),
+        (
+            "XML-Fehler beim Parsen der Calendar-Home",
+            "XML-Fehler beim Parsen der Calendar-Home",
+        ),
+        (
+            "CalDAV-Anfrage fehlgeschlagen",
+            "CalDAV-Anfrage fehlgeschlagen",
+        ),
+        ("CalDAV PUT fehlgeschlagen", "CalDAV PUT fehlgeschlagen"),
+        (
+            "CalDAV PUT retry fehlgeschlagen",
+            "CalDAV PUT fehlgeschlagen",
+        ),
+        (
+            "CalDAV DELETE fehlgeschlagen",
+            "CalDAV DELETE fehlgeschlagen",
+        ),
+        (
+            "CalDAV DELETE retry fehlgeschlagen",
+            "CalDAV DELETE fehlgeschlagen",
+        ),
+        ("HTTP-Client-Fehler", "HTTP-Client-Fehler"),
+        ("DB-Fehler: ", "Datenbankfehler"),
+        (
+            "Antwort konnte nicht gelesen werden",
+            "Antwort nicht lesbar",
+        ),
+        ("Antwort überschreitet das Größenlimit", "Antwort zu groß"),
+        (
+            "ICS-Parse-Task fehlgeschlagen",
+            "ICS-Parse-Task fehlgeschlagen",
+        ),
+        ("App-Passwort ungueltig", "App-Passwort ungültig (401)"),
+        (
+            "Passwort ist auf diesem Rechner nicht lesbar",
+            "gespeichertes Passwort nicht lesbar",
+        ),
+        ("SMTP-Passwort ist erforderlich", "SMTP-Passwort fehlt"),
+        ("SMTP-Host ist", "SMTP-Host fehlt"),
+        (
+            "Unbekannte SMTP-Verschlüsselung",
+            "unbekannte SMTP-Verschlüsselung",
+        ),
+        (
+            "Die Adresse gehört nicht zum verbundenen Kalenderserver",
+            "Adresse außerhalb des Kalenderservers",
+        ),
+        ("Unsichere CalDAV-URL", "unsichere Adresse (kein HTTPS)"),
+        (
+            "Unsicheres Discovery-Ziel",
+            "unsichere Adresse (kein HTTPS)",
+        ),
+        ("Ungueltige CalDAV-URL", "ungültige CalDAV-Adresse"),
+        ("Ungültige CalDAV-Adresse", "ungültige CalDAV-Adresse"),
+        ("Address parse error", "Adressfehler"),
+        ("Email build error", "Fehler beim E-Mail-Aufbau"),
+        // Die Meldungen aus `mail::MailFailure`.
+        (
+            "Der Mailserver hat nicht innerhalb von",
+            "Mailserver hat nicht rechtzeitig geantwortet",
+        ),
+        (
+            "Zeitüberschreitung beim Senden",
+            "Zeitüberschreitung beim Senden",
+        ),
+        (
+            "Nicht gesendet, weil der Mailserver",
+            "nicht gesendet, Mailserver antwortete zuvor nicht",
+        ),
+        (
+            "Der Mailserver hat den Verbindungstest nicht bestätigt",
+            "Verbindungstest nicht bestätigt",
+        ),
+    ];
+    match KNOWN.iter().find(|(marker, _)| text.contains(marker)) {
+        Some((_, label)) => (*label).to_string(),
+        None => format!("Sonstiger Fehler ({} Zeichen)", text.chars().count()),
+    }
+}
+
+/// HTTP- oder SMTP-Statuscode in einem Fehlertext, samt Fehlerart.
+fn status_in(text: &str) -> Option<String> {
+    let digits = |code: &&str| code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit());
+    for prefix in ["CalDAV-Fehler", "CalDAV PUT-Fehler", "CalDAV DELETE-Fehler"] {
+        for (at, _) in text.match_indices(prefix) {
+            let rest = &text[at + prefix.len()..];
+            let rest = rest.strip_prefix(" nach Retry").unwrap_or(rest);
+            let rest = rest.strip_prefix(':').unwrap_or(rest);
+            let code = rest.strip_prefix(' ').and_then(|r| r.get(..3));
+            if let Some(code) = code.filter(digits) {
+                return Some(format!("{prefix} {code}"));
+            }
+        }
+    }
+    ["permanent error (", "transient error ("]
+        .into_iter()
+        .find_map(|prefix| {
+            let (_, rest) = text.split_once(prefix)?;
+            let code = rest.split_once(')').map(|(code, _)| code).filter(digits)?;
+            Some(format!("{prefix}{code})"))
+        })
 }
 
 /// Level für `bandcal_lib`: im Release Info, im Debug-Build Debug.
@@ -443,13 +643,16 @@ pub(crate) mod log_scan {
     pub(crate) struct LogCall {
         pub line: usize,
         pub level: &'static str,
+        /// Der Formattext mit Anführungszeichen, leer ohne Literal.
+        pub format: String,
         /// Argumente hinter dem Formattext, ohne Kommentare.
         pub args: Vec<String>,
         /// Im Formattext genannte Variablen (`{name}`, `{name:?}`).
         pub inline: Vec<String>,
     }
 
-    /// Alle `log::…!`-Aufrufe außerhalb von Testmodulen und Kommentaren.
+    /// Alle Log-Aufrufe (`log::info!`, `info!`, `log!`, …) außerhalb von
+    /// Testmodulen und Kommentaren.
     pub(crate) fn calls(source: &str) -> Vec<LogCall> {
         let source: Vec<char> = source.replace("\r\n", "\n").chars().collect();
         let (mut code, mut plain) = mask(&source);
@@ -457,21 +660,30 @@ pub(crate) mod log_scan {
 
         let mut calls = Vec::new();
         for start in 0..code.len() {
-            if !starts_at(&code, start, "log::") || (start > 0 && is_ident(code[start - 1])) {
+            if start > 0 && is_ident(code[start - 1]) {
                 continue;
             }
-            let Some((level, after)) = ["error", "warn", "info", "debug", "trace"]
+            // Mit Präfix `log::` oder nackt (nach `use log::…`). Hinter einem
+            // anderen Pfad (`tracing::info!`) ist es ein anderes Makro.
+            let name_at = if starts_at(&code, start, "log::") {
+                start + 5
+            } else if start > 0 && code[start - 1] == ':' {
+                continue;
+            } else {
+                start
+            };
+            let Some((level, after)) = ["error", "warn", "info", "debug", "trace", "log"]
                 .into_iter()
                 .find_map(|level| {
-                    let bang = start + 5 + level.len();
-                    (starts_at(&code, start + 5, level) && starts_at(&code, bang, "!"))
+                    let bang = name_at + level.len();
+                    (starts_at(&code, name_at, level) && starts_at(&code, bang, "!"))
                         .then_some((level, bang + 1))
                 })
             else {
                 continue;
             };
             let open = skip_space(&code, after);
-            if code.get(open) != Some(&'(') {
+            if !matches!(code.get(open), Some('(' | '[' | '{')) {
                 continue;
             }
 
@@ -501,18 +713,24 @@ pub(crate) mod log_scan {
             if parts.first().is_some_and(|p| p.starts_with("target:")) {
                 parts.remove(0);
             }
+            // `log!` nennt vor dem Formattext das Level.
+            if level == "log" && !parts.is_empty() {
+                parts.remove(0);
+            }
             // Ohne Formatliteral (`concat!` u. a.) zählt alles als Argument.
             let literal = parts
                 .first()
                 .is_some_and(|p| p.starts_with('"') || p.starts_with("r\"") || p.starts_with("r#"));
-            let inline = if literal {
-                inline_names(&parts.remove(0))
+            let format = if literal {
+                parts.remove(0)
             } else {
-                Vec::new()
+                String::new()
             };
+            let inline = inline_names(&format);
             calls.push(LogCall {
                 line: code[..start].iter().filter(|c| **c == '\n').count() + 1,
                 level,
+                format,
                 args: parts,
                 inline,
             });
@@ -1158,5 +1376,644 @@ fn b() {
             data_directory(identifier).map(|dir| log_dir_in(&dir)),
             dirs::data_dir().map(|dir| dir.join(identifier).join("logs"))
         );
+    }
+
+    /// Adressen mit Leerzeichen: Was hinter dem Leerzeichen noch nach Adresse
+    /// aussieht, fällt weg. Lokale Pfade und Zähler bleiben.
+    #[test]
+    fn sec08_redact_address_with_spaces() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "https://h.example/privat kalender/token123.ics?key=abc",
+                "https://h.example/…",
+            ),
+            (
+                "Abruf https://h.example/privat kalender/token123.ics?key=abc fehlgeschlagen",
+                "Abruf https://h.example/… fehlgeschlagen",
+            ),
+            (
+                "Abruf https://h.example/a mein privat kalender/token123.ics",
+                "Abruf https://h.example/… mein privat",
+            ),
+            (
+                "(https://h.example/privat kalender/token123.ics): Timeout",
+                "(https://h.example/…): Timeout",
+            ),
+            (
+                "https://h.example/privat  kalender/token123.ics",
+                "https://h.example/…",
+            ),
+            (
+                "https://h.example/a ?key=abc x&y token123=1",
+                "https://h.example/…",
+            ),
+            ("kaputt https://u:p@[x/ mein/token123", "kaputt [Adresse]"),
+            (
+                "DELETE /1234/calendars/mein privat/token123.ics fertig",
+                "DELETE [Pfad] fertig",
+            ),
+            (
+                "https://h.example/x nach D:/Daten/a.ics und (D:\\Daten\\b.ics) 12/2026 1/2",
+                "https://h.example/… nach D:/Daten/a.ics und (D:\\Daten\\b.ics) 12/2026 1/2",
+            ),
+            (
+                "https://h.example/x nach %USERPROFILE%/AppData",
+                "https://h.example/… nach %USERPROFILE%/AppData",
+            ),
+            // Im Zweifel verdecken.
+            ("https://h.example/x und/oder", "https://h.example/…"),
+            // Ohne Adresse davor bleibt alles stehen.
+            (
+                "12/2026 und/oder a=b & c? D:\\x D:/y",
+                "12/2026 und/oder a=b & c? D:\\x D:/y",
+            ),
+        ];
+        for (input, expected) in cases {
+            let got = redact_with_home(input, None);
+            assert_eq!(got, *expected, "Eingabe: {input}");
+            assert_eq!(redact_with_home(&got, None), got, "zweiter Lauf: {input}");
+        }
+    }
+
+    #[test]
+    fn sec08_log_scan_finds_bare_and_generic_macros() {
+        let source = r##"use log::{info, warn};
+fn a() {
+    info!("eins {name}");
+    warn!(target: "x", "zwei {}", start_url);
+    log::log!(log::Level::Warn, "drei {location}");
+    log::log!(target: "x", level, "vier {}", body);
+    ::log::error!("fuenf {}", feed_url);
+    my_info!("nicht {}", x);
+    tracing::debug!("nicht {}", y);
+    eprintln!("nicht {}", z);
+}
+"##;
+        let calls = log_scan::calls(source);
+        let found: Vec<_> = calls
+            .iter()
+            .map(|c| (c.line, c.level, c.args.join(","), c.inline.join(",")))
+            .collect();
+        let expected = [
+            (3, "info", "", "name"),
+            (4, "warn", "start_url", ""),
+            (5, "log", "", "location"),
+            (6, "log", "body", ""),
+            (7, "error", "feed_url", ""),
+        ]
+        .map(|(line, level, args, inline)| (line, level, args.to_string(), inline.to_string()));
+        assert_eq!(found, expected);
+    }
+
+    // ----- Übergreifende Prüfung aller Log-Aufrufe (D-14, D-15) -----
+
+    /// Namen, deren Wert Persönliches oder Fremdes trägt: die Listen aus den
+    /// Plänen 11-06 und 11-11, ergänzt um Versand und Einstellungen.
+    const BANNED: &[&str] = &[
+        "absolute_url",
+        "address",
+        "body",
+        "calendar_home_url",
+        "calendar_name",
+        "calendar_path",
+        "calendar_url",
+        "caldav_url",
+        "current_data",
+        "current_href",
+        "data",
+        "description",
+        "detail",
+        "entity",
+        "foreign_host",
+        "html",
+        "href",
+        "href_val",
+        "ics",
+        "ics_body",
+        "ics_data",
+        "ident",
+        "initials",
+        "initials_map",
+        "label",
+        "location",
+        "member_names",
+        "members",
+        "message",
+        "msg",
+        "name",
+        "names",
+        "normalized",
+        "normalized_url",
+        "password",
+        "plain",
+        "principal_path",
+        "raw",
+        "reason",
+        "request",
+        "resource_url",
+        "response",
+        "secret",
+        "skipped",
+        "subject",
+        "summary",
+        "text",
+        "title",
+        "to",
+        "token",
+        "url",
+        "user",
+        "username",
+    ];
+    /// Diese Wortteile verraten den Inhalt auch in zusammengesetzten Namen
+    /// (`event_title`, `member_email`, `start_url`, `feed_url`).
+    const BANNED_PARTS: &[&str] = &[
+        "address",
+        "body",
+        "email",
+        "emails",
+        "errors",
+        "href",
+        "initials",
+        "location",
+        "name",
+        "names",
+        "password",
+        "recipient",
+        "request",
+        "response",
+        "summary",
+        "title",
+        "url",
+        "urls",
+        "user",
+        "username",
+    ];
+    /// Ganze Datensätze, verboten nur als alleiniges Argument (`{member:?}`).
+    const BANNED_RECORDS: &[&str] = &["config", "event", "feed", "member", "row", "settings"];
+
+    fn is_word(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    fn is_banned(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        BANNED.contains(&lower.as_str()) || lower.split('_').any(|p| BANNED_PARTS.contains(&p))
+    }
+
+    /// Ein Argument ohne Zeichenketten; die darin per `{x}` genannten Variablen
+    /// bleiben als Wörter stehen (`format!("{title}")`).
+    fn without_literals(arg: &str) -> String {
+        let mut code = String::new();
+        let mut chars = arg.chars();
+        while let Some(c) = chars.next() {
+            if c != '"' {
+                code.push(c);
+                continue;
+            }
+            let mut literal = String::new();
+            while let Some(inner) = chars.next() {
+                match inner {
+                    '\\' => {
+                        chars.next();
+                    }
+                    '"' => break,
+                    _ => literal.push(inner),
+                }
+            }
+            code.push(' ');
+            for piece in literal.replace("{{", " ").split('{').skip(1) {
+                code.extend(piece.chars().take_while(|c| is_word(*c)));
+                code.push(' ');
+            }
+        }
+        code
+    }
+
+    /// Verbotene Namen eines Arguments. `x.len()` ist eine Zahl;
+    /// `url_for_log(…)` erlaubt nur Adressvariablen.
+    fn banned_in_arg(arg: &str) -> Vec<String> {
+        let mut code = without_literals(arg);
+        while let Some(at) = code.find(".len()") {
+            let start = code[..at]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !is_word(*c))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            code.replace_range(start..at + ".len()".len(), " ");
+        }
+        let mut found = Vec::new();
+        while let Some(at) = code.find("url_for_log(") {
+            let mut depth = 0usize;
+            let mut end = code.len();
+            for (i, c) in code[at..].char_indices() {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + i + 1;
+                        break;
+                    }
+                }
+            }
+            let inside = code[at + "url_for_log".len()..end].to_string();
+            found.extend(
+                inside
+                    .split(|c: char| !is_word(c))
+                    .filter(|word| is_banned(word))
+                    .filter(|word| !(word.contains("url") || word.starts_with("normalized")))
+                    .map(str::to_string),
+            );
+            code.replace_range(at..end, " ");
+        }
+        // `member.clone()` und `self.settings` sind derselbe ganze Datensatz.
+        let mut bare = code.trim().trim_start_matches(['&', '*']);
+        while let Some(rest) = [".clone()", ".as_ref()", ".to_owned()", ".as_deref()"]
+            .into_iter()
+            .find_map(|suffix| bare.strip_suffix(suffix))
+        {
+            bare = rest;
+        }
+        let bare = bare.rsplit('.').next().unwrap_or(bare);
+        if BANNED_RECORDS.contains(&bare) {
+            found.push(bare.to_string());
+        }
+        found.extend(
+            code.split(|c: char| !is_word(c))
+                .filter(|word| is_banned(word))
+                .map(str::to_string),
+        );
+        found
+    }
+
+    /// `(Zeile, Name, Formattext)` je verbotenem Namen in einem Log-Aufruf.
+    fn violations(source: &str) -> Vec<(usize, String, String)> {
+        let mut found = Vec::new();
+        for call in log_scan::calls(source) {
+            let mut names: Vec<String> = call
+                .inline
+                .iter()
+                .filter(|n| is_banned(n) || BANNED_RECORDS.contains(&n.as_str()))
+                .cloned()
+                .collect();
+            for arg in &call.args {
+                names.extend(banned_in_arg(arg));
+            }
+            names.sort();
+            names.dedup();
+            found.extend(
+                names
+                    .into_iter()
+                    .map(|name| (call.line, name, call.format.clone())),
+            );
+        }
+        found
+    }
+
+    /// Ausnahmen: Datei, Funktion, Name, Stück des Formattexts, Begründung. Jede
+    /// gilt für genau eine Zeile und muss noch gebraucht werden.
+    const EXCEPTIONS: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "caldav/client.rs",
+            "caldav_request",
+            "without_url",
+            "CalDAV-Anfrage fehlgeschlagen",
+            "Methode, die die Adresse aus dem reqwest-Fehler entfernt",
+        ),
+        (
+            "commands/mail.rs",
+            "partition_recipients",
+            "msg",
+            "Duplikat-Pruefung",
+            "eigener Satz mit dem Datenbankfehler aus `guard_decision`",
+        ),
+        (
+            "commands/mail.rs",
+            "send_invitation_core",
+            "msg",
+            "Update-Pruefung",
+            "eigener Satz mit dem Datenbankfehler",
+        ),
+        (
+            "commands/mail.rs",
+            "send_invitation_core",
+            "skipped",
+            "E-Mail-Einladung senden",
+            "Anzahl",
+        ),
+        (
+            "commands/settings.rs",
+            "factory_reset",
+            "message",
+            "Factory-Reset",
+            "eigene Meldung mit Ordnerpfad und Dateisystemfehler",
+        ),
+        (
+            "commands/settings.rs",
+            "restart_after_post_close_failure",
+            "message",
+            "\"{}\"",
+            "eigene Meldung nach geschlossenem Pool (Pfade, Datei- und DB-Fehler)",
+        ),
+        (
+            "commands/sync.rs",
+            "full_sync_inner",
+            "new_emails_sent",
+            "full_sync abgeschlossen",
+            "Anzahl",
+        ),
+        (
+            "commands/sync.rs",
+            "full_sync_inner",
+            "update_emails_sent",
+            "full_sync abgeschlossen",
+            "Anzahl",
+        ),
+        (
+            "commands/sync.rs",
+            "full_sync_inner",
+            "cancel_emails_sent",
+            "full_sync abgeschlossen",
+            "Anzahl",
+        ),
+        (
+            "import_check.rs",
+            "remove_probe",
+            "file_name",
+            "Probeordner",
+            "Name des selbst angelegten Probeordners",
+        ),
+        (
+            "lib.rs",
+            "run",
+            "message",
+            "Datenbank-Fehler beim Start",
+            "eigener Satz mit Datei- oder Datenbankfehler",
+        ),
+        (
+            "lib.rs",
+            "run",
+            "reason",
+            "Konfigurationsdatei beim Start",
+            "Lese- oder JSON-Fehler der Konfiguration, die nur Datenbankpfade enthält",
+        ),
+        (
+            "logging.rs",
+            "init_logging",
+            "LOG_NAME",
+            "BandCal gestartet",
+            "Konstante",
+        ),
+        (
+            "net_safety.rs",
+            "fetch_pinned_with_retry",
+            "message",
+            "Feed-Abruf-Timeout",
+            "eigener Text bzw. reqwest-Fehler ohne Adresse",
+        ),
+    ];
+
+    #[test]
+    fn sec08_log_ban_flags_artificial_lines() {
+        let missed = [
+            r#"log::info!("{}", member.name);"#,
+            r#"log::info!("{name}");"#,
+            r#"log::warn!("{}", start_url);"#,
+            r#"log::warn!("{:?}", event.location);"#,
+            r#"log::debug!("{body}");"#,
+            r#"log::error!("{}", feed_url);"#,
+            r#"log::error!("{}", member_email);"#,
+            r#"log::error!("{}", event_title);"#,
+            r#"info!("{}", member_email);"#,
+            r#"log::log!(log::Level::Info, "{name}");"#,
+            r#"log::info!("{}", format!("{title}"));"#,
+            r#"log::info!("{}", url_for_log(&title));"#,
+            r#"log::info!("{:?}", member);"#,
+            r#"log::info!("{settings:?}");"#,
+            r#"log::info!("{}", url_for_log(&feed.url) + &request);"#,
+            r#"log::info!("{}", settings.smtp_user);"#,
+            r#"log::info!("{}", settings.caldav_username);"#,
+            r#"log::info!("{}", sender_address);"#,
+            r#"log::info!("{}", to_address);"#,
+            r#"log::info!("{from_address}");"#,
+            r#"log::warn!("{}", server_response);"#,
+            r#"log::warn!("{response_text}");"#,
+            r#"log::debug!("{}", request_xml);"#,
+            r#"log::info!("{:?}", member.clone());"#,
+            r#"log::warn!("{:?}", result.errors);"#,
+        ]
+        .into_iter()
+        .filter(|line| violations(&format!("fn f() {{ {line} }}")).is_empty())
+        .collect::<Vec<_>>();
+        assert!(missed.is_empty(), "nicht erkannt:\n{}", missed.join("\n"));
+        for line in [
+            r#"log::info!("Mitglied {member_id} {} {}", event.id, members.len());"#,
+            r#"log::info!("{}", url_for_log(&feed.url));"#,
+            r#"log::info!("{}", if ok { "name" } else { "body" });"#,
+            r#"log::warn!("{} ({} Bytes)", path.display(), ics_data.len());"#,
+            r#"log::info!("{} {}", result.errors.len(), member.clone().id);"#,
+        ] {
+            assert_eq!(
+                violations(&format!("fn f() {{ {line} }}")),
+                Vec::new(),
+                "{line}"
+            );
+        }
+    }
+
+    /// Name der Funktion, in der die Zeile (ab 1) steht: die letzte `fn`-Kopfzeile
+    /// davor.
+    fn enclosing_fn(source: &str, line: usize) -> &str {
+        source
+            .lines()
+            .take(line)
+            .filter_map(|text| {
+                let mut rest = text.trim_start();
+                if let Some(after) = rest.strip_prefix("pub") {
+                    rest = after.trim_start();
+                    if rest.starts_with('(') {
+                        rest = rest.split_once(')').map_or(rest, |(_, r)| r).trim_start();
+                    }
+                }
+                let rest = rest.strip_prefix("async ").unwrap_or(rest);
+                rest.strip_prefix("fn ")?.split(|c| !is_word(c)).next()
+            })
+            .last()
+            .unwrap_or("")
+    }
+
+    /// Treffer einer Datei ohne Ausnahme; `used` merkt, welche schon griff.
+    fn unexcused(file: &str, source: &str, used: &mut [usize]) -> Vec<String> {
+        let mut found = Vec::new();
+        for (line, name, format) in violations(source) {
+            let function = enclosing_fn(source, line);
+            let exception = EXCEPTIONS.iter().position(|(f, inside, n, fragment, _)| {
+                *f == file && *inside == function && *n == name && format.contains(fragment)
+            });
+            match exception.filter(|i| used[*i] == 0) {
+                Some(i) => used[i] += 1,
+                None => found.push(format!("{file}:{line} {name} {format}")),
+            }
+        }
+        found
+    }
+
+    /// Die Ausnahme für `"{}"` in `settings.rs` darf nur die eine Zeile nach
+    /// dem geschlossenen Pool treffen.
+    #[test]
+    fn sec08_log_exception_hits_one_line_only() {
+        let hits = |source: &str| {
+            let mut used = vec![0; EXCEPTIONS.len()];
+            unexcused("commands/settings.rs", source, &mut used).len()
+        };
+        let known = "fn restart_after_post_close_failure() {\n    \
+                     log::error!(\"{}\", message);\n}\n";
+        assert_eq!(hits(known), 0);
+        // Dieselbe Zeile in einer anderen Funktion.
+        let other = "pub async fn send_test() {\n    log::info!(\"{}\", message);\n}\n";
+        assert_eq!(hits(other), 1, "andere Funktion");
+        // Eine zweite Zeile in derselben Funktion.
+        let second = known.replace(
+            "message);\n",
+            "message);\n    log::warn!(\"{}\", message);\n",
+        );
+        assert_eq!(hits(&second), 1, "zweite Zeile");
+        // Ein anderer Name in der bekannten Funktion.
+        let name = known.replace("message);", "email);");
+        assert_eq!(hits(&name), 1, "anderer Name");
+    }
+
+    fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("Quellordner") {
+            let path = entry.expect("Eintrag").path();
+            if path.is_dir() {
+                rust_files(&path, into);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                into.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn sec08_all_log_calls_are_clean() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        files.sort();
+
+        let mut calls = 0;
+        let mut used = vec![0; EXCEPTIONS.len()];
+        let mut found = Vec::new();
+        for path in &files {
+            let file = path
+                .strip_prefix(&root)
+                .expect("unter src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = fs::read_to_string(path).expect("Quelltext");
+            calls += log_scan::calls(&source).len();
+            found.extend(unexcused(&file, &source, &mut used));
+        }
+
+        // Fällt der Scanner aus, soll das auffallen.
+        assert!(files.len() >= 30, "nur {} Dateien gelesen", files.len());
+        assert!(calls >= 320, "nur {calls} Aufrufe gefunden");
+        assert!(
+            found.is_empty(),
+            "{} Treffer:\n{}",
+            found.len(),
+            found.join("\n")
+        );
+        for (exception, used) in EXCEPTIONS.iter().zip(used) {
+            assert!(used > 0, "Ausnahme ohne Treffer: {exception:?}");
+        }
+    }
+
+    #[test]
+    fn sec08_paths_hide_the_profile() {
+        let home = dirs_home();
+        let user = Path::new(&home)
+            .file_name()
+            .expect("Profilname")
+            .to_string_lossy()
+            .into_owned();
+        for path in [
+            format!(r"{home}\AppData\Roaming\com.bandcal.app\bandcal.sqlite"),
+            format!("{}/Documents/band.sqlite", home.replace('\\', "/")),
+        ] {
+            let line = redact(&format!("Datenbank initialisiert: {path}"));
+            assert!(!line.contains(&user), "{line}");
+            assert!(line.contains("%USERPROFILE%"), "{line}");
+        }
+    }
+
+    /// Fürs Log bleiben Fehlerart und Code, vom Originaltext nichts.
+    #[test]
+    fn sec08_error_for_log_keeps_kind_and_status() {
+        use crate::error::AppError;
+        let cases: &[(&str, &str)] = &[
+            (
+                "CalDAV-Fehler 502 Bad Gateway: Geheimnis",
+                "CalDAV-Fehler 502",
+            ),
+            (
+                "CalDAV PUT-Fehler nach Retry 412 Precondition Failed: Geheimnis",
+                "CalDAV PUT-Fehler 412",
+            ),
+            (
+                "CalDAV DELETE-Fehler 405 Method Not Allowed: Geheimnis",
+                "CalDAV DELETE-Fehler 405",
+            ),
+            (
+                "permanent error (550): 5.1.1 <geheim@band.de> Geheimnis",
+                "permanent error (550)",
+            ),
+            ("transient error (451): Geheimnis", "transient error (451)"),
+            ("response error: Geheimnis", "response error"),
+            ("network error: Geheimnis", "network error"),
+            ("Connection error: Geheimnis", "Connection error"),
+            (
+                "CalDAV-XML konnte nicht geparst werden: <Geheimnis>",
+                "CalDAV-XML konnte nicht geparst werden",
+            ),
+            (
+                "XML-Fehler beim Parsen des Principal: Geheimnis",
+                "XML-Fehler beim Parsen des Principal",
+            ),
+            (
+                "CalDAV-Anfrage fehlgeschlagen: error sending request (Geheimnis)",
+                "CalDAV-Anfrage fehlgeschlagen",
+            ),
+            (
+                "Das gespeicherte SMTP-Passwort ist auf diesem Rechner nicht lesbar. Geheimnis",
+                "gespeichertes Passwort nicht lesbar",
+            ),
+            (
+                "Unbekannte SMTP-Verschlüsselung: 'Geheimnis'",
+                "unbekannte SMTP-Verschlüsselung",
+            ),
+            (
+                "Die Adresse gehört nicht zum verbundenen Kalenderserver. (Host: Geheimnis)",
+                "Adresse außerhalb des Kalenderservers",
+            ),
+            (
+                "Zeitüberschreitung beim Senden nach 60 Sekunden. Geheimnis",
+                "Zeitüberschreitung beim Senden",
+            ),
+            ("Address parse error: Geheimnis", "Adressfehler"),
+            ("DB-Fehler: Geheimnis", "Datenbankfehler"),
+            ("Segment Geheimnis: kaputt", "Sonstiger Fehler (25 Zeichen)"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(error_text_for_log(input), *expected, "Eingabe: {input}");
+            let error = AppError::Other(input.to_string());
+            assert_eq!(error_for_log(&error), *expected, "Eingabe: {input}");
+        }
+        assert_eq!(
+            error_for_log(&AppError::Db(sqlx::Error::PoolClosed)),
+            format!("Database error: {}", sqlx::Error::PoolClosed)
+        );
+        let address = "x".parse::<lettre::Address>().expect_err("kaputt");
+        assert_eq!(error_for_log(&AppError::Address(address)), "Adressfehler");
     }
 }

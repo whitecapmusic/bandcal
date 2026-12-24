@@ -16,6 +16,7 @@ use crate::commands::caldav::{
 };
 use crate::commands::mail::{send_cancel_inner, send_invitation_inner};
 use crate::commands::settings::get_settings_inner;
+use crate::logging::{error_for_log, error_text_for_log};
 use crate::{
     db::AppState,
     error::{AppError, Result},
@@ -301,7 +302,7 @@ pub(crate) async fn full_sync_inner(
     );
     match sync_all_feeds_inner(db, app, cancel).await {
         Err(e) => {
-            log::warn!("full_sync: Feed-Sync fehlgeschlagen: {}", e);
+            log::warn!("full_sync: Feed-Sync fehlgeschlagen: {}", error_for_log(&e));
             result.fatal_error = Some(format!("Feed-Sync fehlgeschlagen: {}", e));
             return Ok(result);
         }
@@ -348,7 +349,10 @@ pub(crate) async fn full_sync_inner(
     result.icloud_warnings.append(&mut tombstone_warnings);
     let sync_result = match run {
         Err(e) => {
-            log::warn!("full_sync: iCloud-Import fehlgeschlagen: {}", e);
+            log::warn!(
+                "full_sync: iCloud-Import fehlgeschlagen: {}",
+                error_for_log(&e)
+            );
             result.fatal_error = Some(format!("iCloud-Import fehlgeschlagen: {}", e));
             return Ok(result);
         }
@@ -389,13 +393,19 @@ pub(crate) async fn full_sync_inner(
             }
             // INT-09 (D-13): abgelehnte Absagen erreichen den Nutzer ueber
             // icloud_errors (Sync gilt damit nicht als fehlerfrei).
+            // Die Quelle protokolliert jede Warnung mit der Termin-ID.
+            if !apply_warnings.is_empty() {
+                log::warn!(
+                    "full_sync: {} Apply-Changes-Warnung(en)",
+                    apply_warnings.len()
+                );
+            }
             for w in apply_warnings {
-                log::warn!("full_sync: Apply-Changes-Warnung: {}", w);
                 result.icloud_errors.push(format!("Apply-Changes: {}", w));
             }
         }
         Err(e) => {
-            log::warn!("full_sync: Apply-Changes-Fehler: {}", e);
+            log::warn!("full_sync: Apply-Changes-Fehler: {}", error_for_log(&e));
             result.icloud_errors.push(format!("Apply-Changes: {}", e));
         }
     }
@@ -413,7 +423,7 @@ pub(crate) async fn full_sync_inner(
             }
         }
         Err(e) => {
-            log::warn!("full_sync: Event-Push-Fehler: {}", e);
+            log::warn!("full_sync: Event-Push-Fehler: {}", error_for_log(&e));
             result.icloud_errors.push(format!("Event-Push: {}", e));
         }
     }
@@ -429,7 +439,7 @@ pub(crate) async fn full_sync_inner(
             }
         }
         Err(e) => {
-            log::warn!("full_sync: Blocker-Push-Fehler: {}", e);
+            log::warn!("full_sync: Blocker-Push-Fehler: {}", error_for_log(&e));
             result.icloud_errors.push(format!("Blocker-Push: {}", e));
         }
     }
@@ -450,7 +460,7 @@ pub(crate) async fn full_sync_inner(
     {
         log::warn!(
             "full_sync: Re-Push-Flag konnte nicht zurückgesetzt werden: {}",
-            e
+            error_for_log(&e)
         );
     }
 
@@ -470,7 +480,7 @@ pub(crate) async fn full_sync_inner(
             }
         }
         Err(e) => {
-            log::warn!("full_sync: Blocker-Pull-Fehler: {}", e);
+            log::warn!("full_sync: Blocker-Pull-Fehler: {}", error_for_log(&e));
             result.icloud_errors.push(format!("Blocker-Pull: {}", e));
         }
     }
@@ -515,7 +525,10 @@ pub(crate) async fn full_sync_inner(
     let settings = match get_settings_inner(db).await {
         Ok(s) => s,
         Err(e) => {
-            log::warn!("full_sync: Settings-Laden fehlgeschlagen: {}", e);
+            log::warn!(
+                "full_sync: Settings-Laden fehlgeschlagen: {}",
+                error_for_log(&e)
+            );
             result.fatal_error = Some(format!("Settings-Laden fehlgeschlagen: {}", e));
             return Ok(result);
         }
@@ -600,17 +613,18 @@ pub(crate) async fn full_sync_inner(
         match crate::commands::mail::build_mailer_from_db(db).await {
             Ok(m) => match m.test_connection().await {
                 Ok(()) => Some(m),
-                Err(_) => {
+                Err(e) => {
                     log::warn!(
-                        "full_sync: SMTP nicht erreichbar – Pro-Event-Verbindungsaufbau als Fallback"
+                        "full_sync: SMTP nicht erreichbar, Pro-Event-Verbindungsaufbau als Fallback: {}",
+                        error_text_for_log(&e.to_string())
                     );
                     None
                 }
             },
             Err(e) => {
                 log::warn!(
-                    "full_sync: SMTP-Transport-Aufbau fehlgeschlagen ({}), Pro-Event-Aufbau als Fallback",
-                    e
+                    "full_sync: SMTP-Transport-Aufbau fehlgeschlagen, Pro-Event-Aufbau als Fallback: {}",
+                    error_for_log(&e)
                 );
                 None
             }
@@ -2341,5 +2355,27 @@ mod tests {
                 .expect("select enabled type");
             assert!(enabled.contains(&1), "Kontrolle: aktivierter Typ");
         });
+    }
+
+    /// Fehler reisen in `full_sync` nur als Fehlerart ins Log. Die Push- und
+    /// Datenbankwege lassen sich nicht gezielt zum Scheitern bringen, deshalb
+    /// am Quelltext.
+    #[test]
+    fn sec08_sync_log_errors_are_classified() {
+        let calls = crate::logging::log_scan::calls(include_str!("sync.rs"));
+        assert!(calls.len() >= 20, "nur {} Aufrufe", calls.len());
+        let raw = |name: &str| matches!(name.trim_start_matches('&'), "e" | "err" | "w");
+        // Die drei Erkennungs-Abfragen liefern `sqlx::Error`, also nie
+        // Kalender- oder Servertext.
+        let database = |format: &str| {
+            format.contains("full_sync: Abfrage") && format.contains("Events fehlgeschlagen")
+        };
+        let found: Vec<_> = calls
+            .iter()
+            .filter(|c| !database(&c.format))
+            .filter(|c| c.args.iter().any(|a| raw(a)) || c.inline.iter().any(|n| raw(n)))
+            .map(|c| (c.line, c.format.clone()))
+            .collect();
+        assert!(found.is_empty(), "{found:#?}");
     }
 }
