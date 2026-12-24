@@ -15,6 +15,7 @@ mod native_dialog;
 mod net_safety;
 pub mod recurrence;
 mod send_activity;
+mod server_trust;
 
 use db::{setup_db, AppState, StartupError};
 use native_dialog::StartupChoice;
@@ -274,6 +275,13 @@ pub fn run() {
                     }
                 }
             };
+
+            // SEC-06 / D-25: bestätigte Server laden, bevor ein Command läuft.
+            // Ohne App-Datenordner bleibt alles gesperrt.
+            match app.path().app_data_dir() {
+                Ok(data_dir) => server_trust::init(&data_dir),
+                Err(e) => log::warn!("Bestätigte Server: kein App-Datenordner ({})", e),
+            }
 
             // Register the database pool in Tauri's managed state so all commands can access it
             app.manage(AppState {

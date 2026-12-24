@@ -1912,7 +1912,7 @@ pub(crate) async fn sync_caldav_run_at(
 
     // Read CalDAV settings
     let row = sqlx::query(
-        "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
+        "SELECT caldav_connected, caldav_url, caldav_server_url, caldav_calendar_path, \
          caldav_username, caldav_password FROM settings WHERE id = 1",
     )
     .fetch_one(db)
@@ -1921,6 +1921,26 @@ pub(crate) async fn sync_caldav_run_at(
     let connected: i64 = row.get("caldav_connected");
     if connected == 0 {
         return Ok(SyncCaldavResponse::default());
+    }
+
+    let server_url: String = row.get("caldav_server_url");
+    let calendar_path: String = row.get("caldav_calendar_path");
+
+    // SEC-06 / D-25: vor dem Tombstone-Retry und vor dem Entschlüsseln. Ohne URL
+    // oder Pfad bleibt es beim Ausstieg weiter unten samt Retry-Warnung.
+    if !server_url.is_empty() && !calendar_path.is_empty() {
+        let caldav_url: String = row.get("caldav_url");
+        if let Err(e) = crate::server_trust::require_caldav(&caldav_url, &server_url) {
+            log::warn!("CalDAV Sync: Server nicht bestätigt, nichts gesendet");
+            return Ok(SyncCaldavResponse {
+                synced: 0,
+                deleted: 0,
+                errors: vec![e.to_string()],
+                cancelled: false,
+                sync_warning: None,
+                warnings: std::mem::take(pending_warnings),
+            });
+        }
     }
 
     // D-13/D-13b: ausstehende Quell-DELETEs (Tombstones) nachholen -- ganz vorn und
@@ -1937,8 +1957,6 @@ pub(crate) async fn sync_caldav_run_at(
         Err(e) => log::warn!("CalDAV Sync: Tombstone-Retry fehlgeschlagen: {}", e),
     }
 
-    let server_url: String = row.get("caldav_server_url");
-    let calendar_path: String = row.get("caldav_calendar_path");
     let username: String = row.get("caldav_username");
     let raw_password: String = row.get("caldav_password");
 
@@ -2655,13 +2673,16 @@ const FOREIGN_CALENDAR_MSG: &str = "Dieser Kalender liegt nicht auf deinem verbu
 /// `caldav_connected` wird nicht verlangt: Erst die Auswahl des Termin-
 /// Kalenders setzt das Flag.
 async fn ensure_own_calendar_path(db: &sqlx::SqlitePool, calendar_path: &str) -> Result<()> {
-    let server_url: String =
-        sqlx::query_scalar("SELECT caldav_server_url FROM settings WHERE id = 1")
+    let (caldav_url, server_url): (String, String) =
+        sqlx::query_as("SELECT caldav_url, caldav_server_url FROM settings WHERE id = 1")
             .fetch_one(db)
             .await?;
     if server_url.is_empty() {
         return Err(AppError::Other(NO_CALDAV_ACCOUNT_MSG.to_string()));
     }
+    // SEC-06 / D-25: auch ohne `caldav_connected`, sonst fielen beim Wechsel
+    // lokale Merker, bevor die Sperre greift.
+    crate::server_trust::require_caldav(&caldav_url, &server_url)?;
     let foreign = || AppError::Other(FOREIGN_CALENDAR_MSG.to_string());
     // Ein leerer Pfad löste sich sonst zur Wurzel des eigenen Servers auf.
     if calendar_path.is_empty() {
@@ -4483,6 +4504,20 @@ fn ensure_calendar_on_home(server_url: &str, calendar_url: &str) -> Result<()> {
         .map_err(|e| AppError::Other(e.to_string()))
 }
 
+/// SEC-06 / D-25 für `full_sync`: die Ablehnung, wenn eine Verbindung besteht
+/// und ihr Ziel nicht bestätigt ist.
+pub(crate) async fn unconfirmed_caldav_server(db: &sqlx::SqlitePool) -> Result<Option<AppError>> {
+    let (connected, caldav_url, server_url): (i64, String, String) = sqlx::query_as(
+        "SELECT caldav_connected, caldav_url, caldav_server_url FROM settings WHERE id = 1",
+    )
+    .fetch_one(db)
+    .await?;
+    if connected == 0 || server_url.is_empty() {
+        return Ok(None);
+    }
+    Ok(crate::server_trust::require_caldav(&caldav_url, &server_url).err())
+}
+
 /// Helper: read CalDAV push settings for a specific calendar type.
 /// `calendar_type` is "event" (uses caldav_calendar_path) or "blocker" (uses caldav_blocker_calendar_path).
 /// Returns (calendar_url, username, password) or None if not connected/configured.
@@ -4491,7 +4526,7 @@ pub async fn read_caldav_push_settings(
     calendar_type: &str,
 ) -> Result<Option<(String, String, String)>> {
     let row = sqlx::query(
-        "SELECT caldav_connected, caldav_server_url, caldav_calendar_path, \
+        "SELECT caldav_connected, caldav_url, caldav_server_url, caldav_calendar_path, \
          caldav_blocker_calendar_path, caldav_username, caldav_password FROM settings WHERE id = 1",
     )
     .fetch_one(db)
@@ -4513,6 +4548,11 @@ pub async fn read_caldav_push_settings(
     if server_url.is_empty() || calendar_path.is_empty() {
         return Ok(None);
     }
+
+    // SEC-06 / D-25: vor dem Entschlüsseln. `Err`, nie `Ok(None)`: Das gälte im
+    // Push als erledigt und löschte `repush_pending`.
+    let caldav_url: String = row.get("caldav_url");
+    crate::server_trust::require_caldav(&caldav_url, &server_url)?;
 
     // D-12/D-10: kein automatisches Leeren -- ein nicht entschluesselbares
     // Passwort muss diese Funktion mit einem Fehler verlassen, nicht mit
@@ -21296,6 +21336,418 @@ mod tests {
                 );
                 assert_eq!(missing, 0, "{name}: Quelle nicht als verschwunden vermerkt");
             }
+        });
+    }
+
+    // ----- 11-15 (SEC-06/D-25): nur bestätigte Kalenderserver -----
+
+    use crate::commands::sync::{full_sync_inner, FullSyncResult};
+    use crate::server_trust::testing::{self as trust, TestStore};
+    use crate::server_trust::{self, CaldavTarget};
+
+    const TRUST_ENTERED: &str = "https://caldav.icloud.com";
+    const TRUST_OTHER: &str = "https://anderer.example.org";
+
+    /// Die Datenbank zeigt immer auf den Fake; verschieden ist, was bestätigt ist.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum TrustCase {
+        Confirmed,
+        OtherHome,
+        /// Nur `caldav_url` weicht ab: Der Rückhalt im Client-Bau sieht das nicht.
+        OtherEntered,
+    }
+
+    const TRUST_FOREIGN: [TrustCase; 2] = [TrustCase::OtherHome, TrustCase::OtherEntered];
+
+    fn trust_message() -> String {
+        AppError::ServerNotConfirmed.to_string()
+    }
+
+    /// Lässt `future` mit einem echten Speicher laufen, der zu `case` passt.
+    async fn trust_scoped<F: std::future::Future>(
+        fake: &FakeCaldav,
+        case: TrustCase,
+        future: F,
+    ) -> F::Output {
+        let base = fake.base_url();
+        let (entered, home) = match case {
+            TrustCase::Confirmed => (TRUST_ENTERED, base.as_str()),
+            TrustCase::OtherHome => (TRUST_ENTERED, TRUST_OTHER),
+            TrustCase::OtherEntered => (TRUST_OTHER, base.as_str()),
+        };
+        let target = CaldavTarget::new(entered, home).expect("target");
+        let store: TestStore = trust::uninitialized();
+        trust::scoped(store, async move {
+            // Ordner fehlt: Die Bestätigung gilt nur für die Sitzung.
+            server_trust::init(&trust::temp_dir("caldav"));
+            server_trust::confirm_caldav(target);
+            future.await
+        })
+        .await
+    }
+
+    fn trust_requests_seen(fake: &FakeCaldav) -> usize {
+        fake.requests.lock().unwrap().len()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TrustPath {
+        Pull,
+        BlockerPull,
+        EventPush,
+        BlockerPush,
+        TombstoneRetry,
+        PushCopy,
+        Disconnect,
+    }
+
+    /// Ein Weg auf frischer Datenbank; liefert die Zahl der Anfragen beim Fake.
+    async fn trust_requests(path: TrustPath, case: TrustCase) -> usize {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        fake.set_delete_status(204);
+        seed_caldav_settings(&pool, &fake).await;
+        let soon = chrono::Utc::now() + chrono::Duration::days(30);
+        let (start, end) = (berlin(soon), berlin(soon + chrono::Duration::hours(2)));
+        match path {
+            TrustPath::Pull | TrustPath::BlockerPull => {}
+            TrustPath::EventPush => {
+                insert_event(&pool, 1, "CONFIRMED", "Gig", &start, &end, 0).await;
+            }
+            TrustPath::BlockerPush => {
+                insert_member(&pool, 1, "Anna").await;
+                sqlx::query(
+                    "INSERT INTO blockers (member_id, title, start_at, end_at, source) \
+                     VALUES (1, 'Urlaub', ?, ?, 'manual')",
+                )
+                .bind(&start)
+                .bind(&end)
+                .execute(&pool)
+                .await
+                .expect("blocker");
+            }
+            TrustPath::TombstoneRetry => {
+                int03_seed_tombstone(&pool, "src-t", "/cal/src-t.ics").await;
+            }
+            TrustPath::PushCopy => seed_pushed_event(&pool, 1, "/cal/uid-1.ics").await,
+            TrustPath::Disconnect => int11_seed_own_rows(&pool, &fake).await,
+        }
+        trust_scoped(&fake, case, async {
+            // Ergebnisse zählen hier nicht, nur was beim Server ankommt.
+            let cancel = no_cancel();
+            match path {
+                TrustPath::Pull => drop(sync_caldav_inner(&pool, &cancel).await),
+                TrustPath::BlockerPull => drop(sync_caldav_blockers_inner(&pool, &cancel).await),
+                TrustPath::EventPush => {
+                    drop(push_events_to_caldav_inner(&pool, &cancel, None).await)
+                }
+                TrustPath::BlockerPush => {
+                    drop(push_blockers_to_caldav_inner(&pool, &cancel, None).await)
+                }
+                TrustPath::TombstoneRetry => drop(retry_source_tombstones(&pool).await),
+                TrustPath::PushCopy => {
+                    drop(crate::commands::events::try_delete_pushed_event_copy(&pool, 1).await)
+                }
+                TrustPath::Disconnect => drop(disconnect_caldav_inner(&pool).await),
+            }
+        })
+        .await;
+        trust_requests_seen(&fake)
+    }
+
+    #[test]
+    fn trust_caldav_paths_send_nothing() {
+        block_on(async {
+            let mut wrong = Vec::new();
+            for path in [
+                TrustPath::Pull,
+                TrustPath::BlockerPull,
+                TrustPath::EventPush,
+                TrustPath::BlockerPush,
+                TrustPath::TombstoneRetry,
+                TrustPath::PushCopy,
+                TrustPath::Disconnect,
+            ] {
+                // Gegenprobe: Mit bestätigtem Ziel sendet der Weg.
+                if trust_requests(path, TrustCase::Confirmed).await == 0 {
+                    wrong.push(format!("{path:?}: bestätigt, aber keine Anfrage"));
+                }
+                for case in TRUST_FOREIGN {
+                    let sent = trust_requests(path, case).await;
+                    if sent != 0 {
+                        wrong.push(format!("{path:?}/{case:?}: {sent} Anfrage(n)"));
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// Jede Zeile der Tabelle als Text, zum Vergleich vorher und nachher.
+    async fn trust_table(pool: &sqlx::SqlitePool, table: &str) -> Vec<String> {
+        let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT name FROM pragma_table_info('{table}')"
+        )))
+        .fetch_all(pool)
+        .await
+        .expect("columns");
+        let row = columns
+            .iter()
+            .map(|column| format!("quote(\"{column}\")"))
+            .collect::<Vec<_>>()
+            .join(" || ',' || ");
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {row} FROM {table} ORDER BY 1"
+        )))
+        .fetch_all(pool)
+        .await
+        .expect("rows")
+    }
+
+    /// Alles, was eine Ablehnung nicht anfassen darf.
+    async fn trust_markers(pool: &sqlx::SqlitePool) -> Vec<(&'static str, Vec<String>)> {
+        let mut markers = Vec::new();
+        for table in [
+            "caldav_push_log",
+            "icloud_events",
+            "icloud_event_forwards",
+            "icloud_event_forwards_detached",
+            "caldav_source_tombstones",
+            "icloud_import_blocks",
+            "caldav_sync_state",
+            "events",
+        ] {
+            markers.push((table, trust_table(pool, table).await));
+        }
+        markers
+    }
+
+    async fn trust_seed_markers(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        seed_caldav_settings(pool, fake).await;
+        seed_forwarded(pool, 10, "uid-a", 10, false).await;
+        seed_pushed_event(pool, 20, &format!("{}/cal/uid-20.ics", fake.base_url())).await;
+        int11_seed_own_rows(pool, fake).await;
+        int03_seed_tombstone(pool, "src-t", "/cal/src-t.ics").await;
+        for sql in [
+            "INSERT INTO icloud_event_forwards_detached \
+             (icloud_uid, bandcal_event_id, detached_at) VALUES ('uid-d', 20, datetime('now'))",
+            "INSERT INTO icloud_import_blocks (icloud_uid) VALUES ('uid-x')",
+            "UPDATE caldav_sync_state SET repush_pending = 1",
+        ] {
+            sqlx::query(sql).execute(pool).await.expect(sql);
+        }
+        store_ctag(pool, CtagKind::Events, "e1", "cal", "2026-01-01")
+            .await
+            .expect("event ctag");
+        int11_seed_blocker_ctag(pool).await;
+    }
+
+    async fn trust_full_sync(
+        pool: &sqlx::SqlitePool,
+        fake: &FakeCaldav,
+        case: TrustCase,
+    ) -> FullSyncResult {
+        trust_scoped(fake, case, async {
+            full_sync_inner(pool, None, &no_cancel(), false)
+                .await
+                .expect("full_sync")
+        })
+        .await
+    }
+
+    #[test]
+    fn trust_rejection_keeps_markers() {
+        block_on(async {
+            for case in TRUST_FOREIGN {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                fake.set_delete_status(204);
+                trust_seed_markers(&pool, &fake).await;
+                let before = trust_markers(&pool).await;
+                for (table, rows) in &before {
+                    assert!(!rows.is_empty(), "{table}: ohne Zeile beweist er nichts");
+                }
+
+                trust_full_sync(&pool, &fake, case).await;
+
+                assert_eq!(trust_markers(&pool).await, before, "{case:?}");
+                assert_eq!(trust_requests_seen(&fake), 0, "{case:?}");
+            }
+
+            // Gegenprobe: Derselbe Lauf mit bestätigtem Ziel verändert die Merker.
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            trust_seed_markers(&pool, &fake).await;
+            let before = trust_table(&pool, "caldav_source_tombstones").await;
+            trust_full_sync(&pool, &fake, TrustCase::Confirmed).await;
+            assert_ne!(trust_table(&pool, "caldav_source_tombstones").await, before);
+        });
+    }
+
+    #[test]
+    fn trust_calendar_switch_rejected_first() {
+        block_on(async {
+            for case in TRUST_FOREIGN {
+                // Die Auswahl verlangt kein `caldav_connected`, die Sperre auch nicht.
+                for connected in [1, 0] {
+                    let pool = setup_pool().await;
+                    let fake = FakeCaldav::start();
+                    fake.set_delete_status(204);
+                    seed_caldav_settings(&pool, &fake).await;
+                    sqlx::query("UPDATE settings SET caldav_connected = ?")
+                        .bind(connected)
+                        .execute(&pool)
+                        .await
+                        .expect("connected");
+                    seed_forwarded(&pool, 10, "uid-a", 10, false).await;
+                    int11_seed_own_rows(&pool, &fake).await;
+                    int11_seed_blocker_ctag(&pool).await;
+                    let events = sec06_event_state(&pool).await;
+                    let blockers = sec06_blocker_state(&pool).await;
+
+                    let (event, blocker) = trust_scoped(&fake, case, async {
+                        (
+                            select_caldav_calendar_inner(&pool, &no_cancel(), "/cal2/", "Neu")
+                                .await,
+                            select_caldav_blocker_calendar_inner(&pool, "/block2/", "Neu").await,
+                        )
+                    })
+                    .await;
+
+                    let label = format!("{case:?}, connected={connected}");
+                    assert_eq!(sec06_event_state(&pool).await, events, "{label}");
+                    assert_eq!(sec06_blocker_state(&pool).await, blockers, "{label}");
+                    assert_eq!(trust_requests_seen(&fake), 0, "{label}");
+                    let event = event.expect_err(&label).to_string();
+                    assert_eq!(event, trust_message(), "{label}");
+                    let blocker = blocker.expect_err(&label).to_string();
+                    assert_eq!(blocker, trust_message(), "{label}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn trust_full_sync_reports_once() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            insert_member(&pool, 1, "Anna").await;
+
+            for case in TRUST_FOREIGN {
+                let result = trust_full_sync(&pool, &fake, case).await;
+                assert_eq!(result.icloud_errors, vec![trust_message()], "{case:?}");
+                assert!(!result.success, "{case:?}");
+                assert_eq!(result.fatal_error, None, "{case:?}");
+                assert_eq!(result.feeds_skipped_no_feed, 1, "Feed-Phase gelaufen");
+                assert!(!result.cancelled, "{case:?}");
+            }
+
+            sqlx::query("UPDATE settings SET caldav_connected = 0")
+                .execute(&pool)
+                .await
+                .expect("disconnect");
+            let result = trust_full_sync(&pool, &fake, TrustCase::OtherHome).await;
+            assert!(
+                result.icloud_errors.is_empty(),
+                "{:?}",
+                result.icloud_errors
+            );
+            assert!(result.success);
+            assert_eq!(trust_requests_seen(&fake), 0);
+        });
+    }
+
+    #[test]
+    fn trust_store_uninitialized_is_closed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+
+            trust::scoped(trust::uninitialized(), async {
+                let base = fake.base_url();
+                assert!(server_trust::require_caldav(TRUST_ENTERED, &base).is_err());
+                let pulled = sync_caldav_inner(&pool, &no_cancel()).await.expect("pull");
+                assert_eq!(pulled.errors, vec![trust_message()]);
+                assert!(read_caldav_push_settings(&pool, "event").await.is_err());
+                assert!(caldav_home_client(&pool).await.is_err(), "Client-Bau");
+            })
+            .await;
+
+            assert_eq!(trust_requests_seen(&fake), 0);
+        });
+    }
+
+    /// Ohne Verbindung oder Kalender-URL bleibt alles beim Alten, auch wenn
+    /// nichts bestätigt ist.
+    #[test]
+    fn trust_unconnected_keeps_messages() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let set = |sql: &'static str| {
+                let pool = pool.clone();
+                async move { sqlx::query(sql).execute(&pool).await.expect(sql) }
+            };
+
+            trust::scoped(trust::uninitialized(), async {
+                // Nicht verbunden.
+                set("UPDATE settings SET caldav_connected = 0").await;
+                assert!(read_caldav_push_settings(&pool, "event")
+                    .await
+                    .expect("read")
+                    .is_none());
+                let pulled = sync_caldav_inner(&pool, &no_cancel()).await.expect("pull");
+                assert!(pulled.errors.is_empty(), "{:?}", pulled.errors);
+                let full = full_sync_inner(&pool, None, &no_cancel(), false)
+                    .await
+                    .expect("full_sync");
+                assert!(full.icloud_errors.is_empty(), "{:?}", full.icloud_errors);
+                assert!(full.success);
+
+                // Verbunden, aber ohne Kalender-URL (Server oder Pfad).
+                set("UPDATE settings SET caldav_connected = 1").await;
+                for column in ["caldav_calendar_path", "caldav_server_url"] {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "UPDATE settings SET {column} = ''"
+                    )))
+                    .execute(&pool)
+                    .await
+                    .expect(column);
+                    assert!(read_caldav_push_settings(&pool, "event")
+                        .await
+                        .expect("read")
+                        .is_none());
+                    let pulled = sync_caldav_inner(&pool, &no_cancel()).await.expect("pull");
+                    assert_eq!(
+                        pulled.errors,
+                        vec!["Keine Kalender-URL konfiguriert".to_string()],
+                        "{column}"
+                    );
+                }
+
+                // Ohne Server-URL: die bisherigen Meldungen.
+                let full = full_sync_inner(&pool, None, &no_cancel(), false)
+                    .await
+                    .expect("full_sync");
+                assert!(!full.icloud_errors.contains(&trust_message()));
+                assert_eq!(
+                    full.sync_errors,
+                    vec!["Sync: Keine Kalender-URL konfiguriert".to_string()]
+                );
+                let switch = ensure_own_calendar_path(&pool, "/cal/").await;
+                assert_eq!(
+                    switch.expect_err("ohne Konto").to_string(),
+                    NO_CALDAV_ACCOUNT_MSG
+                );
+            })
+            .await;
+
+            assert_eq!(trust_requests_seen(&fake), 0);
         });
     }
 }
