@@ -192,7 +192,11 @@ function AppShellInner() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void navigate('/settings', { state: { tab: entry.tab } })}
+                  onClick={() => {
+                    // Hinweis und Seite sollen denselben Server zeigen.
+                    void refreshSettings();
+                    void navigate('/settings', { state: { tab: entry.tab } });
+                  }}
                   className="ml-auto shrink-0 whitespace-nowrap text-xs text-amber-700 dark:text-amber-300 underline underline-offset-2"
                 >
                   Server prüfen

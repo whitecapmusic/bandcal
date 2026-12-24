@@ -154,10 +154,11 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     await refreshSettings();
   }
 
-  async function persistServer(values: SmtpServerValues, trigger: SmtpChange) {
+  /** `false`: nichts zu speichern. */
+  async function persistServer(values: SmtpServerValues, trigger: SmtpChange): Promise<boolean> {
     const base = baseRef.current;
     // Ohne echte Änderung nichts senden: sonst bestätigte ein Fokuswechsel fremde Werte.
-    if (trigger !== 'preset' && sameServer(values, base)) return;
+    if (trigger !== 'preset' && sameServer(values, base)) return false;
 
     const pending = pendingPresetRef.current;
     let changed: SmtpChange = trigger;
@@ -176,14 +177,18 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     baseRef.current = values;
     pendingPresetRef.current = null;
     void refreshBoth();
+    return true;
   }
 
   // Eine Kette, damit sich die Aufrufe nicht überholen. Die Werte gelten vom Zeitpunkt
   // der Nutzeraktion, nicht vom Zeitpunkt der Ausführung.
-  function saveServer(trigger: SmtpChange): Promise<void> {
+  function saveServer(trigger: SmtpChange): Promise<boolean> {
     const values = currentRef.current;
     const run = saveChainRef.current.then(() => persistServer(values, trigger));
-    saveChainRef.current = run.catch(() => {});
+    saveChainRef.current = run.then(
+      () => {},
+      () => {},
+    );
     return run;
   }
 

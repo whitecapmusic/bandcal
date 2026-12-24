@@ -32,9 +32,10 @@ interface SettingsFieldProps {
   readOnly?: boolean;
   /**
    * Eigene Speicherfunktion statt `updateSetting`; sie frischt den Context selbst auf.
-   * Sie lehnt ab, wenn nichts gespeichert wurde.
+   * Sie läuft bei jedem Verlassen und entscheidet selbst, ob sich etwas geändert hat:
+   * `false` = nichts zu speichern, Ablehnung = Speichern gescheitert.
    */
-  save?: (value: string) => Promise<void>;
+  save?: (value: string) => Promise<boolean>;
 }
 
 export function SettingsField({
@@ -108,12 +109,17 @@ export function SettingsField({
   }
 
   async function handleBlur() {
-    if (localValue === lastSavedRef.current) return; // no change
+    // Mit `save` kennt nur die Elternkomponente den gespeicherten Stand: ein Feld kann
+    // mitgespeichert worden sein, ohne dass sich seine `value`-Prop geändert hat.
+    if (!save && localValue === lastSavedRef.current) return; // no change
     setError(null);
 
     try {
       if (save) {
-        await save(localValue);
+        if (!(await save(localValue))) {
+          lastSavedRef.current = localValue;
+          return;
+        }
       } else {
         await api.updateSetting(settingsKey, localValue);
         // Globalen SettingsContext spiegeln (nur im Erfolgsfall), z. B. für den CancelDialog.

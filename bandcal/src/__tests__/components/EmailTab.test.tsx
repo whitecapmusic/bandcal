@@ -292,6 +292,20 @@ describe('EmailTab: Mailserver speichern und bestätigen', () => {
     expect(mockSaveSmtpServer).toHaveBeenCalledTimes(2);
   });
 
+  it('zurück auf den alten Host nach mitgenommenem Save wird gesendet', async () => {
+    mockSaveSmtpServer.mockRejectedValueOnce('Ungültiger SMTP-Port');
+    render(tab());
+    edit(host(), 'smtp.neu.de');
+    await calls(1);
+    edit(port(), '2525');
+    await calls(2);
+
+    // Gespeichert ist jetzt der neue Host; der alte muss wieder rausgehen.
+    edit(host(), HOST);
+    await calls(3);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith(HOST, '2525', 'STARTTLS', 'host');
+  });
+
   it('gescheiterte Anbieterwahl lässt sich wiederholen und bleibt „preset“', async () => {
     mockSaveSmtpServer.mockRejectedValueOnce('Datenbank gesperrt');
     render(tab());

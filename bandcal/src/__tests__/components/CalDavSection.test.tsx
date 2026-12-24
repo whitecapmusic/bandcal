@@ -632,6 +632,34 @@ describe('CalDavSection: Server bestätigen', () => {
     },
   );
 
+  // Beide Ladewege bestätigen im Backend auch einen neu gefundenen Home-Host.
+  it.each(['Kalender wechseln', 'Kalender auswählen'])(
+    '„%s“ frischt danach beide Stände auf',
+    async (name) => {
+      const onRefresh = vi.fn();
+      render(<CalDavSection settings={connected} onRefresh={onRefresh} />);
+
+      fireEvent.click(screen.getByRole('button', { name }));
+      await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+      expect(mockRefreshSettings).toHaveBeenCalled();
+    },
+  );
+
+  it('gespeicherte Adresse frischt beide Stände auf, bloßes Verlassen speichert nicht', async () => {
+    const onRefresh = vi.fn();
+    render(<CalDavSection settings={form} onRefresh={onRefresh} />);
+
+    act(() => urlField().focus());
+    act(() => urlField().blur());
+    await act(() => Promise.resolve());
+    expect(mockUpdateSetting).not.toHaveBeenCalled();
+
+    typeUrl('https://eigen.example/');
+    act(() => urlField().blur());
+    await waitFor(() => expect(onRefresh).toHaveBeenCalled());
+    expect(mockRefreshSettings).toHaveBeenCalled();
+  });
+
   it('Standardadresse: Test übergibt true, ohne Hinweis', async () => {
     render(<CalDavSection settings={{ ...form, caldav_url: '' }} onRefresh={vi.fn()} />);
 

@@ -173,10 +173,13 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   }
 
   async function saveLoginField(key: 'caldav_url' | 'caldav_username', value: string) {
+    const baseKey = key === 'caldav_url' ? 'url' : 'username';
+    if (value === baseRef.current[baseKey]) return false;
     await api.updateSetting(key, value);
     applyLocalSettingsPatch(settingsPatchFor(key, value));
-    if (key === 'caldav_url') baseRef.current.url = value;
-    else baseRef.current.username = value;
+    baseRef.current[baseKey] = value;
+    void reloadSettings();
+    return true;
   }
 
   // ---- Not connected: test + connect flow ----
@@ -314,6 +317,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       );
       const veventCalendars = result.filter((c) => c.supportsVevent);
       setCalendars(veventCalendars);
+      // Der Test kann einen neu gefundenen Home-Server bestätigt haben.
+      void reloadSettings();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';
       toast.error(msg, { duration: Infinity });
@@ -348,6 +353,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         caldavPassword,
       );
       setCalendars(result); // all calendars -- VEVENT filter removed for blocker picker
+      void reloadSettings();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';
       toast.error(msg, { duration: Infinity });

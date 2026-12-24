@@ -227,6 +227,17 @@ describe('AppShell: Hinweis zum unbestätigten Server', () => {
     await waitFor(() => expect(hints()).toBeInTheDocument());
   });
 
+  it('„Server prüfen“ lädt auch den Hinweis neu', async () => {
+    db = calendar;
+    await mount();
+    db = {
+      ...calendar,
+      caldav_server: { ...calendar.caldav_server, entered: 'https://neu.example' },
+    };
+    fireEvent.click(within(hints()!).getByRole('button', { name: 'Server prüfen' }));
+    await waitFor(() => expect(hints()).toHaveTextContent('https://neu.example'));
+  });
+
   it('„Server prüfen“ öffnet den Reiter, auch wenn die Einstellungen offen sind; Bestätigen räumt ab', async () => {
     db = both;
     const router = await mount();
