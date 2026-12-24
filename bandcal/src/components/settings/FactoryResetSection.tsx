@@ -400,7 +400,8 @@ export function FactoryResetSection() {
                   )}
                   <p>
                     Der App-Datenordner wird beim Zurücksetzen immer gelöscht, samt automatischen
-                    Sicherungen und allem, was du selbst dort abgelegt hast.
+                    Sicherungen, einer dort liegenden früheren Datenbank und allem, was du selbst
+                    dort abgelegt hast.
                   </p>
                 </div>
 

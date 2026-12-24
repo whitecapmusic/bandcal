@@ -329,8 +329,8 @@ async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
     check_migrated(pool).await
 }
 
-/// Integrität, die nötigen Tabellen, die Versionsgrenze und keine Trigger oder
-/// Views. Liest nur.
+/// Integrität, die nötigen Tabellen, die Versionsgrenze und außer Tabellen und
+/// Indizes keine Schema-Objekte. Liest nur.
 async fn check_readable(pool: &SqlitePool, expected_version: i64) -> Result<()> {
     let findings: Vec<String> = sqlx::query_scalar("PRAGMA quick_check")
         .fetch_all(pool)
@@ -369,14 +369,15 @@ async fn check_readable(pool: &SqlitePool, expected_version: i64) -> Result<()> 
 
     // IN-B1: Trigger liefen beim ersten Schreiben, lange vor dem
     // Strukturvergleich. Keine Migration legt Trigger oder Views an, jeder
-    // Fund ist also fremd. Nach der Versionsgrenze, damit eine neuere Fassung
-    // ihre eigene Meldung behält.
+    // Fund ist also fremd. Positivliste, weil SQLite auch `TRIGGER` in der
+    // Spalte `type` als Trigger lädt. Nach der Versionsgrenze, damit eine
+    // neuere Fassung ihre eigene Meldung behält.
     let shape = objects(pool)
         .await
         .map_err(|_| rejected("keine lesbare Datenbank"))?;
     if let Some((_, label)) = shape
         .keys()
-        .find(|(rank, _)| matches!(*rank, TRIGGER | VIEW))
+        .find(|(rank, _)| !matches!(*rank, TABLE | INDEX))
     {
         return Err(rejected(format!("{label} ist nicht vorgesehen")));
     }
@@ -411,9 +412,9 @@ async fn check_migrated(pool: &SqlitePool) -> Result<()> {
 /// Meldung) und sein Inhalt.
 type Shape = BTreeMap<(u8, String), String>;
 
-/// Ränge der Objekte, die fremdes SQL ausführen.
-const TRIGGER: u8 = 1;
-const VIEW: u8 = 2;
+/// Ränge der einzigen Objekte, die eine BandCal-Datenbank enthält.
+const TABLE: u8 = 0;
+const INDEX: u8 = 3;
 
 /// Das Soll kommt aus dem eingebetteten Migrator, nicht aus einer festen Liste.
 async fn compare_structure(pool: &SqlitePool) -> Result<()> {
@@ -499,12 +500,8 @@ async fn objects(pool: &SqlitePool) -> sqlx::Result<Shape> {
         let text = sql.unwrap_or_default().replace("\r\n", "\n");
         let (rank, label, value) = match kind.as_str() {
             "table" => (0, format!("Tabelle „{name}“"), name),
-            "trigger" => (
-                TRIGGER,
-                format!("Trigger „{name}“"),
-                format!("{table}\n{text}"),
-            ),
-            "view" => (VIEW, format!("View „{name}“"), text),
+            "trigger" => (1, format!("Trigger „{name}“"), format!("{table}\n{text}")),
+            "view" => (2, format!("View „{name}“"), text),
             "index" => (3, format!("Index „{name}“"), table),
             _ => (4, format!("Objekt „{name}“"), text),
         };
@@ -1933,6 +1930,7 @@ mod tests {
                 "UPDATE sqlite_master SET type = 'TRIGGER' WHERE name = 'getarnt'",
                 "UPDATE sqlite_master SET type = 'Trigger' WHERE name = 'getarnt'",
                 "UPDATE sqlite_master SET type = 'index' WHERE name = 'getarnt'",
+                "UPDATE sqlite_master SET type = 'table' WHERE name = 'getarnt'",
             ] {
                 let dir = Dir::new("getarnt");
                 let part = dir.file("quelle.sqlite.part");
