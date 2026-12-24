@@ -150,6 +150,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // Delete confirmation dialog
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const deleteStatusRequestRef = useRef(0);
   const [isDeleting, setIsDeleting] = useState(false);
   // Synchronous in-flight guard. setState is batched, so a rapid double-click
   // can let two handleDelete() calls both observe isDeleting === false.
@@ -455,6 +456,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       setSaveError(null);
       setSendStatus(null);
       setSendStatusLoaded(false);
+      deleteStatusRequestRef.current++; // laufende Abfrage eines anderen Termins verwerfen
 
       // Load send status in edit mode to determine button label + dialog wording.
       // On failure we deliberately leave sendStatusLoaded=false so "unknown"
@@ -574,6 +576,26 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   const accentColor = eventType ? EVENT_TYPE_COLORS[eventType] : 'hsl(var(--primary))';
 
+  // Der Stand vom Öffnen des Fensters kann veraltet sein, etwa nach einer Einladung aus
+  // demselben Fenster. Sonst hiesse es nur „Löschen“, obwohl handleDelete Absagen verschickt.
+  // Bis die Antwort da ist oder wenn sie ausbleibt, gilt „unbekannt“ = Absagen ankündigen.
+  function changeDeleteConfirmOpen(v: boolean) {
+    setDeleteConfirmOpen(v);
+    if (!v || !event) return;
+    const request = ++deleteStatusRequestRef.current;
+    setSendStatusLoaded(false);
+    api
+      .getEventSendStatus(event.id)
+      .then((s) => {
+        if (request !== deleteStatusRequestRef.current) return;
+        setSendStatus(s);
+        setSendStatusLoaded(true);
+      })
+      .catch((err) => {
+        console.warn('[useEventForm] getEventSendStatus failed', err);
+      });
+  }
+
   // Dialog wording must match the fail-safe ACTION in handleDelete:
   //   - resolved + sent      → true  ("Absagen und löschen")
   //   - resolved + not sent  → false ("Löschen")
@@ -618,7 +640,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     setSaveError,
 
     deleteConfirmOpen,
-    setDeleteConfirmOpen,
+    setDeleteConfirmOpen: changeDeleteConfirmOpen,
     isDeleting,
     sendDialogOpen,
     setSendDialogOpen,

@@ -622,6 +622,44 @@ describe('useEventForm', () => {
     });
   });
 
+  describe('Löschdialog nach Versand aus dem offenen Fenster', () => {
+    it('lädt den Versandstand beim Öffnen neu und kündigt Absagen an', async () => {
+      mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
+      const { result } = renderHook(() => useEventForm(makeParams({ event: mockEvent })));
+      await waitFor(() => expect(result.current.deleteIsCancelAndDelete).toBe(false));
+
+      mockGetEventSendStatus.mockResolvedValue({ ...NEVER_INVITED, has_sent_request: true });
+      await act(async () => {
+        result.current.setDeleteConfirmOpen(true);
+        await Promise.resolve();
+      });
+
+      expect(result.current.deleteConfirmOpen).toBe(true);
+      expect(result.current.deleteIsCancelAndDelete).toBe(true);
+    });
+
+    it('kündigt Absagen auch an, solange der neue Stand unbekannt ist, danach nicht mehr', async () => {
+      mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
+      const { result } = renderHook(() => useEventForm(makeParams({ event: mockEvent })));
+      await waitFor(() => expect(result.current.deleteIsCancelAndDelete).toBe(false));
+
+      let answer: (s: EventSendStatus) => void = () => {};
+      mockGetEventSendStatus.mockReturnValue(
+        new Promise<EventSendStatus>((resolve) => {
+          answer = resolve;
+        }),
+      );
+      act(() => result.current.setDeleteConfirmOpen(true));
+      expect(result.current.deleteIsCancelAndDelete).toBe(true);
+
+      await act(async () => {
+        answer(NEVER_INVITED);
+        await Promise.resolve();
+      });
+      expect(result.current.deleteIsCancelAndDelete).toBe(false);
+    });
+  });
+
   describe('accentColor', () => {
     it('should return type color for known event type', async () => {
       // Arrange & Act
