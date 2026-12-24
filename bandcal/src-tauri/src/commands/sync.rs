@@ -270,6 +270,26 @@ pub async fn full_sync(
     Ok(result)
 }
 
+/// SEC-13 / D-25: Stehen Mails an und ist der Mailserver nicht bestätigt,
+/// meldet der Lauf das einmal statt je Termin; `true` beendet die Mail-Phase.
+/// Ein leerer Host läuft in den bisherigen Weg und behält dessen Meldung.
+fn reject_unconfirmed_mail_server(
+    result: &mut FullSyncResult,
+    settings: &crate::commands::settings::Settings,
+    pending: usize,
+) -> bool {
+    if pending == 0 || settings.smtp_host.trim().is_empty() {
+        return false;
+    }
+    let Err(e) = crate::server_trust::require_smtp(settings) else {
+        return false;
+    };
+    log::warn!("full_sync: Mailversand übersprungen: {}", error_for_log(&e));
+    result.email_errors.push(e.to_string());
+    result.success = compute_success(result);
+    true
+}
+
 /// Orchestriert Feeds -> iCloud -> E-Mails unter einem einzigen, extern
 /// gehaltenen Guard. Ruft ausschliesslich `_inner`-Funktionen auf (nie einen
 /// geguardeten Public-Command) -- typseitig erzwungen durch `&SqlitePool`
@@ -619,6 +639,11 @@ pub(crate) async fn full_sync_inner(
 
     let combined_total = new_event_ids.len() + updated_event_ids.len() + cancelled_event_ids.len();
     let mut mail_done = 0usize;
+
+    // D-25: vor Versandmarker und gemeinsamem Mailer.
+    if reject_unconfirmed_mail_server(&mut result, &settings, combined_total) {
+        return Ok(result);
+    }
 
     // D-24: ein Marker um die ganze Mail-Phase, damit auch die Pausen zwischen
     // zwei Terminen als Versand gelten. Ohne ausstehende Mail keiner.
@@ -1109,6 +1134,11 @@ mod tests {
         );
         let mailer = sync.find("build_mailer_from_db(").expect("shared mailer");
         assert!(at < mailer, "Marker vor dem Aufbau des Mailers");
+        // D-25: Die Ablehnung beendet die Mail-Phase vor Marker und Mailer.
+        let rejection = sync
+            .find("if reject_unconfirmed_mail_server(&mut result, &settings, combined_total) {")
+            .expect("Ablehnung des nicht bestätigten Mailservers");
+        assert!(rejection < at, "Ablehnung vor dem Marker");
 
         for (entry, pending) in [
             (
@@ -2395,5 +2425,112 @@ mod tests {
             .map(|c| (c.line, c.format.clone()))
             .collect();
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    // ----- D-25: nicht bestätigter Mailserver -----
+
+    #[test]
+    fn trust_smtp_full_sync_reports_once() {
+        use crate::commands::settings::get_settings_inner;
+        use crate::server_trust::testing::with_smtp;
+        use crate::server_trust::SmtpTarget;
+        block_on(async {
+            let pool = setup_pool().await;
+            sqlx::query(
+                "INSERT INTO members (id, name, email, role, active) \
+                 VALUES (1, 'Anna', 'anna@band.de', 'Musiker', 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("member");
+            for id in 1..=3i64 {
+                sqlx::query(
+                    "INSERT INTO events (id, uid, title, start_at, end_at, status, sequence, \
+                     event_type) VALUES (?, ?, 'Gig', '2099-08-01T18:00:00.000Z', \
+                     '2099-08-01T20:00:00.000Z', 'CONFIRMED', 1, 'gig')",
+                )
+                .bind(id)
+                .bind(format!("uid-{id}"))
+                .execute(&pool)
+                .await
+                .expect("event");
+                sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, 1)")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("event member");
+            }
+            sqlx::query(
+                "UPDATE settings SET smtp_host = 'fremd.example', smtp_port = 587, \
+                 smtp_password = 'secret', smtp_encryption = 'STARTTLS' WHERE id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("settings");
+            let settings = get_settings_inner(&pool).await.expect("settings");
+            let types = vec!["gig".to_string()];
+            let pending = select_new_mail_event_ids(&pool, &types)
+                .await
+                .expect("new")
+                .len()
+                + select_updated_mail_event_ids(&pool, &types)
+                    .await
+                    .expect("updated")
+                    .len()
+                + select_cancelled_mail_event_ids(&pool, &types)
+                    .await
+                    .expect("cancelled")
+                    .len();
+            assert_eq!(pending, 3);
+
+            let confirmed = SmtpTarget::new("mail.example.org", 587, "STARTTLS");
+            with_smtp(confirmed, async {
+                // Vorher `true`, damit die Neuberechnung belegt ist.
+                let fresh = || FullSyncResult {
+                    success: true,
+                    ..Default::default()
+                };
+
+                let mut result = fresh();
+                assert!(reject_unconfirmed_mail_server(
+                    &mut result,
+                    &settings,
+                    pending
+                ));
+                assert_eq!(
+                    result.email_errors,
+                    [AppError::MailServerNotConfirmed.to_string()]
+                );
+                assert!(!result.success);
+
+                let mut result = fresh();
+                assert!(!reject_unconfirmed_mail_server(&mut result, &settings, 0));
+                assert!(result.email_errors.is_empty() && result.success);
+
+                // Leerer Host: der bisherige Weg samt Meldung.
+                let mut empty = get_settings_inner(&pool).await.expect("settings");
+                empty.smtp_host = "  ".to_string();
+                let mut result = fresh();
+                assert!(!reject_unconfirmed_mail_server(
+                    &mut result,
+                    &empty,
+                    pending
+                ));
+                assert!(result.email_errors.is_empty());
+            })
+            .await;
+
+            let own = SmtpTarget::new("fremd.example", 587, "STARTTLS");
+            with_smtp(own, async {
+                let mut result = FullSyncResult::default();
+                assert!(!reject_unconfirmed_mail_server(
+                    &mut result,
+                    &settings,
+                    pending
+                ));
+                assert!(result.email_errors.is_empty());
+            })
+            .await;
+        });
     }
 }

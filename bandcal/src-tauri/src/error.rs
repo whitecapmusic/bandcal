@@ -33,6 +33,11 @@ pub enum AppError {
     #[error("Der Server ist auf diesem Rechner nicht bestätigt. BandCal hat nichts gesendet. Bitte in den Einstellungen bestätigen.")]
     ServerNotConfirmed,
 
+    /// SEC-13 / D-25: Wie [`AppError::ServerNotConfirmed`] für den Mailversand,
+    /// damit die Meldung sagt, welcher Server gemeint ist.
+    #[error("Der Mailserver ist auf diesem Rechner nicht bestätigt. BandCal hat nichts gesendet. Bitte in den Einstellungen unter E-Mail bestätigen.")]
+    MailServerNotConfirmed,
+
     #[error("{0}")]
     Other(String),
 }

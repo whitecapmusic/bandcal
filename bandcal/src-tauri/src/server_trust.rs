@@ -70,11 +70,19 @@ pub(crate) struct SmtpTarget {
 }
 
 impl SmtpTarget {
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
     /// `None`, wenn das Ziel unvollständig ist oder der Versand es ablehnt.
     pub(crate) fn new(host: &str, port: i64, encryption: &str) -> Option<Self> {
         // Derselbe Schnitt wie im Transport (`commands::mail`).
         let port = port as u16;
-        if port == 0 || !matches!(encryption, "SSL" | "STARTTLS" | "NONE") {
+        if port == 0 || !is_smtp_encryption(encryption) {
             return None;
         }
         Some(Self {
@@ -260,6 +268,32 @@ pub(crate) fn require_caldav_home(caldav_server_url: &str) -> Result<()> {
             .as_ref()
             .is_some_and(|target| origin(caldav_server_url).as_ref() == Some(&target.home))
     })
+}
+
+/// SEC-13 / D-25: Vor Passwort und Transport. Liefert das Ziel aus `settings`,
+/// wenn es bestätigt ist; der Transport nimmt Host und Port daraus.
+pub(crate) fn require_smtp(settings: &Settings) -> Result<SmtpTarget> {
+    let encryption = settings.smtp_encryption.as_str();
+    // Ein unbekannter Wert lässt sich nicht bestätigen, die Meldung nennt ihn.
+    if !is_smtp_encryption(encryption) {
+        return Err(unknown_smtp_encryption(encryption));
+    }
+    let target = SmtpTarget::new(&settings.smtp_host, settings.smtp_port, encryption)
+        .ok_or(AppError::MailServerNotConfirmed)?;
+    require(|confirmed| confirmed.smtp.as_ref() == Some(&target))
+        .map_err(|_| AppError::MailServerNotConfirmed)?;
+    Ok(target)
+}
+
+fn is_smtp_encryption(encryption: &str) -> bool {
+    matches!(encryption, "SSL" | "STARTTLS" | "NONE")
+}
+
+pub(crate) fn unknown_smtp_encryption(encryption: &str) -> AppError {
+    AppError::Other(format!(
+        "Unbekannte SMTP-Verschlüsselung: '{}'. Erlaubt: SSL, STARTTLS, NONE",
+        encryption
+    ))
 }
 
 /// Fehlende, kaputte oder nicht lesbare Datei bestätigt nichts und bleibt, wie
@@ -485,6 +519,26 @@ pub(crate) mod testing {
             State::Loaded(store) => store.confirmed.caldav.clone(),
             State::Uninitialized => None,
         }
+    }
+
+    /// Lässt `future` mit einem echten Speicher im Temp-Ordner laufen, in dem
+    /// höchstens `smtp` bestätigt ist.
+    pub(crate) async fn with_smtp<F: std::future::Future>(
+        smtp: Option<super::SmtpTarget>,
+        future: F,
+    ) -> F::Output {
+        let dir = temp_dir("smtp");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let output = scoped(uninitialized(), async {
+            super::init(&dir, None);
+            if let Some(target) = smtp {
+                super::confirm_smtp(target);
+            }
+            future.await
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(dir);
+        output
     }
 
     /// Noch nicht angelegter Ordner unter %TEMP%.
@@ -934,5 +988,48 @@ mod tests {
         assert!(at("server_trust::adopt_on_first_start(") < at("app.manage(AppState{"));
         at("letfallback=force_default||outcome.fallback_from.is_some();");
         at("app_local_data_dir()");
+    }
+
+    // ----- D-25: Mailziel -----
+
+    #[test]
+    fn trust_smtp_host_forms() {
+        use super::testing::with_smtp;
+        use crate::commands::settings::get_settings_inner;
+        let db = block_on(database(Stored::default()));
+        // Vorab geladen: in `with_smtp` läuft schon ein `block_on`.
+        let load = || block_on(get_settings_inner(&db)).expect("settings");
+        let at = |host: &str| {
+            let mut s = load();
+            s.smtp_host = host.to_string();
+            s
+        };
+
+        for host in ["::1", "2001:db8::1"] {
+            let target = SmtpTarget::new(host, 25, "NONE").expect(host);
+            assert_eq!(target.host(), host);
+            let settings = at(host);
+            block_on(with_smtp(Some(target), async {
+                assert!(require_smtp(&settings).is_ok(), "{host}");
+            }));
+        }
+
+        // Selbst wenn der nackte Name bestätigt ist.
+        let confirmed = SmtpTarget::new("mail.example", 25, "NONE").expect("plain");
+        let plain = at("mail.example");
+        let others = ["mail.example:25", "user@mail.example", "mail.example/x"].map(|h| (h, at(h)));
+        block_on(with_smtp(Some(confirmed), async {
+            assert!(require_smtp(&plain).is_ok(), "Gegenprobe");
+            for (host, settings) in &others {
+                assert_eq!(SmtpTarget::new(host, 25, "NONE"), None, "{host}");
+                assert!(
+                    matches!(
+                        require_smtp(settings),
+                        Err(AppError::MailServerNotConfirmed)
+                    ),
+                    "{host}"
+                );
+            }
+        }));
     }
 }

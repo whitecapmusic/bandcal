@@ -1563,6 +1563,10 @@ fn build_mailer_with_limits(
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, Tokio1Executor};
 
+    // SEC-13 / D-25: erst das Ziel, dann das Passwort. Geprüft und benutzt wird
+    // dieselbe `settings`-Instanz. Jeder Versandweg läuft durch diese Stelle.
+    let target = crate::server_trust::require_smtp(settings)?;
+
     // D-12/WR-07: deckt alle vier build_mailer-Aufrufer ab (build_mailer_from_db,
     // mail.rs:1065/:1686, sync.rs:536). Ruft direkt settings::smtp_password_for_send
     // statt roh crypto::decrypt_secret auf, damit der Tri-State ausgewertet wird:
@@ -1573,8 +1577,8 @@ fn build_mailer_with_limits(
     // smtp_password_for_send, statt hier separat dupliziert zu sein.
     let smtp_password = crate::commands::settings::smtp_password_for_send(&settings.smtp_password)?;
     let creds = Credentials::new(settings.smtp_user.clone(), smtp_password);
-    let host = settings.smtp_host.trim().to_string();
-    let port = settings.smtp_port as u16;
+    let host = target.host().to_string();
+    let port = target.port();
 
     // H-6: only an EXPLICIT "NONE" may use the unencrypted transport (with a
     // loud warning). Any other unknown value (legacy/typo like "ssl", "None",
@@ -1598,12 +1602,7 @@ fn build_mailer_with_limits(
                 .credentials(creds)
                 .timeout(Some(limits.connect))
         }
-        other => {
-            return Err(AppError::Other(format!(
-                "Unbekannte SMTP-Verschlüsselung: '{}'. Erlaubt: SSL, STARTTLS, NONE",
-                other
-            )));
-        }
+        other => return Err(crate::server_trust::unknown_smtp_encryption(other)),
     };
     Ok(TimedMailer {
         state: std::sync::Mutex::new(MailerState {
@@ -7182,6 +7181,254 @@ mod tests {
                 .await
                 .expect("Spalte");
             assert_eq!(value, 0);
+        });
+    }
+
+    // ----- D-25: Mailserver nur nach Bestätigung (`trust_smtp_`) -----
+
+    use crate::server_trust::testing::with_smtp;
+    use crate::server_trust::SmtpTarget;
+
+    fn smtp_rejection() -> String {
+        AppError::MailServerNotConfirmed.to_string()
+    }
+
+    fn smtp_target(host: &str, port: i64, encryption: &str) -> SmtpTarget {
+        SmtpTarget::new(host, port, encryption).expect("Ziel")
+    }
+
+    fn foreign_target() -> SmtpTarget {
+        smtp_target("mail.example.org", 587, "STARTTLS")
+    }
+
+    /// Das Ziel, auf das `point_test_mail_at` zeigt.
+    fn fake_target(server: &SmtpFake) -> SmtpTarget {
+        smtp_target("127.0.0.1", i64::from(server.port()), "NONE")
+    }
+
+    /// Einladungstermin, Versand auf `server` gerichtet, Passwort lesbar.
+    async fn mail_pool_at(server: &SmtpFake) -> sqlx::SqlitePool {
+        let pool = mem_pool().await;
+        invitation_fixture(&pool).await;
+        point_test_mail_at(&pool, server).await;
+        pool
+    }
+
+    async fn set_column(pool: &sqlx::SqlitePool, column: &str, value: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE settings SET {column} = ? WHERE id = 1"
+        )))
+        .bind(value)
+        .execute(pool)
+        .await
+        .expect("settings column");
+    }
+
+    /// Alle Wege, die den gespeicherten Mailserver ansprechen.
+    #[derive(Debug, Clone, Copy)]
+    enum SendPath {
+        TestMail,
+        Invitation,
+        Cancel,
+        CancelAndDelete,
+        SharedMailer,
+    }
+
+    const SEND_PATHS: [SendPath; 5] = [
+        SendPath::TestMail,
+        SendPath::Invitation,
+        SendPath::Cancel,
+        SendPath::CancelAndDelete,
+        SendPath::SharedMailer,
+    ];
+
+    async fn run_path(pool: &sqlx::SqlitePool, path: SendPath) -> std::result::Result<(), String> {
+        use crate::commands::events::cancel_and_delete_core;
+        use crate::commands::settings::send_test_email_inner;
+        let emit = |_: &SendProgress| {};
+        let outcome: Result<()> = match path {
+            SendPath::TestMail => send_test_email_inner(pool, "probe@band.de").await.map(drop),
+            SendPath::Invitation => send_invitation_core(pool, &emit, 1, None, None)
+                .await
+                .map(drop),
+            SendPath::Cancel => send_cancel_core(pool, &emit, 1, None, true, None, None)
+                .await
+                .map(drop),
+            SendPath::CancelAndDelete => cancel_and_delete_core(pool, &emit, None, None, 1, None)
+                .await
+                .map(drop),
+            SendPath::SharedMailer => match build_mailer_from_db(pool).await {
+                Ok(mailer) => mailer.test_connection().await.map_err(AppError::from),
+                Err(e) => Err(e),
+            },
+        };
+        outcome.map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn trust_smtp_paths_connect_nowhere() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            for path in SEND_PATHS {
+                for confirmed in [Some(foreign_target()), None] {
+                    let server = SmtpFake::start(Mode::Normal);
+                    let pool = mail_pool_at(&server).await;
+                    let outcome = within(with_smtp(confirmed, run_path(&pool, path))).await;
+                    assert_eq!(server.connections(), 0, "{path:?}");
+                    assert_eq!(outcome, Err(smtp_rejection()), "{path:?}");
+                }
+
+                let server = SmtpFake::start(Mode::Normal);
+                let pool = mail_pool_at(&server).await;
+                let confirmed = Some(fake_target(&server));
+                let outcome = within(with_smtp(confirmed, run_path(&pool, path))).await;
+                assert_eq!(outcome, Ok(()), "{path:?}");
+                assert!(server.connections() >= 1, "Gegenprobe {path:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn trust_smtp_each_part_counts() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let server = SmtpFake::start(Mode::Normal);
+            let pool = mail_pool_at(&server).await;
+            let port = i64::from(server.port());
+            let other_port = if port == 65_535 { port - 1 } else { port + 1 };
+            let send = |confirmed: SmtpTarget| {
+                within(with_smtp(
+                    Some(confirmed),
+                    run_path(&pool, SendPath::TestMail),
+                ))
+            };
+
+            for (part, confirmed) in [
+                ("Host", smtp_target("localhost", port, "NONE")),
+                ("Port", smtp_target("127.0.0.1", other_port, "NONE")),
+                (
+                    "STARTTLS zu NONE",
+                    smtp_target("127.0.0.1", port, "STARTTLS"),
+                ),
+            ] {
+                assert_eq!(send(confirmed).await, Err(smtp_rejection()), "{part}");
+                assert_eq!(server.connections(), 0, "{part}");
+            }
+
+            // Derselbe Schnitt wie im Transport: gleicher Port, gleiches Ziel.
+            set_column(&pool, "smtp_port", &(port + 65_536).to_string()).await;
+            assert_eq!(send(fake_target(&server)).await, Ok(()));
+            assert_eq!(server.messages().len(), 1);
+        });
+    }
+
+    #[test]
+    fn trust_smtp_cancel_keeps_event() {
+        async fn snapshot(
+            pool: &sqlx::SqlitePool,
+        ) -> (String, i64, Vec<(i64, String, String, i64)>, Vec<i64>) {
+            let (status, sequence): (String, i64) =
+                sqlx::query_as("SELECT status, sequence FROM events WHERE id = 1")
+                    .fetch_one(pool)
+                    .await
+                    .expect("Termin vorhanden");
+            let members = sqlx::query_scalar(
+                "SELECT member_id FROM event_members WHERE event_id = 1 ORDER BY member_id",
+            )
+            .fetch_all(pool)
+            .await
+            .expect("members");
+            (status, sequence, send_log_rows(pool, 1).await, members)
+        }
+
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let server = SmtpFake::start(Mode::Normal);
+            let pool = mail_pool_at(&server).await;
+            for member in [1, 2] {
+                insert_log_row(
+                    &pool,
+                    1,
+                    member,
+                    1,
+                    "REQUEST",
+                    "sent",
+                    "2026-07-01T10:00:00Z",
+                )
+                .await;
+            }
+            // Bert ist ausgetragen, seine Absage steht noch aus.
+            sqlx::query("DELETE FROM event_members WHERE event_id = 1 AND member_id = 2")
+                .execute(&pool)
+                .await
+                .expect("austragen");
+            let before = snapshot(&pool).await;
+
+            for path in [
+                SendPath::Invitation,
+                SendPath::Cancel,
+                SendPath::CancelAndDelete,
+            ] {
+                let outcome =
+                    within(with_smtp(Some(foreign_target()), run_path(&pool, path))).await;
+                assert_eq!(snapshot(&pool).await, before, "{path:?}");
+                assert_eq!(outcome, Err(smtp_rejection()), "{path:?}");
+            }
+            assert_eq!(server.connections(), 0);
+
+            // Nach der Bestätigung geht die offene Absage noch hinaus.
+            let confirmed = Some(fake_target(&server));
+            let outcome = within(with_smtp(confirmed, run_path(&pool, SendPath::Invitation))).await;
+            assert_eq!(outcome, Ok(()));
+            assert!(
+                send_log_rows(&pool, 1)
+                    .await
+                    .iter()
+                    .any(
+                        |(id, method, status, _)| (*id, method.as_str(), status.as_str())
+                            == (2, "CANCEL", "sent")
+                    ),
+                "Absage an Bert"
+            );
+        });
+    }
+
+    #[test]
+    fn trust_smtp_empty_host_keeps_message() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let server = SmtpFake::start(Mode::Normal);
+            let pool = mail_pool_at(&server).await;
+            set_column(&pool, "smtp_host", "").await;
+            for path in SEND_PATHS {
+                let outcome =
+                    within(with_smtp(Some(foreign_target()), run_path(&pool, path))).await;
+                let expected = match path {
+                    SendPath::TestMail => "SMTP-Host ist erforderlich",
+                    _ => "SMTP-Host ist nicht konfiguriert",
+                };
+                assert_eq!(outcome, Err(expected.to_string()), "{path:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn trust_smtp_check_precedes_password() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let server = SmtpFake::start(Mode::Normal);
+            let pool = mail_pool_at(&server).await;
+            set_column(&pool, "smtp_password", "enc:v1:!!!").await;
+            for path in SEND_PATHS {
+                let outcome =
+                    within(with_smtp(Some(foreign_target()), run_path(&pool, path))).await;
+                assert_eq!(outcome, Err(smtp_rejection()), "{path:?}");
+
+                let confirmed = Some(fake_target(&server));
+                let outcome = within(with_smtp(confirmed, run_path(&pool, path))).await;
+                let err = outcome.expect_err("unlesbar");
+                assert!(err.contains("nicht lesbar"), "{path:?}: {err}");
+            }
         });
     }
 }
