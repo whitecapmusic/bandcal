@@ -1923,41 +1923,45 @@ mod tests {
         });
     }
 
-    /// IN-B1: nennt `sqlite_master` eine falsche Art, liest SQLite das Schema
-    /// gar nicht erst. Daran hängt, dass die Prüfung nach `type` genügt.
+    /// IN-B1: SQLite vergleicht `type` beim Lesen des Schemas ohne
+    /// Groß-/Kleinschreibung, ein so eingetragener Trigger läuft. Eine ganz
+    /// andere Art liest SQLite dagegen gar nicht erst.
     #[test]
     fn sec07_disguised_trigger_never_runs() {
         block_on(async {
-            let dir = Dir::new("getarnt");
-            let part = dir.file("quelle.sqlite.part");
-            database(&part, &["CREATE TABLE spur (x INTEGER)"]).await;
-            flip_checksums(&part, 1).await;
-            execute(
-                &part,
-                "CREATE TRIGGER getarnt AFTER UPDATE ON _sqlx_migrations \
-                 BEGIN INSERT INTO spur VALUES (1); END",
-            )
-            .await;
-            let pool = open(&part).await;
-            sqlx::query("PRAGMA writable_schema = ON")
-                .execute(&pool)
-                .await
-                .expect("writable_schema");
-            sqlx::query("UPDATE sqlite_master SET type = 'index' WHERE name = 'getarnt'")
-                .execute(&pool)
-                .await
-                .expect("tarnen");
-            pool.close().await;
-            let before = std::fs::read(&part).expect("read part");
+            for disguise in [
+                "UPDATE sqlite_master SET type = 'TRIGGER' WHERE name = 'getarnt'",
+                "UPDATE sqlite_master SET type = 'Trigger' WHERE name = 'getarnt'",
+                "UPDATE sqlite_master SET type = 'index' WHERE name = 'getarnt'",
+            ] {
+                let dir = Dir::new("getarnt");
+                let part = dir.file("quelle.sqlite.part");
+                database(&part, &["CREATE TABLE spur (x INTEGER)"]).await;
+                flip_checksums(&part, 1).await;
+                execute(
+                    &part,
+                    "CREATE TRIGGER getarnt AFTER UPDATE ON _sqlx_migrations \
+                     BEGIN INSERT INTO spur VALUES (1); END",
+                )
+                .await;
+                let pool = open(&part).await;
+                sqlx::query("PRAGMA writable_schema = ON")
+                    .execute(&pool)
+                    .await
+                    .expect("writable_schema");
+                sqlx::query(disguise).execute(&pool).await.expect("tarnen");
+                pool.close().await;
+                let before = std::fs::read(&part).expect("read part");
 
-            check_staged_part(&part, &dir.probe_root, latest())
-                .await
-                .expect_err("muss abgelehnt werden");
+                check_staged_part(&part, &dir.probe_root, latest())
+                    .await
+                    .expect_err("muss abgelehnt werden");
 
-            assert!(
-                std::fs::read(&part).expect("read part") == before,
-                ".part verändert"
-            );
+                assert!(
+                    std::fs::read(&part).expect("read part") == before,
+                    "{disguise}: .part verändert"
+                );
+            }
         });
     }
 

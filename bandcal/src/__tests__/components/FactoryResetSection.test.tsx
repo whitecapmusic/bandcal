@@ -70,7 +70,7 @@ const dataDirBackups = ['bandcal.sqlite.bak-20260101-120000'];
 const dataDirListName = 'Dateien im App-Datenordner';
 const dataDirHeading = 'Im App-Datenordner werden in jedem Fall gelöscht:';
 const dataDirNotice =
-  'Der App-Datenordner wird beim Zurücksetzen immer gelöscht, samt automatischen Sicherungen und allem, was du selbst dort abgelegt hast.';
+  'Der App-Datenordner wird beim Zurücksetzen immer gelöscht, samt automatischen Sicherungen, einer dort liegenden früheren Datenbank und allem, was du selbst dort abgelegt hast.';
 const otherFilesNotice =
   'Andere Datenbanken und exportierte Sicherungen außerhalb des App-Datenordners bleiben erhalten. BandCal kennt ihre Speicherorte nicht.';
 const previousDbWarning = `Die frühere Datenbank unter „${previousDbPath}“ ist gerade nicht in Benutzung, kann aber eigene Daten enthalten. Wenn du sie behalten willst, kopiere sie vorher in einen anderen Ordner.`;
