@@ -30,6 +30,11 @@ interface SettingsFieldProps {
   state?: PasswordState;
   /** Sperrt nur die Eingabe. Kein `disabled`: das kann den Blur-Save verschlucken. */
   readOnly?: boolean;
+  /**
+   * Eigene Speicherfunktion statt `updateSetting`; sie frischt den Context selbst auf.
+   * Sie lehnt ab, wenn nichts gespeichert wurde.
+   */
+  save?: (value: string) => Promise<void>;
 }
 
 export function SettingsField({
@@ -43,8 +48,10 @@ export function SettingsField({
   revealKey,
   state = 'unset',
   readOnly = false,
+  save,
 }: SettingsFieldProps) {
-  const [localValue, setLocalValue] = useState(value);
+  const [localValue, setLocalState] = useState(value);
+  const localValueRef = useRef(value);
   const [showPassword, setShowPassword] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -53,6 +60,13 @@ export function SettingsField({
   const lastSavedRef = useRef(value);
   const fieldRef = useRef<HTMLDivElement>(null);
   const { applyLocalSettingsPatch } = useSettings();
+  // Ob eine Elternkomponente den Stand mitführt.
+  const controlled = onValueChange !== undefined;
+
+  function setLocalValue(next: string) {
+    localValueRef.current = next;
+    setLocalState(next);
+  }
 
   // Clean up pending "Gespeichert"-Indicator timer on unmount so the timer
   // does not fire setState after the component is gone.
@@ -72,12 +86,20 @@ export function SettingsField({
   // the eye-toggle (a sibling button) has focus — without this, an in-place
   // edit + tab to the eye would let an upstream reload clobber the input.
   useEffect(() => {
+    if (revealed) return;
     const focusInsideField = !!fieldRef.current?.contains(document.activeElement);
-    if (!focusInsideField && !revealed) {
-      setLocalValue(value);
+    const unsaved = localValueRef.current !== lastSavedRef.current;
+    // Mit Elternkomponente führt diese den Stand, das Feld folgt ihr.
+    if (controlled && focusInsideField && unsaved) return;
+    if (!controlled && unsaved) {
+      // Die Eingabe bleibt stehen; das nächste Verlassen speichert sie.
       lastSavedRef.current = value;
+      return;
     }
-  }, [value, revealed]);
+    localValueRef.current = value;
+    setLocalState(value);
+    lastSavedRef.current = value;
+  }, [value, revealed, controlled]);
 
   function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
     const newVal = e.target.value;
@@ -90,9 +112,13 @@ export function SettingsField({
     setError(null);
 
     try {
-      await api.updateSetting(settingsKey, localValue);
-      // Globalen SettingsContext spiegeln (nur im Erfolgsfall), z. B. für den CancelDialog.
-      applyLocalSettingsPatch(settingsPatchFor(settingsKey, localValue));
+      if (save) {
+        await save(localValue);
+      } else {
+        await api.updateSetting(settingsKey, localValue);
+        // Globalen SettingsContext spiegeln (nur im Erfolgsfall), z. B. für den CancelDialog.
+        applyLocalSettingsPatch(settingsPatchFor(settingsKey, localValue));
+      }
       lastSavedRef.current = localValue;
       setSaved(true);
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
