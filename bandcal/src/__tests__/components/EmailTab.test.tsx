@@ -449,6 +449,24 @@ describe('EmailTab: Mailserver speichern und bestätigen', () => {
     expect(mockSaveSmtpServer).toHaveBeenCalledTimes(1);
   });
 
+  // Die Basis ist der zuletzt geladene Stand, nicht der gesendete: sonst bliebe die
+  // Eingabe des gesendeten Werts ungespeichert, während die Datenbank anderes nennt.
+  it('nach Nachladen während eines Saves wird der zuvor gesendete Host wieder gespeichert', async () => {
+    let finish: () => void = () => {};
+    mockSaveSmtpServer.mockImplementationOnce(
+      () => new Promise<void>((resolve) => (finish = resolve)),
+    );
+    const view = render(tab({ ...mockSettings }));
+    edit(port(), '2525');
+    await calls(1);
+    view.rerender(tab(foreign()));
+    await act(() => Promise.resolve(finish()));
+
+    edit(host(), HOST);
+    await calls(2);
+    expect(mockSaveSmtpServer).toHaveBeenLastCalledWith(HOST, '2525', 'STARTTLS', 'host');
+  });
+
   it.each([
     ['direkt', false],
     ['nach einem Reiterwechsel', true],
