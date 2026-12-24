@@ -13,6 +13,7 @@
 //! die Übernahme erneut auslöst.
 
 use crate::caldav::client::{is_test_loopback_http, validate_discovered_url};
+use crate::commands::settings::Settings;
 use crate::crypto::{password_state, PasswordState};
 use crate::error::{AppError, Result};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,11 @@ impl CaldavTarget {
             entered: origin(caldav_url)?,
             home: origin(caldav_server_url)?,
         })
+    }
+
+    /// Geht das App-Passwort schon an diese Origin?
+    fn knows(&self, origin: &str) -> bool {
+        self.entered == origin || self.home == origin
     }
 }
 
@@ -115,6 +121,9 @@ pub(crate) struct Store {
     /// `None`, wenn der lokale Datenordner nicht ermittelbar war: dann weder
     /// Marker noch Übernahme, und kein DB-Wechsel.
     marker: Option<PathBuf>,
+    /// Das letzte Schreiben der Datei ist gescheitert. Sie enthält beide Kanäle,
+    /// ein späteres Schreiben holt also alles nach.
+    unsaved: bool,
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -160,6 +169,80 @@ fn require(is_confirmed: impl FnOnce(&Confirmed) -> bool) -> Result<()> {
     })
 }
 
+/// Vor dem Verbindungstest, wenn der Nutzer die Adresse nicht gerade selbst
+/// bestätigt hat: Sie muss eine Origin des bestätigten Ziels sein.
+pub(crate) fn require_caldav_entered(caldav_url: &str) -> Result<()> {
+    require(|confirmed| {
+        confirmed
+            .caldav
+            .as_ref()
+            .zip(origin(caldav_url))
+            .is_some_and(|(target, url)| target.knows(&url))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaldavServerState {
+    /// Keine Verbindung.
+    Unset,
+    Confirmed,
+    Unconfirmed,
+}
+
+/// Was die Oberfläche über den Kalenderserver zeigt. `entered` und `home` sind
+/// die Origins aus der Datenbank, `None` bei einer unlesbaren Adresse: Der
+/// Rohtext könnte mit Userinfo einen anderen Host vortäuschen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaldavServerStatus {
+    pub state: CaldavServerState,
+    pub entered: Option<String>,
+    pub home: Option<String>,
+    /// Der Verbindungstest läuft ohne `server_confirmed`.
+    pub entered_confirmed: bool,
+    /// Die Bestätigung ließ sich nicht speichern und gilt bis zum Beenden.
+    pub session_only: bool,
+}
+
+pub(crate) fn caldav_status(settings: &Settings) -> CaldavServerStatus {
+    let entered = origin(&settings.caldav_url);
+    let home = origin(&settings.caldav_server_url);
+    let target = CaldavTarget::new(&settings.caldav_url, &settings.caldav_server_url);
+    with_store(|state| {
+        let (confirmed, unsaved) = match state {
+            State::Loaded(store) => (store.confirmed.caldav.as_ref(), store.unsaved),
+            State::Uninitialized => (None, false),
+        };
+        // Dieselben Regeln wie `require_caldav` und `require_caldav_entered`.
+        let matches = target.is_some() && confirmed == target.as_ref();
+        let entered_confirmed = confirmed
+            .zip(entered.as_deref())
+            .is_some_and(|(known, url)| known.knows(url));
+        CaldavServerStatus {
+            state: match (settings.caldav_connected, matches) {
+                (0, _) => CaldavServerState::Unset,
+                (_, true) => CaldavServerState::Confirmed,
+                (_, false) => CaldavServerState::Unconfirmed,
+            },
+            entered,
+            home,
+            entered_confirmed,
+            session_only: matches && unsaved,
+        }
+    })
+}
+
+/// Leert das bestätigte Kalenderziel (Trennen).
+pub(crate) fn clear_caldav() {
+    if let Some(e) = change_store(|confirmed| confirmed.caldav = None) {
+        log::warn!(
+            "Bestätigte Server: Trennen nicht gespeichert ({:?}), das alte Ziel gilt nach \
+             einem Neustart wieder",
+            e
+        );
+    }
+}
+
 /// Vor jedem Weg mit dem gespeicherten App-Passwort: Beide Adressen aus der
 /// Datenbank müssen dem bestätigten Ziel entsprechen.
 pub(crate) fn require_caldav(caldav_url: &str, caldav_server_url: &str) -> Result<()> {
@@ -188,6 +271,8 @@ fn load(data_dir: &Path, local_dir: Option<&Path>) -> Store {
             log::warn!("Bestätigte Server: Datei ist beschädigt, nichts ist bestätigt");
             Confirmed::default()
         }),
+        // Noch nichts bestätigt: der Normalfall ohne Verbindung.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Confirmed::default(),
         Err(e) => {
             log::warn!(
                 "Bestätigte Server: Datei nicht gelesen ({:?}), nichts ist bestätigt",
@@ -200,6 +285,7 @@ fn load(data_dir: &Path, local_dir: Option<&Path>) -> Store {
         confirmed,
         file,
         marker: local_dir.map(|dir| dir.join(MARKER_FILE)),
+        unsaved: false,
     }
 }
 
@@ -237,16 +323,26 @@ pub(crate) fn confirm_smtp(target: SmtpTarget) {
 }
 
 fn confirm(change: impl FnOnce(&mut Confirmed)) {
+    if let Some(e) = change_store(change) {
+        log::warn!(
+            "Bestätigte Server: nicht gespeichert ({:?}), gilt nur bis zum Beenden",
+            e
+        );
+    }
+}
+
+/// Ändert den Speicher und schreibt die Datei. Liefert die Art des
+/// Schreibfehlers.
+fn change_store(change: impl FnOnce(&mut Confirmed)) -> Option<std::io::ErrorKind> {
     with_store(|state| {
-        let State::Loaded(store) = state else { return };
+        let State::Loaded(store) = state else {
+            return None;
+        };
         change(&mut store.confirmed);
-        if let Err(e) = save(&store.file, &store.confirmed) {
-            log::warn!(
-                "Bestätigte Server: nicht gespeichert ({:?}), gilt nur bis zum Beenden",
-                e.kind()
-            );
-        }
-    });
+        let error = save(&store.file, &store.confirmed).err().map(|e| e.kind());
+        store.unsaved = error.is_some();
+        error
+    })
 }
 
 /// Nur „gibt es nicht“ zählt als fehlend: Ein Zugriffsfehler darf nie wie ein
@@ -381,6 +477,14 @@ pub(crate) mod testing {
     /// Lässt `future` mit diesem Speicher laufen. Gilt nicht in gespawnten Tasks.
     pub(crate) async fn scoped<F: std::future::Future>(store: TestStore, future: F) -> F::Output {
         TEST_STORE.scope(store, future).await
+    }
+
+    /// Das in `store` bestätigte Kalenderziel.
+    pub(crate) fn confirmed_caldav(store: &TestStore) -> Option<super::CaldavTarget> {
+        match &*super::lock(store) {
+            State::Loaded(store) => store.confirmed.caldav.clone(),
+            State::Uninitialized => None,
+        }
     }
 
     /// Noch nicht angelegter Ordner unter %TEMP%.
