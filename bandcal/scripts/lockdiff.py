@@ -87,7 +87,8 @@ def parse(kind, text):
             origin = (
                 data.get("resolved"),
                 data.get("integrity"),
-                bool(data.get("inBundle")),
+                # Gebündelt nur am bekannten Pfad, sonst ließe sich die Herkunft tarnen
+                path if data.get("inBundle") else "",
             )
             entries.append((name, data["version"], origin))
     else:
@@ -176,8 +177,11 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--new")
     for option in ("--allow", "--removed", "--require"):
-        parser.add_argument(option, type=split_list, default=[])
+        parser.add_argument(option, type=split_list, action="extend", default=[])
     args = parser.parse_args()
+
+    if args.base == "" or args.new == "":
+        raise ValueError("--base und --new dürfen nicht leer sein")
 
     lockfile = LOCKFILES[args.kind]
     root = git("rev-parse", "--show-toplevel").strip()
