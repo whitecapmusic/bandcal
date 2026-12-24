@@ -783,11 +783,15 @@ pub struct SettingsPublic {
     pub band_logo: String,
     pub enabled_event_types: String,
     pub auto_send_mail_on_sync: i64,
+    /// D-25: ob der Kalenderserver auf diesem Rechner bestätigt ist.
+    pub caldav_server: crate::server_trust::CaldavServerStatus,
 }
 
 impl From<Settings> for SettingsPublic {
     fn from(s: Settings) -> Self {
+        let caldav_server = crate::server_trust::caldav_status(&s);
         SettingsPublic {
+            caldav_server,
             smtp_password_state: crate::crypto::password_state(&s.smtp_password),
             caldav_password_state: crate::crypto::password_state(&s.caldav_password),
             id: s.id,

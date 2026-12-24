@@ -2489,6 +2489,13 @@ pub(crate) async fn persist_connection_guarded(
         password,
     )
     .await?;
+    // D-25: Erst die Datenbank, dann das Ziel. Hierher führt nur ein
+    // Verbindungstest, dessen eingegebene Adresse bestätigt war; der gefundene
+    // Server gilt damit auch. Vor dem nächsten Schreibzugriff, sonst stünde
+    // bei dessen Fehler der neue Server ohne Bestätigung da.
+    if let Some(target) = crate::server_trust::CaldavTarget::new(caldav_url, calendar_home_url) {
+        crate::server_trust::confirm_caldav(target);
+    }
 
     // Zeitbasis-Ausnahme (D-07): `caldav_last_test_at` ist nur eine Anzeige "zuletzt getestet" (echtes UTC gewollt, weil nie gegen start_at/end_at/pushed_* verglichen).
     let now = format_utc_canonical(chrono::Utc::now());
@@ -2501,16 +2508,69 @@ pub(crate) async fn persist_connection_guarded(
     Ok(())
 }
 
+const SERVER_CHANGED_MSG: &str = "Die Server-Einstellungen haben sich gerade geändert. \
+     Bitte prüfe die Anzeige noch einmal.";
+
+/// D-25: bestätigt das angezeigte Ziel, wenn die Datenbank noch dasselbe nennt.
+pub(crate) async fn confirm_caldav_server_inner(
+    state: &AppState,
+    entered: &str,
+    home: &str,
+) -> Result<()> {
+    // Wie beim Speichern der Verbindung: Zwischen Lesen und Bestätigen ändert
+    // weder eine Feldspeicherung noch ein Trennen die Adressen.
+    let _config = lock_caldav_config().await;
+    let _sync = try_sync_guard(state)?;
+    let (caldav_url, server_url): (String, String) =
+        sqlx::query_as("SELECT caldav_url, caldav_server_url FROM settings WHERE id = 1")
+            .fetch_one(&state.db)
+            .await?;
+    let stored = crate::server_trust::CaldavTarget::new(&caldav_url, &server_url);
+    let shown = crate::server_trust::CaldavTarget::new(entered, home);
+    match (stored, shown) {
+        (Some(stored), Some(shown)) if stored == shown => {
+            crate::server_trust::confirm_caldav(shown);
+            Ok(())
+        }
+        _ => Err(AppError::Other(SERVER_CHANGED_MSG.to_string())),
+    }
+}
+
+/// Bestätigt den in den Einstellungen angezeigten Kalenderserver.
+#[tauri::command]
+pub async fn confirm_caldav_server(
+    state: State<'_, AppState>,
+    entered: String,
+    home: String,
+) -> Result<()> {
+    confirm_caldav_server_inner(&state, &entered, &home).await
+}
+
 /// Test CalDAV connection: save credentials, discover calendars, return calendar list.
+///
+/// `server_confirmed` darf nur das sichtbare Verbindungsformular setzen: Dann
+/// bestätigt es genau die dort gezeigte `caldav_url` (D-25).
 #[tauri::command]
 pub async fn test_caldav_connection(
     state: State<'_, AppState>,
     caldav_url: String,
     username: String,
     password: String,
+    server_confirmed: Option<bool>,
+) -> Result<Vec<CalendarInfoResponse>> {
+    test_caldav_connection_inner(&state, &caldav_url, &username, &password, server_confirmed).await
+}
+
+/// Body of `test_caldav_connection` (without the Tauri State wrapper, testable).
+pub(crate) async fn test_caldav_connection_inner(
+    state: &AppState,
+    caldav_url: &str,
+    username: &str,
+    password: &str,
+    server_confirmed: Option<bool>,
 ) -> Result<Vec<CalendarInfoResponse>> {
     log::info!("CalDAV Verbindungstest gestartet");
-    ensure_no_sync_for_connection_test(&state).await?;
+    ensure_no_sync_for_connection_test(state).await?;
 
     // NOTE: credentials are persisted only AFTER a successful test (see below).
     // discover()/list_calendars() use the in-memory params directly, so the test
@@ -2518,18 +2578,19 @@ pub async fn test_caldav_connection(
 
     // Create CalDAV client
     let client = caldav::client::build_caldav_client(caldav::client::CredentialScope::Discovery {
-        entered_url: caldav_url.clone(),
+        entered_url: caldav_url.to_string(),
+        user_confirmed: server_confirmed.unwrap_or(false),
     })
     .map_err(AppError::Other)?;
 
     // Run discovery
-    let discovery = caldav::client::discover(&client, &caldav_url, &username, &password)
+    let discovery = caldav::client::discover(&client, caldav_url, username, password)
         .await
         .map_err(AppError::Other)?;
 
     // List calendars
     let calendars =
-        caldav::client::list_calendars(&client, &discovery.calendar_home_url, &username, &password)
+        caldav::client::list_calendars(&client, &discovery.calendar_home_url, username, password)
             .await
             .map_err(AppError::Other)?;
 
@@ -2538,12 +2599,12 @@ pub async fn test_caldav_connection(
     // metadata was previously persisted before list_calendars(), which violated the
     // M04 all-or-nothing contract on the credential triple).
     persist_connection_guarded(
-        &state,
+        state,
         &discovery.calendar_home_url,
         &discovery.principal_path,
-        &caldav_url,
-        &username,
-        &password,
+        caldav_url,
+        username,
+        password,
     )
     .await?;
 
@@ -2948,6 +3009,8 @@ pub(crate) async fn disconnect_caldav_inner(
     let mut tx = db.begin().await?;
     reset_caldav_connection_conn(&mut tx).await?;
     tx.commit().await?;
+    // D-25: Nach dem Trennen ist kein Server mehr bestätigt.
+    crate::server_trust::clear_caldav();
 
     log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
     Ok(cleanup)
@@ -12466,15 +12529,21 @@ mod tests {
     #[test]
     fn int10_connection_test_guard_order() {
         let src = include_str!("caldav.rs").replace("\r\n", "\n");
-        let start = src.find("pub async fn test_caldav_connection(").unwrap();
+        let start = src
+            .find("pub(crate) async fn test_caldav_connection_inner(")
+            .unwrap();
         let end = start + src[start..].find("\n}\n").unwrap();
         let body: String = src[start..end].split_whitespace().collect();
+        // Das Kommando selbst reicht nur durch.
+        let command = &src[src.find("pub async fn test_caldav_connection(").unwrap()..start];
+        assert!(command.contains("test_caldav_connection_inner(&state,"));
+        assert!(!command.contains("build_caldav_client"));
         let at = |call: &str| {
             body.find(call)
                 .unwrap_or_else(|| panic!("{call} fehlt im Kommando"))
         };
 
-        let check = at("ensure_no_sync_for_connection_test(&state).await?");
+        let check = at("ensure_no_sync_for_connection_test(state).await?");
         let discover = at("client::discover(");
         let list = at("client::list_calendars(");
         let save = at("persist_connection_guarded(");
@@ -21685,6 +21754,364 @@ mod tests {
             .await;
 
             assert_eq!(trust_requests_seen(&fake), 0);
+        });
+    }
+
+    // ----- 11-18 (SEC-06/D-25): Verbinden, Bestätigen, Trennen -----
+
+    const TRUST_HOME_A: &str = "https://p01-caldav.icloud.com";
+    const TRUST_HOME_B: &str = "https://p02-caldav.icloud.com";
+
+    /// Ein leerer, geladener Speicher. Der Ordner fehlt: nur für die Sitzung.
+    async fn trust_empty_store() -> TestStore {
+        let store = trust::uninitialized();
+        trust::scoped(store.clone(), async {
+            server_trust::init(&trust::temp_dir("leer"), None);
+        })
+        .await;
+        store
+    }
+
+    fn trust_pair(entered: &str, home: &str) -> CaldavTarget {
+        CaldavTarget::new(entered, home).expect("target")
+    }
+
+    async fn trust_set_addresses(pool: &sqlx::SqlitePool, caldav_url: &str, server_url: &str) {
+        sqlx::query("UPDATE settings SET caldav_url = ?, caldav_server_url = ? WHERE id = 1")
+            .bind(caldav_url)
+            .bind(server_url)
+            .execute(pool)
+            .await
+            .expect("addresses");
+    }
+
+    async fn trust_save(state: &AppState, entered: &str, home: &str) -> Result<()> {
+        persist_connection_guarded(state, home, SC6_PRINCIPAL, entered, "user", "pw").await
+    }
+
+    #[test]
+    fn trust_discovery_needs_confirmation() {
+        block_on(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("https://{}/", listener.local_addr().unwrap());
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = connections.clone();
+            // Zählt jede Verbindung und bricht sie ab.
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            let count = || connections.load(Ordering::SeqCst);
+            let state = int10_app_state(setup_pool().await);
+            let store = trust_empty_store().await;
+
+            trust::scoped(store, async {
+                for flag in [None, Some(false)] {
+                    let err = test_caldav_connection_inner(&state, &url, "user", "pw", flag)
+                        .await
+                        .expect_err("nicht bestätigt");
+                    assert_eq!(err.to_string(), trust_message(), "{flag:?}");
+                    assert_eq!(count(), 0, "{flag:?}");
+                }
+
+                test_caldav_connection_inner(&state, &url, "user", "pw", Some(true))
+                    .await
+                    .expect_err("kein TLS");
+                let after_flag = count();
+                assert!(after_flag > 0, "mit Kennzeichen");
+                // Das Kennzeichen allein bestätigt nichts auf Dauer.
+                assert!(server_trust::require_caldav_entered(&url).is_err());
+
+                server_trust::confirm_caldav(trust_pair(&url, TRUST_HOME_A));
+                test_caldav_connection_inner(&state, &url, "user", "pw", None)
+                    .await
+                    .expect_err("kein TLS");
+                assert!(count() > after_flag, "bestätigte Origin");
+            })
+            .await;
+            assert_eq!(sc6_setting(&state.db, "caldav_password").await, "");
+        });
+    }
+
+    #[test]
+    fn trust_connect_records_both_origins() {
+        block_on(async {
+            let state = int10_app_state(setup_pool().await);
+            let store = trust_empty_store().await;
+            trust::scoped(store.clone(), async {
+                let entered = format!("{TRUST_ENTERED}/");
+                trust_save(&state, &entered, &format!("{TRUST_HOME_A}/1/"))
+                    .await
+                    .expect("save");
+                let first = Some(trust_pair(TRUST_ENTERED, TRUST_HOME_A));
+                assert_eq!(trust::confirmed_caldav(&store), first);
+                for url in [TRUST_ENTERED, TRUST_HOME_A] {
+                    assert!(server_trust::require_caldav_entered(url).is_ok(), "{url}");
+                }
+                assert!(server_trust::require_caldav_entered(TRUST_OTHER).is_err());
+
+                let guard = state.try_begin_cancellable().expect("frei");
+                trust_save(&state, TRUST_OTHER, TRUST_OTHER)
+                    .await
+                    .expect_err("Sync läuft");
+                assert_eq!(trust::confirmed_caldav(&store), first);
+                drop(guard);
+
+                // Kalenderwechsel: Die Discovery nennt eine andere Partition.
+                trust_save(&state, TRUST_ENTERED, &format!("{TRUST_HOME_B}/1/"))
+                    .await
+                    .expect("save");
+                assert_eq!(
+                    trust::confirmed_caldav(&store),
+                    Some(trust_pair(TRUST_ENTERED, TRUST_HOME_B))
+                );
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_connect_then_sync_reaches_home() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let state = int10_app_state(pool.clone());
+            let store = trust_empty_store().await;
+            trust::scoped(store, async {
+                let pulled = sync_caldav_inner(&pool, &no_cancel()).await.expect("pull");
+                assert_eq!(pulled.errors, vec![trust_message()]);
+                select_caldav_calendar_inner(&pool, &no_cancel(), "/cal/", "Band")
+                    .await
+                    .expect_err("vorher");
+                assert_eq!(trust_requests_seen(&fake), 0);
+
+                persist_connection_guarded(
+                    &state,
+                    &fake.base_url(),
+                    "/principal/",
+                    TRUST_ENTERED,
+                    "user",
+                    "secret",
+                )
+                .await
+                .expect("save");
+                select_caldav_calendar_inner(&pool, &no_cancel(), "/cal/", "Band")
+                    .await
+                    .expect("Auswahl");
+                let after_select = trust_requests_seen(&fake);
+                assert!(after_select > 0, "Auswahl erreicht den Server");
+                sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+                assert!(trust_requests_seen(&fake) > after_select, "Sync");
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_password_field_confirms_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let state = int10_app_state(pool.clone());
+            let store = trust_empty_store().await;
+            trust::scoped(store.clone(), async {
+                let foreign = trust_pair(TRUST_OTHER, TRUST_OTHER);
+                server_trust::confirm_caldav(foreign.clone());
+                for (key, value) in [
+                    ("caldav_password", "neu"),
+                    ("caldav_username", "neu@example.com"),
+                    ("caldav_url", "https://dritter.example.org"),
+                ] {
+                    crate::commands::settings::update_setting_guarded(&state, key, value.into())
+                        .await
+                        .expect(key);
+                    assert_eq!(
+                        trust::confirmed_caldav(&store),
+                        Some(foreign.clone()),
+                        "{key}"
+                    );
+                    sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+                    assert_eq!(trust_requests_seen(&fake), 0, "{key}");
+                }
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_confirm_exact_target() {
+        block_on(async {
+            let state = int10_app_state(setup_pool().await);
+            let store = trust_empty_store().await;
+            let home_a = format!("{TRUST_HOME_A}/1/");
+            let home_b = format!("{TRUST_HOME_B}/1/");
+            trust::scoped(store.clone(), async {
+                // Die Datenbank hat sich zwischen Anzeige (A) und Klick geändert.
+                trust_set_addresses(&state.db, TRUST_ENTERED, &home_b).await;
+                let err = confirm_caldav_server_inner(&state, TRUST_ENTERED, TRUST_HOME_A)
+                    .await
+                    .expect_err("anderes Ziel");
+                assert_eq!(err.to_string(), SERVER_CHANGED_MSG);
+                assert_eq!(trust::confirmed_caldav(&store), None);
+
+                trust_set_addresses(&state.db, TRUST_ENTERED, &home_a).await;
+                confirm_caldav_server_inner(&state, TRUST_ENTERED, TRUST_HOME_A)
+                    .await
+                    .expect("angezeigtes Ziel");
+                let shown = Some(trust_pair(TRUST_ENTERED, TRUST_HOME_A));
+                assert_eq!(trust::confirmed_caldav(&store), shown);
+
+                trust_set_addresses(&state.db, TRUST_ENTERED, &home_b).await;
+                confirm_caldav_server_inner(&state, TRUST_ENTERED, TRUST_HOME_A)
+                    .await
+                    .expect_err("veraltete Anzeige");
+                assert_eq!(trust::confirmed_caldav(&store), shown);
+
+                // Unlesbar auf beiden Seiten ist keine Übereinstimmung.
+                for bad in ["", "http://p01-caldav.icloud.com/"] {
+                    trust_set_addresses(&state.db, TRUST_ENTERED, bad).await;
+                    confirm_caldav_server_inner(&state, TRUST_ENTERED, bad)
+                        .await
+                        .expect_err(bad);
+                    assert_eq!(trust::confirmed_caldav(&store), shown);
+                }
+
+                // Während eines Syncs wird nichts bestätigt.
+                trust_set_addresses(&state.db, TRUST_ENTERED, &home_b).await;
+                let _sync = state.try_begin_cancellable().expect("frei");
+                confirm_caldav_server_inner(&state, TRUST_ENTERED, TRUST_HOME_B)
+                    .await
+                    .expect_err("Sync läuft");
+                assert_eq!(trust::confirmed_caldav(&store), shown);
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn trust_disconnect_works_unconfirmed() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            int11_seed_own_rows(&pool, &fake).await;
+            let logged: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM caldav_push_log \
+                 WHERE item_type IN ('blocker', 'blocker_segment')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            assert!(logged > 0);
+            let store = trust_empty_store().await;
+            trust::scoped(store.clone(), async {
+                server_trust::confirm_caldav(trust_pair(TRUST_OTHER, TRUST_OTHER));
+                let cleanup = disconnect_caldav_inner(&pool).await.expect("disconnect");
+                assert_eq!(cleanup.removed, 0);
+                assert_eq!(cleanup.remaining, logged as usize);
+            })
+            .await;
+            assert_eq!(trust_requests_seen(&fake), 0);
+            assert_eq!(sc6_setting(&pool, "caldav_connected").await, "0");
+            assert_eq!(sc6_setting(&pool, "caldav_server_url").await, "");
+            assert_eq!(trust::confirmed_caldav(&store), None);
+        });
+    }
+
+    #[test]
+    fn trust_status_in_settings() {
+        use crate::commands::settings::{get_settings_inner, SettingsPublic};
+
+        async fn shown(pool: &sqlx::SqlitePool) -> serde_json::Value {
+            let public: SettingsPublic = get_settings_inner(pool).await.expect("settings").into();
+            serde_json::to_value(&public).expect("json")["caldav_server"].clone()
+        }
+        fn expected(
+            state: &str,
+            entered: Option<&str>,
+            home: Option<&str>,
+            entered_confirmed: bool,
+            session_only: bool,
+        ) -> serde_json::Value {
+            serde_json::json!({
+                "state": state,
+                "entered": entered,
+                "home": home,
+                "entered_confirmed": entered_confirmed,
+                "session_only": session_only,
+            })
+        }
+
+        block_on(async {
+            let state = int10_app_state(setup_pool().await);
+            let pool = state.db.clone();
+            let home = format!("{TRUST_HOME_A}/1/");
+            let dir = trust::temp_dir("status");
+            let store = trust_empty_store().await;
+            trust::scoped(store, async {
+                sqlx::query("UPDATE settings SET caldav_connected = 1 WHERE id = 1")
+                    .execute(&pool)
+                    .await
+                    .expect("connected");
+                trust_set_addresses(&pool, "https://icloud.com@fremd.example/", &home).await;
+                let foreign = Some("https://fremd.example");
+                assert_eq!(
+                    shown(&pool).await,
+                    expected("unconfirmed", foreign, Some(TRUST_HOME_A), false, false)
+                );
+
+                // Ordner fehlt: bestätigt, aber nur für die Sitzung.
+                confirm_caldav_server_inner(&state, "https://fremd.example", TRUST_HOME_A)
+                    .await
+                    .expect("confirm");
+                assert_eq!(
+                    shown(&pool).await,
+                    expected("confirmed", foreign, Some(TRUST_HOME_A), true, true)
+                );
+
+                // Nur eine Origin passt.
+                trust_set_addresses(&pool, TRUST_ENTERED, &home).await;
+                let entered = Some(TRUST_ENTERED);
+                assert_eq!(
+                    shown(&pool).await,
+                    expected("unconfirmed", entered, Some(TRUST_HOME_A), false, false)
+                );
+
+                // Unlesbare Adresse.
+                trust_set_addresses(&pool, "http://fremd.example", &home).await;
+                assert_eq!(
+                    shown(&pool).await,
+                    expected("unconfirmed", None, Some(TRUST_HOME_A), false, false)
+                );
+
+                // Mit beschreibbarem Ordner gespeichert.
+                std::fs::create_dir_all(&dir).expect("dir");
+                server_trust::init(&dir, None);
+                trust_set_addresses(&pool, TRUST_ENTERED, &home).await;
+                confirm_caldav_server_inner(&state, TRUST_ENTERED, TRUST_HOME_A)
+                    .await
+                    .expect("confirm");
+                assert_eq!(
+                    shown(&pool).await,
+                    expected("confirmed", entered, Some(TRUST_HOME_A), true, false)
+                );
+
+                sqlx::query("UPDATE settings SET caldav_connected = 0 WHERE id = 1")
+                    .execute(&pool)
+                    .await
+                    .expect("unset");
+                assert_eq!(
+                    shown(&pool).await,
+                    expected("unset", entered, Some(TRUST_HOME_A), true, false)
+                );
+            })
+            .await;
+            std::fs::remove_dir_all(&dir).expect("cleanup");
         });
     }
 

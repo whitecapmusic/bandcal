@@ -61,8 +61,12 @@ pub(crate) fn foreign_address_message(url: &str) -> String {
 /// Wohin ein [`CalDavClient`] Zugangsdaten schicken darf.
 pub enum CredentialScope {
     /// Verbindungstest: jeder https-Host innerhalb der Domain der eingegebenen
-    /// Adresse (iCloud-Partitionen, D-04).
-    Discovery { entered_url: String },
+    /// Adresse (iCloud-Partitionen, D-04). `user_confirmed`: Der Nutzer hat
+    /// genau diese Adresse gerade gesehen und bestätigt (D-25).
+    Discovery {
+        entered_url: String,
+        user_confirmed: bool,
+    },
     /// Betrieb: nur Schema, Host und Port des gespeicherten calendar-home
     /// (`settings.caldav_server_url`).
     Home { server_url: String },
@@ -86,7 +90,7 @@ impl CredentialScope {
             return Err(rejected());
         }
         let allowed = match self {
-            CredentialScope::Discovery { entered_url } => {
+            CredentialScope::Discovery { entered_url, .. } => {
                 validate_discovered_url(entered_url, url).is_ok()
             }
             CredentialScope::Home { server_url } => {
@@ -1089,8 +1093,17 @@ pub fn build_caldav_client(scope: CredentialScope) -> Result<CalDavClient, Strin
         CredentialScope::Home { server_url } => {
             crate::server_trust::require_caldav_home(server_url).map_err(|e| e.to_string())?;
         }
-        // Den Verbindungstest sperrt erst 11-18.
-        CredentialScope::Discovery { .. } => {}
+        // Verbindungstest: Ohne sichtbare Bestätigung nur an eine Origin, die
+        // das Passwort schon bekommt. Die Adresse kann aus der Datenbank sein.
+        CredentialScope::Discovery {
+            entered_url,
+            user_confirmed,
+        } => {
+            if !user_confirmed {
+                crate::server_trust::require_caldav_entered(entered_url)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
     }
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -1565,6 +1578,7 @@ mod tests {
         for bad in ["http://attacker.example/", "ftp://x/", "caldav.icloud.com"] {
             let client = build_caldav_client(CredentialScope::Discovery {
                 entered_url: bad.to_string(),
+                user_confirmed: true,
             })
             .expect("client");
             let result = tauri::async_runtime::block_on(discover(&client, bad, "user", "app-pw"));
@@ -1651,6 +1665,7 @@ mod tests {
     fn sec06_scope_matrix() {
         let discovery = CredentialScope::Discovery {
             entered_url: "https://caldav.icloud.com".to_string(),
+            user_confirmed: false,
         };
         let home = CredentialScope::Home {
             server_url: "https://p34-caldav.icloud.com/1/".to_string(),

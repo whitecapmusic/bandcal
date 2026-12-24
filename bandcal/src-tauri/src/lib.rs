@@ -395,6 +395,7 @@ pub fn run() {
             commands::settings::list_backups,
             commands::settings::restore_backup,
             commands::caldav::test_caldav_connection,
+            commands::caldav::confirm_caldav_server,
             commands::caldav::select_caldav_calendar,
             commands::caldav::select_caldav_blocker_calendar,
             commands::caldav::disconnect_caldav,
