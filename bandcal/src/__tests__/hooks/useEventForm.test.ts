@@ -660,6 +660,70 @@ describe('useEventForm', () => {
     });
   });
 
+  describe('verspätete Antworten auf die Abfrage des Löschdialogs', () => {
+    const INVITED: EventSendStatus = { ...NEVER_INVITED, has_sent_request: true };
+
+    function pendingAnswer() {
+      let answer: (s: EventSendStatus) => void = () => {};
+      const promise = new Promise<EventSendStatus>((resolve) => {
+        answer = resolve;
+      });
+      return { promise, answer: (s: EventSendStatus) => answer(s) };
+    }
+
+    async function openedForm() {
+      mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
+      mockGetEventMembers.mockResolvedValue([]);
+      const params = makeParams({ event: mockEvent });
+      const rendered = renderHook((p: UseEventFormParams) => useEventForm(p), {
+        initialProps: params,
+      });
+      await waitFor(() => expect(rendered.result.current.deleteIsCancelAndDelete).toBe(false));
+      return { ...rendered, params };
+    }
+
+    it('verwirft die Antwort eines anderen Termins', async () => {
+      const { result, rerender, params } = await openedForm();
+      const old = pendingAnswer();
+      mockGetEventSendStatus.mockReturnValueOnce(old.promise);
+      act(() => result.current.setDeleteConfirmOpen(true));
+
+      mockGetEventSendStatus.mockResolvedValue(INVITED);
+      rerender({ ...params, event: { ...mockEvent, id: mockEvent.id + 1 } });
+      await waitFor(() => expect(result.current.sendStatus).toEqual(INVITED));
+
+      await act(async () => {
+        old.answer(NEVER_INVITED);
+        await old.promise;
+      });
+
+      expect(result.current.sendStatus).toEqual(INVITED);
+      expect(result.current.deleteIsCancelAndDelete).toBe(true);
+    });
+
+    it('verwirft die Antwort einer älteren Abfrage desselben Termins', async () => {
+      const { result } = await openedForm();
+      const older = pendingAnswer();
+      const newer = pendingAnswer();
+      mockGetEventSendStatus.mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+      act(() => result.current.setDeleteConfirmOpen(true));
+      act(() => result.current.setDeleteConfirmOpen(false));
+      act(() => result.current.setDeleteConfirmOpen(true));
+
+      await act(async () => {
+        newer.answer(INVITED);
+        await newer.promise;
+      });
+      await act(async () => {
+        older.answer(NEVER_INVITED);
+        await older.promise;
+      });
+
+      expect(result.current.sendStatus).toEqual(INVITED);
+      expect(result.current.deleteIsCancelAndDelete).toBe(true);
+    });
+  });
+
   describe('accentColor', () => {
     it('should return type color for known event type', async () => {
       // Arrange & Act

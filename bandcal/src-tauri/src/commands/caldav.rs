@@ -21237,4 +21237,65 @@ mod tests {
             assert!(warning.contains("ohne Daten"), "{warning}");
         });
     }
+
+    /// Kein einziger Eintrag des Event-Pulls hat Daten: keine Absage, der Hinweis
+    /// kommt, und eine abgetrennte Quelle gilt nicht als verschwunden. Die
+    /// Gegenprobe mit vollstaendigem leerem REPORT belegt, dass der letzte Punkt
+    /// ohne die Sperre kippen wuerde.
+    #[test]
+    fn d24_event_pull_with_only_entries_without_data_keeps_everything() {
+        block_on(async {
+            let mut cases = vec![("vollstaendig leer", None)];
+            cases.extend(
+                d24_bad_entries("/cal/uid-1.ics")
+                    .into_iter()
+                    .map(|(name, extra)| (name, Some(extra))),
+            );
+            for (name, extra) in cases {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                seed_caldav_settings(&pool, &fake).await;
+                let href = format!("{}/cal/uid-1.ics", fake.base_url());
+                seed_pushed_event(&pool, 1, &href).await;
+                let start = berlin(chrono::Utc::now() + chrono::Duration::days(30));
+                insert_event(&pool, 2, "TENTATIVE", "Gig", &start, &start, 0).await;
+                sqlx::query(
+                    "INSERT INTO icloud_event_forwards_detached \
+                     (bandcal_event_id, icloud_uid, source_start_at, detached_at) \
+                     VALUES (2, 'weg', ?, '2026-05-01T00:00:00.000Z')",
+                )
+                .bind(&start)
+                .execute(&pool)
+                .await
+                .expect("seed detached");
+                fake.set_ctag(Some("c1"));
+                let complete = extra.is_none();
+                fake.set_report_with_extra(&[], extra.as_deref().unwrap_or(""));
+
+                let resp = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
+
+                let missing: i64 = sqlx::query_scalar(
+                    "SELECT source_missing FROM icloud_event_forwards_detached \
+                     WHERE bandcal_event_id = 2",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(fake.counts().1, 1, "{name}: REPORT lief");
+                assert_ne!(event_status(&pool, 1).await, "CANCELLED", "{name}");
+                assert_eq!(event_push_log_rows(&pool).await, 1, "{name}");
+                assert_eq!(fake_delete_count(&fake), 0, "{name}");
+                if complete {
+                    assert_eq!(missing, 1, "{name}: Quelle gilt als verschwunden");
+                    continue;
+                }
+                let warning = resp.sync_warning.unwrap_or_default();
+                assert!(
+                    warning.contains("1 Eintrag ohne Daten"),
+                    "{name}: Hinweis fehlt: {warning}"
+                );
+                assert_eq!(missing, 0, "{name}: Quelle nicht als verschwunden vermerkt");
+            }
+        });
+    }
 }

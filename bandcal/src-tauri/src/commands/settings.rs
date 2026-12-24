@@ -7067,6 +7067,30 @@ mod tests {
         at("ifnew_db_path.exists(){pending.remember(folder.clone());returnOk(Some(");
     }
 
+    /// D-13: der Command braucht ein `AppHandle`, deshalb am Quelltext. Ohne
+    /// `remember` im Konfliktzweig fände `apply_db_path_change` nie einen Ordner.
+    #[test]
+    fn sec10_change_db_path_remembers_only_the_dialog_choice() {
+        let src = production_source();
+        let fns = functions(&src);
+        let flat = compact(body_of(&fns, "change_db_path"));
+        let at = |needle: &str| {
+            flat.find(needle)
+                .unwrap_or_else(|| panic!("change_db_path: {needle} fehlt"))
+        };
+
+        assert!(
+            at("pending.clear();") < at(".blocking_pick_folder()"),
+            "alte Wahl erst nach dem Dialog verworfen"
+        );
+        assert!(
+            at(".blocking_pick_folder()")
+                < at("ifnew_db_path.exists(){pending.remember(folder.clone());"),
+            "Ordner nicht im Konfliktzweig gemerkt"
+        );
+        assert_eq!(flat.matches("pending.remember(").count(), 1);
+    }
+
     #[test]
     fn sec10_apply_takes_no_path() {
         let src = production_source();
