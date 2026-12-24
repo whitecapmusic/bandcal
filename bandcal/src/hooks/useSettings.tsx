@@ -48,24 +48,35 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   // Verwaltungsdaten der Speicherschicht; sie lösen selbst kein Rendern aus.
   const latestSeqRef = useRef<Partial<Record<OptimisticKey, number>>>({});
   const saveChainRef = useRef<Partial<Record<OptimisticKey, Promise<void>>>>({});
-  const confirmCountRef = useRef(0);
-  const confirmedRef = useRef<
-    Partial<Record<OptimisticKey, { stamp: number; patch: Partial<Settings> }>>
-  >({});
+  // Gespeicherte Werte mit laufender Nummer, um sie über ältere Antworten zu legen.
+  const writeCountRef = useRef(0);
+  const writtenRef = useRef<{ stamp: number; patch: Partial<Settings> }[]>([]);
+  const loadSeqRef = useRef(0);
+  const hasSettingsRef = useRef(false);
+
+  const remember = useCallback((patch: Partial<Settings>) => {
+    writeCountRef.current += 1;
+    writtenRef.current.push({ stamp: writeCountRef.current, patch });
+  }, []);
 
   const refreshSettings = useCallback(async () => {
-    const startStamp = confirmCountRef.current;
+    const seq = ++loadSeqRef.current;
+    const startStamp = writeCountRef.current;
+    // Nur der zuletzt gestartete Ladevorgang gilt; ein älterer nur, solange nichts da ist.
+    const counts = () => seq === loadSeqRef.current || !hasSettingsRef.current;
     try {
       let s = await api.getSettings();
-      // Die Antwort kann älter sein als ein inzwischen bestätigter Save.
-      for (const confirmed of Object.values(confirmedRef.current)) {
-        if (confirmed.stamp > startStamp) s = { ...s, ...confirmed.patch };
+      if (!counts()) return;
+      // Die Antwort kann älter sein als ein inzwischen gespeicherter Wert.
+      for (const written of writtenRef.current) {
+        if (written.stamp > startStamp) s = { ...s, ...written.patch };
       }
+      hasSettingsRef.current = true;
       setDbSettings(s);
+      setLoading(false);
     } catch {
       // Settings unavailable — consumers handle null
-    } finally {
-      setLoading(false);
+      if (counts()) setLoading(false);
     }
   }, []);
 
@@ -73,9 +84,13 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     void refreshSettings();
   }, [refreshSettings]);
 
-  const applyLocalSettingsPatch = useCallback((patch: Partial<Settings>) => {
-    setDbSettings((prev) => (prev ? { ...prev, ...patch } : prev));
-  }, []);
+  const applyLocalSettingsPatch = useCallback(
+    (patch: Partial<Settings>) => {
+      remember(patch);
+      setDbSettings((prev) => (prev ? { ...prev, ...patch } : prev));
+    },
+    [remember],
+  );
 
   const saveSettingOptimistic = useCallback(
     (key: OptimisticKey, value: string, errorContext: string) => {
@@ -99,8 +114,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
         .then(() => api.updateSetting(key, value))
         .then(
           () => {
-            confirmCountRef.current += 1;
-            confirmedRef.current[key] = { stamp: confirmCountRef.current, patch };
+            remember(patch);
             setConfirmedPatch((prev) => ({ ...prev, ...patch }));
             setDbSettings((prev) => (prev ? { ...prev, ...patch } : prev));
             dropOverlay();
@@ -111,7 +125,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
           },
         );
     },
-    [],
+    [remember],
   );
 
   const settings = useMemo(

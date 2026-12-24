@@ -9,18 +9,52 @@ import { ErrorFallback } from './ErrorFallback';
 import { Toaster } from '../ui/sonner';
 import { IcloudTransferDialog } from '../icloud/IcloudTransferDialog';
 import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
-import { SettingsProvider } from '../../hooks/useSettings';
-import { api, type StartupStatus } from '../../lib/api';
+import { SettingsProvider, useSettings } from '../../hooks/useSettings';
+import { api, type Settings, type StartupStatus } from '../../lib/api';
 import { fallbackBannerText } from '../../lib/startupBanner';
 import { isAnyDialogOpen } from '../../lib/shortcuts';
 
 // Nav paths matching sidebar order: Dashboard, Mitglieder, Sperrtermine, Termine, Kalender, Einstellungen
 const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/settings'];
 
+interface UnconfirmedServer {
+  tab: 'icloud' | 'email';
+  text: string;
+  server: string;
+}
+
+/**
+ * D-25: die Kanäle, deren gespeichertes Passwort an einen nicht bestätigten Server ginge.
+ * Ohne lesbares Passwort gibt es nichts zu senden.
+ */
+function unconfirmedServers(settings: Settings | null): UnconfirmedServer[] {
+  if (!settings) return [];
+  const found: UnconfirmedServer[] = [];
+  const { caldav_server: caldav, smtp_server: smtp } = settings;
+  if (caldav.state === 'unconfirmed' && settings.caldav_password_state === 'set') {
+    const origins = [...new Set([caldav.entered, caldav.home].filter(Boolean))];
+    found.push({
+      tab: 'icloud',
+      text: 'Der Kalenderserver ist noch nicht bestätigt. BandCal hat nichts gesendet.',
+      server: origins.join(', ') || 'Adresse nicht lesbar',
+    });
+  }
+  if (smtp.state === 'unconfirmed' && settings.smtp_password_state === 'set') {
+    found.push({
+      tab: 'email',
+      text: 'Der Mailserver ist noch nicht bestätigt. BandCal hat nichts gesendet.',
+      server: `${smtp.host} · Port ${smtp.port}`,
+    });
+  }
+  return found;
+}
+
 function AppShellInner() {
   const location = useLocation();
   const navigate = useNavigate();
-  const { triggerFullSync } = useSyncState();
+  const { triggerFullSync, isSyncing } = useSyncState();
+  const { settings, refreshSettings } = useSettings();
+  const servers = unconfirmedServers(settings);
   const [startupStatus, setStartupStatus] = useState<StartupStatus | null>(null);
   // Guards against a double toast on React-StrictMode double-mount -- the
   // effect below must show the D-14 post-import warning exactly once.
@@ -52,6 +86,13 @@ function AppShellInner() {
       })
       .catch(() => {});
   }, [navigate]);
+
+  // Ein Sync kann die Datenbank verändert haben: danach neu laden.
+  const wasSyncingRef = useRef(isSyncing);
+  useEffect(() => {
+    if (wasSyncingRef.current && !isSyncing) void refreshSettings();
+    wasSyncingRef.current = isSyncing;
+  }, [isSyncing, refreshSettings]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -130,6 +171,34 @@ function AppShellInner() {
             >
               Einstellungen öffnen
             </button>
+          </div>
+        )}
+        {/* D-25: nicht schließbar, bis der Server bestätigt oder geändert ist. */}
+        {servers.length > 0 && (
+          <div
+            role="status"
+            aria-label="Server noch nicht bestätigt"
+            className="shrink-0 border-b border-amber-500/30 bg-amber-500/10 px-6 py-2 space-y-2"
+          >
+            {servers.map((entry) => (
+              <div key={entry.tab} className="flex items-start gap-2">
+                <TriangleAlert
+                  size={16}
+                  className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs text-amber-700 dark:text-amber-300">{entry.text}</p>
+                  <p className="font-mono text-xs text-foreground break-all">{entry.server}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void navigate('/settings', { state: { tab: entry.tab } })}
+                  className="ml-auto shrink-0 whitespace-nowrap text-xs text-amber-700 dark:text-amber-300 underline underline-offset-2"
+                >
+                  Server prüfen
+                </button>
+              </div>
+            ))}
           </div>
         )}
         {/* key causes remount on route change, triggering the page-enter CSS animation */}

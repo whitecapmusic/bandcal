@@ -1,10 +1,12 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
+import { useLocation } from 'react-router';
 import { Settings as SettingsIcon, Mail, Cloud } from 'lucide-react';
 import { api, Settings } from '@/lib/api';
 import { GeneralTab } from '@/components/settings/GeneralTab';
 import { EmailTab } from '@/components/settings/EmailTab';
 import { CalDavSection } from '@/components/settings/CalDavSection';
 import { showApiError } from '@/lib/errors';
+import { useSyncState } from '@/hooks/useSyncState';
 
 type TabId = 'allgemein' | 'email' | 'icloud';
 
@@ -20,29 +22,59 @@ const TABS: NavTab[] = [
   { id: 'icloud', label: 'iCloud', icon: <Cloud size={16} /> },
 ];
 
+/** Der Reiter, den ein Verweis auf die Einstellungen mitgibt. */
+function requestedTab(state: unknown): TabId | undefined {
+  const tab = (state as { tab?: unknown } | null)?.tab;
+  return TABS.find((t) => t.id === tab)?.id;
+}
+
 export default function SettingsPage() {
-  const [activeTab, setActiveTab] = useState<TabId>('allgemein');
+  const location = useLocation();
+  const { isSyncing } = useSyncState();
+  const [activeTab, setActiveTab] = useState<TabId>(
+    () => requestedTab(location.state) ?? 'allgemein',
+  );
   const [settings, setSettings] = useState<Settings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const loadSeqRef = useRef(0);
+  const hasSettingsRef = useRef(false);
+
+  // Nur der zuletzt gestartete Ladevorgang gilt, auch bei Fehlern; eine ältere Antwort
+  // zählt nur, solange noch nichts da ist. `loading` wird nie erneut gesetzt.
   const loadSettings = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const s = await api.getSettings();
+      const latest = seq === loadSeqRef.current;
+      if (!latest && hasSettingsRef.current) return;
+      hasSettingsRef.current = true;
       setSettings(s);
-      setError(null);
+      if (latest) setError(null);
+      setLoading(false);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       const msg = typeof err === 'string' ? err : 'Einstellungen konnten nicht geladen werden';
       setError(msg);
       showApiError(err, 'Einstellungen konnten nicht geladen werden');
-    } finally {
       setLoading(false);
     }
   }, []);
 
+  // Beim Öffnen und bei jeder neuen Navigation, auch auf dieselbe Seite.
   useEffect(() => {
+    const tab = requestedTab(location.state);
+    if (tab) setActiveTab(tab);
     void loadSettings();
-  }, [loadSettings]);
+  }, [location.key, location.state, loadSettings]);
+
+  // Ein Sync kann die Datenbank verändert haben.
+  const wasSyncingRef = useRef(isSyncing);
+  useEffect(() => {
+    if (wasSyncingRef.current && !isSyncing) void loadSettings();
+    wasSyncingRef.current = isSyncing;
+  }, [isSyncing, loadSettings]);
 
   return (
     <div className="page-enter flex h-full">
@@ -91,7 +123,7 @@ export default function SettingsPage() {
       >
         {loading && <div className="text-muted-foreground text-sm">Lade Einstellungen...</div>}
         {error && <div className="text-red-400 text-sm">{error}</div>}
-        {!loading && !error && settings && (
+        {!loading && settings && (
           <>
             {activeTab === 'allgemein' && <GeneralTab settings={settings} refresh={loadSettings} />}
             {activeTab === 'email' && <EmailTab settings={settings} refresh={loadSettings} />}

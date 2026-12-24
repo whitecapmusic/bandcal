@@ -312,3 +312,56 @@ describe('Optimistisches Speichern: Theme', () => {
     expectTheme(view, 'light');
   });
 });
+
+// D-25 (Plan 11-17): Nachladen nach Sync und Bestätigen darf keinen neueren Stand verdrängen.
+describe('refreshSettings: überlappende Ladevorgänge', () => {
+  const mount = () => renderHook(() => useSettings(), { wrapper: SettingsProvider });
+  let loads: ReturnType<typeof deferred<Settings>>[] = [];
+
+  beforeEach(() => {
+    loads = [];
+    mockGetSettings.mockImplementation(() => {
+      const load = deferred<Settings>();
+      loads.push(load);
+      return load.promise;
+    });
+  });
+
+  async function answer(index: number, band_name: string) {
+    loads[index]?.resolve({ ...mockSettings, band_name });
+    await flush();
+  }
+
+  it('die ältere Antwort, die zuletzt kommt, zählt nicht', async () => {
+    const view = mount();
+    await answer(0, 'Start');
+    act(() => {
+      void view.result.current.refreshSettings();
+      void view.result.current.refreshSettings();
+    });
+    await answer(2, 'Neu');
+    await answer(1, 'Alt');
+    expect(view.result.current.settings?.band_name).toBe('Neu');
+  });
+
+  it('eine ältere Antwort zählt, solange noch nichts geladen ist', async () => {
+    const view = mount();
+    act(() => void view.result.current.refreshSettings());
+    await answer(0, 'Erste');
+    expect(view.result.current.settings?.band_name).toBe('Erste');
+  });
+
+  it('ein Speichern während des Ladens geht nicht verloren', async () => {
+    const view = mount();
+    await answer(0, 'Start');
+    act(() => void view.result.current.refreshSettings());
+    act(() => view.result.current.applyLocalSettingsPatch({ smtp_port: 2525 }));
+    await answer(1, 'Danach');
+    expect(view.result.current.settings?.smtp_port).toBe(2525);
+    expect(view.result.current.settings?.band_name).toBe('Danach');
+
+    act(() => void view.result.current.refreshSettings());
+    await answer(2, 'Später');
+    expect(view.result.current.settings?.smtp_port).toBe(587);
+  });
+});
