@@ -11,7 +11,9 @@ import {
 } from '@/lib/api';
 import { useConflicts } from '@/hooks/useConflicts';
 import { useModalForm } from '@/hooks/useModalForm';
+import { toast } from 'sonner';
 import { showApiError } from '@/lib/errors';
+import { sendErrorText } from '@/lib/sendErrors';
 import { parseLocalISO, parseTimeFromISO, buildLocalISO } from '@/lib/dates';
 
 /** Pre-fill data from an iCloud event for the forward flow */
@@ -521,7 +523,16 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     }
     try {
       if (hasBeenSent) {
-        await api.cancelAndDeleteEvent(event.id);
+        const { failed, errors } = await api.cancelAndDeleteEvent(event.id);
+        if (failed > 0) {
+          // D-23: der Termin ist abgesagt, aber nicht alle wissen es. Der Toast ist global
+          // und bleibt nach dem Schliessen des Dialogs stehen.
+          const count = failed === 1 ? '1 Absage' : `${failed} Absagen`;
+          toast.warning(`Termin abgesagt, aber ${count} fehlgeschlagen`, {
+            description: `${sendErrorText(errors)}\nAm abgesagten Termin lässt sich die Absage über „Absage senden“ wiederholen.`,
+            duration: Infinity,
+          });
+        }
       } else {
         await api.deleteEvent(event.id);
       }

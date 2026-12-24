@@ -715,3 +715,24 @@ describe('EventModalDialogs passes sendStatus and eventMemberIds to CancelDialog
     expectNeutral();
   });
 });
+
+const MAYBE =
+  'Bert: Zeitüberschreitung beim Senden nach 60 Sekunden. Die E-Mail ist möglicherweise schon angekommen.';
+
+// SEC-13 / D-23: Der Grund steht auch beim Teilerfolg im Toast.
+describe('CancelDialog failed mails (SEC-13)', () => {
+  it('partial success shows the first error and the number of further ones', async () => {
+    await renderAndStartCancel();
+    await finishCancel({
+      succeeded: 1,
+      failed: 2,
+      skipped: 0,
+      errors: [MAYBE, 'Cora: abgelehnt'],
+    });
+    expect(toast.warning).toHaveBeenCalledWith('1/3 Absagen gesendet, 2 fehlgeschlagen', {
+      description: `${MAYBE} (und 1 weiterer Fehler)`,
+      duration: Infinity,
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+});

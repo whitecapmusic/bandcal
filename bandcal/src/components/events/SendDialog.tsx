@@ -14,6 +14,7 @@ import {
   type SendProgress,
 } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
+import { sendErrorText } from '@/lib/sendErrors';
 
 interface SendDialogProps {
   open: boolean;
@@ -144,6 +145,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
           `Versand abgeschlossen: ${succeeded} von ${total} erfolgreich, ${failed} fehlgeschlagen`,
         );
         toast.warning(`${succeeded}/${total} gesendet, ${failed} fehlgeschlagen`, {
+          description: sendErrorText(errors),
           duration: Infinity,
           action: {
             label: 'Erneut senden',
@@ -152,7 +154,7 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
         });
       } else {
         setLiveStatus(`Versand fehlgeschlagen: 0 von ${total}`);
-        toast.error(`Versand fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
+        toast.error(`Versand fehlgeschlagen: ${sendErrorText(errors)}`, {
           duration: Infinity,
         });
       }

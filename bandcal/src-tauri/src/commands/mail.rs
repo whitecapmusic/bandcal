@@ -1697,6 +1697,24 @@ fn maybe_delivered(result: &std::result::Result<(), SendFailure>) -> bool {
     )
 }
 
+/// Nimmt den Fehler eines Empfängers in die Liste auf. Möglicherweise
+/// angekommene Mails stehen vorn, denn die Dialoge zeigen nur den ersten Fehler
+/// (D-23). `maybe_listed` zählt sie.
+fn list_send_error(
+    errors: &mut Vec<String>,
+    maybe_listed: &mut usize,
+    member_name: &str,
+    failure: &SendFailure,
+) {
+    let text = format!("{member_name}: {}", failure.message);
+    if failure.maybe_delivered {
+        errors.insert(*maybe_listed, text);
+        *maybe_listed += 1;
+    } else {
+        errors.push(text);
+    }
+}
+
 /// Der Versand scheiterte UND liess sich nicht protokollieren. Ohne Zeile weiss
 /// BandCal nichts von einer möglicherweise angekommenen Mail, deshalb erfährt es
 /// der Nutzer. Das Log nennt nur IDs.
@@ -1957,6 +1975,7 @@ pub(crate) async fn send_invitation_core(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut maybe_listed = 0usize;
     // Running progress counter: every processed recipient emits exactly one
     // send_progress, so `done` reaches `total` exactly once.
     let mut done = 0usize;
@@ -2142,7 +2161,7 @@ pub(crate) async fn send_invitation_core(
             }
             (Err(e), log_result) => {
                 failed += 1;
-                errors.push(format!("{}: {}", member_name, e.message));
+                list_send_error(&mut errors, &mut maybe_listed, &member_name, e);
                 if let Err(log_err) = log_result {
                     errors.push(unlogged_failure(&member_name, member_id, event_id, log_err));
                 }
@@ -2310,7 +2329,7 @@ pub(crate) async fn send_invitation_core(
             }
             (Err(e), log_result) => {
                 failed += 1;
-                errors.push(format!("{}: {}", member_name, e.message));
+                list_send_error(&mut errors, &mut maybe_listed, &member_name, e);
                 if let Err(log_err) = log_result {
                     errors.push(unlogged_failure(&member_name, member_id, event_id, log_err));
                 }
@@ -2721,6 +2740,7 @@ pub(crate) async fn send_cancel_core(
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut maybe_listed = 0usize;
     let mut done = 0usize;
 
     let reason_str = cancel_reason.as_deref();
@@ -2860,7 +2880,7 @@ pub(crate) async fn send_cancel_core(
             }
             (Err(e), log_result) => {
                 failed += 1;
-                errors.push(format!("{}: {}", member_name, e.message));
+                list_send_error(&mut errors, &mut maybe_listed, &member_name, e);
                 if let Err(log_err) = log_result {
                     errors.push(unlogged_failure(&member_name, member_id, event_id, log_err));
                 }
@@ -7053,6 +7073,77 @@ mod tests {
             assert!(result.errors[0].contains(MAYBE_ARRIVED));
             assert!(
                 result.errors[1].contains("Versand-Protokoll konnte nicht gespeichert werden"),
+                "{:?}",
+                result.errors
+            );
+        });
+    }
+
+    /// D-23: Die Oberfläche zeigt nur den ersten Fehler. Eine möglicherweise
+    /// angekommene Mail steht deshalb vorn, auch nach einer Ablehnung.
+    #[test]
+    fn sec13_maybe_error_is_listed_first() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            three_recipient_fixture(&pool).await;
+            let mode = Mode::Hang {
+                recipients: vec!["bert@band.de".to_string(), "cora@band.de".to_string()],
+                late_reply: None,
+                reject: Some(ANNA.to_string()),
+            };
+
+            let (_server, result) = invite_against(&pool, mode).await;
+
+            assert_eq!(result.failed, 3, "{:?}", result.errors);
+            assert!(
+                result.errors[0].starts_with("Bert: ") && result.errors[0].contains(MAYBE_ARRIVED),
+                "{:?}",
+                result.errors
+            );
+            assert!(
+                result.errors[1].starts_with("Cora: "),
+                "{:?}",
+                result.errors
+            );
+            assert!(
+                result.errors[2].starts_with("Anna: "),
+                "{:?}",
+                result.errors
+            );
+        });
+    }
+
+    /// D-23: Absagen und löschen gibt das Ergebnis der Absagen an die Oberfläche.
+    #[test]
+    fn sec13_maybe_cancel_and_delete_returns_the_send_result() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (pool, _) = maybe_invited().await;
+            let hanging = SmtpFake::start(Mode::SilentAfterData);
+            let settings = fake_smtp_settings(&hanging);
+            let mailer = short_send_mailer(&settings);
+            let emit = |_: &SendProgress| {};
+
+            let result = within(crate::commands::events::cancel_and_delete_core(
+                &pool,
+                &emit,
+                Some(&mailer),
+                Some(&settings),
+                1,
+                None,
+            ))
+            .await
+            .expect("Absagen und löschen");
+
+            assert_eq!(
+                (result.succeeded, result.failed),
+                (0, 1),
+                "{:?}",
+                result.errors
+            );
+            assert!(
+                result.errors[0].contains(MAYBE_ARRIVED),
                 "{:?}",
                 result.errors
             );

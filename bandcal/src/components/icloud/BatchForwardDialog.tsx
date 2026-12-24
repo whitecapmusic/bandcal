@@ -15,6 +15,7 @@ import {
 import { RecipientPicker } from '@/components/events/RecipientPicker';
 import { useConflicts } from '@/hooks/useConflicts';
 import { cn } from '@/lib/utils';
+import { sendErrorText } from '@/lib/sendErrors';
 import {
   Select,
   SelectContent,
@@ -148,6 +149,7 @@ export function BatchForwardDialog({
 
     let succeeded = 0;
     let failed = 0;
+    let failedMails = 0;
     const errors: string[] = [];
 
     for (let i = 0; i < events.length; i++) {
@@ -175,7 +177,12 @@ export function BatchForwardDialog({
         // without incrementing `failed`.
         if (sendImmediately) {
           try {
-            await api.sendEventInvitation(newEventId);
+            // D-23: gescheiterte Empfänger stehen im Ergebnis, nicht in einer Ausnahme.
+            const result = await api.sendEventInvitation(newEventId);
+            if (result.failed > 0) {
+              failedMails += result.failed;
+              errors.push(...result.errors.map((e) => `Versand für "${ev.title}": ${e}`));
+            }
           } catch (err) {
             // M-7: surface the concrete reason instead of a generic message.
             errors.push(
@@ -195,18 +202,24 @@ export function BatchForwardDialog({
 
     setForwarding(false);
 
-    if (failed === 0 && errors.length === 0) {
+    if (failed === 0 && failedMails === 0 && errors.length === 0) {
       toast.success(`${succeeded} Termine weitergeleitet`, { duration: 4000 });
     } else if (succeeded > 0) {
       // At least one event was forwarded, but some forwards or invitation sends
       // failed. Surface the first concrete error so it is not silently lost
       // (M-7): a send-only failure leaves `failed === 0` but populates `errors`.
-      const detail = errors[0] ? ` — ${errors[0]}` : '';
-      toast.warning(`${succeeded} von ${succeeded + failed} Termine weitergeleitet${detail}`, {
-        duration: Infinity,
-      });
+      // Termine und Mails werden getrennt gezählt.
+      const mails =
+        failedMails === 0
+          ? ''
+          : `, ${failedMails === 1 ? '1 E-Mail' : `${failedMails} E-Mails`} fehlgeschlagen`;
+      const detail = errors.length > 0 ? ` — ${sendErrorText(errors)}` : '';
+      toast.warning(
+        `${succeeded} von ${succeeded + failed} Termine weitergeleitet${mails}${detail}`,
+        { duration: Infinity },
+      );
     } else {
-      toast.error(`Weiterleitung fehlgeschlagen: ${errors[0] ?? 'Unbekannter Fehler'}`, {
+      toast.error(`Weiterleitung fehlgeschlagen: ${sendErrorText(errors)}`, {
         duration: Infinity,
       });
     }

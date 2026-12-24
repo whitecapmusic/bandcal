@@ -1,5 +1,5 @@
 use crate::caldav;
-use crate::commands::mail::{send_cancel_core, MailSender, SendProgress};
+use crate::commands::mail::{send_cancel_core, MailSender, SendProgress, SendResult};
 use crate::commands::settings::Settings;
 use crate::dateutil::normalize_datetime_to_canonical;
 use crate::{db::AppState, error::Result};
@@ -957,7 +957,7 @@ pub async fn cancel_and_delete_event(
     app: tauri::AppHandle,
     id: i64,
     reason: Option<String>,
-) -> Result<()> {
+) -> Result<SendResult> {
     use tauri::Emitter;
 
     let emit = |p: &SendProgress| {
@@ -981,7 +981,7 @@ pub(crate) async fn cancel_and_delete_core(
     settings: Option<&Settings>,
     id: i64,
     reason: Option<String>,
-) -> Result<()> {
+) -> Result<SendResult> {
     let _db_use = crate::guards::enter_db_use().await;
 
     log::info!("Termin absagen und loeschen: {}", id);
@@ -1039,7 +1039,8 @@ pub(crate) async fn cancel_and_delete_core(
     // FK + icloud_event_forwards FK + suppression marker). The frontend
     // already styles CANCELLED events distinctively.
 
-    Ok(())
+    // D-23: die Oberfläche meldet gescheiterte Absagen.
+    Ok(send_result)
 }
 
 /// Get all member IDs that ever received a REQUEST mail for this event.

@@ -20,6 +20,11 @@ const mockGetEventSendStatus = vi.fn();
 const mockCancelAndDeleteEvent = vi.fn();
 const mockDeleteEvent = vi.fn();
 
+const mockToastWarning = vi.fn();
+vi.mock('sonner', () => ({
+  toast: { warning: (...args: unknown[]) => mockToastWarning(...args) as unknown },
+}));
+
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
   return {
@@ -568,6 +573,40 @@ describe('useEventForm', () => {
 
       expect(mockCancelAndDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
       expect(mockDeleteEvent).not.toHaveBeenCalled();
+    });
+
+    // D-23: Absagen und löschen meldet gescheiterte Absagen.
+    it('SEC-13: gescheiterte Absagen beim Löschen werden mit Grund gemeldet', async () => {
+      mockCancelAndDeleteEvent.mockResolvedValue({
+        succeeded: 1,
+        failed: 1,
+        skipped: 0,
+        errors: ['Bert: möglicherweise schon angekommen'],
+      });
+      const { result } = await deleteWith({ ...NEVER_INVITED, has_sent_request: true });
+
+      await act(async () => {
+        await result.current.handleDelete();
+      });
+
+      expect(mockToastWarning).toHaveBeenCalledWith(
+        'Termin abgesagt, aber 1 Absage fehlgeschlagen',
+        {
+          description:
+            'Bert: möglicherweise schon angekommen\nAm abgesagten Termin lässt sich die Absage über „Absage senden“ wiederholen.',
+          duration: Infinity,
+        },
+      );
+    });
+
+    it('ohne Fehler bleibt Absagen und löschen ohne Meldung', async () => {
+      const { result } = await deleteWith({ ...NEVER_INVITED, has_sent_request: true });
+
+      await act(async () => {
+        await result.current.handleDelete();
+      });
+
+      expect(mockToastWarning).not.toHaveBeenCalled();
     });
 
     it('nie eingeladen -> hartes Löschen', async () => {

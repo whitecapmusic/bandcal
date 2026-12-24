@@ -272,11 +272,25 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
 
       if (result.cancelled) {
         console.info('[BandCal] full_sync abgebrochen durch Benutzer');
-        toast.info('Sync abgebrochen', {
-          id: 'sync',
-          description: formatFullSyncPartialSummary(result),
-          duration: 6000,
-        });
+        if (result.emailErrors.length > 0) {
+          // SEC-13 / D-23: auch ein Abbruch verschluckt keine gescheiterten Mails.
+          toast.warning('Sync abgebrochen', {
+            id: 'sync',
+            description: [
+              formatFullSyncPartialSummary(result),
+              `E-Mail: ${result.emailErrors.join('; ')}`,
+            ]
+              .filter((s): s is string => !!s)
+              .join('\n'),
+            duration: Infinity,
+          });
+        } else {
+          toast.info('Sync abgebrochen', {
+            id: 'sync',
+            description: formatFullSyncPartialSummary(result),
+            duration: 6000,
+          });
+        }
         return; // D-04: kein persistLastSync bei Abbruch
       }
 

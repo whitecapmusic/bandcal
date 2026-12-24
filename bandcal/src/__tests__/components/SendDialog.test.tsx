@@ -157,6 +157,44 @@ describe('SendDialog MAIL-06 result wording (UI-SPEC S6)', () => {
   });
 });
 
+const MAYBE =
+  'Bert: Zeitüberschreitung beim Senden nach 60 Sekunden. Die E-Mail ist möglicherweise schon angekommen.';
+
+// SEC-13 / D-23: Der Grund steht auch beim Teilerfolg im Toast. Der sonner-Toast
+// ist global und ohne Frist, er bleibt nach dem Schliessen des Dialogs stehen.
+describe('SendDialog failed mails (SEC-13)', () => {
+  it('partial success shows the first error and the number of further ones', async () => {
+    const { onOpenChange } = await renderAndStartSend();
+    await finishSend({
+      succeeded: 1,
+      failed: 2,
+      skipped: 0,
+      errors: [MAYBE, 'Cora: abgelehnt'],
+    });
+    expect(toast.warning).toHaveBeenCalledWith('1/3 gesendet, 2 fehlgeschlagen', {
+      description: `${MAYBE} (und 1 weiterer Fehler)`,
+      duration: Infinity,
+      action: expect.any(Object) as unknown,
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('total failure names the first error and the number of further ones', async () => {
+    await renderAndStartSend();
+    await finishSend({
+      succeeded: 0,
+      failed: 3,
+      skipped: 0,
+      errors: [MAYBE, 'Cora: abgelehnt', 'Dora: abgelehnt'],
+    });
+    expect(toast.error).toHaveBeenCalledWith(
+      `Versand fehlgeschlagen: ${MAYBE} (und 2 weitere Fehler)`,
+      { duration: Infinity },
+    );
+  });
+});
+
 // G-09-1 (09-11): has_pending_update heißt jetzt "Termin schuldet Mail", auch bei nie
 // versendeten Terminen. Titel und Hinweis dürfen eine Erst-Einladung nie als
 // erneuten Versand benennen; die Kopplung an has_sent_request trägt das.

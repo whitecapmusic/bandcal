@@ -806,7 +806,7 @@ export const api = {
    * iCloud source. The events row stays as CANCELLED for audit trail.
    * Use this whenever event_send_log already has a REQUEST entry.
    */
-  cancelAndDeleteEvent: (id: number, reason?: string): Promise<void> =>
+  cancelAndDeleteEvent: (id: number, reason?: string): Promise<SendResult> =>
     invoke('cancel_and_delete_event', { id, reason: reason ?? null }),
 
   // CalDAV / iCloud commands
