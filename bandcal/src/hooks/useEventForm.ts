@@ -115,6 +115,16 @@ function getDefaultDate(): Date {
   return addDays(new Date(), 1);
 }
 
+/**
+ * Weiche zwischen hartem Löschen und "Absagen und löschen". `last_sent_at` kennt nur
+ * aktuelle Mitglieder; `has_sent_request` auch ausgetragene, deren Einladung gesendet
+ * wurde oder möglicherweise angekommen ist (D-22). Dann lehnt das Backend das harte
+ * Löschen ab.
+ */
+function wasInvited(status: EventSendStatus | null | undefined): boolean {
+  return !!status && (status.has_sent_request || !!status.last_sent_at);
+}
+
 export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const { open, onOpenChange, event, eventMemberIds, onSaved, initialDate, prefill } = params;
 
@@ -501,7 +511,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     let hasBeenSent: boolean;
     try {
       const fresh = await api.getEventSendStatus(event.id);
-      hasBeenSent = !!fresh.last_sent_at;
+      hasBeenSent = wasInvited(fresh);
     } catch (err) {
       console.warn(
         '[useEventForm] getEventSendStatus failed at delete time, defaulting to cancel-and-delete',
@@ -557,7 +567,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   //   - resolved + sent      → true  ("Absagen und löschen")
   //   - resolved + not sent  → false ("Löschen")
   //   - not yet loaded/failed → true  (fail-safe: handleDelete will cancel-and-delete)
-  const deleteIsCancelAndDelete = sendStatusLoaded ? !!sendStatus?.last_sent_at : true;
+  const deleteIsCancelAndDelete = sendStatusLoaded ? wasInvited(sendStatus) : true;
 
   return {
     isEdit,

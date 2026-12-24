@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
-import { EVENT_TYPE_COLORS } from '@/lib/api';
+import { EVENT_TYPE_COLORS, type EventSendStatus } from '@/lib/api';
 
 // Mock showApiError to prevent unhandled errors in tests
 vi.mock('@/lib/errors', () => ({
@@ -16,6 +16,9 @@ const mockGetEventMembers = vi.fn();
 const mockUpdateEvent = vi.fn();
 const mockCreateEvent = vi.fn();
 const mockCreateEventFromIcloud = vi.fn();
+const mockGetEventSendStatus = vi.fn();
+const mockCancelAndDeleteEvent = vi.fn();
+const mockDeleteEvent = vi.fn();
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -28,6 +31,11 @@ vi.mock('@/lib/api', async (importOriginal) => {
       createEvent: (...args: unknown[]) => mockCreateEvent(...args) as Promise<unknown>,
       createEventFromIcloud: (...args: unknown[]) =>
         mockCreateEventFromIcloud(...args) as Promise<unknown>,
+      getEventSendStatus: (...args: unknown[]) =>
+        mockGetEventSendStatus(...args) as Promise<unknown>,
+      cancelAndDeleteEvent: (...args: unknown[]) =>
+        mockCancelAndDeleteEvent(...args) as Promise<unknown>,
+      deleteEvent: (...args: unknown[]) => mockDeleteEvent(...args) as Promise<unknown>,
     },
   };
 });
@@ -45,12 +53,30 @@ function makeParams(overrides: Partial<UseEventFormParams> = {}): UseEventFormPa
   };
 }
 
+const NEVER_INVITED: EventSendStatus = {
+  last_sent_at: null,
+  has_pending_update: false,
+  recipients: [],
+  method: null,
+  has_sent_request: false,
+  has_current_recipient: false,
+  has_pending_member: false,
+};
+
 describe('useEventForm', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockUpdateEvent.mockResolvedValue(undefined);
     mockCreateEvent.mockResolvedValue(99);
     mockCreateEventFromIcloud.mockResolvedValue(99);
+    mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
+    mockCancelAndDeleteEvent.mockResolvedValue({
+      succeeded: 1,
+      failed: 0,
+      skipped: 0,
+      errors: [],
+    });
+    mockDeleteEvent.mockResolvedValue(undefined);
   });
 
   describe('create mode', () => {
@@ -515,6 +541,45 @@ describe('useEventForm', () => {
       await waitFor(() => {
         expect(result.current.enabledTypes).toEqual(mockSettings.enabled_event_types.split(','));
       });
+    });
+  });
+
+  describe('delete routing', () => {
+    async function deleteWith(status: EventSendStatus) {
+      mockGetEventSendStatus.mockResolvedValue(status);
+      mockGetEventMembers.mockResolvedValue([]);
+      const params = makeParams({ event: mockEvent });
+      const rendered = renderHook(() => useEventForm(params));
+      await waitFor(() => {
+        expect(rendered.result.current.sendStatus).toEqual(status);
+      });
+      return rendered;
+    }
+
+    // D-22: last_sent_at kennt nur aktuelle Mitglieder. Ist das Mitglied mit der nur
+    // möglicherweise angekommenen Einladung ausgetragen, bleibt has_sent_request.
+    it('SEC-13: eingeladen ohne aktuellen Empfänger -> Absagen und löschen', async () => {
+      const { result } = await deleteWith({ ...NEVER_INVITED, has_sent_request: true });
+      expect(result.current.deleteIsCancelAndDelete).toBe(true);
+
+      await act(async () => {
+        await result.current.handleDelete();
+      });
+
+      expect(mockCancelAndDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
+      expect(mockDeleteEvent).not.toHaveBeenCalled();
+    });
+
+    it('nie eingeladen -> hartes Löschen', async () => {
+      const { result } = await deleteWith(NEVER_INVITED);
+      expect(result.current.deleteIsCancelAndDelete).toBe(false);
+
+      await act(async () => {
+        await result.current.handleDelete();
+      });
+
+      expect(mockDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
+      expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
     });
   });
 

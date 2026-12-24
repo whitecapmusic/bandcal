@@ -296,8 +296,9 @@ export interface EventSendStatus {
   recipients: RecipientStatus[];
   method: string | null; // 'REQUEST' | 'CANCEL' | null
   /**
-   * true = für den Termin existiert eine gesendete Einladung (REQUEST, status sent)
-   * an IRGENDEIN Mitglied, auch an später entfernte oder deaktivierte. Spiegelt die
+   * true = für den Termin existiert eine Einladung (REQUEST), die gesendet wurde oder
+   * möglicherweise angekommen ist (Sende-Zeitlimit, D-22), an IRGENDEIN Mitglied, auch an
+   * später entfernte oder deaktivierte. Spiegelt die
    * Bedingung der Absage-Wege (Sync-Nachholweg, Direktversand); `recipients` zeigt
    * dagegen nur aktuelle aktive Zugewiesene mit ihrer letzten Zeile.
    */
