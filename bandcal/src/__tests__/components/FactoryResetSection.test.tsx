@@ -61,7 +61,26 @@ const noResetFiles: ResetFiles = {
   files: [],
   customDbInDataDir: false,
   fallbackDbPath: null,
+  previousDbPath: null,
+  dataDirBackups: [],
 };
+
+const previousDbPath = dbPathDefault.path;
+const dataDirBackups = ['bandcal.sqlite.bak-20260101-120000'];
+const dataDirListName = 'Dateien im App-Datenordner';
+const dataDirHeading = 'Im App-Datenordner werden in jedem Fall gelöscht:';
+const dataDirNotice =
+  'Der App-Datenordner wird beim Zurücksetzen immer gelöscht, samt automatischen Sicherungen und allem, was du selbst dort abgelegt hast.';
+const otherFilesNotice =
+  'Andere Datenbanken und exportierte Sicherungen außerhalb des App-Datenordners bleiben erhalten. BandCal kennt ihre Speicherorte nicht.';
+const previousDbWarning = `Die frühere Datenbank unter „${previousDbPath}“ ist gerade nicht in Benutzung, kann aber eigene Daten enthalten. Wenn du sie behalten willst, kopiere sie vorher in einen anderen Ordner.`;
+const neutralHeading = 'Inhalt der aktuellen Datenbank:';
+
+function listedItems(name: string) {
+  return within(screen.getByRole('list', { name }))
+    .getAllByRole('listitem')
+    .map((li) => li.textContent);
+}
 
 function resetFilesCustom(files: string[] = []): ResetFiles {
   return { ...noResetFiles, customDbPath: dbPathCustom.path, files };
@@ -234,9 +253,7 @@ describe('FactoryResetSection', () => {
     render(<FactoryResetSection />);
     await openDialogAndConfirm();
 
-    await waitFor(() => {
-      expect(mockGetDbPath).toHaveBeenCalled();
-    });
+    expect(await screen.findByText('Es werden gelöscht:')).toBeInTheDocument();
 
     expect(screen.queryByText(/ebenfalls löschen/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
@@ -251,20 +268,20 @@ describe('FactoryResetSection', () => {
   });
 
   // SEC-09/D-20: was der Reset nicht erreicht, steht immer da.
+  // CR-B1: dass der App-Datenordner verschwindet, ebenso.
   it.each([
     ['ohne eigene Datenbank', false],
     ['mit eigener Datenbank', true],
-  ])('nennt frühere Ordner und Exporte %s', async (_name, custom) => {
+  ])('grenzt ein, was erhalten bleibt, %s', async (_name, custom) => {
     if (custom) useCustomDb();
 
     render(<FactoryResetSection />);
     await openDialogAndConfirm();
 
-    expect(
-      screen.getByText(
-        'Datenbanken in früheren Ordnern und exportierte Sicherungen bleiben erhalten. BandCal kennt ihre Speicherorte nicht.',
-      ),
-    ).toBeVisible();
+    expect(screen.getByText(otherFilesNotice)).toBeVisible();
+    expect(screen.getByText(dataDirNotice)).toBeVisible();
+    expect(screen.queryByText(dataDirHeading)).not.toBeInTheDocument();
+    expect(screen.queryByText(/früheren Ordnern/)).not.toBeInTheDocument();
     expect(screen.queryByText(/unwiederbringlich/)).not.toBeInTheDocument();
     expect(screen.queryByText(/gerade nicht in Benutzung/)).not.toBeInTheDocument();
   });
@@ -301,7 +318,7 @@ describe('FactoryResetSection', () => {
 
     expect(
       await screen.findByText(
-        `Deine eigene Datenbank unter „${dbPathCustom.path}“ liegt im App-Datenordner und wird in jedem Fall gelöscht.`,
+        `Deine eigene Datenbank unter „${dbPathCustom.path}“ liegt im App-Datenordner und wird in jedem Fall gelöscht, die Sicherungen daneben ebenfalls.`,
       ),
     ).toBeVisible();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
@@ -417,11 +434,82 @@ describe('FactoryResetSection', () => {
       await screen.findByText('Der Ordner der Datenbank konnte nicht gelesen werden'),
     ).toBeInTheDocument();
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
-    expect(screen.getByText('In deiner eigenen Datenbank bleiben erhalten:')).toBeInTheDocument();
+    // CR-B1: ohne Liste keine Zusage für Sicherungen im App-Datenordner.
+    expect(screen.getByText(neutralHeading)).toBeInTheDocument();
+    expect(screen.getByText(dataDirNotice)).toBeVisible();
+    expect(
+      screen.getByText(
+        'Eine eigene Datenbank außerhalb des App-Datenordners und die Sicherungen daneben werden deshalb nicht gelöscht.',
+      ),
+    ).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
     await waitFor(() => {
       expect(mockFactoryReset).toHaveBeenCalledWith(false);
     });
+  });
+
+  // CR-B1: nach einem Speicherortwechsel liegt die alte Datenbank im
+  // App-Datenordner und kann die einzige Kopie der eigenen Daten sein.
+  it('nennt alte Standard-Datenbank und Sicherungen neben der eigenen Datenbank', async () => {
+    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    mockGetResetFiles.mockResolvedValue({
+      ...resetFilesCustom(),
+      previousDbPath,
+      dataDirBackups,
+    });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    const checkbox = await screen.findByRole('checkbox');
+    for (const checked of [false, true]) {
+      if (checked) fireEvent.click(checkbox);
+      expect(screen.getByText(dataDirHeading)).toBeVisible();
+      expect(listedItems(dataDirListName)).toEqual([previousDbPath, ...dataDirBackups]);
+      expect(screen.getByText(previousDbWarning)).toBeVisible();
+      expect(screen.getByText(dataDirNotice)).toBeVisible();
+      expect(screen.getByText(otherFilesNotice)).toBeVisible();
+    }
+    expect(
+      screen.getByText(
+        'Ohne Häkchen bleiben diese Datenbank und die Sicherungen daneben erhalten — sie können auch von einem anderen Bandmitglied genutzt werden.',
+      ),
+    ).toBeVisible();
+  });
+
+  it.each([
+    ['im Standardfall', noResetFiles],
+    ['im Ausweichmodus', { ...noResetFiles, fallbackDbPath: dbPathCustom.path }],
+  ])('nennt die automatischen Sicherungen %s', async (_name, files) => {
+    mockGetResetFiles.mockResolvedValue({ ...files, dataDirBackups });
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+
+    expect(await screen.findByText(dataDirHeading)).toBeVisible();
+    expect(listedItems(dataDirListName)).toEqual(dataDirBackups);
+    expect(screen.queryByText(/frühere Datenbank/)).not.toBeInTheDocument();
+    expect(screen.getByText('Es werden gelöscht:')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+  });
+
+  // CR-B1: solange die Liste lädt, ist offen, wo die Datenbank liegt.
+  it('sagt ohne geladene Liste nicht zu, dass die Datenbank erhalten bleibt', async () => {
+    mockGetDbPath.mockResolvedValue(dbPathCustom);
+    mockGetResetFiles.mockReturnValue(new Promise(() => {}));
+    mockFactoryReset.mockReturnValue(new Promise(() => {}));
+
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    // Die übrigen Abfragen sind durch.
+    expect(await screen.findByText(`${mockCounts.members} Mitglieder`)).toBeVisible();
+
+    expect(screen.getByText(neutralHeading)).toBeVisible();
+    expect(screen.getByText(dataDirNotice)).toBeVisible();
+    expect(screen.queryByText(/eigenen Datenbank bleiben erhalten/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
+    expect(screen.getByText(/Daten werden gelöscht/)).not.toHaveTextContent('erhalten');
   });
 });
