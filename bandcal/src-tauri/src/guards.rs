@@ -70,6 +70,10 @@ pub(crate) async fn acquire_db_replace(
     .await
     .map_err(|_| AppError::Other(SEND_BUSY.to_string()))?;
 
+    // SEC-06 / D-25: Die neue Datenbank darf sich beim nächsten Start nicht
+    // selbst bestätigen. Bei `Err` fallen die Sperren, nichts ist geändert.
+    crate::server_trust::seal()?;
+
     Ok(DbReplaceGuards {
         _send: send,
         _gate: gate,

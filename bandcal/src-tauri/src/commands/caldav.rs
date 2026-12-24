@@ -21379,7 +21379,7 @@ mod tests {
         let store: TestStore = trust::uninitialized();
         trust::scoped(store, async move {
             // Ordner fehlt: Die Bestätigung gilt nur für die Sitzung.
-            server_trust::init(&trust::temp_dir("caldav"));
+            server_trust::init(&trust::temp_dir("caldav"), None);
             server_trust::confirm_caldav(target);
             future.await
         })

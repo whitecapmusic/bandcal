@@ -876,7 +876,7 @@ fn registrable_domain(host: &str) -> String {
 /// Accepts the legitimate iCloud partition-host case where the discovery host
 /// (caldav.icloud.com) differs from the calendar-home host (pNN-caldav.icloud.com)
 /// but shares the `icloud.com` registrable domain.
-fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> {
+pub(crate) fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> {
     let no_host = || format!("Discovery-Ziel hat keinen gueltigen Host: {}", candidate);
     let parsed = reqwest::Url::parse(candidate).map_err(|_| no_host())?;
     if parsed.scheme() != "https" {
