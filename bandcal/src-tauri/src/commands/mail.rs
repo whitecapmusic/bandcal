@@ -1342,7 +1342,7 @@ fn smtp_limits() -> SmtpLimits {
     if cfg!(test) {
         SmtpLimits {
             test: std::time::Duration::from_secs(5),
-            send: std::time::Duration::from_secs(3),
+            send: std::time::Duration::from_secs(2),
             ..SMTP_LIMITS
         }
     } else {
@@ -5750,9 +5750,10 @@ mod tests {
         (value("UID:"), value("SEQUENCE:").parse().expect("sequence"))
     }
 
-    /// D-07/D-08: Der Server liest die Nachricht und schweigt dann. Nur die
-    /// begonnene Mail darf angekommen sein, die übrigen wurden nie gesendet, und
-    /// der nächste Lauf schickt allen dieselbe UID und SEQUENCE erneut.
+    /// D-07/D-08: Der Server liest jede Nachricht und schweigt dann. Nur die
+    /// beiden begonnenen Mails dürfen angekommen sein, die dritte wurde nie
+    /// gesendet, und der nächste Lauf schickt allen dieselbe UID und SEQUENCE
+    /// erneut.
     #[test]
     fn sec13_timeout_marks_only_the_started_mail() {
         block_on(async {
@@ -5780,12 +5781,18 @@ mod tests {
             assert_eq!(rows.len(), 3);
             assert!(rows.iter().all(|row| row.1 == "failed"), "{rows:?}");
             assert!(rows[0].2.contains(MAYBE_ARRIVED), "{}", rows[0].2);
-            assert_eq!(rows[1].2, NOT_SENT_DEAD);
+            assert!(rows[1].2.contains(MAYBE_ARRIVED), "{}", rows[1].2);
             assert_eq!(rows[2].2, NOT_SENT_DEAD);
-            // Unter dem Doppelten des Mail-Limits im Testbuild (3 s).
+            // Zwei Mail-Limits im Testbuild (2 s), kein drittes.
             assert!(elapsed < Duration::from_secs(6), "{elapsed:?}");
-            assert_eq!(hanging.messages().len(), 1, "genau eine Nachricht mit DATA");
-            assert_eq!(ics_uid_and_sequence(&hanging.messages()[0]), before);
+            assert_eq!(
+                hanging.messages().len(),
+                2,
+                "genau zwei Nachrichten mit DATA"
+            );
+            for message in hanging.messages() {
+                assert_eq!(ics_uid_and_sequence(&message), before);
+            }
 
             let healthy = SmtpFake::start(Mode::Normal);
             let settings = fake_smtp_settings(&healthy);
@@ -5836,15 +5843,15 @@ mod tests {
         });
     }
 
-    /// D-08 auf dem Absageweg: eine begonnene, eine nicht gesendete Mail, und
-    /// der zweite Lauf schickt beiden CANCEL mit derselben SEQUENCE.
+    /// D-08 auf dem Absageweg: zwei begonnene, eine nicht gesendete Mail, und
+    /// der zweite Lauf schickt allen CANCEL mit derselben SEQUENCE.
     #[test]
     fn sec13_cancel_timeout_is_failed_and_retried() {
         block_on(async {
             let _one = SEC13_ONE_AT_A_TIME.lock().await;
             let pool = mem_pool().await;
-            invitation_fixture(&pool).await;
-            for member_id in [1, 2] {
+            three_recipient_fixture(&pool).await;
+            for member_id in [1, 2, 5] {
                 insert_log_row(
                     &pool,
                     1,
@@ -5873,14 +5880,17 @@ mod tests {
             .await
             .expect("Ergebnis je Empfänger");
 
-            assert_eq!((r.succeeded, r.failed), (0, 2), "{:?}", r.errors);
+            assert_eq!((r.succeeded, r.failed), (0, 3), "{:?}", r.errors);
             let rows = send_log_errors(&pool, 1).await;
-            // Die ersten beiden Zeilen sind die REQUEST-Vorgeschichte.
-            assert_eq!(rows.len(), 4, "{rows:?}");
-            assert!(rows[2].2.contains(MAYBE_ARRIVED), "{}", rows[2].2);
-            assert_eq!(rows[3].2, NOT_SENT_DEAD);
-            assert_eq!(hanging.messages().len(), 1);
-            assert_eq!(ics_uid_and_sequence(&hanging.messages()[0]), cancel);
+            // Die ersten drei Zeilen sind die REQUEST-Vorgeschichte.
+            assert_eq!(rows.len(), 6, "{rows:?}");
+            assert!(rows[3].2.contains(MAYBE_ARRIVED), "{}", rows[3].2);
+            assert!(rows[4].2.contains(MAYBE_ARRIVED), "{}", rows[4].2);
+            assert_eq!(rows[5].2, NOT_SENT_DEAD);
+            assert_eq!(hanging.messages().len(), 2);
+            for message in hanging.messages() {
+                assert_eq!(ics_uid_and_sequence(&message), cancel);
+            }
 
             let healthy = SmtpFake::start(Mode::Normal);
             let settings = fake_smtp_settings(&healthy);
@@ -5896,8 +5906,11 @@ mod tests {
             .await
             .expect("Wiederholung");
 
-            assert_eq!((r.succeeded, r.failed), (2, 0), "{:?}", r.errors);
-            assert_eq!(healthy.recipients(), ["anna@band.de", "bert@band.de"]);
+            assert_eq!((r.succeeded, r.failed), (3, 0), "{:?}", r.errors);
+            assert_eq!(
+                healthy.recipients(),
+                ["anna@band.de", "bert@band.de", "cora@band.de"]
+            );
             for message in healthy.messages() {
                 assert!(message.contains("method=CANCEL"));
                 assert_eq!(ics_uid_and_sequence(&message), cancel);
@@ -5944,8 +5957,8 @@ mod tests {
         });
     }
 
-    /// `full_sync` teilt einen Transport über alle Termine: nach dem ersten
-    /// Zeitlimit wird der Server nicht mehr angesprochen.
+    /// `full_sync` teilt einen Transport über alle Termine: nach zwei
+    /// Sende-Zeitlimits in Folge wird der Server nicht mehr angesprochen.
     #[test]
     fn sec13_shared_dead_mailer_fails_fast() {
         block_on(async {
@@ -5978,7 +5991,209 @@ mod tests {
             assert!(rows.iter().all(|row| row.2 == NOT_SENT_DEAD), "{rows:?}");
             // Keine neue Verbindung, also auch keine Wartezeit.
             assert_eq!(hanging.connections(), connections);
-            assert_eq!(hanging.messages().len(), 1);
+            assert_eq!(hanging.messages().len(), 2);
+        });
+    }
+
+    // ----- WR-C1: ein hängender Empfänger lässt die übrigen nicht verhungern -----
+
+    /// Mailer mit 1 s Sende-Limit, damit die Versandsperre kurz belegt bleibt.
+    fn short_send_mailer(settings: &crate::commands::settings::Settings) -> TimedMailer {
+        let limits = SmtpLimits {
+            send: Duration::from_secs(1),
+            ..smtp_limits()
+        };
+        build_mailer_with_limits(settings, limits).expect("mailer")
+    }
+
+    fn hang_for(recipients: &[&str], reject: Option<&str>) -> Mode {
+        Mode::Hang {
+            recipients: recipients.iter().map(|r| r.to_string()).collect(),
+            late_reply: None,
+            reject: reject.map(str::to_string),
+        }
+    }
+
+    /// Einladung an Anna, Bert, Cora und Dora in dieser Reihenfolge.
+    async fn invite_four(mode: Mode) -> (SmtpFake, Vec<(i64, String, String)>) {
+        let pool = mem_pool().await;
+        three_recipient_fixture(&pool).await;
+        insert_member(&pool, 6, "Dora", "dora@band.de", "Musiker", 1).await;
+        insert_event_member(&pool, 1, 6).await;
+        let emit = |_: &SendProgress| {};
+        let server = SmtpFake::start(mode);
+        let settings = fake_smtp_settings(&server);
+        let mailer = short_send_mailer(&settings);
+        within(send_invitation_core(
+            &pool,
+            &emit,
+            1,
+            Some(&mailer),
+            Some(&settings),
+        ))
+        .await
+        .expect("Ergebnis je Empfänger");
+        let rows = send_log_errors(&pool, 1).await;
+        (server, rows)
+    }
+
+    fn statuses(rows: &[(i64, String, String)]) -> Vec<&str> {
+        rows.iter().map(|row| row.1.as_str()).collect()
+    }
+
+    #[test]
+    fn sec13_hung_recipient_does_not_starve_the_others() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (server, rows) = invite_four(hang_for(&["anna@band.de"], None)).await;
+
+            assert_eq!(
+                statuses(&rows),
+                ["failed", "sent", "sent", "sent"],
+                "{rows:?}"
+            );
+            assert!(rows[0].2.contains(MAYBE_ARRIVED), "{}", rows[0].2);
+            let by_connection = server.recipients_by_connection();
+            let hung = by_connection[0].0;
+            assert!(
+                by_connection[1..].iter().all(|(c, _)| *c != hung),
+                "die hängende Verbindung darf nie wieder benutzt werden: {by_connection:?}"
+            );
+        });
+    }
+
+    /// Die Antwort auf Annas Mail kommt nach dem Sende-Limit, aber noch während
+    /// die nächste Mail läuft. Würde sie Bert zugerechnet, stimmten seine
+    /// Ablehnung und Coras Zusage nicht mehr.
+    #[test]
+    fn sec13_late_reply_is_not_attributed_to_the_next_mail() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (server, rows) = invite_four(Mode::Hang {
+                recipients: vec!["anna@band.de".to_string()],
+                late_reply: Some(Duration::from_millis(1500)),
+                reject: Some("bert@band.de".to_string()),
+            })
+            .await;
+
+            assert_eq!(
+                statuses(&rows),
+                ["failed", "failed", "sent", "sent"],
+                "{rows:?}"
+            );
+            assert!(rows[0].2.contains(MAYBE_ARRIVED), "{}", rows[0].2);
+            assert!(rows[1].2.contains("bert@band.de"), "{}", rows[1].2);
+            assert_eq!(server.messages().len(), 3);
+            let by_connection = server.recipients_by_connection();
+            let hung = by_connection[0].0;
+            assert_eq!(
+                by_connection.iter().filter(|(c, _)| *c == hung).count(),
+                1,
+                "{by_connection:?}"
+            );
+        });
+    }
+
+    /// Erfolg und gewöhnlicher SMTP-Fehler setzen den Zähler zurück: zwei
+    /// Sende-Zeitlimits sperren erst, wenn sie aufeinander folgen.
+    #[test]
+    fn sec13_send_timeouts_count_only_in_a_row() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let hanging = ["anna@band.de", "cora@band.de"];
+
+            let (_, rows) = invite_four(hang_for(&hanging, None)).await;
+            assert_eq!(
+                statuses(&rows),
+                ["failed", "sent", "failed", "sent"],
+                "{rows:?}"
+            );
+            assert!(rows[2].2.contains(MAYBE_ARRIVED), "{}", rows[2].2);
+
+            let (_, rows) = invite_four(hang_for(&hanging, Some("bert@band.de"))).await;
+            assert_eq!(
+                statuses(&rows),
+                ["failed", "failed", "failed", "sent"],
+                "{rows:?}"
+            );
+            assert!(rows[2].2.contains(MAYBE_ARRIVED), "{}", rows[2].2);
+        });
+    }
+
+    #[test]
+    fn sec13_two_send_timeouts_in_a_row_block_the_mailer() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let (server, rows) =
+                invite_four(hang_for(&["anna@band.de", "bert@band.de"], None)).await;
+
+            assert_eq!(statuses(&rows), ["failed"; 4], "{rows:?}");
+            assert!(rows[1].2.contains(MAYBE_ARRIVED), "{}", rows[1].2);
+            assert_eq!(rows[2].2, NOT_SENT_DEAD);
+            assert_eq!(rows[3].2, NOT_SENT_DEAD);
+            assert_eq!(server.recipients(), ["anna@band.de", "bert@band.de"]);
+        });
+    }
+
+    /// Die Kernaufrufe, die `full_sync` mit seinem gemeinsamen Mailer macht:
+    /// nach dem Termin mit dem hängenden Empfänger bekommen der nächste Termin
+    /// und die Absage ihre Mails.
+    #[test]
+    fn sec13_later_events_and_cancels_are_sent_after_a_hung_mail() {
+        block_on(async {
+            let _one = SEC13_ONE_AT_A_TIME.lock().await;
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            insert_event(&pool, 2, "CONFIRMED", 1).await;
+            insert_event_member(&pool, 2, 2).await;
+            insert_event(&pool, 3, "CANCELLED", 2).await;
+            insert_event_member(&pool, 3, 2).await;
+            insert_log_row(&pool, 3, 2, 1, "REQUEST", "sent", "2026-11-26 10:00:00").await;
+            let emit = |_: &SendProgress| {};
+            let server = SmtpFake::start(hang_for(&["anna@band.de"], None));
+            let settings = fake_smtp_settings(&server);
+            let mailer = short_send_mailer(&settings);
+            let invite = |event_id| {
+                within(send_invitation_core(
+                    &pool,
+                    &emit,
+                    event_id,
+                    Some(&mailer),
+                    Some(&settings),
+                ))
+            };
+
+            let first = invite(1).await.expect("erster Termin");
+            assert_eq!(
+                (first.succeeded, first.failed),
+                (1, 1),
+                "{:?}",
+                first.errors
+            );
+            let second = invite(2).await.expect("zweiter Termin");
+            assert_eq!(
+                (second.succeeded, second.failed),
+                (1, 0),
+                "{:?}",
+                second.errors
+            );
+            let cancel = within(send_cancel_core(
+                &pool,
+                &emit,
+                3,
+                None,
+                false,
+                Some(&mailer),
+                Some(&settings),
+            ))
+            .await
+            .expect("Absage");
+            assert_eq!(
+                (cancel.succeeded, cancel.failed),
+                (1, 0),
+                "{:?}",
+                cancel.errors
+            );
         });
     }
 

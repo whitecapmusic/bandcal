@@ -8867,8 +8867,11 @@ END:VCALENDAR
 
     #[test]
     fn sec08_feed_raw_values_stay_out_of_log() {
-        // Länger als 64 Zeichen, mit Umlauten: ein Schnitt nach Bytes bräche ab.
-        let zone = "ü".repeat(64);
+        // Frei benannte Zonen: kurz, und lang mit Umlauten (Zeichen, nicht Bytes).
+        let zones = [
+            "Klarname-Zone".to_string(),
+            format!("{}Klarname-Zone", "ü".repeat(64)),
+        ];
         if log_scan::child_logger() {
             for (value, default_tzid, all_day) in [
                 ("Klarname1Z", None, false),
@@ -8891,7 +8894,9 @@ END:VCALENDAR
             let naive = chrono::NaiveDate::from_ymd_opt(2027, 1, 4)
                 .and_then(|date| date.and_hms_opt(19, 0, 0))
                 .expect("Datum");
-            crate::dateutil::resolve_tzid_in_source_zone(&format!("{zone}Klarname-Zone"), naive);
+            for zone in &zones {
+                crate::dateutil::resolve_tzid_in_source_zone(zone, naive);
+            }
             return;
         }
 
@@ -8905,8 +8910,12 @@ END:VCALENDAR
             "je Wert eine Warnung: {log}"
         );
         assert_eq!(log.matches("(10 Zeichen)").count(), 5, "{log}");
-        assert!(log.contains(&format!("'{zone}'")), "{log}");
+        assert_eq!(log.matches("Unbekannte TZID").count(), 2, "{log}");
+        for chars in ["(13 Zeichen)", "(77 Zeichen)"] {
+            assert_eq!(log.matches(chars).count(), 1, "{chars}: {log}");
+        }
         assert!(!log.contains("Klarname"), "{log}");
+        assert!(!log.contains("üüü"), "{log}");
     }
 
     /// Variablen, die Namen, Titel, fremden Text oder Adressen tragen.
