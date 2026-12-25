@@ -16,6 +16,8 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test/vitest.setup.ts'],
     include: ['src/**/*.test.{ts,tsx}'],
+    // Bedientests brauchen mit Coverage auf ausgelasteten Rechnern über 5 s.
+    testTimeout: 20000,
     coverage: {
       provider: 'v8',
       reporter: ['text', 'lcov'],
