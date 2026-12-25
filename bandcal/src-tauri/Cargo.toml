@@ -54,3 +54,11 @@ futures = "0.3"
 
 [lints.clippy]
 all = "deny"
+
+# Panics müssen abwickeln (Unwinding): `guard_mapping` in `commands/blockers.rs`
+# fängt sie mit `catch_unwind`, die `spawn_blocking`-Pfade über den `JoinError`.
+# Deshalb hier keine Panic-Strategie setzen. `cargo test` würde den Schaden
+# nicht zeigen.
+[profile.release]
+lto = "fat"
+strip = true
