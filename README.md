@@ -40,13 +40,14 @@ All screenshots use made-up demo data.
   workflow (Option → Vertrag → Bestätigt → Abgesagt) and per-event-type colors.
 - **Members & availability** — track band members and their blockers (unavailable
   periods); overlapping blockers are surfaced as conflicts.
-- **Calendar views** — month/list views with blocker overlays.
+- **Calendar views** — week, month and year views plus a list; week and month show
+  blocker overlays.
 - **ICS email invitations** — RFC 5545 compliant `.ics` invites sent via SMTP
   (dual-MIME: text/plain + text/html + text/calendar + attachment).
-- **CalDAV / iCloud sync** — subscribe to per-member calendar feeds and push events
-  to a CalDAV calendar.
-- **Local-first** — all data lives in a local SQLite database; no cloud account
-  required.
+- **Member calendar feeds** — subscribe to each member's ICS feed.
+- **CalDAV / iCloud sync** — sync events and blockers with CalDAV or iCloud calendars.
+- **Local-first** — data is stored in a local SQLite database; no account with this
+  project is needed. What the app transmits is described under [Privacy](#privacy).
 
 ## Tech Stack
 
@@ -57,8 +58,9 @@ All screenshots use made-up demo data.
 | Backend  | Rust (Tauri commands), SQLx, SQLite (WAL), SMTP, HTTP/CalDAV |
 | Storage  | SQLite at the app data directory, migrations run on startup |
 
-The frontend talks to the Rust backend exclusively through `invoke()` wrappers in
-`bandcal/src/lib/api.ts`. Backend command modules live in `bandcal/src-tauri/src/commands/`.
+The frontend calls the Rust commands through the `invoke()` wrappers in
+`bandcal/src/lib/api.ts`; some components also use Tauri plugins and events directly.
+Backend command modules live in `bandcal/src-tauri/src/commands/`.
 
 ## Project Layout
 
@@ -69,13 +71,16 @@ The frontend talks to the Rust backend exclusively through `invoke()` wrappers i
 │   └── src-tauri/           # Rust backend (commands, SQLite, SMTP, HTTP)
 │       └── migrations/      # SQLx migration files
 ├── README.md
+├── SECURITY.md
+├── THIRD-PARTY-NOTICES.txt
 └── LICENSE
 ```
 
 ## Development
 
-Requires [Rust](https://www.rust-lang.org/tools/install) (stable) and
-[Node.js](https://nodejs.org/) (18+). All commands run from `bandcal/`:
+Requires [Rust](https://www.rust-lang.org/tools/install) (CI uses 1.99.1) and
+[Node.js](https://nodejs.org/) 20.19+ (22.13+ or 24+; see `engines` in
+`bandcal/package.json`). All commands run from `bandcal/`:
 
 ```bash
 cd bandcal
@@ -97,7 +102,7 @@ cd src-tauri && cargo check
 ### Tests
 
 ```bash
-# Frontend (Vitest — hooks/lib)
+# Frontend (Vitest — hooks, libraries, components)
 cd bandcal && npm run test
 
 # Backend (Rust unit tests)
@@ -107,10 +112,45 @@ cd bandcal/src-tauri && cargo test
 ## Conventions
 
 - **UI language:** German throughout (labels, buttons, toasts, errors).
-- **Timestamps:** stored in UTC with a `Z` suffix; displayed in Europe/Berlin local time.
+- **Timestamps:** event and blocker times are Europe/Berlin wall-clock time, stored with
+  a `Z` suffix. They are not real UTC.
 - **Event UIDs:** generated once on insert (uuid v4), never regenerated; only the
   iCalendar `sequence` increments on updates.
+
+## Privacy
+
+BandCal keeps its database on your computer. It sends data or contacts servers as follows:
+
+- **Your mail server:** invitations contain the names and email addresses of all invited
+  active members except managers, so recipients can see each other. Cancellations also
+  name people invited earlier, even if since removed or deactivated. The sender is listed
+  as organizer, and the mail server sees your computer name.
+- **Your CalDAV/iCloud server:** title, type, status, location, description, times and
+  participant names (including managers and inactive members); for blockers, initials and times.
+- **Feed providers:** member calendar feeds are fetched directly from their providers.
+- **Microsoft:** the installer downloads the WebView2 runtime from Microsoft if needed.
+
+The app code contains no telemetry and no updater.
+
+## Verifying Downloads
+
+If a release includes a `SHA256SUMS.txt`, compare your download's hash with the matching
+line in that file (PowerShell, letter case does not matter):
+
+```powershell
+Get-FileHash <file> -Algorithm SHA256
+```
+
+The checksum shows that the file is unchanged since it was uploaded, not who built it.
+The installers are not signed.
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 
 ## License
 
 [MIT](./LICENSE) © 2026 WhiteCapMusic
+
+Licenses of the bundled third-party components are listed in
+[THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt).

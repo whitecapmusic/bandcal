@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-BandCal is a **Tauri 2.0 desktop app** for managing band schedules — events, member availability (blockers), ICS email invitations, and CalDAV/iCloud calendar sync. The UI is entirely in **German**. Targets Windows and macOS.
+BandCal is a **Tauri 2.0 desktop app** for managing band schedules — events, member availability (blockers), ICS email invitations, and CalDAV/iCloud calendar sync. The UI is entirely in **German**. Targets Windows only.
 
 ## Repository Layout
 
@@ -25,7 +25,7 @@ npm run tauri dev
 # Type-check + production build
 npm run build
 
-# Build native installer (.msi / .dmg)
+# Build native installer (.msi / .exe)
 npm run tauri build
 
 # Rust-only type check (faster feedback)
@@ -57,7 +57,7 @@ React (TypeScript)  ──invoke()──>  Tauri Commands (Rust)  ──>  SQLit
 
 **Styling:** Tailwind CSS v4 (CSS-first, no `tailwind.config.js`). Design tokens defined as CSS variables in `src/index.css`. shadcn/ui components (New York variant) in `src/components/ui/`. Path alias: `@/` → `./src/`. **No `'use client'` directives** in `components/ui/*.tsx` — those are Next.js Server-Components scaffolding artefacts and have no effect in a Vite + Tauri SPA. The shadcn CLI emits them; strip on copy-in.
 
-**Rust backend:** 8 command modules in `src-tauri/src/commands/`. Each receives `State<'_, AppState>` containing `SqlitePool` + `Arc<AtomicBool>` (sync cancellation). Error handling via `AppError` enum (thiserror + serde::Serialize). Uses runtime `sqlx::query()` — no compile-time macros, no DATABASE_URL needed.
+**Rust backend:** 10 command modules in `src-tauri/src/commands/`. Each receives `State<'_, AppState>` containing `SqlitePool` + `Arc<AtomicBool>` (sync cancellation). Error handling via `AppError` enum (thiserror + serde::Serialize). Uses runtime `sqlx::query()` — no compile-time macros, no DATABASE_URL needed.
 
 **Database:** SQLite at `{app-data-dir}/bandcal.sqlite`, WAL journal mode. Migrations run automatically on startup via `sqlx::migrate!()`. Key tables: `settings` (singleton), `members`, `events`, `event_members`, `blockers`, `member_feeds`, `event_send_log`, `icloud_events`.
 
