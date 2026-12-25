@@ -3,11 +3,21 @@ import { createHashRouter, RouterProvider } from 'react-router';
 import { ErrorBoundary } from 'react-error-boundary';
 import AppShell from './components/layout/AppShell';
 import { ErrorFallback } from './components/layout/ErrorFallback';
+import { lazyWithPreload } from './lib/lazyWithPreload';
 import Dashboard from './routes/Dashboard';
-import Members from './routes/Members';
 import Events from './routes/Events';
 import Sperrtermine from './routes/Sperrtermine';
 import Settings from './routes/Settings';
+
+// D-14: Dashboard, AppShell und ErrorFallback sind sofort da, die übrigen Seiten
+// liegen in eigenen Chunks.
+const Members = lazyWithPreload(() => import('./routes/Members'));
+
+// D-21: kurz nach dem Start vorladen. Fehler hier schlucken, der echte zeigt sich
+// beim Öffnen der Seite.
+setTimeout(() => {
+  void Members.preload().catch(() => {});
+}, 500);
 
 // LOW-025: keep the DEV-only RouteCrasher out of the production bundle.
 // `import.meta.env.DEV` is a constant Vite folds at build time, so the
