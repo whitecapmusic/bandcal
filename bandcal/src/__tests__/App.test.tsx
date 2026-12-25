@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 // Die schweren Abhängigkeiten schon beim Einsammeln laden, nicht in der Testzeit.
 // Die Seiten zieht AppShell nicht mit.
 import '@/components/layout/AppShell';
+import { lazyWithPreload } from '@/lib/lazyWithPreload';
 
 // Verdrahtung der Routen in App.tsx (D-15). Die Seiten sind Platzhalter, die
 // zählen, wann ihr Modul angefordert wird. Der Header bleibt leer, weil der echte
@@ -34,6 +35,10 @@ vi.mock('@/routes/Events', () => ({
 }));
 vi.mock('@/routes/Sperrtermine', () => ({ default: () => <p>Sperrtermine-Platzhalter</p> }));
 vi.mock('@/routes/Settings', () => ({ default: () => <p>Einstellungen-Platzhalter</p> }));
+
+// Der echte Baustein, nur mitgezählt: Mit reinem `lazy` in App.tsx wäre jede Seite
+// beim ersten Öffnen kurz leer (D-21), ohne dass es hier auffiele.
+vi.mock('@/lib/lazyWithPreload', { spy: true });
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), custom: vi.fn() },
@@ -86,6 +91,7 @@ describe('App: Lazy-Routen', () => {
         pages.membersRequested.then(() => 'Mitglieder'),
       ]);
       expect(first).toBe('App');
+      expect(lazyWithPreload).toHaveBeenCalledTimes(4);
 
       await vi.advanceTimersByTimeAsync(499);
       await vi.dynamicImportSettled();

@@ -4327,8 +4327,14 @@ mod tests {
                 self.rec.send(msg).await?;
                 let order = std::sync::atomic::Ordering::SeqCst;
                 if self.accepted.fetch_add(1, order) == 0 {
-                    validate_and_flip_cancel(&self.pool, 1)
+                    // Needs a pool connection inside `send`: fail fast instead of
+                    // hanging if the send loop ever holds one across the call.
+                    // Only this step is timed. The whole flow also waits for
+                    // other tests that hold the process-wide `SEND_LOCK`.
+                    let cancel = validate_and_flip_cancel(&self.pool, 1);
+                    tokio::time::timeout(std::time::Duration::from_secs(10), cancel)
                         .await
+                        .expect("send loop must not block the cancel")
                         .map_err(|e| e.to_string())?;
                 }
                 Ok(())
@@ -4342,68 +4348,61 @@ mod tests {
     #[test]
     fn int11_cancel_during_recipient_loop_heals() {
         block_on(async {
-            let flow = async {
-                let pool = mem_pool().await;
-                invitation_fixture(&pool).await;
-                sqlx::query("UPDATE events SET event_type = 'Gig' WHERE id = 1")
-                    .execute(&pool)
-                    .await
-                    .expect("event type");
-                let settings = unreachable_smtp_settings();
-                let sender = CancelAfterFirstSender {
-                    pool: pool.clone(),
-                    rec: RecordingSender::new(),
-                    accepted: Default::default(),
-                };
-                let emit = |_: &SendProgress| {};
-                let both = vec!["anna@band.de".to_string(), "bert@band.de".to_string()];
-                let recipients = |method: &str| -> Vec<String> {
-                    let mut to: Vec<String> = sender
-                        .rec
-                        .sent()
-                        .into_iter()
-                        .filter(|m| m.method == method)
-                        .flat_map(|m| m.to)
-                        .collect();
-                    to.sort();
-                    to
-                };
-
-                send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
-                    .await
-                    .expect("running send finishes");
-                assert_eq!(recipients("REQUEST"), both);
-                let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
-                    .fetch_one(&pool)
-                    .await
-                    .expect("status");
-                assert_eq!(status, "CANCELLED");
-
-                let gig = ["gig".to_string()];
-                let owed = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &gig)
-                    .await
-                    .expect("selector");
-                assert_eq!(owed, vec![1]);
-                send_cancel_core(&pool, &emit, 1, None, false, Some(&sender), Some(&settings))
-                    .await
-                    .expect("cancel send");
-                assert_eq!(recipients("CANCEL"), both, "one CANCEL per invited member");
-
-                // Second pass: nothing is owed any more and nothing goes out.
-                let owed = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &gig)
-                    .await
-                    .expect("selector");
-                assert!(owed.is_empty());
-                send_cancel_core(&pool, &emit, 1, None, false, Some(&sender), Some(&settings))
-                    .await
-                    .expect("second cancel pass");
-                assert_eq!(recipients("CANCEL"), both);
-            };
-            // The sender takes a pool connection inside `send`: fail fast instead
-            // of hanging if the send loop ever holds one across the call.
-            tokio::time::timeout(std::time::Duration::from_secs(10), flow)
+            let pool = mem_pool().await;
+            invitation_fixture(&pool).await;
+            sqlx::query("UPDATE events SET event_type = 'Gig' WHERE id = 1")
+                .execute(&pool)
                 .await
-                .expect("send loop must not block the cancel");
+                .expect("event type");
+            let settings = unreachable_smtp_settings();
+            let sender = CancelAfterFirstSender {
+                pool: pool.clone(),
+                rec: RecordingSender::new(),
+                accepted: Default::default(),
+            };
+            let emit = |_: &SendProgress| {};
+            let both = vec!["anna@band.de".to_string(), "bert@band.de".to_string()];
+            let recipients = |method: &str| -> Vec<String> {
+                let mut to: Vec<String> = sender
+                    .rec
+                    .sent()
+                    .into_iter()
+                    .filter(|m| m.method == method)
+                    .flat_map(|m| m.to)
+                    .collect();
+                to.sort();
+                to
+            };
+
+            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+                .await
+                .expect("running send finishes");
+            assert_eq!(recipients("REQUEST"), both);
+            let status: String = sqlx::query_scalar("SELECT status FROM events WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("status");
+            assert_eq!(status, "CANCELLED");
+
+            let gig = ["gig".to_string()];
+            let owed = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &gig)
+                .await
+                .expect("selector");
+            assert_eq!(owed, vec![1]);
+            send_cancel_core(&pool, &emit, 1, None, false, Some(&sender), Some(&settings))
+                .await
+                .expect("cancel send");
+            assert_eq!(recipients("CANCEL"), both, "one CANCEL per invited member");
+
+            // Second pass: nothing is owed any more and nothing goes out.
+            let owed = crate::commands::sync::select_cancelled_mail_event_ids(&pool, &gig)
+                .await
+                .expect("selector");
+            assert!(owed.is_empty());
+            send_cancel_core(&pool, &emit, 1, None, false, Some(&sender), Some(&settings))
+                .await
+                .expect("second cancel pass");
+            assert_eq!(recipients("CANCEL"), both);
         });
     }
 
