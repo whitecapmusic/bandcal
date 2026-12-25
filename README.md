@@ -40,13 +40,14 @@ All screenshots use made-up demo data.
   workflow (Option → Vertrag → Bestätigt → Abgesagt) and per-event-type colors.
 - **Members & availability** — track band members and their blockers (unavailable
   periods); overlapping blockers are surfaced as conflicts.
-- **Calendar views** — month/list views with blocker overlays.
+- **Calendar views** — week, month and year views plus a list; week and month show
+  blocker overlays.
 - **ICS email invitations** — RFC 5545 compliant `.ics` invites sent via SMTP
   (dual-MIME: text/plain + text/html + text/calendar + attachment).
-- **CalDAV / iCloud sync** — subscribe to per-member calendar feeds and push events
-  to a CalDAV calendar.
-- **Local-first** — all data lives in a local SQLite database; no cloud account
-  required.
+- **Member calendar feeds** — subscribe to each member's ICS feed.
+- **CalDAV / iCloud sync** — sync events and blockers with CalDAV or iCloud calendars.
+- **Local-first** — data is stored in a local SQLite database; no account with this
+  project is needed. What the app transmits is described under [Privacy](#privacy).
 
 ## Tech Stack
 
@@ -57,8 +58,9 @@ All screenshots use made-up demo data.
 | Backend  | Rust (Tauri commands), SQLx, SQLite (WAL), SMTP, HTTP/CalDAV |
 | Storage  | SQLite at the app data directory, migrations run on startup |
 
-The frontend talks to the Rust backend exclusively through `invoke()` wrappers in
-`bandcal/src/lib/api.ts`. Backend command modules live in `bandcal/src-tauri/src/commands/`.
+The frontend calls the Rust commands through the `invoke()` wrappers in
+`bandcal/src/lib/api.ts`; some components also use Tauri plugins and events directly.
+Backend command modules live in `bandcal/src-tauri/src/commands/`.
 
 ## Project Layout
 
@@ -76,8 +78,9 @@ The frontend talks to the Rust backend exclusively through `invoke()` wrappers i
 
 ## Development
 
-Requires [Rust](https://www.rust-lang.org/tools/install) (stable) and
-[Node.js](https://nodejs.org/) (18+). All commands run from `bandcal/`:
+Requires [Rust](https://www.rust-lang.org/tools/install) (CI uses 1.99.1) and
+[Node.js](https://nodejs.org/) 20.19+ (22.13+ or 24+; see `engines` in
+`bandcal/package.json`). All commands run from `bandcal/`:
 
 ```bash
 cd bandcal
@@ -99,7 +102,7 @@ cd src-tauri && cargo check
 ### Tests
 
 ```bash
-# Frontend (Vitest — hooks/lib)
+# Frontend (Vitest — hooks, libraries, components)
 cd bandcal && npm run test
 
 # Backend (Rust unit tests)
@@ -109,7 +112,8 @@ cd bandcal/src-tauri && cargo test
 ## Conventions
 
 - **UI language:** German throughout (labels, buttons, toasts, errors).
-- **Timestamps:** stored in UTC with a `Z` suffix; displayed in Europe/Berlin local time.
+- **Timestamps:** event and blocker times are Europe/Berlin wall-clock time, stored with
+  a `Z` suffix. They are not real UTC.
 - **Event UIDs:** generated once on insert (uuid v4), never regenerated; only the
   iCalendar `sequence` increments on updates.
 
