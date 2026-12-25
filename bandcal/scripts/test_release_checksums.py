@@ -238,7 +238,8 @@ class ReleaseChecksumsTest(unittest.TestCase):
                 self.assert_aborts_without_upload({MSI: b"msi", SETUP: b"setup", extra: b"alt"})
 
     def test_invalid_tag_reaches_no_gh_call(self):
-        for tag in ("", "v1", "-R", "--repo=x", "v0.4;id", "v0.4 x"):
+        # Die Werte mit gültigem Ende sichern das "^" im Muster ab.
+        for tag in ("", "v1", "-R", "--repo=x", "--repo=v0.4", "-Rv0.4", "v0.4;id", "v0.4 x"):
             with self.subTest(tag=tag):
                 release = self.run_workflow({MSI: b"msi", SETUP: b"setup"}, tag=tag)
 
@@ -258,6 +259,18 @@ class ReleaseChecksumsTest(unittest.TestCase):
     def test_run_block_has_no_expression(self):
         # Ein Ausdruck im Shell-Text würde die Eingabe als Code einsetzen.
         self.assertNotIn("{{", run_block(self.workflow_text()))
+
+    def test_env_passes_input_token_and_repo(self):
+        # Der Shell-Test setzt diese Werte selbst, die Zuordnung prüft nur dieser Test.
+        lines = [line.split(" #")[0].strip() for line in self.workflow_text().split("\n")]
+        for expected in (
+            "TAG: ${{ inputs.tag }}",
+            "GH_TOKEN: ${{ github.token }}",
+            "GH_REPO: ${{ github.repository }}",
+        ):
+            with self.subTest(expected):
+                self.assertIn(expected, lines)
+        self.assertRegex(self.workflow_text(), r"\n    inputs:\n      tag:\n")
 
     def test_manual_trigger_only_and_no_action(self):
         lines = self.workflow_text().split("\n")

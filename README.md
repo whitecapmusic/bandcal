@@ -56,7 +56,7 @@ All screenshots use made-up demo data.
 | Shell    | Tauri 2.0 (Rust) |
 | Frontend | React 19, TypeScript, Vite, Tailwind CSS v4, shadcn/ui, React Router v7 |
 | Backend  | Rust (Tauri commands), SQLx, SQLite (WAL), SMTP, HTTP/CalDAV |
-| Storage  | SQLite at the app data directory, migrations run on startup |
+| Storage  | SQLite, by default in the app data directory, migrations run on startup |
 
 The frontend calls the Rust commands through the `invoke()` wrappers in
 `bandcal/src/lib/api.ts`; some components also use Tauri plugins and events directly.
@@ -119,7 +119,8 @@ cd bandcal/src-tauri && cargo test
 
 ## Privacy
 
-BandCal keeps its database on your computer. It sends data or contacts servers as follows:
+By default, BandCal keeps its database on your computer; you can move it, including to a
+network drive. It sends data or contacts servers as follows:
 
 - **Your mail server:** invitations contain the names and email addresses of all invited
   active members except managers, so recipients can see each other. Cancellations also
