@@ -2333,4 +2333,174 @@ mod tests {
             );
         });
     }
+
+    // ----- HYG-03: Migrationen auf der Kopie einer vorhandenen Datenbank -----
+
+    /// Ordner mit der Kopie. Sie enthält echte Zugangsdaten, deshalb löscht
+    /// `drop` den Ordner auch bei einer Panic.
+    struct CopyDir(PathBuf);
+
+    impl CopyDir {
+        fn remove(&self) {
+            // Nach einem fehlgeschlagenen Start kann das Datei-Handle noch kurz offen sein.
+            for attempt in 1..=10 {
+                if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+            }
+        }
+    }
+
+    impl Drop for CopyDir {
+        fn drop(&mut self) {
+            self.remove();
+        }
+    }
+
+    /// Bytes der Datenbank und, falls vorhanden, ihrer `-wal`.
+    type DbBytes = (Vec<u8>, Option<Vec<u8>>);
+
+    fn wal_of(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push("-wal");
+        PathBuf::from(name)
+    }
+
+    /// Liest nur Bytes, ohne SQLite. Fehlertexte nennen keinen Pfad.
+    fn read_db_bytes(path: &Path) -> Result<DbBytes, String> {
+        let read = |p: &Path| std::fs::read(p).map_err(|e| format!("nicht lesbar: {}", e.kind()));
+        let wal = wal_of(path);
+        let wal = if wal.exists() {
+            Some(read(&wal)?)
+        } else {
+            None
+        };
+        Ok((read(path)?, wal))
+    }
+
+    /// Höchste Version und Zeilen in `members`, `events`, `event_members`, `blockers`.
+    async fn version_and_counts(pool: &SqlitePool) -> Result<(i64, [i64; 4]), String> {
+        let number = |sql: &'static str| async move {
+            sqlx::query_scalar::<_, i64>(sql)
+                .fetch_one(pool)
+                .await
+                .map_err(|e| format!("{sql}: {e}"))
+        };
+        Ok((
+            number("SELECT MAX(version) FROM _sqlx_migrations").await?,
+            [
+                number("SELECT COUNT(*) FROM members").await?,
+                number("SELECT COUNT(*) FROM events").await?,
+                number("SELECT COUNT(*) FROM event_members").await?,
+                number("SELECT COUNT(*) FROM blockers").await?,
+            ],
+        ))
+    }
+
+    /// Derselbe Startpfad wie in der App. Gibt nur die Meldung weiter, nicht den Pfad.
+    async fn start_on_copy(copy: &Path) -> Result<SqlitePool, String> {
+        match open_and_migrate(copy, false).await {
+            Ok((pool, _)) => Ok(pool),
+            Err(StartupError::Database { message, .. }) => Err(message),
+            Err(_) => Err("Startfehler".to_string()),
+        }
+    }
+
+    async fn check_migrated_copy(
+        pool: &SqlitePool,
+        expected: (i64, [i64; 4]),
+    ) -> Result<(), String> {
+        let found = version_and_counts(pool).await?;
+        println!("nachher: Version {}, Zählwerte {:?}", found.0, found.1);
+        if found != expected {
+            return Err("Version oder Zählwerte weichen ab".to_string());
+        }
+        let indexes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' \
+             AND name IN ('idx_blockers_recurrence_group_id', 'idx_blockers_end_at')",
+        )
+        .fetch_one(pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        if indexes != 2 {
+            return Err(format!("{indexes} statt 2 Indizes"));
+        }
+        let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        if integrity != ["ok"] {
+            return Err("integrity_check ist nicht ok".to_string());
+        }
+        println!("Indizes: {indexes}, integrity_check: ok");
+        Ok(())
+    }
+
+    async fn migrate_copy(dir: &Path, original: &DbBytes) -> Result<(), String> {
+        let io = |e: std::io::Error| format!("Kopie nicht möglich: {}", e.kind());
+        std::fs::create_dir(dir).map_err(io)?;
+        let copy = dir.join("bandcal.sqlite");
+        std::fs::write(&copy, &original.0).map_err(io)?;
+        if let Some(wal) = &original.1 {
+            std::fs::write(wal_of(&copy), wal).map_err(io)?;
+        }
+
+        let latest = sqlx::migrate!("./migrations")
+            .migrations
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .ok_or("keine Migrationen")?;
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(&copy))
+            .await
+            .map_err(|e| e.to_string())?;
+        let before = version_and_counts(&pool).await;
+        pool.close().await;
+        let (version, counts) = before?;
+        println!("vorher: Version {version}, Zählwerte {counts:?}");
+        if version >= latest {
+            return Err("keine offene Migration, der Lauf beweist nichts".to_string());
+        }
+
+        let pool = start_on_copy(&copy).await?;
+        let checked = check_migrated_copy(&pool, (latest, counts)).await;
+        pool.close().await;
+        checked?;
+
+        // Neustart: sqlx vergleicht die gespeicherten Prüfsummen.
+        start_on_copy(&copy).await?.close().await;
+        println!("zweiter Start: ok");
+        Ok(())
+    }
+
+    /// Von Hand vor jeder neuen Migration:
+    /// `BANDCAL_MIGRATION_COPY=<datei> cargo test --lib -- --ignored --exact
+    /// db::tests::hyg03_existing_database_copy --nocapture`
+    #[test]
+    #[ignore = "braucht eine vorhandene Datenbank über BANDCAL_MIGRATION_COPY"]
+    fn hyg03_existing_database_copy() {
+        let Some(path) = std::env::var_os("BANDCAL_MIGRATION_COPY").map(PathBuf::from) else {
+            panic!("BANDCAL_MIGRATION_COPY ist nicht gesetzt");
+        };
+        block_on(async {
+            let original = read_db_bytes(&path).expect("Original");
+            let dir = CopyDir(
+                std::env::temp_dir().join(format!("bandcal_hyg03_{}", uuid::Uuid::new_v4())),
+            );
+            let outcome = migrate_copy(&dir.0, &original).await;
+            // Kein `assert_eq!`: es gäbe bei Abweichung die ganze Datenbank aus.
+            let unchanged = read_db_bytes(&path).is_ok_and(|now| now == original);
+            dir.remove();
+            assert!(!dir.0.exists(), "Temp-Ordner mit der Kopie nicht gelöscht");
+            assert!(unchanged, "Original verändert");
+            if let Err(message) = outcome {
+                panic!("{message}");
+            }
+            println!("Original unverändert, Kopie gelöscht");
+        });
+    }
 }
