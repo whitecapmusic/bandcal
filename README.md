@@ -69,6 +69,8 @@ The frontend talks to the Rust backend exclusively through `invoke()` wrappers i
 │   └── src-tauri/           # Rust backend (commands, SQLite, SMTP, HTTP)
 │       └── migrations/      # SQLx migration files
 ├── README.md
+├── SECURITY.md
+├── THIRD-PARTY-NOTICES.txt
 └── LICENSE
 ```
 
@@ -111,6 +113,40 @@ cd bandcal/src-tauri && cargo test
 - **Event UIDs:** generated once on insert (uuid v4), never regenerated; only the
   iCalendar `sequence` increments on updates.
 
+## Privacy
+
+BandCal keeps its database on your computer. It sends data or contacts servers as follows:
+
+- **Your mail server:** invitations contain the names and email addresses of all invited
+  active members except managers, so recipients can see each other. Cancellations also
+  name people invited earlier, even if since removed or deactivated. The sender is listed
+  as organizer, and the mail server sees your computer name.
+- **Your CalDAV/iCloud server:** title, type, status, location, description, times and
+  participant names (including managers and inactive members); for blockers, initials and times.
+- **Feed providers:** member calendar feeds are fetched directly from their providers.
+- **Microsoft:** the installer downloads the WebView2 runtime from Microsoft if needed.
+
+The app code contains no telemetry and no updater.
+
+## Verifying Downloads
+
+If a release includes a `SHA256SUMS.txt`, compare your download's hash with the matching
+line in that file (PowerShell, letter case does not matter):
+
+```powershell
+Get-FileHash <file> -Algorithm SHA256
+```
+
+The checksum shows that the file is unchanged since it was uploaded, not who built it.
+The installers are not signed.
+
+## Security
+
+To report a vulnerability, see [SECURITY.md](./SECURITY.md).
+
 ## License
 
 [MIT](./LICENSE) © 2026 WhiteCapMusic
+
+Licenses of the bundled third-party components are listed in
+[THIRD-PARTY-NOTICES.txt](./THIRD-PARTY-NOTICES.txt).
