@@ -27,7 +27,11 @@ vi.mock('@/routes/Members', async () => {
   await pages.membersGate;
   return { default: () => <p>Mitglieder-Platzhalter</p> };
 });
-vi.mock('@/routes/Events', () => ({ default: () => <p>Termine-Platzhalter</p> }));
+vi.mock('@/routes/Events', () => ({
+  default: ({ defaultView }: { defaultView?: string }) => (
+    <p>Termine-Platzhalter: {defaultView ?? 'ohne Vorgabe'}</p>
+  ),
+}));
 vi.mock('@/routes/Sperrtermine', () => ({ default: () => <p>Sperrtermine-Platzhalter</p> }));
 vi.mock('@/routes/Settings', () => ({ default: () => <p>Einstellungen-Platzhalter</p> }));
 
@@ -107,24 +111,45 @@ describe('App: Lazy-Routen', () => {
     expect(await screen.findByText('Mitglieder-Platzhalter')).toBeInTheDocument();
   });
 
+  it.each([
+    ['#/events', 'Termine-Platzhalter: ohne Vorgabe'],
+    ['#/calendar', 'Termine-Platzhalter: calendar'],
+    ['#/blockers', 'Sperrtermine-Platzhalter'],
+    ['#/settings', 'Einstellungen-Platzhalter'],
+  ])('zeigt unter %s die passende Seite', async (hash, text) => {
+    // Erst zur Startseite: Der Router steht noch auf der Seite des vorigen Tests,
+    // und deren Inhalt darf hier nicht mitzählen.
+    await renderApp('#/');
+    expect(await screen.findByText('Dashboard-Platzhalter')).toBeInTheDocument();
+
+    window.location.hash = hash;
+
+    expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+
   // Braucht eine frische App und muss deshalb zuletzt laufen.
-  it('lädt die Seite Mitglieder 500 ms nach dem Start vor', async () => {
-    const loads = { members: 0 };
+  it('lädt alle vier Seiten erst 500 ms nach dem Start vor', async () => {
+    const loads = { Members: 0, Events: 0, Sperrtermine: 0, Settings: 0 };
+    const none = { ...loads };
     vi.resetModules();
-    vi.doMock('@/routes/Members', () => {
-      loads.members += 1;
-      return { default: () => null };
-    });
+    for (const page of Object.keys(loads) as (keyof typeof loads)[]) {
+      vi.doMock(`@/routes/${page}`, () => {
+        loads[page] += 1;
+        return { default: () => null };
+      });
+    }
 
     await underFakeTimers(async () => {
       await import('@/App');
       await vi.advanceTimersByTimeAsync(499);
       await vi.dynamicImportSettled();
-      expect(loads.members).toBe(0);
+      expect(loads).toEqual(none);
 
       await vi.advanceTimersByTimeAsync(1);
     });
 
-    await waitFor(() => expect(loads.members).toBe(1));
+    await waitFor(() =>
+      expect(loads).toEqual({ Members: 1, Events: 1, Sperrtermine: 1, Settings: 1 }),
+    );
   });
 });

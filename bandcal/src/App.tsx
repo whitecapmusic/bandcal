@@ -5,18 +5,20 @@ import AppShell from './components/layout/AppShell';
 import { ErrorFallback } from './components/layout/ErrorFallback';
 import { lazyWithPreload } from './lib/lazyWithPreload';
 import Dashboard from './routes/Dashboard';
-import Events from './routes/Events';
-import Sperrtermine from './routes/Sperrtermine';
-import Settings from './routes/Settings';
 
 // D-14: Dashboard, AppShell und ErrorFallback sind sofort da, die übrigen Seiten
 // liegen in eigenen Chunks.
 const Members = lazyWithPreload(() => import('./routes/Members'));
+const Events = lazyWithPreload(() => import('./routes/Events'));
+const Sperrtermine = lazyWithPreload(() => import('./routes/Sperrtermine'));
+const Settings = lazyWithPreload(() => import('./routes/Settings'));
 
 // D-21: kurz nach dem Start vorladen. Fehler hier schlucken, der echte zeigt sich
 // beim Öffnen der Seite.
 setTimeout(() => {
-  void Members.preload().catch(() => {});
+  for (const page of [Members, Events, Sperrtermine, Settings]) {
+    void page.preload().catch(() => {});
+  }
 }, 500);
 
 // LOW-025: keep the DEV-only RouteCrasher out of the production bundle.
