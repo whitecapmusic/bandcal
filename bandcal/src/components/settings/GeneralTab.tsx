@@ -216,6 +216,41 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
       {/* Section: Termin-Typen */}
       <EventTypesSection settings={settings} refresh={refresh} />
 
+      {/* Section: Datenschutz */}
+      <section>
+        <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">
+          Datenschutz
+        </h3>
+        <div className="max-w-lg space-y-2 text-sm leading-relaxed text-foreground">
+          <p>
+            Du verwaltest in BandCal Daten anderer Personen. Diese Dienste sind daran beteiligt:
+          </p>
+          <ul className="list-disc space-y-2 pl-4">
+            <li>
+              <span className="font-semibold">E-Mail:</span> Einladungen und Absagen gehen über
+              deinen Mailserver. Die Kalenderdatei darin enthält Namen und E-Mail-Adressen der
+              eingeladenen Mitglieder außer Managern, bei Absagen auch früher eingeladener. Die
+              Empfänger können sich also gegenseitig sehen. Der eingestellte Absender steht als
+              Organisator darin, und der Mailserver sieht den Namen deines Rechners.
+            </li>
+            <li>
+              <span className="font-semibold">iCloud-Kalender:</span> Verbindest du iCloud (oder
+              einen anderen CalDAV-Server), überträgt BandCal dorthin Titel, Typ, Status, Ort,
+              Beschreibung, Zeiten und Teilnehmernamen deiner Termine, auch die Namen von Managern
+              und inaktiven Mitgliedern. Sperrtermine erscheinen dort mit Initialen.
+            </li>
+            <li>
+              <span className="font-semibold">Kalender-Feeds:</span> Die Kalender deiner Mitglieder
+              ruft BandCal direkt bei deren Anbietern ab.
+            </li>
+          </ul>
+          <p>
+            Fehlt auf dem Rechner die Komponente WebView2, lädt der Installer sie von Microsoft.
+            BandCal selbst enthält keine Nutzungsanalyse und keinen automatischen Updater.
+          </p>
+        </div>
+      </section>
+
       <BackupSection />
       <DatabasePathSection />
       <FactoryResetSection />
