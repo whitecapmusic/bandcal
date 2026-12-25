@@ -232,7 +232,8 @@ def check_icon(report, root):
     app = root / "bandcal"
     tauri = app / "src-tauri"
     conf = json.loads(read_text(tauri / "tauri.conf.json"))
-    html = read_text(app / "index.html")
+    # Ein auskommentierter Link lädt kein Favicon.
+    html = re.sub(r"<!--.*?-->", "", read_text(app / "index.html"), flags=re.DOTALL)
     build_script = read_text(tauri / "build.rs")
 
     nsis = conf.get("bundle", {}).get("windows", {}).get("nsis", {})
@@ -246,13 +247,16 @@ def check_icon(report, root):
         sizes, actual = [], str(error)
     report.check("ICO-Größen", set(ICON_SIZES) <= set(sizes), actual)
 
-    source = text_or_none(tauri / "icons/icon.svg")
-    report.check("icon.svg", source is not None, "Datei fehlt")
+    large = text_or_none(tauri / "icons/icon.svg")
+    report.check("icon.svg", large is not None, "Datei fehlt")
+    # Der Browser-Tab ist klein, dafür gibt es eine eigene Zeichnung.
+    small = text_or_none(tauri / "icons/icon-klein.svg")
+    report.check("icon-klein.svg", small is not None, "Datei fehlt")
     favicon = text_or_none(app / "public/favicon.svg")
     report.check(
         "favicon.svg",
-        source is not None and favicon == source,
-        "Datei fehlt" if favicon is None else "weicht von icons/icon.svg ab",
+        small is not None and favicon == small,
+        "Datei fehlt" if favicon is None else "weicht von icons/icon-klein.svg ab",
     )
     links = [tag for tag in re.findall(r"<link\b[^>]*>", html) if 'rel="icon"' in tag]
     report.check(

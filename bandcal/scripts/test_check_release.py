@@ -54,6 +54,7 @@ ICON_NAMES = {
     "installerIcon",
     "ICO-Größen",
     "icon.svg",
+    "icon-klein.svg",
     "favicon.svg",
     "index.html favicon",
     "public/vite.svg",
@@ -130,6 +131,10 @@ def replace(root, relative, old, new):
     path.write_bytes(text.replace(old, new).encode("utf-8"))
 
 
+BIG_SVG = '<svg>\n  <path id="gross"/>\n</svg>\n'
+FAVICON_LINK = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
+
+
 def write_project(root):
     """Vollständiger Satz richtiger Dateien."""
     write(
@@ -179,13 +184,10 @@ def write_project(root):
     )
     write(root, "bandcal/src-tauri/windows/hooks.nsh", "; Hook\r\n")
     write(root, "bandcal/src-tauri/icons/icon.ico", make_ico(ICO_SIZES))
-    write(root, "bandcal/src-tauri/icons/icon.svg", "<svg>\n  <path/>\n</svg>\n")
+    write(root, "bandcal/src-tauri/icons/icon.svg", BIG_SVG)
+    write(root, "bandcal/src-tauri/icons/icon-klein.svg", "<svg>\n  <path/>\n</svg>\n")
     write(root, "bandcal/public/favicon.svg", "<svg>\r\n  <path/>\r\n</svg>\r\n")
-    write(
-        root,
-        "bandcal/index.html",
-        '<head>\n<link rel="icon" type="image/svg+xml" href="/favicon.svg" />\n</head>\n',
-    )
+    write(root, "bandcal/index.html", f"<head>\n{FAVICON_LINK}\n</head>\n")
     write(
         root,
         "bandcal/src-tauri/build.rs",
@@ -342,16 +344,43 @@ DEVIATIONS = [
     ),
     ("ICO ohne Bilder", add(f"{ICONS}/icon.ico", make_ico(())), {"ICO-Größen"}),
     ("ICO fehlt", remove(f"{ICONS}/icon.ico"), {"ICO-Größen"}),
-    ("icon.svg fehlt", remove(f"{ICONS}/icon.svg"), {"icon.svg", "favicon.svg"}),
+    ("icon.svg fehlt", remove(f"{ICONS}/icon.svg"), {"icon.svg"}),
     (
-        "favicon ungleich icon.svg",
+        "icon-klein.svg fehlt",
+        remove(f"{ICONS}/icon-klein.svg"),
+        {"icon-klein.svg", "favicon.svg"},
+    ),
+    (
+        "favicon ungleich icon-klein.svg",
         add("bandcal/public/favicon.svg", "<svg/>"),
+        {"favicon.svg"},
+    ),
+    (
+        "favicon aus der großen Zeichnung",
+        add("bandcal/public/favicon.svg", BIG_SVG),
         {"favicon.svg"},
     ),
     ("favicon fehlt", remove("bandcal/public/favicon.svg"), {"favicon.svg"}),
     (
         "index.html zeigt auf vite.svg",
         lambda r: replace(r, "bandcal/index.html", "/favicon.svg", "/vite.svg"),
+        {"index.html favicon"},
+    ),
+    (
+        "zweiter icon-Link ist falsch",
+        lambda r: replace(
+            r,
+            "bandcal/index.html",
+            "</head>",
+            '<link rel="icon" href="/vite.svg" />\n</head>',
+        ),
+        {"index.html favicon"},
+    ),
+    (
+        "Favicon-Link auskommentiert",
+        lambda r: replace(
+            r, "bandcal/index.html", FAVICON_LINK, f"<!--\n{FAVICON_LINK}\n-->"
+        ),
         {"index.html favicon"},
     ),
     ("vite.svg noch da", add("bandcal/public/vite.svg"), {"public/vite.svg"}),
@@ -502,6 +531,12 @@ def setting(part, key, value):
     return lambda facts: facts[part].update({key: value})
 
 
+# Alle Bilder der ICO-Datei außer dem letzten.
+PARTIAL_BINARY = b"MZ" + b"".join(
+    frame for _, frame in check_release.ico_images(make_ico(ICO_SIZES))[:-1]
+)
+
+
 def nsi_without(old, new=""):
     def change(facts):
         if old not in facts["nsi"]:
@@ -558,6 +593,12 @@ BUNDLE_DEVIATIONS = [
     ("exe-Copyright", setting("exe", "copyright", ""), "Copyright exe"),
     ("exe-Version", setting("exe", "version", "0.4.0"), "Version exe"),
     ("exe ohne Icon", setting("exe", "data", b"MZ"), "Icon exe"),
+    ("exe mit einem Teil der Bilder", setting("exe", "data", PARTIAL_BINARY), "Icon exe"),
+    (
+        "setup mit einem Teil der Bilder",
+        setting("setup", "data", PARTIAL_BINARY),
+        "Icon setup.exe",
+    ),
     ("setup-Copyright", setting("setup", "copyright", None), "Copyright setup.exe"),
     ("setup-Version", setting("setup", "version", "0.4.0"), "Version setup.exe"),
     ("setup ohne Icon", setting("setup", "data", b"MZ"), "Icon setup.exe"),
