@@ -9,8 +9,9 @@ Aufruf:
     --output     andere Zieldatei als THIRD-PARTY-NOTICES.txt
     --crate-list Ersatz für die Ausgabe von cargo tree (Zeilen "name vX.Y.Z|Lizenz")
 
-Quellen: bandcal/package-lock.json samt node_modules und cargo tree für
-x86_64-pc-windows-msvc samt cargo-Registry. Kein Netzzugriff.
+Quellen: bandcal/package-lock.json samt node_modules, cargo tree für
+x86_64-pc-windows-msvc samt cargo-Registry und die festen Texte unter
+bandcal/scripts/notices/. Kein Netzzugriff.
 
 Exit 0: in Ordnung, 1: Verstoß (unbekannte Lizenz, fehlender Urheber oder
 Lizenztext, veraltete Datei), 2: falscher Aufruf oder unlesbare Eingabe.
@@ -21,6 +22,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import NamedTuple
 
@@ -89,6 +91,65 @@ KENNZEICHEN = {
         "provided ‘as-is’, without any express",
     ),
 }
+
+# Urheberzeilen für Pakete, denen der Lizenztext fehlt. Kein Eintrag ohne Beleg,
+# unbekannte Pakete brechen ab.
+_RADIX = "Copyright (c) 2022 WorkOS"  # LICENSE der installierten @radix-ui-Pakete
+_UNIC = "Copyright (c) The UNIC Project Developers"  # Cargo.toml authors
+# LICENSE in github.com/wravery/webview2-rs
+_WEBVIEW2 = "Copyright (c) 2021 Bill Avery"
+URHEBER = {
+    ("npm", "@radix-ui/number"): _RADIX,
+    ("npm", "@radix-ui/react-compose-refs"): _RADIX,
+    ("npm", "@radix-ui/react-context"): _RADIX,
+    ("npm", "@radix-ui/react-direction"): _RADIX,
+    ("npm", "@radix-ui/react-id"): _RADIX,
+    ("npm", "@radix-ui/react-use-callback-ref"): _RADIX,
+    ("npm", "@radix-ui/react-use-escape-keydown"): _RADIX,
+    ("npm", "@radix-ui/react-use-layout-effect"): _RADIX,
+    ("npm", "@radix-ui/react-use-previous"): _RADIX,
+    ("npm", "@radix-ui/react-use-rect"): _RADIX,
+    ("npm", "@radix-ui/react-use-size"): _RADIX,
+    ("npm", "@radix-ui/rect"): _RADIX,
+    # PackageCopyrightText in LICENSE.spdx des Pakets
+    ("npm", "@tauri-apps/plugin-opener"): (
+        "Copyright (c) 2019-2022, The Tauri Programme in the Commons Conservancy"
+    ),
+    # package.json author
+    ("npm", "react-remove-scroll-bar"): "Copyright (c) Anton Korzunov",
+    # LICENSE in github.com/dropbox/rust-alloc-no-stdlib, auch in alloc-no-stdlib
+    ("crate", "alloc-stdlib"): "Copyright (c) 2016 Dropbox, Inc.",
+    # LICENSE.BSD-3-Clause in github.com/dropbox/rust-brotli
+    ("crate", "brotli"): "Copyright (c) 2016 Dropbox, Inc.",
+    # LICENSE in github.com/rust-bakery/nom
+    ("crate", "nom-language"): "Copyright (c) 2014-2019 Geoffroy Couprie",
+    # LICENSE-MIT in github.com/fmeringdal/rust-rrule
+    ("crate", "rrule"): (
+        "Copyright (c) 2021 Fredrik Meringdal\nCopyright (c) 2021 Ralph Bisschops"
+    ),
+    # COPYING der Crate
+    ("crate", "siphasher"): (
+        "Copyright 2012-2016 The Rust Project Developers.\n"
+        "Copyright 2016-2026 Frank Denis."
+    ),
+    ("crate", "unic-char-property"): _UNIC,
+    ("crate", "unic-char-range"): _UNIC,
+    ("crate", "unic-common"): _UNIC,
+    ("crate", "unic-ucd-ident"): _UNIC,
+    ("crate", "unic-ucd-version"): _UNIC,
+    ("crate", "webview2-com"): _WEBVIEW2,
+    ("crate", "webview2-com-sys"): _WEBVIEW2,
+}
+# Standardtexte für den Rückfall, in der Reihenfolge der Wahl bei "A OR B"
+VORLAGEN = ("MIT", "BSD-3-Clause")
+
+# Versionen, die der Anhang nennt und die zum Lockfile passen müssen
+ANHANG_VERSIONEN = {
+    "tailwindcss": r"^Tailwind CSS Preflight (\d+\.\d+\.\d+)",
+    "libsqlite3-sys": r"libsqlite3-sys (\d+\.\d+\.\d+)",
+    "webview2-com-sys": r"webview2-com-sys (\d+\.\d+\.\d+)",
+}
+WEBVIEW2_TEXTE = ("webview2-sdk-LICENSE.txt", "webview2-sdk-NOTICE.txt")
 
 LIZENZDATEI = re.compile(r"(licen[cs]e|copying|unlicense|notice|copyright)", re.I)
 
@@ -186,18 +247,69 @@ def lizenzdateien(ordner):
     return sorted(treffer, key=lambda p: p.relative_to(ordner).as_posix())
 
 
-def paket_texte(art, name, version, lizenz, ordner):
-    """Liefert die Texte eines Pakets oder wirft Verstoss."""
+def paket_texte(art, name, version, lizenz, ordner, vorlagen, urheber=URHEBER):
+    """Liefert die Texte eines Pakets, notfalls mit Standardtext, sonst Verstoss."""
     texte = tuple(lesen(p) for p in lizenzdateien(ordner))
     offen = fehlende_lizenzen(lizenz, texte)
-    if offen:
-        grund = (
-            f"Dateien ohne Lizenztext zu {', '.join(offen)}"
-            if texte
-            else "keine Lizenzdatei"
-        )
-        raise Verstoss(f"{art} {name} {version}: {grund}")
-    return texte
+    if not offen:
+        return texte
+
+    grund = (
+        f"Dateien ohne Lizenztext zu {', '.join(offen)}"
+        if texte
+        else "keine Lizenzdatei"
+    )
+    befund = f"{art} {name} {version}: {grund}"
+    # "A AND B" braucht jeden offenen Text, "A OR B" genau einen
+    if " AND " in lizenz:
+        noetig = offen
+    else:
+        noetig = [k for k in VORLAGEN if k in offen][:1]
+    if not noetig or any(k not in vorlagen for k in noetig):
+        raise Verstoss(f"{befund}, kein Standardtext hinterlegt")
+    if (art, name) not in urheber:
+        raise Verstoss(f"{befund}, kein Urheber hinterlegt")
+    zeilen = urheber[(art, name)]
+    return texte + tuple(vorlagen[k].replace("{urheber}", zeilen) for k in noetig)
+
+
+def gesperrte_versionen(app):
+    """{Name: {Versionen}} der im Anhang genannten Pakete aus beiden Lockfiles."""
+    npm = json.loads(lesen(app / "package-lock.json"))["packages"]
+    crates = tomllib.loads(lesen(app / "src-tauri" / "Cargo.lock"))["package"]
+    versionen = {name: set() for name in ANHANG_VERSIONEN}
+    for pfad, daten in npm.items():
+        name = pfad.removeprefix("node_modules/")
+        if name in versionen:
+            versionen[name].add(daten["version"])
+    for daten in crates:
+        if daten["name"] in versionen:
+            versionen[daten["name"]].add(daten["version"])
+    return versionen
+
+
+def anhang_fehler(text, versionen):
+    fehler = []
+    for name, muster in ANHANG_VERSIONEN.items():
+        genannt = set(re.findall(muster, text, re.M))
+        gesperrt = versionen.get(name, set())
+        if not genannt or genannt != gesperrt:
+            fehler.append(
+                f"Anhang: {name} steht mit {', '.join(sorted(genannt)) or '-'}, "
+                f"im Lockfile {', '.join(sorted(gesperrt)) or '-'}"
+            )
+    return fehler
+
+
+def anhang_lesen(app):
+    ordner = app / "scripts" / "notices"
+    text = lesen(ordner / "annex.txt")
+    fehler = anhang_fehler(text, gesperrte_versionen(app))
+    if fehler:
+        raise Verstoss("\n".join(fehler))
+    for datei in WEBVIEW2_TEXTE:
+        text += f"\n{TRENNER}\n{datei}\n{TRENNER}\n\n{lesen(ordner / datei)}"
+    return text
 
 
 def npm_ordner(app, name, version, pfad):
@@ -270,6 +382,8 @@ def sammeln(wurzel, crate_liste):
         raise Verstoss("\n".join(fehler))
 
     ordner = crate_ordner(app) if crates else {}
+    notices = app / "scripts" / "notices"
+    vorlagen = {k: lesen(notices / f"{k}.txt") for k in VORLAGEN}
     quellen = [
         ("npm", name, version, lizenz, npm_ordner(app, name, version, pfad))
         for name, version, lizenz, pfad in npm
@@ -282,7 +396,7 @@ def sammeln(wurzel, crate_liste):
     komponenten = []
     for art, name, version, lizenz, pfad in quellen:
         try:
-            texte = paket_texte(art, name, version, lizenz, pfad)
+            texte = paket_texte(art, name, version, lizenz, pfad, vorlagen)
         except Verstoss as verstoss:
             fehler.append(str(verstoss))
         else:
@@ -300,7 +414,7 @@ def quelle(komponente):
     return f"https://crates.io/crates/{komponente.name}/{komponente.version}"
 
 
-def render(komponenten):
+def render(komponenten, anhang=""):
     def schluessel(k):
         return (k.name.lower(), k.name, k.version, k.art)
 
@@ -324,6 +438,8 @@ def render(komponenten):
     for text, pakete in gruppen.items():
         kopf = "".join(f"{k.name} {k.version} ({k.art})\n" for k in pakete)
         teile.append(f"\n{TRENNER}\n{kopf}{TRENNER}\n\n{text}")
+    if anhang:
+        teile.append(f"\n{anhang}")
     return "".join(teile)
 
 
@@ -348,7 +464,7 @@ def main(argumente=None, wurzel=WURZEL):
 
     try:
         komponenten = sammeln(wurzel, args.crate_list)
-        inhalt = render(komponenten)
+        inhalt = render(komponenten, anhang_lesen(wurzel / "bandcal"))
         if args.check:
             pruefen(ziel, inhalt)
             print(f"OK: {ziel.name} ist aktuell")
