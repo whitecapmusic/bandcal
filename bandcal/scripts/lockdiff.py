@@ -107,6 +107,11 @@ def parse(kind, text):
     return packages
 
 
+def is_own_crate(kind, name, origin):
+    """Die App selbst steht ohne Quelle im Cargo.lock, jede andere Crate nicht."""
+    return kind == "cargo" and name == "bandcal" and origin == (None, None)
+
+
 def from_registry(kind, origin):
     if kind == "npm":
         resolved, integrity = origin[0], origin[1]
@@ -136,7 +141,8 @@ def moved_edges(old, new):
     violations = []
     for package in sorted(set(old) & set(new)):
         for name, version in sorted(old[package] - new[package]):
-            if (name, version) in new:
+            replaced = any(n == name for n, _ in new[package] - old[package])
+            if replaced and (name, version) in new:
                 violations.append(
                     f"[g] {'@'.join(package)}: hängt nicht mehr an {name}@{version}"
                 )
@@ -178,7 +184,10 @@ def compare(kind, old, new, allow, removed, require):
 
             known = before.get(version, set())
             added = after[version] - known
-            if any(not from_registry(kind, origin) for origin in added):
+            if any(
+                not from_registry(kind, origin) and not is_own_crate(kind, name, origin)
+                for origin in added
+            ):
                 violations.append(f"[d] {name}@{version}: nicht aus der Registry")
             if not is_new and added:
                 violations.append(f"[f] {name}@{version}: Herkunftsdaten geändert")

@@ -2393,8 +2393,9 @@ mod tests {
                 sender.release.notify_one();
                 result
             };
+            // Großzügig, weil die Wartezeit auf `SEND_LOCK` anderer Tests mitzählt.
             let (flow_result, replace_result) = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
+                std::time::Duration::from_secs(60),
                 futures::future::join(flow, replace),
             )
             .await
