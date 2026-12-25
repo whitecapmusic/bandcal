@@ -210,6 +210,77 @@ class ReleaseChecksumsTest(unittest.TestCase):
         self.assertTrue(downloads[0].startswith(f"gh release download {TAG} "), downloads[0])
         self.assertEqual(uploads, [f"gh release upload {TAG} SHA256SUMS.txt --clobber"])
 
+    def assert_aborts_without_upload(self, assets):
+        release = self.run_workflow(assets)
+
+        self.assertNotEqual(release.code, 0, release.output)
+        # Die Meldung prüfen: ein leeres Array bräche unter "set -u" auch ohne Zählung ab.
+        self.assertIn("expected one MSI and one setup.exe", release.output)
+        self.assertEqual(release.uploads, {})
+        self.assertFalse(
+            [c for c in release.calls if c.startswith("gh release upload ")], release.calls
+        )
+
+    def test_missing_installer_aborts_without_upload(self):
+        for label, assets in (
+            ("setup.exe fehlt", {MSI: b"msi"}),
+            ("MSI fehlt", {SETUP: b"setup"}),
+        ):
+            with self.subTest(label):
+                self.assert_aborts_without_upload(assets)
+
+    def test_duplicate_installer_aborts_without_upload(self):
+        for label, extra in (
+            ("zwei MSIs", "BandCal_0.0.1_x64_en-US.msi"),
+            ("zwei setup.exe", "BandCal_0.0.1_x64-setup.exe"),
+        ):
+            with self.subTest(label):
+                self.assert_aborts_without_upload({MSI: b"msi", SETUP: b"setup", extra: b"alt"})
+
+    def test_invalid_tag_reaches_no_gh_call(self):
+        for tag in ("", "v1", "-R", "--repo=x", "v0.4;id", "v0.4 x"):
+            with self.subTest(tag=tag):
+                release = self.run_workflow({MSI: b"msi", SETUP: b"setup"}, tag=tag)
+
+                self.assertNotEqual(release.code, 0, release.output)
+                self.assertIn("invalid tag", release.output)
+                self.assertEqual(release.calls, [])
+                self.assertEqual(release.uploads, {})
+
+    def test_valid_tags_are_accepted(self):
+        for tag in ("v0.4", "v0.5.0", "v0.0.0-checksums"):
+            with self.subTest(tag=tag):
+                release = self.run_workflow({MSI: b"msi", SETUP: b"setup"}, tag=tag)
+
+                self.assertEqual(release.code, 0, release.output)
+                self.assertIn(f"gh release upload {tag} SHA256SUMS.txt --clobber", release.calls)
+
+    def test_run_block_has_no_expression(self):
+        # Ein Ausdruck im Shell-Text würde die Eingabe als Code einsetzen.
+        self.assertNotIn("{{", run_block(self.workflow_text()))
+
+    def test_manual_trigger_only_and_no_action(self):
+        lines = self.workflow_text().split("\n")
+        self.assertIn("on:", lines)
+        triggers = []
+        for line in lines[lines.index("on:") + 1 :]:
+            if line and not line.startswith((" ", "#")):
+                break
+            if re.match(r"  [^ #]", line):
+                triggers.append(line.strip())
+        self.assertEqual(triggers, ["workflow_dispatch:"])
+        self.assertFalse([line for line in lines if re.match(r"\s*(-\s+)?uses:", line)])
+
+    def test_write_permission_only_in_job(self):
+        text = self.workflow_text()
+        self.assertIn("\npermissions:\n  contents: read\n", text)
+        writes = [line for line in text.split("\n") if re.search(r":\s*write\b|write-all", line)]
+        # Sechs Leerzeichen: unter jobs.<job>.permissions.
+        self.assertEqual(writes, ["      contents: write"])
+        job = text[text.index("\njobs:\n") :]
+        self.assertIn("\n    permissions:\n      contents: write\n", job)
+        self.assertIn("\n    timeout-minutes: 15\n", job)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
