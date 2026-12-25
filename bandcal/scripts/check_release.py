@@ -211,6 +211,10 @@ def check_icon(report, root):
     )
 
 
+def evaluate_bundle(report, facts, *, version, ico, repo, expect_hook):
+    """Noch ohne Prüfungen."""
+
+
 def run_source(args):
     root = Path(args.root).resolve() if args.root else REPO
     report = Report()
@@ -230,6 +234,12 @@ def main():
     source.add_argument("--root")
     source.add_argument("--only", choices=("metadata", "icon"))
     source.set_defaults(run=run_source)
+    bundle = commands.add_parser("bundle", allow_abbrev=False)
+    for option in ("--msi", "--setup", "--version", "--nsi", "--ico", "--exe"):
+        bundle.add_argument(option)
+    bundle.add_argument("--expect-hook", choices=("yes", "no"))
+    bundle.add_argument("--only-setup", action="store_true")
+    bundle.set_defaults(run=lambda _: 0)
     args = parser.parse_args()
     return args.run(args)
 
