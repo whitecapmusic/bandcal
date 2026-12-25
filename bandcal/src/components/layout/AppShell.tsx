@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router';
 import { ErrorBoundary } from 'react-error-boundary';
 import { TriangleAlert } from 'lucide-react';
@@ -212,7 +212,10 @@ function AppShellInner() {
             onReset={() => window.location.reload()}
             resetKeys={[location.pathname]}
           >
-            <Outlet />
+            {/* D-15: leer, solange eine Seite lädt. Ladefehler fängt die Grenze darüber. */}
+            <Suspense fallback={null}>
+              <Outlet />
+            </Suspense>
           </ErrorBoundary>
         </main>
       </div>
