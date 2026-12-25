@@ -645,6 +645,19 @@ class BundleEvaluationTest(unittest.TestCase):
         out = self.evaluate(facts)
         self.assertEqual(passed(out), MSI_NAMES | EXE_NAMES | SETUP_NAMES, out)
 
+    def test_unusable_ico_is_rejected(self):
+        good = make_ico((16, 32))
+        empty = bytearray(good)
+        struct.pack_into("<I", empty, 6 + 8, 0)  # Länge des ersten Bildes
+        for label, data in (
+            ("keine ICO", b"PNG-Datei"),
+            ("ohne Bilder", make_ico(())),
+            ("leeres Bild", bytes(empty)),
+            ("abgeschnitten", good[:-1]),
+        ):
+            with self.subTest(label), self.assertRaises(ValueError):
+                check_release.ico_images(data)
+
     def test_missing_notices_need_no_repo_file(self):
         facts = good_facts()
         facts["msi"]["notices"] = None
@@ -788,13 +801,18 @@ class BaselineV04Test(unittest.TestCase):
             "nsi fehlt": ("--nsi", gone),
             "exe fehlt": ("--exe", gone),
             "expect-hook ohne nsi": ("--expect-hook", "no"),
-            "only-setup mit msi": ("--only-setup", "--nsi", gone),
         }
         for label, args in cases.items():
             with self.subTest(label):
                 code, out, err = self.bundle(*args)
                 self.assertEqual(code, 2, out + err)
                 self.assertEqual(passed(out) | failed(out), set())
+        with self.subTest("only-setup mit msi"):
+            nsi = self.temp / "ganz.nsi"
+            nsi.write_text(NSI, encoding="utf-8")
+            code, out, err = self.bundle("--only-setup", "--nsi", str(nsi))
+            self.assertEqual(code, 2, out + err)
+            self.assertIn("--msi", err)
         with self.subTest("dark.exe fehlt"):
             code, out, err = self.bundle(env={"LOCALAPPDATA": str(self.temp)})
             self.assertEqual(code, 2, out + err)
