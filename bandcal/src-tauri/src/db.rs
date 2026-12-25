@@ -2299,4 +2299,38 @@ mod tests {
             assert_eq!(fk2, 1, "foreign_keys muss auf Verbindung 2 AN sein");
         });
     }
+
+    // ----- HYG-03: Indizes auf `blockers` -----
+
+    #[test]
+    fn hyg03_blocker_indexes_exist() {
+        block_on(async {
+            let pool = mem_pool().await;
+            let index_sql = |name: &'static str| {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+                )
+                .bind(name)
+                .fetch_optional(&pool)
+            };
+
+            let recurrence = index_sql("idx_blockers_recurrence_group_id")
+                .await
+                .expect("sqlite_master")
+                .expect("Index auf recurrence_group_id fehlt");
+            assert!(
+                recurrence.contains("recurrence_group_id IS NOT NULL"),
+                "Index ist nicht partiell: {recurrence}"
+            );
+
+            let end_at = index_sql("idx_blockers_end_at")
+                .await
+                .expect("sqlite_master")
+                .expect("Index auf end_at fehlt");
+            assert!(
+                !end_at.to_uppercase().contains("WHERE"),
+                "Index darf nicht partiell sein: {end_at}"
+            );
+        });
+    }
 }
