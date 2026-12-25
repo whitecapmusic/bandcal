@@ -118,9 +118,9 @@ URHEBER = {
     # package.json author
     ("npm", "react-remove-scroll-bar"): "Copyright (c) Anton Korzunov",
     # LICENSE in github.com/dropbox/rust-alloc-no-stdlib, auch in alloc-no-stdlib
-    ("crate", "alloc-stdlib"): "Copyright (c) 2016 Dropbox, Inc.",
+    ("crate", "alloc-stdlib"): "Copyright (c) 2016 Dropbox, Inc.\nAll rights reserved.",
     # LICENSE.BSD-3-Clause in github.com/dropbox/rust-brotli
-    ("crate", "brotli"): "Copyright (c) 2016 Dropbox, Inc.",
+    ("crate", "brotli"): "Copyright (c) 2016 Dropbox, Inc.\nAll rights reserved.",
     # LICENSE in github.com/rust-bakery/nom
     ("crate", "nom-language"): "Copyright (c) 2014-2019 Geoffroy Couprie",
     # LICENSE-MIT in github.com/fmeringdal/rust-rrule
@@ -146,12 +146,40 @@ VORLAGEN = ("MIT", "BSD-3-Clause")
 # Versionen, die der Anhang nennt und die zum Lockfile passen müssen
 ANHANG_VERSIONEN = {
     "tailwindcss": r"^Tailwind CSS Preflight (\d+\.\d+\.\d+)",
+    "vite": r"\bVite (\d+\.\d+\.\d+)",
+    "rollup": r"\bRollup (\d+\.\d+\.\d+)",
     "libsqlite3-sys": r"libsqlite3-sys (\d+\.\d+\.\d+)",
     "webview2-com-sys": r"webview2-com-sys (\d+\.\d+\.\d+)",
 }
 WEBVIEW2_TEXTE = ("webview2-sdk-LICENSE.txt", "webview2-sdk-NOTICE.txt")
 
-LIZENZDATEI = re.compile(r"(licen[cs]e|copying|unlicense|notice|copyright)", re.I)
+# Gesucht wird im ganzen Paketordner: Name enthält eines der Wörter, oder die Datei
+# liegt in einem Ordner LICENSES/ (auch licence, ohne s).
+LIZENZDATEI = re.compile(r"licen[cs]e|copying|unlicense|notice|copyright", re.I)
+LIZENZORDNER = re.compile(r"licen[cs]es?", re.I)
+
+# Was nicht ausgeliefert wird, fällt nur über diese Regeln und die Liste darunter
+# weg, und jeder Treffer wird gemeldet. Erster Ordner im Paket:
+NICHT_AUSGELIEFERT = {
+    "tests": "Testcode",
+    "benches": "Benchmarks",
+    "examples": "Beispiele",
+}
+# In jeder Tiefe:
+EINGEBETTET = "node_modules"
+EINGEBETTET_GRUND = "ausgelieferte npm-Pakete stehen einzeln im Lockfile"
+# (art, name, Pfad im Paket): Begründung
+AUSSCHLUESSE = {
+    ("npm", "lucide-react", "dist/esm/icons/copyright.js"): (
+        "Programmcode des Icons namens copyright"
+    ),
+    ("npm", "lucide-react", "dist/esm/icons/copyright.js.map"): (
+        "Source-Map dieses Icons"
+    ),
+    ("crate", "wry", ".license_template"): (
+        "Vorlage für Dateiköpfe mit Platzhalter statt Jahr, kein Lizenztext"
+    ),
+}
 
 EINLEITUNG = (
     "BandCal includes third-party software; this file lists each component with "
@@ -236,23 +264,53 @@ def fehlende_lizenzen(ausdruck, texte):
     return [] if any(map(belegt, wahl)) else wahl
 
 
-def lizenzdateien(ordner):
-    """Alle Lizenzdateien im Paketordner und im Unterordner LICENSES/."""
-    treffer = []
-    for pfad in Path(ordner).iterdir():
-        if pfad.is_file() and LIZENZDATEI.match(pfad.name):
-            treffer.append(pfad)
-        elif pfad.is_dir() and pfad.name.upper() == "LICENSES":
-            treffer.extend(p for p in pfad.rglob("*") if p.is_file())
-    return sorted(treffer, key=lambda p: p.relative_to(ordner).as_posix())
+def ausschlussgrund(art, name, pfad):
+    """Begründung, warum der Pfad (relativ zum Paket) wegfällt, sonst None."""
+    ordner = [teil.lower() for teil in pfad.split("/")[:-1]]
+    if ordner and ordner[0] in NICHT_AUSGELIEFERT:
+        return f"Regel {ordner[0]}/: {NICHT_AUSGELIEFERT[ordner[0]]}"
+    if EINGEBETTET in ordner:
+        return f"Regel {EINGEBETTET}/: {EINGEBETTET_GRUND}"
+    return AUSSCHLUESSE.get((art, name, pfad))
+
+
+def lizenzdateien(art, name, ordner):
+    """Lizenzdateien eines Pakets als (eigene, weitere, ausgelassen).
+
+    Eigene liegen oben oder unter LICENSES/ und gelten für das Paket. Weitere
+    liegen tiefer und gehören meist zu eingebautem Fremdcode. ausgelassen sind
+    (Pfad, Begründung).
+    """
+    eigene, weitere, ausgelassen = [], [], []
+    alle = (p for p in Path(ordner).rglob("*") if p.is_file())
+    for pfad in sorted(alle, key=lambda p: p.relative_to(ordner).as_posix()):
+        relativ = pfad.relative_to(ordner).as_posix()
+        eltern = relativ.split("/")[:-1]
+        in_lizenzordner = any(map(LIZENZORDNER.fullmatch, eltern))
+        if not (in_lizenzordner or LIZENZDATEI.search(pfad.name)):
+            continue
+        grund = ausschlussgrund(art, name, relativ)
+        if grund:
+            ausgelassen.append((relativ, grund))
+        elif not eltern or LIZENZORDNER.fullmatch(eltern[0]):
+            eigene.append(pfad)
+        else:
+            weitere.append(pfad)
+    return eigene, weitere, ausgelassen
 
 
 def paket_texte(art, name, version, lizenz, ordner, vorlagen, urheber=URHEBER):
     """Liefert die Texte eines Pakets, notfalls mit Standardtext, sonst Verstoss."""
-    texte = tuple(lesen(p) for p in lizenzdateien(ordner))
+    eigene, weitere, ausgelassen = lizenzdateien(art, name, ordner)
+    for pfad, grund in ausgelassen:
+        print(f"Ausgelassen: {art} {name} {version}: {pfad} ({grund})")
+    # Nur eigene Texte belegen die Lizenz des Pakets, sonst ersetzte die Lizenz
+    # von eingebautem Fremdcode den fehlenden Urheber.
+    texte = tuple(lesen(p) for p in eigene)
+    fremde = tuple(lesen(p) for p in weitere)
     offen = fehlende_lizenzen(lizenz, texte)
     if not offen:
-        return texte
+        return texte + fremde
 
     grund = (
         f"Dateien ohne Lizenztext zu {', '.join(offen)}"
@@ -270,7 +328,8 @@ def paket_texte(art, name, version, lizenz, ordner, vorlagen, urheber=URHEBER):
     if (art, name) not in urheber:
         raise Verstoss(f"{befund}, kein Urheber hinterlegt")
     zeilen = urheber[(art, name)]
-    return texte + tuple(vorlagen[k].replace("{urheber}", zeilen) for k in noetig)
+    ersatz = tuple(vorlagen[k].replace("{urheber}", zeilen) for k in noetig)
+    return texte + ersatz + fremde
 
 
 def gesperrte_versionen(app):

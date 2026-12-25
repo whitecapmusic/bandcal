@@ -83,7 +83,7 @@ class Sammeln(unittest.TestCase):
         )
 
 
-def probe_wurzel(ordner, pakete, tailwind=None):
+def probe_wurzel(ordner, pakete, tailwind=None, vite=None, rollup=None):
     """Kleines Repo mit npm-Paketen {name: (lizenz, {datei: inhalt})} ohne Crates."""
     echt = notices.gesperrte_versionen(notices.WURZEL / "bandcal")
     version = {name: min(menge) for name, menge in echt.items()}
@@ -98,12 +98,19 @@ def probe_wurzel(ordner, pakete, tailwind=None):
             "dev": True,
         },
     }
+    for name, anders in (("vite", vite), ("rollup", rollup)):
+        eintraege[f"node_modules/{name}"] = {
+            "version": anders or version.get(name, "0.0.0"),
+            "license": "MIT",
+            "dev": True,
+        }
     for name, (lizenz, dateien) in pakete.items():
         eintraege[f"node_modules/{name}"] = {"version": "1.0.0", "license": lizenz}
         paket = app / "node_modules" / name
         paket.mkdir(parents=True)
         (paket / "package.json").write_text('{"version": "1.0.0"}', encoding="utf-8")
         for datei, inhalt in dateien.items():
+            (paket / datei).parent.mkdir(parents=True, exist_ok=True)
             (paket / datei).write_text(inhalt, encoding="utf-8")
     (app / "package-lock.json").write_text(
         json.dumps({"packages": eintraege}), encoding="utf-8"
@@ -121,14 +128,20 @@ def probe_wurzel(ordner, pakete, tailwind=None):
     return Path(ordner)
 
 
-def lauf_in(wurzel, *argumente):
-    """main() gegen eine Probe-Wurzel; liefert (Exit-Code, Fehlerausgabe)."""
-    fehler = io.StringIO()
-    with contextlib.redirect_stderr(fehler), contextlib.redirect_stdout(io.StringIO()):
+def lauf_mit_ausgabe(wurzel, *argumente):
+    """main() gegen eine Probe-Wurzel; liefert (Exit-Code, Ausgabe, Fehlerausgabe)."""
+    ausgabe, fehler = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stderr(fehler), contextlib.redirect_stdout(ausgabe):
         code = notices.main(
             ["--crate-list", str(wurzel / "crates.txt"), *argumente], wurzel=wurzel
         )
-    return code, fehler.getvalue()
+    return code, ausgabe.getvalue(), fehler.getvalue()
+
+
+def lauf_in(wurzel, *argumente):
+    """Wie lauf_mit_ausgabe, aber nur (Exit-Code, Fehlerausgabe)."""
+    code, _, fehler = lauf_mit_ausgabe(wurzel, *argumente)
+    return code, fehler
 
 
 MIT_TEXT = SKRIPT.with_name("notices").joinpath("MIT.txt").read_text(encoding="utf-8")
@@ -202,6 +215,88 @@ class Rueckfaelle(unittest.TestCase):
             self.assertEqual(code, 1, fehler)
             self.assertIn("Anhang: tailwindcss", fehler)
             self.assertIn("9.9.9", fehler)
+
+
+    def test_anhang_mit_anderer_vite_oder_rollup_version_bricht_ab(self):
+        for name, anzeige in (("vite", "Vite"), ("rollup", "Rollup")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as ordner:
+                wurzel = probe_wurzel(ordner, {}, **{name: "9.9.9"})
+                code, fehler = lauf_in(wurzel)
+                self.assertEqual(code, 1, fehler)
+                self.assertIn(f"Anhang: {name}", fehler)
+                self.assertIn("9.9.9", fehler)
+                self.assertFalse((wurzel / notices.ZIELDATEI).exists(), anzeige)
+
+
+class Verschachtelt(unittest.TestCase):
+    """Lizenzdateien unterhalb der obersten Ebene eines Pakets."""
+
+    def erzeugen(self, name, dateien):
+        with tempfile.TemporaryDirectory() as ordner:
+            alle = {"LICENSE": MIT_TEXT, **dateien}
+            wurzel = probe_wurzel(ordner, {name: ("MIT", alle)})
+            code, ausgabe, fehler = lauf_mit_ausgabe(wurzel)
+            self.assertEqual(code, 0, fehler)
+            return (wurzel / notices.ZIELDATEI).read_text(encoding="utf-8"), ausgabe
+
+    def test_verschachtelte_lizenzdateien_stehen_in_der_datei(self):
+        inhalt, _ = self.erzeugen(
+            "tief",
+            {
+                "third_party/x/LICENSE": "Copyright 2001 Urheber-Fremdcode\n",
+                "src/tabellen/LICENSE-UNICODE": "Copyright 2002 Urheber-Tabellen\n",
+                "vendor/THIRD_PARTY_NOTICES": "Copyright 2003 Urheber-Sammlung\n",
+                "vendor/LICENSES/foo.txt": "Copyright 2004 Urheber-Ordner\n",
+                "src/tests/LICENSE": "Copyright 2005 Urheber-Zweifel\n",
+            },
+        )
+        for name in ("Fremdcode", "Tabellen", "Sammlung", "Ordner", "Zweifel"):
+            self.assertIn(f"Urheber-{name}", inhalt)
+
+    def test_ordner_faellt_nur_per_regel_weg_und_wird_gemeldet(self):
+        dateien = {
+            f"{ordner}/LICENSE": f"Copyright 2001 Urheber-{ordner}\n"
+            for ordner in ("tests", "benches", "examples", "vendor")
+        }
+        dateien["dist/node_modules/y/LICENSE"] = "Copyright 2001 Urheber-eingebettet\n"
+        inhalt, ausgabe = self.erzeugen("regeln", dateien)
+        self.assertIn("Urheber-vendor", inhalt)
+        for name in ("tests", "benches", "examples", "eingebettet"):
+            self.assertNotIn(f"Urheber-{name}", inhalt)
+        for datei in dateien:
+            if datei != "vendor/LICENSE":
+                self.assertIn(f"Ausgelassen: npm regeln 1.0.0: {datei} (", ausgabe)
+        self.assertNotIn("vendor/LICENSE", ausgabe)
+
+    def test_einzelausschluss_gilt_nur_fuer_sein_paket(self):
+        datei = "dist/esm/icons/copyright.js"
+        code = {datei: "const Copyright = 'Urheber-Icon';\n"}
+        inhalt, ausgabe = self.erzeugen("lucide-react", code)
+        self.assertNotIn("Urheber-Icon", inhalt)
+        self.assertIn(f"Ausgelassen: npm lucide-react 1.0.0: {datei} (", ausgabe)
+        inhalt, _ = self.erzeugen("anderes", code)
+        self.assertIn("Urheber-Icon", inhalt)
+
+    def test_fremde_lizenz_ersetzt_nicht_die_des_pakets(self):
+        pakete = {"huelle": ("MIT", {"vendor/x/LICENSE": MIT_TEXT})}
+        with tempfile.TemporaryDirectory() as ordner:
+            code, fehler = lauf_in(probe_wurzel(ordner, pakete))
+            self.assertEqual(code, 1, fehler)
+            self.assertIn("huelle 1.0.0: keine Lizenzdatei, kein Urheber", fehler)
+
+
+class Anhang(unittest.TestCase):
+    def test_hilfscode_des_bauwerkzeugs_steht_mit_urheber_darin(self):
+        text = notices.lesen(SKRIPT.with_name("notices") / "annex.txt")
+        for zeile in (
+            "Copyright (c) 2019-present, VoidZero Inc. and Vite contributors",
+            "Copyright (C) 2018-2021 Guy Bedford",
+            "Copyright (c) 2019 RollupJS Plugin Contributors "
+            "(https://github.com/rollup/plugins/graphs/contributors)",
+            "Copyright (c) 2017 [these people]"
+            "(https://github.com/rollup/rollup/graphs/contributors)",
+        ):
+            self.assertIn(zeile, text)
 
 
 class Ausgabe(unittest.TestCase):
