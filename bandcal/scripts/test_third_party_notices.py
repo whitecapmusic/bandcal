@@ -4,6 +4,10 @@
 Aufruf: python bandcal/scripts/test_third_party_notices.py
 """
 
+import contextlib
+import io
+import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +81,127 @@ class Sammeln(unittest.TestCase):
             [eintrag[:3] for eintrag in notices.npm_pakete(lock)],
             [("@b/tief", "2.0.0", "ISC"), ("laufzeit", "1.0.0", "MIT")],
         )
+
+
+def probe_wurzel(ordner, pakete, tailwind=None):
+    """Kleines Repo mit npm-Paketen {name: (lizenz, {datei: inhalt})} ohne Crates."""
+    echt = notices.gesperrte_versionen(notices.WURZEL / "bandcal")
+    version = {name: min(menge) for name, menge in echt.items()}
+    app = Path(ordner, "bandcal")
+    shutil.copytree(SKRIPT.with_name("notices"), app / "scripts" / "notices")
+
+    eintraege = {
+        "": {},
+        "node_modules/tailwindcss": {
+            "version": tailwind or version["tailwindcss"],
+            "license": "MIT",
+            "dev": True,
+        },
+    }
+    for name, (lizenz, dateien) in pakete.items():
+        eintraege[f"node_modules/{name}"] = {"version": "1.0.0", "license": lizenz}
+        paket = app / "node_modules" / name
+        paket.mkdir(parents=True)
+        (paket / "package.json").write_text('{"version": "1.0.0"}', encoding="utf-8")
+        for datei, inhalt in dateien.items():
+            (paket / datei).write_text(inhalt, encoding="utf-8")
+    (app / "package-lock.json").write_text(
+        json.dumps({"packages": eintraege}), encoding="utf-8"
+    )
+
+    (app / "src-tauri").mkdir()
+    (app / "src-tauri" / "Cargo.lock").write_text(
+        "".join(
+            f'[[package]]\nname = "{name}"\nversion = "{version[name]}"\n'
+            for name in ("libsqlite3-sys", "webview2-com-sys")
+        ),
+        encoding="utf-8",
+    )
+    Path(ordner, "crates.txt").write_text("", encoding="utf-8")
+    return Path(ordner)
+
+
+def lauf_in(wurzel, *argumente):
+    """main() gegen eine Probe-Wurzel; liefert (Exit-Code, Fehlerausgabe)."""
+    fehler = io.StringIO()
+    with contextlib.redirect_stderr(fehler), contextlib.redirect_stdout(io.StringIO()):
+        code = notices.main(
+            ["--crate-list", str(wurzel / "crates.txt"), *argumente], wurzel=wurzel
+        )
+    return code, fehler.getvalue()
+
+
+MIT_TEXT = SKRIPT.with_name("notices").joinpath("MIT.txt").read_text(encoding="utf-8")
+
+
+class Pruefen(unittest.TestCase):
+    """--check gegen Kopien der committeten Datei."""
+
+    def pruefe(self, inhalt):
+        with tempfile.TemporaryDirectory() as ordner:
+            kopie = Path(ordner, "notices.txt")
+            if inhalt is not None:
+                kopie.write_bytes(inhalt)
+            return lauf("--check", "--output", str(kopie))
+
+    def original(self):
+        daten = (notices.WURZEL / notices.ZIELDATEI).read_bytes()
+        return daten.replace(b"\r\n", b"\n")
+
+    def test_entfernte_komponente_faellt_auf(self):
+        zeilen = self.original().split(b"\n")
+        ohne = [z for z in zeilen if not z.startswith(b"ring 0.17.14 (crate) - ")]
+        self.assertEqual(len(ohne), len(zeilen) - 1)
+        ergebnis = self.pruefe(b"\n".join(ohne))
+        self.assertEqual(ergebnis.returncode, 1, ergebnis.stderr)
+        self.assertIn("veraltet", ergebnis.stderr)
+
+    def test_crlf_ist_kein_unterschied(self):
+        ergebnis = self.pruefe(self.original().replace(b"\n", b"\r\n"))
+        self.assertEqual(ergebnis.returncode, 0, ergebnis.stderr)
+
+    def test_fehlende_datei_nennt_den_erzeugungsbefehl(self):
+        ergebnis = self.pruefe(None)
+        self.assertEqual(ergebnis.returncode, 1, ergebnis.stderr)
+        self.assertIn("python bandcal/scripts/third_party_notices.py", ergebnis.stderr)
+
+
+class Rueckfaelle(unittest.TestCase):
+    def test_vollstaendiges_repo_laeuft_zweimal_bytegleich(self):
+        """Gegenprobe: ohne eingebauten Fehler endet die Probe-Wurzel mit 0."""
+        with tempfile.TemporaryDirectory() as ordner:
+            wurzel = probe_wurzel(ordner, {"gut": ("MIT", {"LICENSE": MIT_TEXT})})
+            self.assertEqual(lauf_in(wurzel), (0, ""))
+            erster = (wurzel / notices.ZIELDATEI).read_bytes()
+            self.assertEqual(lauf_in(wurzel), (0, ""))
+            self.assertEqual((wurzel / notices.ZIELDATEI).read_bytes(), erster)
+            self.assertEqual(lauf_in(wurzel, "--check"), (0, ""))
+
+    def test_paket_ohne_lizenzdatei_und_ohne_urheber_bricht_ab(self):
+        with tempfile.TemporaryDirectory() as ordner:
+            wurzel = probe_wurzel(ordner, {"namenlos": ("MIT", {})})
+            code, fehler = lauf_in(wurzel)
+            self.assertEqual(code, 1, fehler)
+            self.assertIn("namenlos 1.0.0: keine Lizenzdatei, kein Urheber", fehler)
+            self.assertFalse((wurzel / notices.ZIELDATEI).exists())
+
+    def test_datei_ohne_passenden_lizenztext_bricht_ab(self):
+        pakete = {
+            "nur-spdx": ("MIT", {"LICENSE.spdx": "PackageLicenseDeclared: MIT\n"}),
+            "halb": ("BSD-3-Clause AND MIT", {"LICENSE": MIT_TEXT}),
+        }
+        with tempfile.TemporaryDirectory() as ordner:
+            code, fehler = lauf_in(probe_wurzel(ordner, pakete))
+            self.assertEqual(code, 1, fehler)
+            self.assertIn("nur-spdx 1.0.0: Dateien ohne Lizenztext zu MIT", fehler)
+            self.assertIn("halb 1.0.0: Dateien ohne Lizenztext zu BSD-3-Clause", fehler)
+
+    def test_anhang_mit_anderer_tailwind_version_bricht_ab(self):
+        with tempfile.TemporaryDirectory() as ordner:
+            code, fehler = lauf_in(probe_wurzel(ordner, {}, tailwind="9.9.9"))
+            self.assertEqual(code, 1, fehler)
+            self.assertIn("Anhang: tailwindcss", fehler)
+            self.assertIn("9.9.9", fehler)
 
 
 class Ausgabe(unittest.TestCase):
