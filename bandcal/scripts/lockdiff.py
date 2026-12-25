@@ -19,6 +19,8 @@ Verstöße:
     [d] neuer oder geänderter Eintrag nicht aus der offiziellen Registry
     [e] --require nicht erfüllt
     [f] gleiche Version, aber andere Herkunftsdaten
+    [g] nur cargo: unverändertes Paket hängt ohne Not an einer anderen Version,
+        obwohl die bisherige weiter im Lockfile steht
 
 Exit 0: in Ordnung, 1: Verstöße, 2: falscher Aufruf oder unlesbare Eingabe.
 """
@@ -113,6 +115,34 @@ def from_registry(kind, origin):
     return bool(source in CRATES_IO and checksum)
 
 
+def cargo_edges(text):
+    """Liefert {(name, version): {(name, version) der Abhängigkeit, ...}}."""
+    packages = tomllib.loads(text)["package"]
+    versions = {}
+    for data in packages:
+        versions.setdefault(data["name"], []).append(data["version"])
+    edges = {}
+    for data in packages:
+        targets = set()
+        for spec in data.get("dependencies", []):
+            # Ohne Version im Eintrag gibt es das Paket nur einmal
+            name, version = (spec.split() + [None])[:2]
+            targets.add((name, version or versions[name][0]))
+        edges[(data["name"], data["version"])] = targets
+    return edges
+
+
+def moved_edges(old, new):
+    violations = []
+    for package in sorted(set(old) & set(new)):
+        for name, version in sorted(old[package] - new[package]):
+            if (name, version) in new:
+                violations.append(
+                    f"[g] {'@'.join(package)}: hängt nicht mehr an {name}@{version}"
+                )
+    return violations
+
+
 def split_list(value):
     return [item.strip() for item in value.split(",") if item.strip()]
 
@@ -201,6 +231,8 @@ def main():
         set(args.removed),
         args.require,
     )
+    if args.kind == "cargo":
+        violations += moved_edges(cargo_edges(base_text), cargo_edges(new_text))
     for line in changes + violations:
         print(line)
     if violations:
