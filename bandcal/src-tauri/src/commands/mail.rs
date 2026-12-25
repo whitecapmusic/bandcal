@@ -1636,15 +1636,16 @@ pub(crate) struct SendFailure {
     pub(crate) maybe_delivered: bool,
 }
 
+/// Geboxtes `Send`-Future aus Bordmitteln, damit der Produktivcode ohne die
+/// Crate `futures` auskommt.
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// Transport seam of the send cores (INT-09 / D-03): production sends through
 /// the SMTP transport, tests observe the messages through a recording fake.
 /// Deliberately narrow (one method, string error) so a fake can fail single
 /// recipients; the user-facing error texts are those of `MailFailure`.
 pub(crate) trait MailSender: Send + Sync {
-    fn send<'a>(
-        &'a self,
-        msg: lettre::Message,
-    ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>>;
+    fn send<'a>(&'a self, msg: lettre::Message) -> BoxFuture<'a, std::result::Result<(), String>>;
 
     /// Wie [`Self::send`], sagt aber zusätzlich, ob die Mail angekommen sein
     /// kann. Die Sendeschleifen rufen nur diese Methode. Ohne eigene
@@ -1653,7 +1654,7 @@ pub(crate) trait MailSender: Send + Sync {
     fn send_tracked<'a>(
         &'a self,
         msg: lettre::Message,
-    ) -> futures::future::BoxFuture<'a, std::result::Result<(), SendFailure>> {
+    ) -> BoxFuture<'a, std::result::Result<(), SendFailure>> {
         let sending = self.send(msg);
         Box::pin(async move {
             sending.await.map_err(|message| SendFailure {
@@ -1665,17 +1666,14 @@ pub(crate) trait MailSender: Send + Sync {
 }
 
 impl MailSender for TimedMailer {
-    fn send<'a>(
-        &'a self,
-        msg: lettre::Message,
-    ) -> futures::future::BoxFuture<'a, std::result::Result<(), String>> {
+    fn send<'a>(&'a self, msg: lettre::Message) -> BoxFuture<'a, std::result::Result<(), String>> {
         Box::pin(async move { self.send_tracked(msg).await.map_err(|e| e.message) })
     }
 
     fn send_tracked<'a>(
         &'a self,
         msg: lettre::Message,
-    ) -> futures::future::BoxFuture<'a, std::result::Result<(), SendFailure>> {
+    ) -> BoxFuture<'a, std::result::Result<(), SendFailure>> {
         Box::pin(async move {
             self.deliver(msg).await.map_err(|e| SendFailure {
                 maybe_delivered: matches!(e, MailFailure::SendTimeout(_)),

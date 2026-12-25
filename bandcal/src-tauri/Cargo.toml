@@ -33,7 +33,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 icalendar = { version = "0.17", features = ["parser"] }
 uuid = { version = "1", features = ["v4"] }
 fnv = "1.0.7"
-futures = "0.3"
 chrono = "0.4"
 chrono-tz = "0.10"
 quick-xml = { version = "0.42", features = ["serialize"] }
@@ -50,5 +49,16 @@ windows = { version = "0.61", features = [
 ] }
 rfd = { version = "0.16", default-features = false, features = ["common-controls-v6"] }
 
+[dev-dependencies]
+futures = "0.3"
+
 [lints.clippy]
 all = "deny"
+
+# Panics müssen abwickeln (Unwinding): `guard_mapping` in `commands/blockers.rs`
+# fängt sie mit `catch_unwind`, die `spawn_blocking`-Pfade über den `JoinError`.
+# Deshalb hier keine Panic-Strategie setzen. `cargo test` würde den Schaden
+# nicht zeigen.
+[profile.release]
+lto = "fat"
+strip = true
