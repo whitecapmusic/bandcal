@@ -2,7 +2,8 @@
 name = "bandcal"
 version = "0.4.0"
 description = "BandCal – Band-Termin-Manager"
-authors = ["you"]
+authors = ["WhiteCapMusic"]
+license = "MIT"
 edition = "2021"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
