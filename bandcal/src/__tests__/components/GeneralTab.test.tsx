@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, fireEvent } from '@testing-library/react';
+import { render, fireEvent, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import { GeneralTab } from '@/components/settings/GeneralTab';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
@@ -34,12 +34,12 @@ vi.mock('@/lib/errors', () => ({
   showApiError: vi.fn(),
 }));
 
-// GeneralTab also renders these three settings sections; they are unrelated
-// to CRED-02 and each fetch their own backend state on mount (DB path, reset
-// counts, ...) -- stub them out so this file stays focused on the logo
-// upload behaviour and doesn't depend on their unrelated IPC surface.
+// GeneralTab also renders these three settings sections; they fetch their own
+// backend state on mount (DB path, reset counts, ...) -- stub them out so this
+// file doesn't depend on their unrelated IPC surface. The BackupSection stub
+// renders a marker: the privacy section has to sit right before it (D-15).
 vi.mock('@/components/settings/BackupSection', () => ({
-  BackupSection: () => null,
+  BackupSection: () => <div data-testid="backup-section" />,
 }));
 vi.mock('@/components/settings/DatabasePathSection', () => ({
   DatabasePathSection: () => null,
@@ -47,6 +47,17 @@ vi.mock('@/components/settings/DatabasePathSection', () => ({
 vi.mock('@/components/settings/FactoryResetSection', () => ({
   FactoryResetSection: () => null,
 }));
+
+// REL-04: Wortlaut aus 13-UI-SPEC.md (S2), Änderungen nur nach Rückfrage.
+// Ein Eintrag je Block; zwischen Blöcken liefert textContent kein Leerzeichen.
+const DATENSCHUTZ_SOLL = [
+  'Datenschutz',
+  'Du verwaltest in BandCal Daten anderer Personen. Diese Dienste sind daran beteiligt:',
+  'E-Mail: Einladungen und Absagen gehen über deinen Mailserver. Die Kalenderdatei darin enthält Namen und E-Mail-Adressen der eingeladenen Mitglieder außer Managern, bei Absagen auch früher eingeladener. Die Empfänger können sich also gegenseitig sehen. Der eingestellte Absender steht als Organisator darin, und der Mailserver sieht den Namen deines Rechners.',
+  'iCloud-Kalender: Verbindest du iCloud (oder einen anderen CalDAV-Server), überträgt BandCal dorthin Titel, Typ, Status, Ort, Beschreibung, Zeiten und Teilnehmernamen deiner Termine, auch die Namen von Managern und inaktiven Mitgliedern. Sperrtermine erscheinen dort mit Initialen.',
+  'Kalender-Feeds: Die Kalender deiner Mitglieder ruft BandCal direkt bei deren Anbietern ab.',
+  'Fehlt auf dem Rechner die Komponente WebView2, lädt der Installer sie von Microsoft. BandCal selbst enthält keine Nutzungsanalyse und keinen automatischen Updater.',
+].join('');
 
 function uploadFile(bytes: number) {
   const input = document.querySelector('input[type="file"]') as HTMLInputElement;
@@ -78,5 +89,31 @@ describe('GeneralTab', () => {
     uploadFile(1024);
 
     expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('zeigt den Abschnitt Datenschutz wortgleich vor der Datenbank-Sicherung', () => {
+    const { container } = render(<GeneralTab settings={mockSettings} refresh={vi.fn()} />);
+    const view = within(container);
+
+    const heading = view.queryByRole('heading', { name: 'Datenschutz' });
+    expect(heading).not.toBeNull();
+    const section = heading!.closest('section')!;
+    expect(section.textContent!.replace(/\s+/g, ' ').trim()).toBe(DATENSCHUTZ_SOLL);
+
+    const items = within(section).getAllByRole('listitem');
+    expect(items.map((li) => li.querySelector('span')?.textContent)).toEqual([
+      'E-Mail:',
+      'iCloud-Kalender:',
+      'Kalender-Feeds:',
+    ]);
+    expect(within(section).queryAllByRole('link')).toHaveLength(0);
+    expect(within(section).queryAllByRole('button')).toHaveLength(0);
+
+    const eventTypes = view.getByRole('heading', { name: 'Termin-Typen' });
+    const backup = view.getByTestId('backup-section');
+    expect(
+      eventTypes.compareDocumentPosition(heading!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(section.compareDocumentPosition(backup)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 });
