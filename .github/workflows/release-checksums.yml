@@ -1,0 +1,40 @@
+name: Release checksums
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag of the (draft) release'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # Installers are built locally, not by this workflow. It downloads them from
+  # the release and attaches SHA256SUMS.txt. The checksums show that a file is
+  # unchanged since it was uploaded, not who built it.
+  checksums:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      # The free-text input reaches the shell only through the environment.
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }} # required without a checkout
+    steps:
+      - run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::invalid tag"; exit 1; }
+          mkdir assets
+          gh release download "$TAG" --dir assets --pattern '*.msi' --pattern '*-setup.exe'
+          cd assets
+          shopt -s nullglob
+          msi=(*.msi); exe=(*-setup.exe)
+          [[ ${#msi[@]} -eq 1 && ${#exe[@]} -eq 1 ]] || { echo "::error::expected one MSI and one setup.exe"; exit 1; }
+          sha256sum -- "${msi[0]}" "${exe[0]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
