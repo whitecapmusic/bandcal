@@ -122,10 +122,12 @@ cd bandcal/src-tauri && cargo test
 By default, BandCal keeps its database on your computer; you can move it, including to a
 network drive. It sends data or contacts servers as follows:
 
-- **Your mail server:** invitations contain the names and email addresses of all invited
-  active members except managers, so recipients can see each other. Cancellations also
-  name people invited earlier, even if since removed or deactivated. The sender is listed
-  as organizer, and the mail server sees your computer name.
+- **Your mail server:** invitations and cancellations contain the event's title, location,
+  description and times; cancellations also include the reason, if you enter one. Invitations
+  contain the names and email addresses of all invited active members except managers, so
+  recipients can see each other. Cancellations also name people invited earlier, even if
+  since removed or deactivated. The sender is listed as organizer, and the mail server sees
+  your computer name.
 - **Your CalDAV/iCloud server:** title, type, status, location, description, times and
   participant names (including managers and inactive members); for blockers, initials and times.
 - **Feed providers:** member calendar feeds are fetched directly from their providers.

@@ -228,10 +228,12 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
           <ul className="list-disc space-y-2 pl-4">
             <li>
               <span className="font-semibold">E-Mail:</span> Einladungen und Absagen gehen über
-              deinen Mailserver. Die Kalenderdatei darin enthält Namen und E-Mail-Adressen der
-              eingeladenen Mitglieder außer Managern, bei Absagen auch früher eingeladener. Die
-              Empfänger können sich also gegenseitig sehen. Der eingestellte Absender steht als
-              Organisator darin, und der Mailserver sieht den Namen deines Rechners.
+              deinen Mailserver. Sie enthalten Titel, Ort, Beschreibung und Zeiten des Termins, bei
+              Absagen auch den angegebenen Grund. Die Kalenderdatei darin enthält Namen und
+              E-Mail-Adressen der eingeladenen Mitglieder außer Managern, bei Absagen auch früher
+              eingeladener. Die Empfänger können sich also gegenseitig sehen. Der eingestellte
+              Absender steht als Organisator darin, und der Mailserver sieht den Namen deines
+              Rechners.
             </li>
             <li>
               <span className="font-semibold">iCloud-Kalender:</span> Verbindest du iCloud (oder

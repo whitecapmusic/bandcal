@@ -53,7 +53,7 @@ vi.mock('@/components/settings/FactoryResetSection', () => ({
 const DATENSCHUTZ_SOLL = [
   'Datenschutz',
   'Du verwaltest in BandCal Daten anderer Personen. Diese Dienste sind daran beteiligt:',
-  'E-Mail: Einladungen und Absagen gehen über deinen Mailserver. Die Kalenderdatei darin enthält Namen und E-Mail-Adressen der eingeladenen Mitglieder außer Managern, bei Absagen auch früher eingeladener. Die Empfänger können sich also gegenseitig sehen. Der eingestellte Absender steht als Organisator darin, und der Mailserver sieht den Namen deines Rechners.',
+  'E-Mail: Einladungen und Absagen gehen über deinen Mailserver. Sie enthalten Titel, Ort, Beschreibung und Zeiten des Termins, bei Absagen auch den angegebenen Grund. Die Kalenderdatei darin enthält Namen und E-Mail-Adressen der eingeladenen Mitglieder außer Managern, bei Absagen auch früher eingeladener. Die Empfänger können sich also gegenseitig sehen. Der eingestellte Absender steht als Organisator darin, und der Mailserver sieht den Namen deines Rechners.',
   'iCloud-Kalender: Verbindest du iCloud (oder einen anderen CalDAV-Server), überträgt BandCal dorthin Titel, Typ, Status, Ort, Beschreibung, Zeiten und Teilnehmernamen deiner Termine, auch die Namen von Managern und inaktiven Mitgliedern. Sperrtermine erscheinen dort mit Initialen.',
   'Kalender-Feeds: Die Kalender deiner Mitglieder ruft BandCal direkt bei deren Anbietern ab.',
   'Fehlt auf dem Rechner die Komponente WebView2, lädt der Installer sie von Microsoft. BandCal selbst enthält keine Nutzungsanalyse und keinen automatischen Updater.',
