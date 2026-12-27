@@ -115,8 +115,8 @@ async function measureMonthSwitches(): Promise<SwitchSample[]> {
   }
   lastDom = {
     listGroups: document.querySelectorAll('[data-date]').length,
-    dayCells: document.querySelectorAll('div[role="button"][aria-label]').length,
-    bars: document.querySelectorAll('div[role="button"][title]').length,
+    dayCells: document.querySelectorAll('[role="gridcell"][aria-label]').length,
+    bars: document.querySelectorAll('[role="gridcell"] [role="button"][title]').length,
   };
   return samples;
 }
@@ -300,6 +300,7 @@ describe('BlockerCalendar Randfaelle (PERF-03)', () => {
         bandEvents={[]}
         memberColorMap={{ 1: '#123456' }}
         visibleMembers={new Set([1])}
+        members={[{ id: 1, name: 'Mitglied 1' }]}
         currentMonth={month}
         onPrevMonth={() => {}}
         onNextMonth={() => {}}
@@ -310,7 +311,8 @@ describe('BlockerCalendar Randfaelle (PERF-03)', () => {
     );
   }
 
-  const cellLabel = (d: Date) => format(d, 'EEEE, d. MMMM yyyy', { locale: de });
+  // Das Label geht nach dem Datum weiter (frei/belegt), deshalb nur der Zeilenanfang.
+  const cellLabel = (d: Date) => new RegExp(`^${format(d, 'EEEE, d. MMMM yyyy', { locale: de })}`);
 
   it.each([
     ['Januar', new Date(2026, 0, 15)],
@@ -328,8 +330,8 @@ describe('BlockerCalendar Randfaelle (PERF-03)', () => {
   it('zero blockers renders all day cells without bars', () => {
     renderCalendar([], new Date(2026, 5, 15));
     // Juni 2026: Mo 1.6. bis So 5.7. = 35 Zellen
-    expect(document.querySelectorAll('div[role="button"][aria-label]')).toHaveLength(35);
-    expect(document.querySelectorAll('div[role="button"][title]')).toHaveLength(0);
+    expect(document.querySelectorAll('[role="gridcell"][aria-label]')).toHaveLength(35);
+    expect(document.querySelectorAll('[role="gridcell"] [role="button"][title]')).toHaveLength(0);
   });
 
   it('multi-day blocker fills every day of its range exactly once, hidden members excluded', () => {

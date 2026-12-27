@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   startOfMonth,
   endOfMonth,
@@ -191,6 +191,56 @@ export function BlockerCalendar({
     );
   }, [allDays, memberNames, blockersForDay, hiddenBlockersForDay, bandEventsByDay]);
 
+  // D-16: ein Tab-Stopp. Gemerkt wird die Zelle samt Monat, sonst bliebe er nach einem
+  // Monatswechsel auf einem Nachbartag hängen.
+  const monthKey = format(currentMonth, 'yyyy-MM');
+  const [activeCell, setActiveCell] = useState<{ month: string; day: string } | null>(null);
+  const today = new Date();
+  const tabStopKey =
+    activeCell?.month === monthKey && dayLabels.has(activeCell.day)
+      ? activeCell.day
+      : format(isSameMonth(today, currentMonth) ? today : startOfMonth(currentMonth), 'yyyy-MM-dd');
+  const cellRefs = useRef(new Map<string, HTMLDivElement>());
+
+  function handleCellKeyDown(e: KeyboardEvent<HTMLDivElement>, day: Date) {
+    // Tasten auf einem Streifen gehören dem Streifen.
+    if (e.target !== e.currentTarget) return;
+    const index = allDays.indexOf(day);
+    const weekStart = index - (index % 7);
+    let next: number;
+    switch (e.key) {
+      case 'Enter':
+      case ' ':
+        e.preventDefault();
+        onDayClick(day);
+        return;
+      case 'ArrowLeft':
+        next = index - 1;
+        break;
+      case 'ArrowRight':
+        next = index + 1;
+        break;
+      case 'ArrowUp':
+        next = index - 7;
+        break;
+      case 'ArrowDown':
+        next = index + 7;
+        break;
+      case 'Home':
+        next = weekStart;
+        break;
+      case 'End':
+        next = weekStart + 6;
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    // Am Rand bleibt der Fokus stehen, der Monat wechselt nicht.
+    const target = allDays[next];
+    if (target) cellRefs.current.get(format(target, 'yyyy-MM-dd'))?.focus();
+  }
+
   return (
     <div className={cn('flex flex-col h-full', className)}>
       {/* Month navigation */}
@@ -263,18 +313,23 @@ export function BlockerCalendar({
                 return (
                   <div
                     key={day.toISOString()}
+                    ref={(el) => {
+                      if (el) cellRefs.current.set(dayKey, el);
+                      else cellRefs.current.delete(dayKey);
+                    }}
                     role="gridcell"
-                    tabIndex={0}
+                    tabIndex={dayKey === tabStopKey ? 0 : -1}
                     aria-label={dayLabels.get(dayKey)}
                     onClick={() => onDayClick(day)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onDayClick(day);
+                    onFocus={(e) => {
+                      if (e.target === e.currentTarget) {
+                        setActiveCell({ month: monthKey, day: dayKey });
                       }
                     }}
+                    onKeyDown={(e) => handleCellKeyDown(e, day)}
                     className={cn(
                       'border-b border-r border-border p-0.5 cursor-pointer',
+                      'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground',
                       'hover:bg-accent/10 transition-colors',
                       'flex flex-col gap-px overflow-hidden',
                       !isCurrentMonth && 'bg-muted/20',

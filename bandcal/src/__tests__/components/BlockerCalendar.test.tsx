@@ -1,9 +1,11 @@
 /**
- * Sperrkalender als Grid: Ansagen je Tag (D-16, D-21) und Sperr-Streifen (D-17).
+ * Sperrkalender als Grid: Ansagen je Tag (D-16, D-21), Sperr-Streifen (D-17) und Tastatur.
  */
-import type { ComponentProps } from 'react';
+import { useState, type ComponentProps } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { addMonths, subMonths } from 'date-fns';
 import { BlockerCalendar } from '@/components/blockers/BlockerCalendar';
 import type { BandEvent, Blocker } from '@/lib/api';
 
@@ -210,5 +212,172 @@ describe('BlockerCalendar Rollen', () => {
     }
     // Die Monatsnavigation liegt außerhalb
     expect(within(grid).queryByRole('button', { name: 'Nächster Monat' })).toBeNull();
+  });
+});
+
+/** Alle Zellen, die in der Tab-Reihenfolge stehen. */
+function tabStops(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>('[role="gridcell"][tabindex="0"]')];
+}
+
+function expectTabStop(date: string) {
+  expect(tabStops()).toEqual([cell(date)]);
+}
+
+/** Kalender mit echtem Monatswechsel, davor und danach je ein fokussierbarer Nachbar. */
+function Host(props: Partial<ComponentProps<typeof BlockerCalendar>>) {
+  const [month, setMonth] = useState(new Date(2026, 5, 1));
+  return (
+    <>
+      {calendar({
+        currentMonth: month,
+        onPrevMonth: () => setMonth((m) => subMonths(m, 1)),
+        onNextMonth: () => setMonth((m) => addMonths(m, 1)),
+        onToday: () => setMonth(new Date()),
+        ...props,
+      })}
+      <button type="button">danach</button>
+    </>
+  );
+}
+
+describe('BlockerCalendar Tab-Stopp', () => {
+  it('liegt auf heute, wenn heute im angezeigten Monat ist', () => {
+    render(calendar());
+    expectTabStop(JUNE_15);
+  });
+
+  it('liegt sonst auf dem Ersten, auch wenn heute als Nachbartag sichtbar wäre', () => {
+    vi.setSystemTime(new Date('2026-06-30T12:00:00'));
+    render(calendar({ currentMonth: new Date(2026, 6, 1) }));
+    expectTabStop('Mittwoch, 1. Juli 2026');
+  });
+
+  it('wandert mit dem Klick auf einen Tag, nicht mit dem Klick auf einen Streifen', async () => {
+    const user = userEvent.setup();
+    render(calendar({ blockers: [blocker(1)] }));
+    await user.click(cell('Donnerstag, 18. Juni 2026'));
+    expectTabStop('Donnerstag, 18. Juni 2026');
+    await user.click(screen.getByTitle('Urlaub'));
+    expectTabStop('Donnerstag, 18. Juni 2026');
+  });
+
+  it('bleibt nach dem Monatswechsel genau einmal, der Fokus bleibt auf dem Knopf', async () => {
+    const user = userEvent.setup();
+    render(<Host />);
+    // Der 30. Juni ist im Juli noch als Nachbartag sichtbar.
+    await user.click(cell('Dienstag, 30. Juni 2026'));
+    const next = screen.getByRole('button', { name: 'Nächster Monat' });
+    await user.click(next);
+    expect(next).toHaveFocus();
+    expectTabStop('Mittwoch, 1. Juli 2026');
+    await user.click(screen.getByRole('button', { name: 'Vorheriger Monat' }));
+    await user.click(screen.getByRole('button', { name: 'Vorheriger Monat' }));
+    expectTabStop('Freitag, 1. Mai 2026');
+  });
+});
+
+describe('BlockerCalendar Tasten', () => {
+  it('geht mit den Pfeilen tage- und wochenweise, mit Pos1 und Ende an die Wochenränder', async () => {
+    const user = userEvent.setup();
+    render(calendar());
+    cell(JUNE_15).focus();
+    const steps: [string, string][] = [
+      ['{ArrowRight}', 'Dienstag, 16. Juni 2026'],
+      ['{ArrowDown}', 'Dienstag, 23. Juni 2026'],
+      ['{ArrowLeft}', 'Montag, 22. Juni 2026'],
+      ['{ArrowUp}', JUNE_15],
+      ['{ArrowRight}{ArrowRight}', 'Mittwoch, 17. Juni 2026'],
+      ['{Home}', JUNE_15],
+      ['{End}', 'Sonntag, 21. Juni 2026'],
+    ];
+    for (const [keys, date] of steps) {
+      await user.keyboard(keys);
+      expect(cell(date)).toHaveFocus();
+      expectTabStop(date);
+    }
+  });
+
+  it('tut am ersten und letzten sichtbaren Tag nichts und wechselt den Monat nicht', async () => {
+    const user = userEvent.setup();
+    const onPrevMonth = vi.fn();
+    const onNextMonth = vi.fn();
+    render(calendar({ onPrevMonth, onNextMonth }));
+    const first = 'Montag, 1. Juni 2026';
+    const last = 'Sonntag, 5. Juli 2026';
+
+    cell(first).focus();
+    for (const key of ['{ArrowLeft}', '{ArrowUp}']) {
+      await user.keyboard(key);
+      expect(cell(first)).toHaveFocus();
+    }
+    cell(last).focus();
+    for (const key of ['{ArrowRight}', '{ArrowDown}']) {
+      await user.keyboard(key);
+      expect(cell(last)).toHaveFocus();
+    }
+    expect(onPrevMonth).toHaveBeenCalledTimes(0);
+    expect(onNextMonth).toHaveBeenCalledTimes(0);
+  });
+
+  it('erreicht die Tage des Nachbarmonats', async () => {
+    const user = userEvent.setup();
+    render(calendar());
+    cell('Dienstag, 30. Juni 2026').focus();
+    await user.keyboard('{ArrowRight}');
+    expect(cell('Mittwoch, 1. Juli 2026')).toHaveFocus();
+    expectTabStop('Mittwoch, 1. Juli 2026');
+  });
+
+  it('verhindert das Scrollen bei behandelten Tasten, lässt andere durch', () => {
+    render(calendar());
+    const day = cell(JUNE_15);
+    day.focus();
+    for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'Enter', ' ']) {
+      // false heißt: preventDefault wurde gerufen
+      expect(fireEvent.keyDown(day, { key })).toBe(false);
+    }
+    expect(fireEvent.keyDown(day, { key: 'a' })).toBe(true);
+  });
+
+  it.each([
+    ['freiem', 'Dienstag, 16. Juni 2026', 16],
+    ['belegtem', JUNE_15, 15],
+  ])('meldet mit Enter und Leertaste auf %s Tag den Tag', async (_name, date, dayOfMonth) => {
+    const user = userEvent.setup();
+    const onDayClick = vi.fn();
+    const onBlockerClick = vi.fn();
+    render(calendar({ blockers: [blocker(1)], onDayClick, onBlockerClick }));
+    cell(date).focus();
+    for (const key of ['{Enter}', ' ']) {
+      onDayClick.mockClear();
+      await user.keyboard(key);
+      expect(onDayClick).toHaveBeenCalledTimes(1);
+      expect(onDayClick).toHaveBeenCalledWith(new Date(2026, 5, dayOfMonth));
+    }
+    expect(onBlockerClick).toHaveBeenCalledTimes(0);
+  });
+
+  it('lässt Tasten auf einem Streifen beim Streifen', () => {
+    const onDayClick = vi.fn();
+    const onBlockerClick = vi.fn();
+    render(calendar({ blockers: [blocker(1)], onDayClick, onBlockerClick }));
+    const strip = screen.getByTitle('Urlaub');
+    strip.focus();
+    fireEvent.keyDown(strip, { key: 'ArrowRight' });
+    expect(strip).toHaveFocus();
+    fireEvent.keyDown(strip, { key: 'Enter' });
+    expect(onBlockerClick).toHaveBeenCalledTimes(1);
+    expect(onDayClick).toHaveBeenCalledTimes(0);
+  });
+
+  it('führt mit Tab aus dem Grid heraus, nicht auf einen Streifen', async () => {
+    const user = userEvent.setup();
+    render(<Host blockers={[blocker(1)]} />);
+    cell(JUNE_15).focus();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'danach' })).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(cell(JUNE_15)).toHaveFocus();
   });
 });
