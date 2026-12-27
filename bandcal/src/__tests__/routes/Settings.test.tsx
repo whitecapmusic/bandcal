@@ -145,7 +145,7 @@ describe('Einstellungen: Nachladen', () => {
     );
     finishSync();
     finishSync();
-    // Je Sync eine Anfrage der Seite; der Context wird hier nicht beobachtet.
+    // Je Sync eine Anfrage: Die Seite lädt über den Context, AppShell fehlt hier.
     expect(answers).toHaveLength(2);
 
     await act(() => Promise.resolve(answers[1]({ ...db, smtp_port: 2525 })));
