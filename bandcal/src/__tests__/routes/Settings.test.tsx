@@ -7,6 +7,7 @@ import SettingsPage from '@/routes/Settings';
 import { showApiError } from '@/lib/errors';
 import { toast } from 'sonner';
 import { SettingsProvider } from '@/hooks/useSettings';
+import AppShell from '@/components/layout/AppShell';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { SettingKey, Settings } from '@/lib/api';
 import { settingsPatchFor } from '@/lib/settingsPatch';
@@ -16,7 +17,9 @@ import { settingsPatchFor } from '@/lib/settingsPatch';
 
 const sync = vi.hoisted(() => ({ running: false, listeners: new Set<() => void>() }));
 vi.mock('@/hooks/useSyncState', () => ({
+  SyncProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   useSyncState: () => ({
+    triggerFullSync: vi.fn(),
     isSyncing: useSyncExternalStore(
       (listener) => {
         sync.listeners.add(listener);
@@ -40,9 +43,15 @@ vi.mock('@/lib/api', async (importOriginal) => {
       saveSmtpServer: (...args: unknown[]) => mockSaveSmtpServer(...args) as Promise<unknown>,
       updateSetting: (...args: unknown[]) => mockUpdateSetting(...args) as Promise<unknown>,
       getBandLogo: () => Promise.resolve(null),
+      getStartupStatus: () => Promise.reject(new Error('nicht verfügbar')),
     },
   };
 });
+// Für die Läufe mit AppShell: nur, was mit dem Nachladen nichts zu tun hat.
+vi.mock('@/components/layout/Sidebar', () => ({ default: () => null }));
+vi.mock('@/components/layout/Header', () => ({ default: () => null }));
+vi.mock('@/components/ui/sonner', () => ({ Toaster: () => null }));
+vi.mock('@/components/icloud/IcloudTransferDialog', () => ({ IcloudTransferDialog: () => null }));
 vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() },
@@ -59,20 +68,20 @@ function finishSync() {
   }
 }
 
-function renderPage(tab?: string) {
-  const router = createMemoryRouter([{ path: '/settings', element: <SettingsPage /> }], {
-    initialEntries: [{ pathname: '/settings', state: tab ? { tab } : null }],
-  });
-  render(
-    <SettingsProvider>
-      <RouterProvider router={router} />
-    </SettingsProvider>,
+/** `shell`: unter dem echten AppShell, der nach einem Sync nachlädt und den Provider mitbringt. */
+function renderPage(tab?: string, shell = false) {
+  const page = { path: '/settings', element: <SettingsPage /> };
+  const router = createMemoryRouter(
+    shell ? [{ path: '/', element: <AppShell />, children: [page] }] : [page],
+    { initialEntries: [{ pathname: '/settings', state: tab ? { tab } : null }] },
   );
+  const app = <RouterProvider router={router} />;
+  render(shell ? app : <SettingsProvider>{app}</SettingsProvider>);
   return router;
 }
 
-async function mount(tab?: string) {
-  const router = renderPage(tab);
+async function mount(tab?: string, shell = false) {
+  const router = renderPage(tab, shell);
   await screen.findByRole('tab', { name: 'E-Mail' });
   await waitFor(() => expect(screen.queryByText('Lade Einstellungen...')).not.toBeInTheDocument());
   return router;
@@ -98,8 +107,31 @@ describe('Einstellungen: Nachladen', () => {
     expect(selected('iCloud')).toBe(true);
   });
 
+  it('ein Sync-Ende holt die Einstellungen genau einmal', async () => {
+    await mount('email', true);
+    mockGetSettings.mockClear();
+
+    finishSync();
+    await act(() => Promise.resolve());
+
+    expect(mockGetSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('nach einem Sync zählt die eine Anfrage, keine zweite macht daraus einen Ladefehler', async () => {
+    await mount('email', true);
+    mockGetSettings
+      .mockImplementationOnce(() => Promise.resolve({ ...db, smtp_port: 2525 }))
+      .mockRejectedValue('Datei nicht erreichbar');
+
+    finishSync();
+
+    await waitFor(() => expect(screen.getByLabelText('Port')).toHaveValue(2525));
+    expect(screen.queryByText('Datei nicht erreichbar')).not.toBeInTheDocument();
+    expect(showApiError).not.toHaveBeenCalled();
+  });
+
   it('lädt nach einem Sync neu und zeigt den Hinweis ohne Verlassen der Seite', async () => {
-    await mount('email');
+    await mount('email', true);
     const box = () => screen.queryByRole('group', { name: 'Server noch nicht bestätigt' });
     expect(box()).not.toBeInTheDocument();
 
@@ -109,7 +141,7 @@ describe('Einstellungen: Nachladen', () => {
   });
 
   it('gescheitertes Nachladen lässt Reiter, Eingabe und Stand stehen', async () => {
-    await mount('email');
+    await mount('email', true);
     const host = screen.getByLabelText('SMTP-Host');
     act(() => host.focus());
     fireEvent.change(host, { target: { value: 'getippt.example' } });
@@ -124,7 +156,7 @@ describe('Einstellungen: Nachladen', () => {
   });
 
   it('gelungenes Nachladen ersetzt die ungespeicherte Eingabe nicht', async () => {
-    await mount('email');
+    await mount('email', true);
     const host = screen.getByLabelText('SMTP-Host');
     act(() => host.focus());
     fireEvent.change(host, { target: { value: 'getippt.example' } });
@@ -138,14 +170,14 @@ describe('Einstellungen: Nachladen', () => {
   });
 
   it('die ältere Antwort, die zuletzt kommt, zählt nicht', async () => {
-    await mount('email');
+    await mount('email', true);
     const answers: ((s: Settings) => void)[] = [];
     mockGetSettings.mockImplementation(
       () => new Promise<Settings>((resolve) => answers.push(resolve)),
     );
     finishSync();
     finishSync();
-    // Je Sync eine Anfrage: Die Seite lädt über den Context, AppShell fehlt hier.
+    // Je Sync eine Anfrage, sie kommt von AppShell.
     expect(answers).toHaveLength(2);
 
     await act(() => Promise.resolve(answers[1]({ ...db, smtp_port: 2525 })));
@@ -450,7 +482,7 @@ describe('Einstellungen: Speichern und Reiterwechsel', () => {
 
   it('ein Nachladen überschreibt die gescheiterte Eingabe im Benutzernamen nicht', async () => {
     const user = userEvent.setup();
-    await mount('email');
+    await mount('email', true);
     mockUpdateSetting.mockRejectedValueOnce('Datenbank gesperrt');
     await enter(user, 'Benutzername', 'bbb@band.example');
     await user.tab();
