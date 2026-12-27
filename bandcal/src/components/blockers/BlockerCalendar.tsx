@@ -15,7 +15,7 @@ import {
 } from 'date-fns';
 import { de } from 'date-fns/locale';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { type Blocker, type BandEvent, EVENT_TYPE_COLORS } from '@/lib/api';
+import { type Blocker, type BandEvent, type Member, EVENT_TYPE_COLORS } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { parseLocalISO } from '@/lib/dates';
 
@@ -24,6 +24,8 @@ interface BlockerCalendarProps {
   bandEvents: BandEvent[];
   memberColorMap: Record<number, string>;
   visibleMembers: Set<number>;
+  /** Die aktiven Mitglieder: Namen für die Ansagen; wer hier, aber nicht in visibleMembers steht, ist ausgeblendet. */
+  members?: Pick<Member, 'id' | 'name'>[];
   currentMonth: Date;
   onPrevMonth: () => void;
   onNextMonth: () => void;
@@ -34,6 +36,9 @@ interface BlockerCalendarProps {
 }
 
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+
+// Feste Identität, damit die useMemo-Abhängigkeiten ohne Prop stabil bleiben.
+const NO_MEMBERS: Pick<Member, 'id' | 'name'>[] = [];
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -101,6 +106,7 @@ export function BlockerCalendar({
   bandEvents,
   memberColorMap,
   visibleMembers,
+  members = NO_MEMBERS,
   currentMonth,
   onPrevMonth,
   onNextMonth,
@@ -127,6 +133,17 @@ export function BlockerCalendar({
     [parsedBlockers, visibleMembers, allDays],
   );
 
+  // D-21: Ausgeblendete werden nicht gezeichnet, aber weiter angesagt.
+  const hiddenMembers = useMemo(
+    () => new Set(members.filter((m) => !visibleMembers.has(m.id)).map((m) => m.id)),
+    [members, visibleMembers],
+  );
+  const hiddenBlockersForDay = useMemo(
+    () => buildBlockersForRange(parsedBlockers, hiddenMembers, allDays),
+    [parsedBlockers, hiddenMembers, allDays],
+  );
+  const memberNames = useMemo(() => new Map(members.map((m) => [m.id, m.name])), [members]);
+
   // Pre-group band events by yyyy-MM-dd so the per-cell render does not run
   // an O(n) filter over the full event list 42x per render (~6 weeks * 7 days).
   const bandEventsByDay = useMemo(() => {
@@ -148,6 +165,32 @@ export function BlockerCalendar({
     return map;
   }, [bandEvents]);
 
+  // Ein Label je Tag. Es ersetzt den Zellinhalt, deshalb stehen auch die Terminnamen darin.
+  const dayLabels = useMemo(() => {
+    const namesOf = (entries: ParsedBlocker[]) =>
+      [...new Set(entries.map((entry) => entry.blocker.member_id))]
+        .map((id) => memberNames.get(id) ?? 'Unbekannt')
+        .join(', ');
+
+    return new Map(
+      allDays.map((day) => {
+        const key = format(day, 'yyyy-MM-dd');
+        let label = format(day, 'EEEE, d. MMMM yyyy', { locale: de });
+        // Ohne bekannte Mitglieder wäre „frei“ geraten.
+        if (memberNames.size > 0) {
+          const shown = namesOf(blockersForDay.get(key) ?? []);
+          const hidden = namesOf(hiddenBlockersForDay.get(key) ?? []);
+          if (shown) label += `, belegt: ${shown}`;
+          else label += hidden ? ', keine sichtbare Sperre' : ', frei';
+          if (hidden) label += `; ausgeblendet und gesperrt: ${hidden}`;
+        }
+        const titles = bandEventsByDay.get(key)?.map((e) => e.title);
+        if (titles) label += `; Termine: ${titles.join(', ')}`;
+        return [key, label];
+      }),
+    );
+  }, [allDays, memberNames, blockersForDay, hiddenBlockersForDay, bandEventsByDay]);
+
   return (
     <div className={cn('flex flex-col h-full', className)}>
       {/* Month navigation */}
@@ -155,7 +198,7 @@ export function BlockerCalendar({
         <button
           type="button"
           onClick={onPrevMonth}
-          className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+          className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
           aria-label="Vorheriger Monat"
         >
           <ChevronLeft size={16} />
@@ -168,7 +211,7 @@ export function BlockerCalendar({
           <button
             type="button"
             onClick={onToday}
-            className="px-2 py-0.5 text-xs rounded border border-border hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+            className="px-2 py-0.5 text-xs rounded border border-border hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
           >
             Heute
           </button>
@@ -177,135 +220,152 @@ export function BlockerCalendar({
         <button
           type="button"
           onClick={onNextMonth}
-          className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+          className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
           aria-label="Nächster Monat"
         >
           <ChevronRight size={16} />
         </button>
       </div>
 
-      {/* Weekday header */}
-      <div className="grid grid-cols-7 border-b border-border shrink-0">
-        {WEEKDAYS.map((wd) => (
-          <div key={wd} className="py-1.5 text-center text-xs font-medium text-muted-foreground">
-            {wd}
-          </div>
-        ))}
-      </div>
-
-      {/* Day grid */}
       <div
-        className="flex-1 grid min-h-0"
-        style={{ gridTemplateRows: `repeat(${weeks.length}, minmax(0, 1fr))` }}
+        role="grid"
+        aria-label={`Sperrkalender ${format(currentMonth, 'MMMM yyyy', { locale: de })}`}
+        className="flex-1 flex flex-col min-h-0"
       >
-        {weeks.map((week) => (
-          <div key={week[0].toISOString()} className="grid grid-cols-7">
-            {week.map((day) => {
-              const isCurrentMonth = isSameMonth(day, currentMonth);
-              const isTodayDay = isToday(day);
-              const dayKey = format(day, 'yyyy-MM-dd');
-              const dayBlockers = blockersForDay.get(dayKey) ?? [];
-              const dayBandEvents = bandEventsByDay.get(dayKey) ?? [];
+        {/* Weekday header */}
+        <div role="row" className="grid grid-cols-7 border-b border-border shrink-0">
+          {WEEKDAYS.map((wd) => (
+            <div
+              key={wd}
+              role="columnheader"
+              className="py-1.5 text-center text-xs font-medium text-muted-foreground"
+            >
+              {wd}
+            </div>
+          ))}
+        </div>
 
-              return (
-                <div
-                  key={day.toISOString()}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={format(day, 'EEEE, d. MMMM yyyy', { locale: de })}
-                  onClick={() => onDayClick(day)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onDayClick(day);
-                    }
-                  }}
-                  className={cn(
-                    'border-b border-r border-border p-0.5 cursor-pointer',
-                    'hover:bg-accent/10 transition-colors',
-                    'flex flex-col gap-px overflow-hidden',
-                    !isCurrentMonth && 'bg-muted/20',
-                  )}
-                >
-                  {/* Day number */}
-                  <div className="flex items-center justify-center w-full mb-0.5 shrink-0">
-                    <span
-                      className={cn(
-                        'text-xs font-medium w-5 h-5 flex items-center justify-center rounded-full leading-none',
-                        !isCurrentMonth && 'text-muted-foreground/30',
-                        isCurrentMonth && !isTodayDay && 'text-foreground',
-                        isTodayDay &&
-                          'bg-primary text-primary-foreground ring-1 ring-primary ring-offset-1',
-                      )}
-                    >
-                      {format(day, 'd')}
-                    </span>
-                  </div>
+        {/* Day grid */}
+        <div
+          role="rowgroup"
+          className="flex-1 grid min-h-0"
+          style={{ gridTemplateRows: `repeat(${weeks.length}, minmax(0, 1fr))` }}
+        >
+          {weeks.map((week) => (
+            <div key={week[0].toISOString()} role="row" className="grid grid-cols-7">
+              {week.map((day) => {
+                const isCurrentMonth = isSameMonth(day, currentMonth);
+                const isTodayDay = isToday(day);
+                const dayKey = format(day, 'yyyy-MM-dd');
+                const dayBlockers = blockersForDay.get(dayKey) ?? [];
+                const dayBandEvents = bandEventsByDay.get(dayKey) ?? [];
 
-                  {/* Band events — dezente text labels */}
-                  {dayBandEvents.slice(0, 2).map((event) => (
-                    <div
-                      key={event.id}
-                      className="text-[9px] leading-tight truncate px-0.5 opacity-60"
-                      style={{ color: EVENT_TYPE_COLORS[event.event_type] }}
-                      title={`${event.event_type}: ${event.title}`}
-                    >
-                      {event.title}
+                return (
+                  <div
+                    key={day.toISOString()}
+                    role="gridcell"
+                    tabIndex={0}
+                    aria-label={dayLabels.get(dayKey)}
+                    onClick={() => onDayClick(day)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onDayClick(day);
+                      }
+                    }}
+                    className={cn(
+                      'border-b border-r border-border p-0.5 cursor-pointer',
+                      'hover:bg-accent/10 transition-colors',
+                      'flex flex-col gap-px overflow-hidden',
+                      !isCurrentMonth && 'bg-muted/20',
+                    )}
+                  >
+                    {/* Day number */}
+                    <div className="flex items-center justify-center w-full mb-0.5 shrink-0">
+                      <span
+                        className={cn(
+                          'text-xs font-medium w-5 h-5 flex items-center justify-center rounded-full leading-none',
+                          !isCurrentMonth && 'text-muted-foreground',
+                          isCurrentMonth && !isTodayDay && 'text-foreground',
+                          isTodayDay &&
+                            'bg-primary text-primary-foreground ring-1 ring-primary ring-offset-1',
+                        )}
+                      >
+                        {format(day, 'd')}
+                      </span>
                     </div>
-                  ))}
 
-                  {/* Blocker strips — Gantt-style */}
-                  <div className="flex flex-col gap-px flex-1 min-h-0">
-                    {dayBlockers.slice(0, 4).map(({ blocker, start, end }) => {
-                      const color = memberColorMap[blocker.member_id] ?? '#6B7280';
-                      const startsThisDay = isSameDay(start, day);
-                      const endsThisDay = isSameDay(end, day);
+                    {/* Band events — dezente text labels */}
+                    {dayBandEvents.slice(0, 2).map((event) => (
+                      <div
+                        key={event.id}
+                        className="text-[9px] leading-tight truncate px-0.5"
+                        style={{ color: EVENT_TYPE_COLORS[event.event_type] }}
+                        title={`${event.event_type}: ${event.title}`}
+                      >
+                        {event.title}
+                      </div>
+                    ))}
 
-                      return (
-                        <div
-                          key={blocker.id}
-                          role="button"
-                          tabIndex={0}
-                          className={cn(
-                            'h-2 cursor-pointer',
-                            'transition-opacity hover:opacity-100',
-                            startsThisDay && endsThisDay && 'rounded-full',
-                            startsThisDay && !endsThisDay && 'rounded-l-full',
-                            !startsThisDay && endsThisDay && 'rounded-r-full',
-                            // No rounded for middle days (full width continuation)
-                          )}
-                          style={{
-                            backgroundColor: color,
-                            opacity: 0.8,
-                            marginLeft: startsThisDay ? '2px' : '0px',
-                            marginRight: endsThisDay ? '2px' : '0px',
-                          }}
-                          title={`${blocker.title}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onBlockerClick(blocker, e.currentTarget as HTMLElement);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
+                    {/* Blocker strips — Gantt-style */}
+                    <div className="flex flex-col gap-px flex-1 min-h-0">
+                      {dayBlockers.slice(0, 4).map(({ blocker, start, end }) => {
+                        const color = memberColorMap[blocker.member_id] ?? '#6B7280';
+                        const startsThisDay = isSameDay(start, day);
+                        const endsThisDay = isSameDay(end, day);
+                        const memberName = memberNames.get(blocker.member_id) ?? 'Unbekannt';
+
+                        return (
+                          <div
+                            key={blocker.id}
+                            role="button"
+                            tabIndex={-1}
+                            aria-label={
+                              blocker.title
+                                ? `Sperre für ${memberName}: ${blocker.title}`
+                                : `Sperre für ${memberName}`
+                            }
+                            className={cn(
+                              'h-2 cursor-pointer',
+                              'transition-opacity hover:opacity-100',
+                              startsThisDay && endsThisDay && 'rounded-full',
+                              startsThisDay && !endsThisDay && 'rounded-l-full',
+                              !startsThisDay && endsThisDay && 'rounded-r-full',
+                              // No rounded for middle days (full width continuation)
+                            )}
+                            style={{
+                              backgroundColor: color,
+                              opacity: 0.8,
+                              marginLeft: startsThisDay ? '2px' : '0px',
+                              marginRight: endsThisDay ? '2px' : '0px',
+                            }}
+                            title={`${blocker.title}`}
+                            onClick={(e) => {
                               e.stopPropagation();
                               onBlockerClick(blocker, e.currentTarget as HTMLElement);
-                            }
-                          }}
-                        />
-                      );
-                    })}
-                    {dayBlockers.length > 4 && (
-                      <span className="text-[9px] text-muted-foreground px-0.5">
-                        +{dayBlockers.length - 4}
-                      </span>
-                    )}
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onBlockerClick(blocker, e.currentTarget as HTMLElement);
+                              }
+                            }}
+                          />
+                        );
+                      })}
+                      {dayBlockers.length > 4 && (
+                        <span className="text-[9px] text-muted-foreground px-0.5">
+                          +{dayBlockers.length - 4}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        ))}
+                );
+              })}
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );
