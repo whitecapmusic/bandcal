@@ -401,6 +401,41 @@ describe('Einstellungen: Speichern und Reiterwechsel', () => {
     expect(field('Bandname')).toHaveValue('Neue Band');
   });
 
+  // Ein fremder Wert ist der neue gespeicherte Stand, ersetzt die Eingabe aber nicht.
+  it('ein spät gelungenes Speichern überschreibt die gescheiterte Eingabe nicht', async () => {
+    const user = userEvent.setup();
+    const before = db.smtp_user;
+    await mount('email');
+    const finish = holdSave();
+    mockUpdateSetting.mockRejectedValueOnce('Datenbank gesperrt');
+    await enter(user, 'Benutzername', 'aaa@band.example');
+    await user.tab();
+    await enter(user, 'Benutzername', 'bbb@band.example');
+    await user.tab();
+    await finish();
+    expect(field('Benutzername')).toHaveValue('bbb@band.example');
+    expect(screen.getByText('Datenbank gesperrt')).toBeInTheDocument();
+
+    // Gespeichert ist jetzt AAA: Zurück auf den alten Namen ist eine Änderung.
+    await enter(user, 'Benutzername', before);
+    await user.tab();
+    expect(mockUpdateSetting).toHaveBeenLastCalledWith('smtp_user', before);
+  });
+
+  it('ein Nachladen überschreibt die gescheiterte Eingabe im Benutzernamen nicht', async () => {
+    const user = userEvent.setup();
+    await mount('email');
+    mockUpdateSetting.mockRejectedValueOnce('Datenbank gesperrt');
+    await enter(user, 'Benutzername', 'bbb@band.example');
+    await user.tab();
+    await screen.findByText('Datenbank gesperrt');
+
+    db = { ...db, smtp_user: 'fremd@band.example', smtp_port: 2525 };
+    finishSync();
+    await waitFor(() => expect(field('Port')).toHaveValue(2525));
+    expect(field('Benutzername')).toHaveValue('bbb@band.example');
+  });
+
   // Der Kontext kennt den Server erst nach dem Nachladen.
   it('ein anderes Speichern holt den alten SMTP-Host nicht zurück', async () => {
     const user = userEvent.setup();
@@ -523,5 +558,38 @@ describe('Einstellungen: Speicherfehler nach dem Reiterwechsel', () => {
     expect(toast.error).toHaveBeenCalledTimes(1);
     expect(vi.mocked(toast.error).mock.calls[0][0]).toContain(`${label} konnte nicht`);
     expect(vi.mocked(toast.error).mock.calls[0][0]).not.toContain('streng-geheim');
+  });
+});
+
+describe('Einstellungen: kurze Geheimnisse im Toast', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sync.running = false;
+    db = mockSettings;
+    mockGetSettings.mockImplementation(() => Promise.resolve({ ...db }));
+  });
+
+  // Unter vier Zeichen träfe das Ersetzen zufällige Stellen und verriete so den Wert.
+  it('bei weniger als vier Zeichen fehlt der Grund ganz', async () => {
+    const user = userEvent.setup();
+    await mount('email');
+    let fail = () => {};
+    mockUpdateSetting.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          // Tauri lehnt mit Text ab, nicht mit Error.
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          fail = () => reject('Schlüssel ab1 abgelehnt');
+        }),
+    );
+    await user.type(screen.getByLabelText('Passwort'), 'ab1');
+    await user.click(screen.getByRole('tab', { name: 'Allgemein' }));
+    await act(() => {
+      fail();
+      return Promise.resolve();
+    });
+    expect(toast.error).toHaveBeenCalledWith('Passwort konnte nicht gespeichert werden', {
+      duration: 10000,
+    });
   });
 });
