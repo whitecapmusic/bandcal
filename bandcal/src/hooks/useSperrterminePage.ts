@@ -9,7 +9,10 @@ export type ViewMode = 'calendar' | 'matrix';
 
 export interface UseSperrterminePageReturn {
   // Data
+  /** Nach Mitgliedsfilter und „Vergangene ein/aus“ gefiltert, nur für die Liste. */
   blockers: Blocker[];
+  /** Ungefiltert, für Matrix und Kalender: Listenfilter machen dort niemanden frei. */
+  allBlockers: Blocker[];
   bandEvents: BandEvent[];
   members: Member[];
   loading: boolean;
@@ -86,6 +89,7 @@ export interface UseSperrterminePageReturn {
 
 export function useSperrterminePage(): UseSperrterminePageReturn {
   const [blockers, setBlockers] = useState<Blocker[]>([]);
+  const [allBlockers, setAllBlockers] = useState<Blocker[]>([]);
   const [bandEvents, setBandEvents] = useState<BandEvent[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
@@ -141,8 +145,10 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const loadData = useCallback(async () => {
     const myGen = ++loadGenRef.current;
     try {
-      const [blockerList, eventList, memberList] = await Promise.all([
+      // Beide Sperrlisten im selben Ladevorgang, damit sie immer zum selben Stand gehören.
+      const [blockerList, allBlockerList, eventList, memberList] = await Promise.all([
         api.listBlockers(memberFilter ?? undefined, includePast),
+        api.listBlockers(undefined, true),
         api.listEvents(),
         api.listMembers(),
       ]);
@@ -157,6 +163,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       });
 
       setBlockers(blockerList);
+      setAllBlockers(allBlockerList);
       setBandEvents(eventList);
       setMembers(memberList);
       setMemberColorMap(colorMap);
@@ -282,8 +289,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   // Derived values
   const calendarBlockers = useMemo(
-    () => blockers.filter((b) => visibleMembers.has(b.member_id)),
-    [blockers, visibleMembers],
+    () => allBlockers.filter((b) => visibleMembers.has(b.member_id)),
+    [allBlockers, visibleMembers],
   );
 
   const activeMembers = useMemo(() => members.filter((m) => m.active === 1), [members]);
@@ -309,13 +316,11 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     [members],
   );
 
-  // Globaler Empty-State NUR, wenn keine Filter aktiv sind. Sonst würde ein
-  // Member-Filter ohne Treffer das gesamte Layout (inkl. Filter-Select) ausblenden
-  // und dem User keine Möglichkeit lassen, den Filter zurückzusetzen.
-  // Bei aktivem Filter zeigt BlockerList intern "Keine Sperrtermine gefunden."
-  // und behält den Filter-Header bedienbar.
-  const isEmpty =
-    !loading && blockers.length === 0 && memberFilter === null && includePast === false;
+  // Globaler Empty-State nur, wenn es gar keine Sperre gibt, auch keine vergangene.
+  // Er hängt an der vollständigen Liste: Ein Listenfilter ohne Treffer blendet so das
+  // Layout samt Filter-Select nicht aus, BlockerList zeigt dann intern
+  // "Keine Sperrtermine gefunden.".
+  const isEmpty = !loading && allBlockers.length === 0;
 
   const memberName = useCallback(
     (memberId: number): string => {
@@ -326,6 +331,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   return {
     blockers,
+    allBlockers,
     bandEvents,
     members,
     loading,
