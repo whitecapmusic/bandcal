@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { type KeyboardEvent, useMemo, useRef, useState } from 'react';
 import {
   startOfMonth,
   endOfMonth,
@@ -7,6 +7,7 @@ import {
   isWeekend,
   isToday,
   isSameDay,
+  isSameMonth,
   isBefore,
   isAfter,
   format,
@@ -16,11 +17,18 @@ import { type Blocker, type Member, parseTags } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { parseLocalISO } from '@/lib/dates';
 
+/** Drittes Argument von onBlockerClick, nur beim Öffnen per Tastatur (D-14). */
+export interface BlockerClickOptions {
+  keyboard: boolean;
+  /** alle Sperren des Tages, die geöffnete eingeschlossen */
+  siblings: Blocker[];
+}
+
 interface AvailabilityMatrixProps {
   members: Member[];
   blockers: Blocker[];
   currentMonth: Date;
-  onBlockerClick: (blocker: Blocker, anchorEl: HTMLElement) => void;
+  onBlockerClick: (blocker: Blocker, anchorEl: HTMLElement, opts?: BlockerClickOptions) => void;
   onDayClick: (date: Date, memberId: number) => void;
   roleFilter?: string;
   tagFilter?: string;
@@ -281,6 +289,77 @@ export function AvailabilityMatrix({
     [filteredMembers, memberSegments, days],
   );
 
+  // Ein Tab-Stopp für das ganze Grid, beim Rendern aus dem State abgeleitet: Ist das Mitglied
+  // weggefiltert, gilt das erste sichtbare; der Tag wird auf die Monatslänge gekappt.
+  const [tabStop, setTabStop] = useState<{ memberId: number; day: number } | null>(null);
+  const cellRefs = useRef(new Map<string, HTMLDivElement>());
+  const today = new Date();
+  const tabStopMemberId = (
+    filteredMembers.find((m) => m.id === tabStop?.memberId) ?? filteredMembers[0]
+  )?.id;
+  const tabStopDay = Math.min(
+    tabStop?.day ?? (isSameMonth(today, currentMonth) ? getDate(today) : 1),
+    daysInMonth,
+  );
+
+  function openNewBlocker(day: number, memberId: number) {
+    onDayClick(new Date(currentMonth.getFullYear(), currentMonth.getMonth(), day), memberId);
+  }
+
+  // Fokus wird nur hier bewegt, nie in einem Effekt: Monatsknöpfe und Filter behalten ihn.
+  function handleCellKeyDown(
+    e: KeyboardEvent<HTMLDivElement>,
+    rowIndex: number,
+    day: number,
+    segments: BlockerSegment[],
+  ) {
+    // Balken behandeln ihre Tasten selbst; Alt und Meta gehören dem Fenster
+    if (e.target !== e.currentTarget || e.altKey || e.metaKey) return;
+
+    const lastRow = gridRows.length - 1;
+    let row = rowIndex;
+    let col = day;
+    switch (e.key) {
+      case 'ArrowLeft':
+        col = Math.max(1, day - 1);
+        break;
+      case 'ArrowRight':
+        col = Math.min(daysInMonth, day + 1);
+        break;
+      case 'ArrowUp':
+        row = Math.max(0, rowIndex - 1);
+        break;
+      case 'ArrowDown':
+        row = Math.min(lastRow, rowIndex + 1);
+        break;
+      case 'Home':
+        col = 1;
+        if (e.ctrlKey) row = 0;
+        break;
+      case 'End':
+        col = daysInMonth;
+        if (e.ctrlKey) row = lastRow;
+        break;
+      case 'Enter':
+      case ' ': {
+        e.preventDefault();
+        const siblings = segments.map((seg) => seg.blocker);
+        if (siblings.length === 0) {
+          openNewBlocker(day, gridRows[rowIndex].member.id);
+        } else {
+          onBlockerClick(siblings[0], e.currentTarget, { keyboard: true, siblings });
+        }
+        return;
+      }
+      default:
+        return;
+    }
+    e.preventDefault();
+    const memberId = gridRows[row].member.id;
+    setTabStop({ memberId, day: col });
+    cellRefs.current.get(`${memberId}-${col}`)?.focus();
+  }
+
   // Grid column template: first col for member names, then 1fr per day
   const gridTemplateColumns = `120px repeat(${daysInMonth}, minmax(0, 1fr))`;
   const monthTitle = format(currentMonth, 'MMMM yyyy', { locale: de });
@@ -341,7 +420,7 @@ export function AvailabilityMatrix({
           </div>
 
           {/* Member rows */}
-          {gridRows.map(({ member, rowHeight, days: dayInfos }) => (
+          {gridRows.map(({ member, rowHeight, days: dayInfos }, rowIndex) => (
             <div
               key={member.id}
               role="row"
@@ -372,30 +451,29 @@ export function AvailabilityMatrix({
                   <div
                     key={dayNum}
                     role="gridcell"
-                    tabIndex={0}
+                    ref={(el) => {
+                      const key = `${member.id}-${dayNum}`;
+                      if (el) cellRefs.current.set(key, el);
+                      else cellRefs.current.delete(key);
+                    }}
+                    tabIndex={member.id === tabStopMemberId && dayNum === tabStopDay ? 0 : -1}
                     aria-label={info.label}
                     className={cn(
                       'relative border-l border-border/30 cursor-pointer',
                       'hover:bg-accent/20 transition-colors',
+                      // innen liegende Kontur: Mint hätte hell unter 3:1, ein Ring läge unter dem Balken
+                      'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-foreground',
                       weekend && 'bg-muted/30',
                       todayDay && 'bg-primary/5',
                     )}
                     style={{ gridColumn: dayNum + 1, gridRow: 1, minHeight: `${rowHeight}px` }}
-                    onClick={() =>
-                      onDayClick(
-                        new Date(currentMonth.getFullYear(), currentMonth.getMonth(), dayNum),
-                        member.id,
-                      )
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onDayClick(
-                          new Date(currentMonth.getFullYear(), currentMonth.getMonth(), dayNum),
-                          member.id,
-                        );
+                    onClick={() => openNewBlocker(dayNum, member.id)}
+                    onFocus={(e) => {
+                      if (e.target === e.currentTarget) {
+                        setTabStop({ memberId: member.id, day: dayNum });
                       }
                     }}
+                    onKeyDown={(e) => handleCellKeyDown(e, rowIndex, dayNum, info.segments)}
                   >
                     {info.bars.map(({ seg, rowIdx, label }) => (
                       <div

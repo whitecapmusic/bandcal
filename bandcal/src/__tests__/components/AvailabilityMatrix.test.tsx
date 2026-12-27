@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent, within, act } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { AvailabilityMatrix } from '@/components/blockers/AvailabilityMatrix';
 import { parseLocalISO } from '@/lib/dates';
 import type { Blocker, Member } from '@/lib/api';
@@ -54,12 +55,19 @@ function renderMatrix(props: Partial<MatrixProps> = {}) {
     onDayClick,
     ...props,
   };
-  const view = render(<AvailabilityMatrix {...all} />);
+  // Knöpfe davor und danach: für Tab-Reihenfolge und „Fokus bleibt außerhalb“.
+  const tree = (current: MatrixProps) => (
+    <>
+      <button type="button">vorher</button>
+      <AvailabilityMatrix {...current} />
+      <button type="button">nachher</button>
+    </>
+  );
+  const view = render(tree(all));
   return {
     onBlockerClick,
     onDayClick,
-    rerender: (next: Partial<MatrixProps>) =>
-      view.rerender(<AvailabilityMatrix {...all} {...next} />),
+    rerender: (next: Partial<MatrixProps>) => view.rerender(tree({ ...all, ...next })),
   };
 }
 
@@ -254,5 +262,189 @@ describe('AvailabilityMatrix Grid (D-13, D-15, D-17)', () => {
     renderMatrix({ blockers: [kaputt] });
     expect(label('Anna', 15)).toBe('Anna, 15. Januar 2027, frei');
     expect(bars()).toHaveLength(0);
+  });
+});
+
+/** Alle Zellen, die per Tab erreichbar sind. */
+function tabStops(): HTMLElement[] {
+  return screen.getAllByRole('gridcell').filter((c) => c.getAttribute('tabindex') === '0');
+}
+
+function focusCell(name: string, day: number): HTMLElement {
+  const el = cell(name, day);
+  act(() => el.focus());
+  return el;
+}
+
+/** Die Zelle hat den Fokus und ist der einzige Tab-Stopp. */
+function expectActive(name: string, day: number): void {
+  expect(document.activeElement).toBe(cell(name, day));
+  expect(tabStops()).toEqual([cell(name, day)]);
+}
+
+describe('AvailabilityMatrix Tastatur (D-13, D-14)', () => {
+  it('hat genau einen Tab-Stopp, das nächste Tab verlässt das Grid', async () => {
+    const user = userEvent.setup();
+    renderMatrix({ blockers: [urlaub] });
+    expect(tabStops()).toEqual([cell('Anna', 1)]);
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'vorher' }));
+    await user.tab();
+    expectActive('Anna', 1);
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'nachher' }));
+  });
+
+  it('startet auf heute, wenn heute im Monat liegt', () => {
+    vi.setSystemTime(new Date('2027-01-14T12:00:00'));
+    renderMatrix();
+    expect(tabStops()).toEqual([cell('Anna', 14)]);
+  });
+
+  it('bewegt Fokus und Tab-Stopp mit den Pfeiltasten um eine Zelle', async () => {
+    const user = userEvent.setup();
+    renderMatrix({ blockers: [urlaub] });
+    focusCell('Anna', 1);
+    await user.keyboard('{ArrowRight}');
+    expectActive('Anna', 2);
+    await user.keyboard('{ArrowRight}');
+    expectActive('Anna', 3);
+    await user.keyboard('{ArrowLeft}');
+    expectActive('Anna', 2);
+    await user.keyboard('{ArrowDown}');
+    expectActive('Ben', 2);
+    await user.keyboard('{ArrowUp}');
+    expectActive('Anna', 2);
+  });
+
+  it('bleibt am Rand stehen und verhindert trotzdem das Scrollen', () => {
+    renderMatrix();
+    const first = focusCell('Anna', 1);
+    for (const key of ['ArrowLeft', 'ArrowUp']) {
+      expect(fireEvent.keyDown(first, { key })).toBe(false);
+      expectActive('Anna', 1);
+    }
+    const last = focusCell('Ben', 31);
+    for (const key of ['ArrowRight', 'ArrowDown']) {
+      expect(fireEvent.keyDown(last, { key })).toBe(false);
+      expectActive('Ben', 31);
+    }
+  });
+
+  it('lässt Tasten mit Alt und unbekannte Tasten durch', () => {
+    renderMatrix();
+    const start = focusCell('Anna', 5);
+    expect(fireEvent.keyDown(start, { key: 'ArrowLeft', altKey: true })).toBe(true);
+    expect(fireEvent.keyDown(start, { key: 'a' })).toBe(true);
+    expectActive('Anna', 5);
+  });
+
+  it('springt mit Pos1 und Ende, mit Strg in die erste und letzte Zelle', async () => {
+    const user = userEvent.setup();
+    renderMatrix();
+    focusCell('Anna', 10);
+    await user.keyboard('{End}');
+    expectActive('Anna', 31);
+    await user.keyboard('{Home}');
+    expectActive('Anna', 1);
+    await user.keyboard('{Control>}{End}{/Control}');
+    expectActive('Ben', 31);
+    await user.keyboard('{Control>}{Home}{/Control}');
+    expectActive('Anna', 1);
+  });
+
+  it('parst beim Bewegen kein Datum neu', async () => {
+    const user = userEvent.setup();
+    renderMatrix({ blockers: [urlaub, arzt] });
+    focusCell('Anna', 1);
+    vi.mocked(parseLocalISO).mockClear();
+    await user.keyboard('{ArrowRight}{ArrowDown}{ArrowLeft}{ArrowUp}{End}{Home}');
+    expectActive('Anna', 1);
+    expect(parseLocalISO).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Enter', '{Enter}'],
+    ['Leertaste', ' '],
+  ])('legt mit %s auf einem freien Tag eine neue Sperre an', async (_name, keys) => {
+    const user = userEvent.setup();
+    const { onBlockerClick, onDayClick } = renderMatrix({ blockers: [urlaub] });
+    focusCell('Ben', 7);
+    await user.keyboard(keys);
+    expect(onDayClick.mock.calls).toEqual([[new Date(2027, 0, 7), 2]]);
+    expect(onBlockerClick).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Enter', '{Enter}'],
+    ['Leertaste', ' '],
+  ])('zeigt mit %s auf einem belegten Tag die Sperre', async (_name, keys) => {
+    const user = userEvent.setup();
+    const { onBlockerClick, onDayClick } = renderMatrix({ blockers: [urlaub, arzt] });
+    const target = focusCell('Anna', 3);
+    await user.keyboard(keys);
+    expect(onBlockerClick).toHaveBeenCalledTimes(1);
+    expect(onBlockerClick.mock.calls[0]).toEqual([
+      urlaub,
+      target,
+      { keyboard: true, siblings: [urlaub, arzt] },
+    ]);
+    expect(onBlockerClick.mock.calls[0][1]).toBe(target);
+    expect(onDayClick).not.toHaveBeenCalled();
+  });
+
+  it('findet die Sperre auch an einem Folgetag, an dem kein Balken beginnt', async () => {
+    const user = userEvent.setup();
+    const { onBlockerClick } = renderMatrix({ blockers: [urlaub] });
+    const target = focusCell('Anna', 5);
+    await user.keyboard('{Enter}');
+    expect(onBlockerClick.mock.calls).toEqual([
+      [urlaub, target, { keyboard: true, siblings: [urlaub] }],
+    ]);
+  });
+
+  it('überlässt Tasten auf dem Balken dem Balken', () => {
+    const { onBlockerClick, onDayClick } = renderMatrix({ blockers: [urlaub] });
+    const [bar] = bars();
+    act(() => bar.focus());
+    fireEvent.keyDown(bar, { key: 'Enter' });
+    expect(onBlockerClick.mock.calls).toEqual([[urlaub, bar]]);
+    expect(onDayClick).not.toHaveBeenCalled();
+    fireEvent.keyDown(bar, { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(bar);
+    expect(tabStops()).toEqual([cell('Anna', 1)]);
+  });
+
+  it('kappt den Tab-Stopp im kürzeren Monat und lässt den Fokus, wo er ist', async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderMatrix();
+    focusCell('Anna', 1);
+    await user.keyboard('{End}');
+    expectActive('Anna', 31);
+    const outside = screen.getByRole('button', { name: 'nachher' });
+    act(() => outside.focus());
+    rerender({ currentMonth: FEBRUAR });
+    expect(tabStops()).toEqual([cell('Anna', 28, 'Februar 2027')]);
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it('setzt den Tab-Stopp auf das erste sichtbare Mitglied, ohne den Fokus zu bewegen', async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderMatrix();
+    focusCell('Anna', 4);
+    await user.keyboard('{ArrowDown}');
+    expectActive('Ben', 4);
+    const outside = screen.getByRole('button', { name: 'vorher' });
+    act(() => outside.focus());
+    rerender({ members: [anna] });
+    expect(tabStops()).toEqual([cell('Anna', 4)]);
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it('macht eine angeklickte Zelle zum Tab-Stopp', async () => {
+    const user = userEvent.setup();
+    renderMatrix();
+    await user.click(cell('Ben', 5));
+    expectActive('Ben', 5);
   });
 });
