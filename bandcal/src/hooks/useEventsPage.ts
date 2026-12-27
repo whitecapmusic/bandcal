@@ -326,6 +326,14 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
 
   useReloadAfterSync(loadEvents, () => newEventButtonRef.current);
 
+  // Das Neuladen kann den Balken neu einhängen (anderer Tag): das offene Popup am neuen
+  // verankern. Ohne neuen Balken bleibt es an der letzten Stelle.
+  useEffect(() => {
+    if (!popupEvent || !popupAnchor || popupAnchor.isConnected) return;
+    const bar = document.querySelector<HTMLElement>(`[data-event-id="${popupEvent.id}"]`);
+    if (bar) setPopupAnchor(bar);
+  }, [popupEvent, popupAnchor]);
+
   // Handle Ctrl+N shortcut from AppShell: ?new=true opens new event modal
   useEffect(() => {
     if (searchParams.get('new') === 'true') {

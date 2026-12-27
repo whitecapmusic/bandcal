@@ -42,9 +42,13 @@ export function CalendarEventBar({
     <div
       role="button"
       tabIndex={0}
+      data-event-id={event.id}
       onClick={handleClick}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
+          // Sonst trifft die Taste den Knopf im Popup, das dabei den Fokus nimmt, und
+          // schließt es sofort wieder.
+          e.preventDefault();
           e.stopPropagation();
           onClick(event, e.currentTarget as HTMLElement);
         }

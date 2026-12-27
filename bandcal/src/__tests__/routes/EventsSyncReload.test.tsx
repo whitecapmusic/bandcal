@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
@@ -284,5 +284,107 @@ describe('Termine: Neuladen nach Sync', () => {
 
     expect(title).toHaveValue('Mein Entwurf');
     expect(title).toHaveFocus();
+  });
+});
+
+// Das Neuladen kann den Terminbalken neu einhängen (anderer Tag) oder verschieben (ein
+// früherer Termin darüber). Das Popup bleibt offen und zeigt auf den Balken von jetzt.
+describe('Termine: Popup beim Neuladen am Balken halten', () => {
+  /** Jede Tageszelle hat ihre eigene Höhe, jede Zeile darin ein Pixel mehr. */
+  function barTop(bar: Element): number {
+    const cells = [...document.querySelectorAll('[role="gridcell"]')];
+    const cell = bar.closest('[role="gridcell"]');
+    if (!cell) return 0;
+    return cells.indexOf(cell) * 100 + [...bar.parentElement!.children].indexOf(bar);
+  }
+  // Der Anker ist der 0 px hohe Platzhalter, an dem das Popup hängt.
+  const anchorTop = () =>
+    [...document.querySelectorAll<HTMLElement>('span[style*="position: fixed"]')].find(
+      (span) => span.style.height === '0px',
+    )!.style.top;
+
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const top = this.getAttribute('role') === 'button' ? barTop(this) : 0;
+      return { top, bottom: top, left: 0, right: 0, width: 10, height: 0, x: 0, y: top } as DOMRect;
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const day16 = () => {
+    const day = format(new Date(), 'yyyy-MM');
+    return inMonth(0, { start_at: `${day}-16T18:00:00.000Z`, end_at: `${day}-16T20:00:00.000Z` });
+  };
+
+  async function open(by: 'mouse' | 'keyboard') {
+    mockListEvents.mockResolvedValue([inMonth(0)]);
+    const page = mount('calendar');
+    const bar = await screen.findByTitle('Sommerfest');
+    if (by === 'mouse') {
+      await page.user.click(bar);
+    } else {
+      bar.focus();
+      await page.user.keyboard('{Enter}');
+    }
+    await screen.findByRole('dialog');
+    expect(anchorTop()).toBe(`${barTop(bar)}px`);
+    return { page, bar };
+  }
+
+  it.each(['mouse', 'keyboard'] as const)(
+    'neu eingehängter Balken (%s): Popup offen, Fokus drin, Anker am neuen Balken',
+    async (by) => {
+      const { page, bar } = await open(by);
+
+      mockListEvents.mockResolvedValue([day16()]);
+      page.startSync();
+      await page.endSync();
+
+      const next = screen.getByTitle('Sommerfest');
+      expect(next).not.toBe(bar);
+      const popup = screen.getByRole('dialog');
+      expect(popup.contains(document.activeElement)).toBe(true);
+      await waitFor(() => expect(anchorTop()).toBe(`${barTop(next)}px`));
+    },
+  );
+
+  it.each(['mouse', 'keyboard'] as const)(
+    'verschobener Balken (%s): der Anker wandert mit',
+    async (by) => {
+      const { page, bar } = await open(by);
+      const before = barTop(bar);
+
+      mockListEvents.mockResolvedValue([
+        inMonth(0),
+        inMonth(0, {
+          id: 7,
+          title: 'Davor',
+          start_at: inMonth(0).start_at.replace('T18:', 'T09:'),
+        }),
+      ]);
+      page.startSync();
+      await page.endSync();
+
+      expect(barTop(bar)).not.toBe(before);
+      await waitFor(() => expect(anchorTop()).toBe(`${barTop(bar)}px`));
+      expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true);
+    },
+  );
+
+  it('ohne neuen Balken bleibt das Popup offen an der letzten Stelle', async () => {
+    const { page, bar } = await open('mouse');
+    const before = anchorTop();
+
+    mockListEvents.mockResolvedValue([inMonth(3)]);
+    page.startSync();
+    await page.endSync();
+
+    expect(bar.isConnected).toBe(false);
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true);
+    expect(anchorTop()).toBe(before);
   });
 });
