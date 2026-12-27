@@ -87,8 +87,8 @@ export function MemberLegend({
             aria-pressed={isVisible}
             className={cn(
               'flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium',
-              'transition-all duration-150 hover:bg-accent/50 dark:hover:text-accent-foreground',
-              isVisible ? 'opacity-100' : 'opacity-30',
+              'transition-all duration-150 hover:bg-accent/50',
+              isVisible ? 'opacity-100 dark:hover:text-accent-foreground' : 'opacity-30',
             )}
             title={isVisible ? `${member.name} ausblenden` : `${member.name} einblenden`}
           >

@@ -823,7 +823,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
             variant="outline"
             onClick={() => setDisconnectOpen(true)}
             disabled={isTestingConnection}
-            className="w-full border-red-600/30 text-red-400 hover:bg-red-600/10 hover:text-red-400"
+            className="w-full border-red-600/30 text-red-400 hover:bg-red-600/10 hover:text-red-400 dark:hover:text-red-400"
           >
             <Unplug size={15} className="mr-2" />
             Verbindung trennen
