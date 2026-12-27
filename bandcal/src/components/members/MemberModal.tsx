@@ -8,6 +8,7 @@ import { FeedChipList } from './FeedChipList';
 import { RoleBadge } from './RoleBadge';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 
 type Role = 'Manager' | 'Musiker' | 'Crew';
 const ROLES: Role[] = ['Manager', 'Musiker', 'Crew'];
@@ -24,14 +25,26 @@ interface MemberModalProps {
   member?: Member;
   feeds: MemberFeed[];
   onSaved: () => void;
+  /** Fokus-Ziel nach dem Schließen, falls der Öffner nicht mehr existiert. */
+  returnFocusFallback?: () => HTMLElement | null;
 }
 
 function validateEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 }
 
-export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: MemberModalProps) {
+export function MemberModal({
+  open,
+  onOpenChange,
+  member,
+  feeds,
+  onSaved,
+  returnFocusFallback,
+}: MemberModalProps) {
   const isEdit = !!member;
+  const returnFocus = useReturnFocus(returnFocusFallback);
+  // Beim „Abbrechen“ im Verwerfen-Dialog landet der Fokus sonst auf body.
+  const returnDiscardFocus = useReturnFocus();
 
   // Form state
   const [name, setName] = useState('');
@@ -156,6 +169,7 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
           <Dialog.Content
+            {...returnFocus}
             aria-describedby={undefined}
             className={cn(
               'fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
@@ -371,7 +385,10 @@ export function MemberModal({ open, onOpenChange, member, feeds, onSaved }: Memb
       <AlertDialog.Root open={discardOpen} onOpenChange={setDiscardOpen}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Content
+            {...returnDiscardFocus}
+            className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl"
+          >
             <AlertDialog.Title className="text-base font-semibold mb-2">
               Änderungen verwerfen?
             </AlertDialog.Title>

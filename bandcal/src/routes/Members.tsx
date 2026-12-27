@@ -30,6 +30,9 @@ export default function Members() {
   // Detail panel state
   const [selectedMember, setSelectedMember] = useState<Member | null>(null);
 
+  // Fokus-Ziel, wenn der eigentliche Öffner oder alle Zeilen weg sind (D-22).
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+
   const loadMembers = useCallback(async (): Promise<Member[]> => {
     try {
       const list = await api.listMembers();
@@ -180,6 +183,7 @@ export default function Members() {
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">Mitglieder</h1>
         <button
+          ref={addButtonRef}
           type="button"
           onClick={handleAddNew}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
@@ -235,6 +239,7 @@ export default function Members() {
         onEdit={handleEdit}
         onToggleActive={handleToggleActive}
         onDelete={handleDelete}
+        onNoRowLeft={() => addButtonRef.current?.focus()}
         onRowClick={handleRowClick}
         onRoleFilter={handleRoleFilter}
       />
@@ -246,6 +251,7 @@ export default function Members() {
         member={editingMember}
         feeds={editingMember ? (feedsByMember[editingMember.id] ?? []) : []}
         onSaved={handleSaved}
+        returnFocusFallback={() => addButtonRef.current}
       />
 
       {/* Detail panel */}

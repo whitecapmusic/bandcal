@@ -14,7 +14,9 @@ interface MembersTableProps {
   onSort: (col: SortCol) => void;
   onEdit: (member: Member) => void;
   onToggleActive: (member: Member) => void;
-  onDelete: (member: Member) => void;
+  onDelete: (member: Member) => Promise<void> | void;
+  /** Nach dem Löschen gibt es keine Nachbarzeile, die den Fokus nehmen könnte. */
+  onNoRowLeft?: () => void;
   onRowClick: (member: Member) => void;
   onRoleFilter: (role: string) => void;
 }
@@ -35,6 +37,7 @@ export function MembersTable({
   onEdit,
   onToggleActive,
   onDelete,
+  onNoRowLeft,
   onRowClick,
   onRoleFilter,
 }: MembersTableProps) {
@@ -62,6 +65,26 @@ export function MembersTable({
     e.preventDefault();
     setFocusedRowIdx(target);
     nameRefs.current.get(members[target].id)?.focus();
+  }
+
+  // Nach dem Löschen verschwindet der fokussierte Knopf samt Zeile (D-22).
+  async function handleDelete(member: Member) {
+    // Nachbarn vorher merken, danach ist die Reihenfolge eine andere.
+    const idx = members.findIndex((m) => m.id === member.id);
+    const neighbourId = (members[idx + 1] ?? members[idx - 1])?.id;
+
+    await onDelete(member);
+
+    // Zwei Frames: Ein einzelner kann noch vor dem React-Commit laufen, dann
+    // steht der alte Knopf noch und die Prüfung greift nicht.
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (document.activeElement !== document.body) return;
+        const next = neighbourId === undefined ? undefined : nameRefs.current.get(neighbourId);
+        if (next) next.focus();
+        else onNoRowLeft?.();
+      });
+    });
   }
 
   return (
@@ -128,7 +151,7 @@ export function MembersTable({
                 feeds={feedsByMember[member.id] ?? []}
                 onEdit={() => onEdit(member)}
                 onToggleActive={() => onToggleActive(member)}
-                onDelete={() => onDelete(member)}
+                onDelete={() => void handleDelete(member)}
                 onRowClick={() => onRowClick(member)}
                 onRoleClick={onRoleFilter}
               />

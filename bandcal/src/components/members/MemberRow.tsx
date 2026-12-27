@@ -1,4 +1,4 @@
-import { useState, forwardRef, type KeyboardEvent } from 'react';
+import { useState, useRef, forwardRef, type KeyboardEvent } from 'react';
 import { Pencil, UserX, UserCheck, CircleDot, Trash2 } from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { RoleBadge } from './RoleBadge';
@@ -44,6 +44,7 @@ export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function 
   const isActive = member.active === 1;
   const feedStatus = getFeedStatus(feeds);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const deleteButtonRef = useRef<HTMLButtonElement>(null);
 
   return (
     <>
@@ -119,6 +120,7 @@ export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function 
               {isActive ? <UserX size={14} /> : <UserCheck size={14} />}
             </button>
             <button
+              ref={deleteButtonRef}
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
@@ -137,7 +139,14 @@ export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function 
       <AlertDialog.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Content
+            // Ohne Trigger gibt Radix den Fokus an body ab (D-22).
+            onCloseAutoFocus={(e) => {
+              e.preventDefault();
+              if (document.activeElement === document.body) deleteButtonRef.current?.focus();
+            }}
+            className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl"
+          >
             <AlertDialog.Title className="text-base font-semibold mb-2">
               Mitglied löschen?
             </AlertDialog.Title>
