@@ -91,7 +91,8 @@ export function BlockerDetailPopup({
       window.removeEventListener('scroll', update, { capture: true });
       window.removeEventListener('resize', update);
     };
-  }, [isOpen, anchorEl]);
+    // `blocker`: Nach einem Neuladen kann derselbe Balken an anderer Stelle stehen.
+  }, [isOpen, anchorEl, blocker]);
 
   // Use current blocker for display, fall back to ref for stale callbacks
   const displayBlocker = blocker ?? blockerRef.current;
@@ -213,6 +214,8 @@ export function BlockerDetailPopup({
             sideOffset={6}
             align="start"
             avoidCollisions
+            // Der Platzhalter ist 0 px hoch, sein Umzug fällt sonst niemandem auf.
+            updatePositionStrategy="always"
             aria-label={displayBlocker ? `Sperre: ${displayBlocker.title}` : undefined}
             onOpenAutoFocus={(e) => {
               if (!openedByKeyboard) e.preventDefault();

@@ -245,6 +245,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       // Nimmt das Neuladen das fokussierte Element weg, geht der Fokus an den Kopf-Knopf.
       // `body` bleibt immer eingehängt: Lag der Fokus dort, springt nichts.
       const focused = document.activeElement;
+      const hadPopup = openPopupRef.current !== null;
       void loadData().then(() => {
         afterCommit(() => {
           const open = openPopupRef.current;
@@ -259,8 +260,12 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
           // Fokus außerhalb würde ein offenes Popup schließen. Per Maus geöffnet bleibt er
           // deshalb, wo er ist. Per Tastatur geöffnet hat es nur den fokussierten Knopf
           // verloren, neu eingehängt nimmt es ihn wieder auf.
-          if (!open) newBlockerButtonRef.current?.focus();
-          else if (open.byKeyboard) setPopupInstance((n) => n + 1);
+          // Schließt das Neuladen ein offenes Popup, gilt dessen Ziel: Radix gibt den Fokus
+          // nicht sicher vor diesem Frame dorthin zurück.
+          if (!open) {
+            const target = hadPopup ? returnFocusRef.current : null;
+            (target?.isConnected ? target : newBlockerButtonRef.current)?.focus();
+          } else if (open.byKeyboard) setPopupInstance((n) => n + 1);
         });
       });
     }

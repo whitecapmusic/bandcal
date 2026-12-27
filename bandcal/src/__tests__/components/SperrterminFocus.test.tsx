@@ -920,3 +920,118 @@ describe('Sperrtermine: per Maus offenes Popup, der Balken wird beim Sync neu ei
     expect(document.activeElement).toBe(headerButton());
   });
 });
+
+describe('Sperrtermine: das sichtbare Popup bleibt beim Neuladen am Balken', () => {
+  /** Jede Zelle hat ihre eigene Höhe, jede Zeile oder Stelle darin ein Pixel mehr. */
+  function barTop(el: Element): number {
+    const inCell = el.closest('[role="gridcell"]')!;
+    const cells = [...document.querySelectorAll('[role="gridcell"]')];
+    const row = parseFloat((el as HTMLElement).style.top);
+    const offset = Number.isNaN(row) ? [...el.parentElement!.children].indexOf(el) : (row - 7) / 18;
+    return cells.indexOf(inCell) * 100 + offset;
+  }
+
+  /** Wo Radix das Popup hinzeichnet, nicht nur wo sein Platzhalter steht. */
+  // 6 px `sideOffset`, ohne Platz in jsdom nach oben geklappt.
+  async function expectPopupAt(el: Element) {
+    await waitFor(() => {
+      const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')!;
+      const y = parseFloat(wrapper.style.transform.split(',')[1] ?? '');
+      expect(Math.abs(y - barTop(el))).toBe(6);
+    });
+  }
+
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      // Der Platzhalter misst, wo er steht. Balken messen nach Zelle und Zeile.
+      let top = 0;
+      if (this.style.height === '0px' && this.style.position === 'fixed') {
+        top = parseFloat(this.style.top) || 0;
+      } else if (this.hasAttribute('data-blocker-id')) top = barTop(this);
+      return { top, bottom: top, left: 0, right: 0, width: 10, height: 0, x: 0, y: top } as DOMRect;
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function openInMatrix(by: 'mouse' | 'keyboard') {
+    const u = await renderMatrix();
+    if (by === 'mouse') await u.click(bar('Zahnarzt'));
+    else await pressOn(u, bar('Zahnarzt'));
+    await expectPopupAt(bar('Zahnarzt'));
+  }
+
+  async function openInCalendar(by: 'mouse' | 'keyboard') {
+    await renderPage();
+    const u = user();
+    const strip = await screen.findByTitle('Zahnarzt');
+    act(() => strip.focus());
+    // Erst Fokus, dann Klick, siehe oben.
+    if (by === 'mouse') fireEvent.click(strip);
+    else await u.keyboard('{Enter}');
+    await expectPopupAt(strip);
+    return strip;
+  }
+
+  const moved = {
+    ...ZAHNARZT,
+    start_at: '2026-06-25T00:00:00.000Z',
+    end_at: '2026-06-25T23:59:59.000Z',
+  };
+
+  it.each(['mouse', 'keyboard'] as const)('neue Stapelzeile (%s)', async (by) => {
+    await openInMatrix(by);
+    const oldBar = bar('Zahnarzt');
+
+    await runSync([PROBE, ZAHNARZT, URLAUB]);
+
+    expect(oldBar).not.toBeInTheDocument();
+    await expectPopupAt(bar('Zahnarzt'));
+  });
+
+  it.each(['mouse', 'keyboard'] as const)('anderer Starttag (%s)', async (by) => {
+    await openInMatrix(by);
+
+    await runSync([moved, URLAUB]);
+
+    await expectPopupAt(bar('Zahnarzt'));
+  });
+
+  it.each(['mouse', 'keyboard'] as const)(
+    'Kalender (%s): der Streifen rutscht in seinem Tag nach unten',
+    async (by) => {
+      const strip = await openInCalendar(by);
+      const before = barTop(strip);
+
+      // Wie über IPC: nach jedem Laden neue Objekte.
+      await runSync([blocker(4, 2, '2026-06-20', 'Messe'), { ...ZAHNARZT }, URLAUB]);
+
+      expect(strip).toBeInTheDocument();
+      expect(barTop(strip)).not.toBe(before);
+      await expectPopupAt(strip);
+    },
+  );
+
+  it('folgt weiter beim Scrollen', async () => {
+    await openInMatrix('mouse');
+    const target = bar('Zahnarzt');
+    vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+      top: 500,
+      bottom: 500,
+      left: 0,
+      right: 0,
+      width: 10,
+      height: 0,
+    } as DOMRect);
+
+    fireEvent.scroll(window);
+
+    await waitFor(() => {
+      const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')!;
+      expect(Math.abs(parseFloat(wrapper.style.transform.split(',')[1]) - 500)).toBe(6);
+    });
+  });
+});
