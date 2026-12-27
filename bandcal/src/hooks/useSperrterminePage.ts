@@ -185,6 +185,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
         colorMap[m.id] = getMemberColor(i);
       });
 
+      const firstLoad = !hasLoadedRef.current;
       hasLoadedRef.current = true;
       setLoadFailed(false);
       setBlockers(blockerList);
@@ -193,12 +194,13 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       setMembers(memberList);
       setMemberColorMap(colorMap);
 
-      // Initialize visibleMembers with all active members (only on first load);
+      // Initialize visibleMembers with all active members (only on first load,
+      // „Keine“ in der Legende ist auch eine leere Menge und bleibt);
       // otherwise intersect with current active IDs so deleted members do not
       // linger in the visibility set.
       const activeIds = new Set(activeMbrs.map((m) => m.id));
       setVisibleMembers((prev) => {
-        if (prev.size === 0) return new Set(activeIds);
+        if (firstLoad) return new Set(activeIds);
         const next = new Set<number>();
         for (const id of prev) if (activeIds.has(id)) next.add(id);
         return next;

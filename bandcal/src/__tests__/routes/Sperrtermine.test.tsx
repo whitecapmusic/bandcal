@@ -220,6 +220,22 @@ describe('Sperrtermine: nach einem Sync neu laden', () => {
     expect(loads()).toBe(2);
   });
 
+  it('keeps every member hidden in the legend hidden', async () => {
+    backend.blockers = [ANNA];
+    const { setSyncing } = renderPage();
+    await screen.findByText('Zahnarzt');
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Keine' }));
+    expect(screen.queryByTitle('Zahnarzt')).toBeNull();
+
+    await setSyncing(true);
+    backend.blockers = [ANNA, BEN];
+    await setSyncing(false);
+    await screen.findByText('Urlaub');
+
+    expect(screen.queryByTitle('Zahnarzt')).toBeNull();
+    expect(screen.queryByTitle('Urlaub')).toBeNull();
+  });
+
   it('keeps the list filter for the reload', async () => {
     backend.blockers = [ANNA];
     const { setSyncing } = renderPage();
