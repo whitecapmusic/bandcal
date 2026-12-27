@@ -1,5 +1,13 @@
-import { useState, forwardRef, type KeyboardEvent } from 'react';
-import { Pencil, UserX, UserCheck, CircleDot, Trash2 } from 'lucide-react';
+import { useState, useRef, forwardRef, type KeyboardEvent } from 'react';
+import {
+  Pencil,
+  UserX,
+  UserCheck,
+  CircleCheck,
+  TriangleAlert,
+  CircleDashed,
+  Trash2,
+} from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { RoleBadge } from './RoleBadge';
 import { type Member, type MemberFeed } from '@/lib/api';
@@ -14,7 +22,7 @@ interface MemberRowProps {
   onRowClick: () => void;
   onRoleClick: (role: string) => void;
   tabIndex: number;
-  onKeyDown: (e: KeyboardEvent<HTMLTableRowElement>) => void;
+  onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => void;
   onFocus: () => void;
 }
 
@@ -26,7 +34,14 @@ function getFeedStatus(feeds: MemberFeed[]): 'none' | 'error' | 'active' {
   return 'none';
 }
 
-export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(function MemberRow(
+// Jeder Stand hat eine eigene Form und einen Text, die Farbe allein sagt nichts (D-07).
+const FEED_STATUS = {
+  active: { label: 'Feed aktiv', Icon: CircleCheck, color: 'text-green-400' },
+  error: { label: 'Feed-Fehler', Icon: TriangleAlert, color: 'text-red-400' },
+  none: { label: 'Kein Feed', Icon: CircleDashed, color: 'text-muted-foreground' },
+} as const;
+
+export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function MemberRow(
   {
     member,
     feeds,
@@ -42,45 +57,45 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
   ref,
 ) {
   const isActive = member.active === 1;
-  const feedStatus = getFeedStatus(feeds);
+  const { label: feedLabel, Icon: FeedIcon, color: feedColor } = FEED_STATUS[getFeedStatus(feeds)];
   const [confirmOpen, setConfirmOpen] = useState(false);
-
-  function handleRoleCellClick(e: React.MouseEvent) {
-    // Stop propagation so the RoleBadge button click doesn't open detail panel
-    e.stopPropagation();
-    onRoleClick(member.role);
-  }
+  const deleteButtonRef = useRef<HTMLButtonElement>(null);
 
   return (
     <>
       <tr
-        ref={ref}
-        role="button"
-        tabIndex={tabIndex}
-        aria-label={`${member.name} öffnen`}
-        onKeyDown={onKeyDown}
-        onFocus={onFocus}
         onClick={onRowClick}
         className={cn(
           'border-b border-border cursor-pointer hover:bg-muted/50 transition-colors',
-          'outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-inset',
           !isActive && 'opacity-40',
         )}
       >
         {/* Name + feed status icon */}
         <td className="px-4 py-3">
           <div className="flex items-center gap-2">
-            <span className="text-sm font-medium">{member.name}</span>
-            {feedStatus === 'active' && <CircleDot size={12} className="text-green-400 shrink-0" />}
-            {feedStatus === 'error' && <CircleDot size={12} className="text-red-400 shrink-0" />}
-            {feedStatus === 'none' && (
-              <CircleDot size={12} className="text-muted-foreground/40 shrink-0" />
-            )}
+            {/* Bewusst ohne onClick: Der Klick (auch aus Enter und Leertaste) steigt
+                zur Zeile auf. Ein zweiter Aufruf würde das Panel gleich wieder schließen. */}
+            <button
+              ref={ref}
+              type="button"
+              tabIndex={tabIndex}
+              aria-label={`${member.name} öffnen`}
+              onKeyDown={onKeyDown}
+              onFocus={onFocus}
+              className="text-sm font-medium text-left rounded cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              {member.name}
+            </button>
+            {/* `relative` hält den absolut liegenden sr-only-Text in der Zelle. */}
+            <span title={feedLabel} className="relative inline-flex shrink-0">
+              <FeedIcon size={12} aria-hidden="true" className={feedColor} />
+              <span className="sr-only">{feedLabel}</span>
+            </span>
           </div>
         </td>
 
-        {/* Role badge — intercept click to filter by role */}
-        <td className="px-4 py-3" onClick={handleRoleCellClick}>
+        {/* Role badge — its own click filters by role, the cell opens like the row */}
+        <td className="px-4 py-3">
           <RoleBadge role={member.role} onClick={onRoleClick.bind(null, member.role)} />
         </td>
 
@@ -120,6 +135,7 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
               {isActive ? <UserX size={14} /> : <UserCheck size={14} />}
             </button>
             <button
+              ref={deleteButtonRef}
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
@@ -138,7 +154,14 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
       <AlertDialog.Root open={confirmOpen} onOpenChange={setConfirmOpen}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Content
+            // Ohne Trigger gibt Radix den Fokus an body ab (D-22).
+            onCloseAutoFocus={(e) => {
+              e.preventDefault();
+              if (document.activeElement === document.body) deleteButtonRef.current?.focus();
+            }}
+            className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[400px] rounded-lg border border-border bg-card p-6 shadow-xl"
+          >
             <AlertDialog.Title className="text-base font-semibold mb-2">
               Mitglied löschen?
             </AlertDialog.Title>
@@ -162,7 +185,7 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
                     onDelete();
                     setConfirmOpen(false);
                   }}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors"
                 >
                   Löschen
                 </button>

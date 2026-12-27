@@ -14,7 +14,9 @@ interface MembersTableProps {
   onSort: (col: SortCol) => void;
   onEdit: (member: Member) => void;
   onToggleActive: (member: Member) => void;
-  onDelete: (member: Member) => void;
+  onDelete: (member: Member) => Promise<void> | void;
+  /** Nach dem Löschen gibt es keine Nachbarzeile, die den Fokus nehmen könnte. */
+  onNoRowLeft?: () => void;
   onRowClick: (member: Member) => void;
   onRoleFilter: (role: string) => void;
 }
@@ -35,19 +37,13 @@ export function MembersTable({
   onEdit,
   onToggleActive,
   onDelete,
+  onNoRowLeft,
   onRowClick,
   onRoleFilter,
 }: MembersTableProps) {
   const [focusedRowIdx, setFocusedRowIdx] = useState(0);
-  const rowRefs = useRef<(HTMLTableRowElement | null)[]>([]);
-
-  // Sync DOM focus to focused row index (skip when target already has focus)
-  useEffect(() => {
-    const target = rowRefs.current[focusedRowIdx];
-    if (target && document.activeElement !== target) {
-      target.focus();
-    }
-  }, [focusedRowIdx]);
+  // Name-Knöpfe nach Mitglieds-ID, weil sich die Reihenfolge durch Filtern ändert.
+  const nameRefs = useRef(new Map<number, HTMLButtonElement>());
 
   // Clamp focusedRowIdx wenn member-Liste schrumpft (z. B. nach Delete)
   useEffect(() => {
@@ -56,23 +52,39 @@ export function MembersTable({
     }
   }, [members.length, focusedRowIdx]);
 
-  function handleRowKeyDown(e: KeyboardEvent<HTMLTableRowElement>, idx: number) {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setFocusedRowIdx(Math.min(idx + 1, members.length - 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setFocusedRowIdx(Math.max(idx - 1, 0));
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      setFocusedRowIdx(0);
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      setFocusedRowIdx(members.length - 1);
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      onRowClick(members[idx]);
-    }
+  // Der Fokus wandert nur hier, auf eine Navigationstaste hin. Ein Effekt würde
+  // ihn beim Filtern aus dem Suchfeld ziehen. Enter und Leertaste macht der Knopf.
+  function handleNameKeyDown(e: KeyboardEvent<HTMLButtonElement>, idx: number) {
+    let target: number;
+    if (e.key === 'ArrowDown') target = Math.min(idx + 1, members.length - 1);
+    else if (e.key === 'ArrowUp') target = Math.max(idx - 1, 0);
+    else if (e.key === 'Home') target = 0;
+    else if (e.key === 'End') target = members.length - 1;
+    else return;
+
+    e.preventDefault();
+    setFocusedRowIdx(target);
+    nameRefs.current.get(members[target].id)?.focus();
+  }
+
+  // Nach dem Löschen verschwindet der fokussierte Knopf samt Zeile (D-22).
+  async function handleDelete(member: Member) {
+    // Nachbarn vorher merken, danach ist die Reihenfolge eine andere.
+    const idx = members.findIndex((m) => m.id === member.id);
+    const neighbourId = (members[idx + 1] ?? members[idx - 1])?.id;
+
+    await onDelete(member);
+
+    // Zwei Frames: Ein einzelner kann noch vor dem React-Commit laufen, dann
+    // steht der alte Knopf noch und die Prüfung greift nicht.
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (document.activeElement !== document.body) return;
+        const next = neighbourId === undefined ? undefined : nameRefs.current.get(neighbourId);
+        if (next) next.focus();
+        else onNoRowLeft?.();
+      });
+    });
   }
 
   return (
@@ -119,7 +131,7 @@ export function MembersTable({
             <tr>
               <td colSpan={5} className="px-4 py-12 text-center text-muted-foreground">
                 <p>Keine Mitglieder gefunden</p>
-                <p className="text-xs mt-1 opacity-70">
+                <p className="text-xs mt-1">
                   Klicke &ldquo;Mitglied hinzufügen&rdquo; um das erste Mitglied anzulegen.
                 </p>
               </td>
@@ -129,16 +141,17 @@ export function MembersTable({
               <MemberRow
                 key={member.id}
                 ref={(el) => {
-                  rowRefs.current[idx] = el;
+                  if (el) nameRefs.current.set(member.id, el);
+                  else nameRefs.current.delete(member.id);
                 }}
                 tabIndex={focusedRowIdx === idx ? 0 : -1}
-                onKeyDown={(e) => handleRowKeyDown(e, idx)}
+                onKeyDown={(e) => handleNameKeyDown(e, idx)}
                 onFocus={() => setFocusedRowIdx(idx)}
                 member={member}
                 feeds={feedsByMember[member.id] ?? []}
                 onEdit={() => onEdit(member)}
                 onToggleActive={() => onToggleActive(member)}
-                onDelete={() => onDelete(member)}
+                onDelete={() => void handleDelete(member)}
                 onRowClick={() => onRowClick(member)}
                 onRoleClick={onRoleFilter}
               />
