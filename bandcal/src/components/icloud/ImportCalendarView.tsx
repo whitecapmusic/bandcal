@@ -355,7 +355,12 @@ export function ImportCalendarView({
                             }
                           }}
                           onKeyDown={(e) => {
+                            // Nur eigene Tasten, die Auswahlbox darin bedient sich selbst.
+                            if (e.target !== e.currentTarget) return;
                             if (e.key === 'Enter' || e.key === ' ') {
+                              // Sonst trifft die Taste den Knopf im Dialog, der dabei den
+                              // Fokus nimmt, und schließt ihn sofort wieder.
+                              e.preventDefault();
                               e.stopPropagation();
                               if (isForwarded) {
                                 toast.info('Dieser Termin wurde bereits weitergeleitet', {

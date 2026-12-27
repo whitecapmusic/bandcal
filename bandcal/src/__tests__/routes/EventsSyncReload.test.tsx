@@ -15,6 +15,7 @@ const sync = vi.hoisted(() => ({ on: false }));
 const mockListEvents = vi.fn();
 const mockListBlockers = vi.fn();
 const mockConflicts = vi.fn();
+const mockListIcloud = vi.fn();
 
 vi.mock('@/hooks/useSyncState', () => ({
   useSyncState: () => ({ isSyncing: sync.on, caldavSyncError: null }),
@@ -47,8 +48,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
       getConflictsForEvents: () => mockConflicts() as Promise<unknown>,
       getSendStatusesBatch: () => Promise.resolve({}),
       getEventSendStatus: () => Promise.resolve(null),
-      getSettings: () => Promise.resolve(mockSettings),
+      getSettings: () => Promise.resolve({ ...mockSettings, caldav_connected: 1 }),
       checkConflicts: () => Promise.resolve([]),
+      listIcloudEvents: () => mockListIcloud() as Promise<unknown>,
+      checkIcloudChanges: () => Promise.resolve([]),
     },
   };
 });
@@ -386,5 +389,46 @@ describe('Termine: Popup beim Neuladen am Balken halten', () => {
     expect(bar.isConnected).toBe(false);
     expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true);
     expect(anchorTop()).toBe(before);
+  });
+});
+
+describe('Termine: iCloud-Chip per Tastatur', () => {
+  async function openImportCalendar() {
+    const day = format(new Date(), 'yyyy-MM');
+    mockListIcloud.mockResolvedValue([
+      {
+        id: 1,
+        uid: 'u',
+        title: 'Cloudtermin',
+        startAt: `${day}-15T18:00:00.000Z`,
+        endAt: `${day}-15T20:00:00.000Z`,
+        location: null,
+        description: null,
+        forwardedEventId: null,
+      },
+    ]);
+    const page = mount();
+    await page.user.click(screen.getByRole('button', { name: 'iCloud-Import' }));
+    await screen.findByText('Cloudtermin');
+    await page.user.click(screen.getAllByRole('button', { name: 'Kalender' })[1]);
+    return page;
+  }
+
+  it.each(['{Enter}', ' '])('„%s“ auf der Auswahlbox wählt nur aus', async (key) => {
+    const page = await openImportCalendar();
+    screen.getByRole('button', { name: 'Auswählen' }).focus();
+    await page.user.keyboard(key);
+
+    expect(screen.getByText('1 Termine ausgewählt')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('Enter öffnet den Termin-Dialog und er bleibt offen', async () => {
+    const page = await openImportCalendar();
+    (await screen.findByTitle('Cloudtermin')).focus();
+    await page.user.keyboard('{Enter}');
+
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Cloudtermin')).toBeInTheDocument();
   });
 });
