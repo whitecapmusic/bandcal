@@ -3,6 +3,7 @@ import {
   STATUS_LABELS,
   STATUS_DESCRIPTIONS,
   getStatusColor,
+  getStatusTextClass,
   EVENT_TYPE_COLORS,
   EVENT_TYPE_LABELS,
 } from '@/lib/api';
@@ -106,8 +107,7 @@ export default function Events({ defaultView }: EventsProps) {
                           isActive
                             ? 'border-transparent'
                             : 'border-border text-muted-foreground hover:border-muted-foreground',
-                          isActive &&
-                            (status === 'CANCELLED' && page.isDark ? 'text-black' : 'text-white'),
+                          isActive && getStatusTextClass(status, page.isDark),
                         )}
                         style={
                           isActive

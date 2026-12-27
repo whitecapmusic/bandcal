@@ -1,10 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { render, screen, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import Dashboard from '@/routes/Dashboard';
 import { mockEvent } from '@/__tests__/fixtures/fixtures';
 import { showApiError } from '@/lib/errors';
-import type { BandEvent, DashboardStats } from '@/lib/api';
+import { getStatusColor, STATUS_LABELS, type BandEvent, type DashboardStats } from '@/lib/api';
 
 vi.mock('@/lib/errors', () => ({
   showApiError: vi.fn(),
@@ -118,5 +118,26 @@ describe('Dashboard', () => {
       'Termine konnten nicht geladen werden',
     );
     expect(mockGetConflictsForEvents).not.toHaveBeenCalled();
+  });
+
+  it('zeigt Status und Ort eines kommenden Termins in lesbarer Schrift (D-11, D-24)', async () => {
+    mockGetDashboardStats.mockResolvedValue(stats);
+    mockListEvents.mockResolvedValue([futureEvent]);
+
+    renderDashboard();
+
+    // Nur die Terminzeile: die Statusnamen stehen auch auf den Zählkarten.
+    const row = await screen.findByRole('button', { name: /Zukunftsgig/ });
+    const badge = within(row).getByText(STATUS_LABELS[futureEvent.status]);
+    const expected = document.createElement('span');
+    expected.style.backgroundColor = `${getStatusColor(futureEvent.status, false)}20`;
+
+    expect(expected.style.backgroundColor).not.toBe('');
+    expect(badge.style.backgroundColor).toBe(expected.style.backgroundColor);
+    expect(badge.style.color).toBe('');
+    expect(badge).toHaveClass('text-foreground');
+
+    const location = within(row).getByText(new RegExp(futureEvent.location!));
+    expect(location.className).not.toMatch(/text-muted-foreground\//);
   });
 });
