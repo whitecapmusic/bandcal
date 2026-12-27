@@ -50,7 +50,7 @@ export function EventListRow({
   return (
     <div
       className={cn(
-        'flex items-center gap-4 px-4 py-3 rounded-lg border border-border bg-card hover:bg-accent/30 transition-colors cursor-pointer',
+        'group/row flex items-center gap-4 px-4 py-3 rounded-lg border border-border bg-card hover:bg-accent/30 transition-colors cursor-pointer',
         'border-l-4',
         isCancelled && 'opacity-50',
       )}
@@ -59,6 +59,8 @@ export function EventListRow({
       role="button"
       tabIndex={0}
       onKeyDown={(e) => {
+        // D-05: nur eigene Tasten. Badge und Menü (Portal) reichen ihre Ereignisse hierher durch.
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onEdit(event);
@@ -68,7 +70,9 @@ export function EventListRow({
       {/* Date/time block */}
       <div className="min-w-[120px] flex-shrink-0">
         <p className="text-sm font-medium tabular-nums">{startFormatted}</p>
-        <p className="text-xs text-muted-foreground">bis {endFormatted}</p>
+        <p className="text-xs text-muted-foreground group-hover/row:text-foreground">
+          bis {endFormatted}
+        </p>
       </div>
 
       {/* Title + location */}
@@ -77,7 +81,7 @@ export function EventListRow({
           {event.title}
         </p>
         {event.location && (
-          <p className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5 truncate">
+          <p className="text-xs text-muted-foreground group-hover/row:text-foreground flex items-center gap-1 mt-0.5 truncate">
             <MapPin size={10} className="flex-shrink-0" />
             {event.location}
           </p>
@@ -87,8 +91,8 @@ export function EventListRow({
       {/* Type label */}
       <div className="flex-shrink-0">
         <span
-          className="text-xs font-medium px-2 py-0.5 rounded"
-          style={{ color: typeColor, backgroundColor: `${typeColor}20` }}
+          className="text-xs font-medium text-foreground px-2 py-0.5 rounded"
+          style={{ backgroundColor: `${typeColor}20` }}
         >
           {event.event_type}
         </span>
