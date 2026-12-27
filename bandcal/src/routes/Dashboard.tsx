@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { format } from 'date-fns';
 import { parseLocalISO } from '@/lib/dates';
@@ -24,6 +24,8 @@ import {
 import { ConflictBadge } from '@/components/events/ConflictBadge';
 import { useTheme } from '@/hooks/useTheme';
 import { showApiError } from '@/lib/errors';
+import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { LoadError } from '@/components/LoadError';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -97,83 +99,97 @@ export default function Dashboard() {
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [upcomingEvents, setUpcomingEvents] = useState<BandEvent[]>([]);
   const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
-  const [allConflictEvents, setAllConflictEvents] = useState<BandEvent[]>([]);
+  const [allEvents, setAllEvents] = useState<BandEvent[]>([]);
   const { theme } = useTheme();
   const isDark = theme === 'dark';
 
   const isMounted = useRef(true);
-  const loadingRef = useRef(false);
+  // Nur die neueste Antwort gilt. Ein Neuladen nach Sync darf ein laufendes überholen.
+  const loadSeqRef = useRef(0);
+  const inFlightRef = useRef(0);
+  const newEventButtonRef = useRef<HTMLButtonElement>(null);
+  // Noch nie geladene Termine: kein „Keine bevorstehenden Termine“.
+  const hasEventsRef = useRef(false);
+  const [eventsFailed, setEventsFailed] = useState(false);
 
-  useEffect(() => {
-    isMounted.current = true;
+  const loadDashboard = useCallback(async () => {
+    const myId = ++loadSeqRef.current;
+    const isStale = () => !isMounted.current || myId !== loadSeqRef.current;
+    inFlightRef.current += 1;
+    try {
+      // [PERF-02] Stats und Events sind unabhaengig -> beide Calls sofort starten
+      // (Wartezeit = max statt Summe). Jeder behaelt seinen eigenen try/catch, damit
+      // ein Fehler den anderen nicht blockiert. Die No-op-Handler markieren die
+      // Promises als behandelt, falls eines ablehnt, waehrend das andere noch awaited wird.
+      const statsP = api.getDashboardStats();
+      const eventsP = api.listEvents();
+      statsP.catch(() => undefined);
+      eventsP.catch(() => undefined);
 
-    async function loadDashboard() {
-      // Skip tick if previous load still in-flight (loadDashboard >30s would
-      // otherwise let two instances race-write conflictMap/upcomingEvents).
-      if (loadingRef.current) return;
-      loadingRef.current = true;
+      // `null` = gescheitert, der bisherige Stand bleibt stehen.
+      let statsResult: DashboardStats | null = null;
+      let events: BandEvent[] | null = null;
+
       try {
-        // [PERF-02] Stats und Events sind unabhaengig -> beide Calls sofort starten
-        // (Wartezeit = max statt Summe). Jeder behaelt seinen eigenen try/catch, damit
-        // ein Fehler den anderen nicht blockiert. Die No-op-Handler markieren die
-        // Promises als behandelt, falls eines ablehnt, waehrend das andere noch awaited wird.
-        const statsP = api.getDashboardStats();
-        const eventsP = api.listEvents();
-        statsP.catch(() => undefined);
-        eventsP.catch(() => undefined);
+        statsResult = await statsP;
+      } catch (err) {
+        if (!isStale()) showApiError(err, 'Dashboard-Statistiken konnten nicht geladen werden');
+      }
 
-        let statsResult: DashboardStats | null = null;
-        let allEvents: BandEvent[] = [];
+      try {
+        events = await eventsP;
+      } catch (err) {
+        if (!isStale()) showApiError(err, 'Termine konnten nicht geladen werden');
+      }
 
-        try {
-          statsResult = await statsP;
-        } catch (err) {
-          showApiError(err, 'Dashboard-Statistiken konnten nicht geladen werden');
-        }
+      if (isStale()) return;
+      if (statsResult) setStats(statsResult);
+      if (!events) {
+        if (!hasEventsRef.current) setEventsFailed(true);
+        return;
+      }
 
-        try {
-          allEvents = await eventsP;
-        } catch (err) {
-          showApiError(err, 'Termine konnten nicht geladen werden');
-        }
-
-        if (!isMounted.current) return;
-
-        // Filter upcoming events: not cancelled, future only, sorted ASC, max 5
-        const now = new Date();
-        const upcoming = allEvents
-          .filter((e) => {
-            if (e.status === 'CANCELLED') return false;
-            // [FE-BUG-04 / D-10] Render-Pfad: kaputtes start_at → Event nicht filtern.
-            try {
-              return parseLocalISO(e.start_at) > now;
-            } catch {
-              return false;
-            }
-          })
-          .sort((a, b) => {
-            // [FE-BUG-04 / D-10] Render-Pfad: kaputtes ISO → ans Ende sortieren.
-            try {
-              return parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime();
-            } catch {
-              return 0;
-            }
-          })
-          .slice(0, 5);
-
-        // Fetch conflicts for ALL event IDs (including past/cancelled)
-        const allEventIds = allEvents.map((e) => e.id);
-        let conflicts: EventConflict[] = [];
-        if (allEventIds.length > 0) {
+      // Filter upcoming events: not cancelled, future only, sorted ASC, max 5
+      const now = new Date();
+      const upcoming = events
+        .filter((e) => {
+          if (e.status === 'CANCELLED') return false;
+          // [FE-BUG-04 / D-10] Render-Pfad: kaputtes start_at → Event nicht filtern.
           try {
-            conflicts = await api.getConflictsForEvents(allEventIds);
-          } catch (err) {
-            showApiError(err, 'Konflikte konnten nicht geladen werden');
+            return parseLocalISO(e.start_at) > now;
+          } catch {
+            return false;
           }
+        })
+        .sort((a, b) => {
+          // [FE-BUG-04 / D-10] Render-Pfad: kaputtes ISO → ans Ende sortieren.
+          try {
+            return parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime();
+          } catch {
+            return 0;
+          }
+        })
+        .slice(0, 5);
+
+      // Fetch conflicts for ALL event IDs (including past/cancelled)
+      const allEventIds = events.map((e) => e.id);
+      let conflicts: EventConflict[] | null = [];
+      if (allEventIds.length > 0) {
+        try {
+          conflicts = await api.getConflictsForEvents(allEventIds);
+        } catch (err) {
+          if (!isStale()) showApiError(err, 'Konflikte konnten nicht geladen werden');
+          conflicts = null;
         }
+      }
 
-        if (!isMounted.current) return;
+      if (isStale()) return;
 
+      hasEventsRef.current = true;
+      setEventsFailed(false);
+      setUpcomingEvents(upcoming);
+      setAllEvents(events);
+      if (conflicts) {
         // Build conflict map: eventId → EventConflict[]
         const cMap = new Map<number, EventConflict[]>();
         for (const c of conflicts) {
@@ -181,39 +197,44 @@ export default function Dashboard() {
           existing.push(c);
           cMap.set(c.eventId, existing);
         }
-
-        // All non-cancelled events that have at least one conflict (CANCELLED
-        // events keep their old conflict records but should not be surfaced
-        // here — they are no longer actionable).
-        const conflictEvents = allEvents.filter(
-          (e) => e.status !== 'CANCELLED' && (cMap.get(e.id)?.length ?? 0) > 0,
-        );
-
-        setStats(statsResult);
-        setUpcomingEvents(upcoming);
         setConflictMap(cMap);
-        setAllConflictEvents(conflictEvents);
-      } catch (err) {
-        showApiError(err, 'Dashboard konnte nicht geladen werden');
-      } finally {
-        loadingRef.current = false;
-        if (isMounted.current) {
-          setLoading(false);
-        }
       }
+    } catch (err) {
+      if (!isStale()) showApiError(err, 'Dashboard konnte nicht geladen werden');
+    } finally {
+      inFlightRef.current -= 1;
+      if (!isStale()) setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    isMounted.current = true;
 
     // Initial load
     void loadDashboard();
 
-    // 30-second polling — failures silently ignored (show stale data)
-    const intervalId = setInterval(() => void loadDashboard(), 30_000);
+    // 30-second polling, a failed load keeps the shown data. Skip the tick while a load
+    // is still in flight, sonst überholt jeder Takt den vorigen.
+    const intervalId = setInterval(() => {
+      if (inFlightRef.current === 0) void loadDashboard();
+    }, 30_000);
 
     return () => {
       isMounted.current = false;
       clearInterval(intervalId);
     };
-  }, []);
+  }, [loadDashboard]);
+
+  useReloadAfterSync(loadDashboard, () => newEventButtonRef.current);
+
+  // All non-cancelled events that have at least one conflict (CANCELLED events keep
+  // their old conflict records but should not be surfaced here — they are no longer
+  // actionable).
+  const allConflictEvents = useMemo(
+    () =>
+      allEvents.filter((e) => e.status !== 'CANCELLED' && (conflictMap.get(e.id)?.length ?? 0) > 0),
+    [allEvents, conflictMap],
+  );
 
   // ---------------------------------------------------------------------------
   // Empty state (no events at all)
@@ -228,6 +249,7 @@ export default function Dashboard() {
           Erstelle deinen ersten Termin, um loszulegen.
         </p>
         <button
+          ref={newEventButtonRef}
           type="button"
           onClick={() => navigate('/events?new=true')}
           className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-primary text-primary-foreground font-semibold hover:bg-primary/90 transition-colors"
@@ -275,6 +297,7 @@ export default function Dashboard() {
           </p>
         </div>
         <button
+          ref={newEventButtonRef}
           type="button"
           onClick={() => navigate('/events?new=true')}
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm font-medium hover:bg-muted transition-colors"
@@ -328,7 +351,12 @@ export default function Dashboard() {
           </button>
         </div>
 
-        {upcomingEvents.length === 0 ? (
+        {eventsFailed ? (
+          <LoadError
+            message="Termine konnten nicht geladen werden."
+            onRetry={() => void reloadKeepingFocus(loadDashboard, () => newEventButtonRef.current)}
+          />
+        ) : upcomingEvents.length === 0 ? (
           <div className="rounded-lg border border-border bg-card p-6 text-center">
             <p className="text-muted-foreground text-sm">Keine bevorstehenden Termine.</p>
           </div>

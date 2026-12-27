@@ -7,6 +7,7 @@ import {
   EVENT_TYPE_COLORS,
   EVENT_TYPE_LABELS,
 } from '@/lib/api';
+import { LoadError } from '@/components/LoadError';
 import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
@@ -77,6 +78,7 @@ export default function Events({ defaultView }: EventsProps) {
           </div>
 
           <button
+            ref={page.newEventButtonRef}
             type="button"
             onClick={page.handleNewEvent}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
@@ -181,7 +183,12 @@ export default function Events({ defaultView }: EventsProps) {
       )}
 
       {/* Main content area */}
-      {page.view === 'list' ? (
+      {page.loadFailed && page.view !== 'icloud' ? (
+        <LoadError
+          message="Termine konnten nicht geladen werden."
+          onRetry={() => void page.handleRetryLoad()}
+        />
+      ) : page.view === 'list' ? (
         <EventList
           events={page.filteredEvents}
           onEdit={page.handleEdit}
@@ -204,6 +211,7 @@ export default function Events({ defaultView }: EventsProps) {
           onForwardSingle={page.handleForwardSingle}
           onForwardBatch={page.handleForwardBatch}
           onRefresh={page.handleImportTabRefresh}
+          getFocusFallback={() => page.newEventButtonRef.current}
         />
       )}
 

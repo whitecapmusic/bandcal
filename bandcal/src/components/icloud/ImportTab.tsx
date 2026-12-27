@@ -1,7 +1,9 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { List, Calendar, Send, AlertTriangle } from 'lucide-react';
 import { api, type ICloudEvent, type ICloudChangeInfo } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
+import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { LoadError } from '@/components/LoadError';
 import { ICloudEmptyState } from './ICloudEmptyState';
 import { ImportListView } from './ImportListView';
 import { ImportCalendarView } from './ImportCalendarView';
@@ -13,9 +15,16 @@ interface ImportTabProps {
   onForwardBatch: (events: ICloudEvent[]) => void;
   /** Register a refresh callback so the parent can trigger reload after forward */
   onRefresh?: (refreshFn: () => void) => void;
+  /** Fester Platz für den Fokus, wenn ein Neuladen das fokussierte Element entfernt. */
+  getFocusFallback: () => HTMLElement | null;
 }
 
-export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: ImportTabProps) {
+export function ImportTab({
+  onForwardSingle,
+  onForwardBatch,
+  onRefresh,
+  getFocusFallback,
+}: ImportTabProps) {
   const [events, setEvents] = useState<ICloudEvent[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [subView, setSubView] = useState<'list' | 'calendar'>('list');
@@ -26,50 +35,70 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
 
   const { caldavSyncError } = useSyncState();
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    // Clear selection on reload: events may have been forwarded externally,
-    // members removed, etc. Stale selectedIds + already-forwarded events
-    // could otherwise cause double-forwards (MED-023).
-    setSelectedIds(new Set());
+  // Nur die neueste Antwort gilt. Nach dem ersten Erfolg behält der Reiter bei Fehlern
+  // seinen Stand.
+  const loadGenRef = useRef(0);
+  const hasLoadedRef = useRef(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  // `silent` (nach einem Sync): ohne Skelett, damit Ansicht, Monat und Auswahl bleiben.
+  const loadData = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
+    const myGen = ++loadGenRef.current;
+    if (!silent) {
+      setLoading(true);
+      // Clear selection on reload: events may have been forwarded externally,
+      // members removed, etc. Stale selectedIds + already-forwarded events
+      // could otherwise cause double-forwards (MED-023).
+      setSelectedIds(new Set());
+    }
     try {
       const settings = await api.getSettings();
       const isConnected = settings.caldav_connected === 1;
-      setConnected(isConnected);
-      setCalendarName(settings.caldav_calendar_name || '');
+      let icloudEvents: ICloudEvent[] = [];
+      // `null` = Prüfung gescheitert, der bisherige Stand bleibt.
+      let changes: Map<number, ICloudChangeInfo> | null = new Map();
 
       if (isConnected) {
-        const icloudEvents = await api.listIcloudEvents();
-        setEvents(icloudEvents);
+        icloudEvents = await api.listIcloudEvents();
 
         // Load change detection info for forwarded events
         try {
-          const changes = await api.checkIcloudChanges();
-          const cMap = new Map<number, ICloudChangeInfo>();
-          for (const change of changes) {
-            cMap.set(change.icloudEventId, change);
+          for (const change of await api.checkIcloudChanges()) {
+            changes.set(change.icloudEventId, change);
           }
-          setChangeMap(cMap);
         } catch (err) {
+          if (myGen !== loadGenRef.current) return;
           showApiError(err, 'iCloud-Änderungen konnten nicht geprüft werden');
-          setChangeMap(new Map());
+          changes = null;
         }
-      } else {
-        setEvents([]);
-        setChangeMap(new Map());
       }
+
+      if (myGen !== loadGenRef.current) return;
+      hasLoadedRef.current = true;
+      setLoadFailed(false);
+      setConnected(isConnected);
+      setCalendarName(settings.caldav_calendar_name || '');
+      setEvents(icloudEvents);
+      if (changes) setChangeMap(changes);
+      // MED-023: Ausgewählt bleibt nur, was noch da und nicht weitergeleitet ist.
+      const selectable = new Set(
+        icloudEvents.filter((e) => e.forwardedEventId === null).map((e) => e.id),
+      );
+      setSelectedIds((prev) => new Set([...prev].filter((id) => selectable.has(id))));
     } catch (err) {
+      if (myGen !== loadGenRef.current) return;
       showApiError(err, 'iCloud-Daten konnten nicht geladen werden');
-      setConnected(false);
-      setEvents([]);
+      if (!hasLoadedRef.current) setLoadFailed(true);
     } finally {
-      setLoading(false);
+      if (myGen === loadGenRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useReloadAfterSync(() => loadData({ silent: true }), getFocusFallback);
 
   // Register refresh callback so parent can trigger reload after forward
   useEffect(() => {
@@ -123,6 +152,15 @@ export function ImportTab({ onForwardSingle, onForwardBatch, onRefresh }: Import
           <div key={i} className="h-14 bg-muted rounded-lg" />
         ))}
       </div>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <LoadError
+        message="iCloud-Termine konnten nicht geladen werden."
+        onRetry={() => void reloadKeepingFocus(() => loadData({ silent: true }), getFocusFallback)}
+      />
     );
   }
 

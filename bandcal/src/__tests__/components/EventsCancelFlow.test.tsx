@@ -22,6 +22,9 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: (...args: unknown[]) => mockListen(...args) as Promise<() => void>,
 }));
 
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ isSyncing: false }),
+}));
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));

@@ -12,6 +12,9 @@ vi.mock('@/lib/errors', () => ({
   showApiError: vi.fn(),
 }));
 
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ isSyncing: false }),
+}));
 // We need to mock the api module to control listEvents/getEventMembersBatch/
 // listBlockers/listMembers responses (D-06a regression guard).
 const mockListEvents = vi.fn();

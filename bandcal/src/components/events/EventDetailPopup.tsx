@@ -59,9 +59,12 @@ export function EventDetailPopup({
       setAnchorRect(null);
       return;
     }
+    // Ausgehängt misst das Element null: lieber an der letzten Stelle bleiben.
+    if (!anchorEl.isConnected) return;
     const rect = anchorEl.getBoundingClientRect();
     setAnchorRect({ top: rect.bottom, left: rect.left, width: rect.width });
-  }, [anchorEl, isOpen]);
+    // `event`: Nach einem Neuladen kann derselbe Balken an anderer Stelle stehen.
+  }, [anchorEl, isOpen, event]);
 
   if (!event) return null;
 
@@ -115,6 +118,8 @@ export function EventDetailPopup({
           sideOffset={6}
           align="start"
           avoidCollisions
+          // Der Platzhalter ist 0 px hoch, sein Umzug fällt sonst niemandem auf.
+          updatePositionStrategy="always"
         >
           {/* Header: color dot + title + close */}
           <div className="flex items-start gap-2 mb-3">

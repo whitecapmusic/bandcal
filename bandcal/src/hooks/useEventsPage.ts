@@ -13,6 +13,7 @@ import {
   type EventSendStatus,
 } from '@/lib/api';
 import { useTheme } from '@/hooks/useTheme';
+import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { showApiError } from '@/lib/errors';
 import { parseLocalISO } from '@/lib/dates';
 import type { EventPrefill } from '@/hooks/useEventForm';
@@ -35,6 +36,9 @@ export interface UseEventsPageReturn {
   sendStatusMap: Map<number, EventSendStatus>;
   blockers: Blocker[];
   members: Member[];
+  /** Noch nie geladen und der letzte Versuch ist gescheitert. */
+  loadFailed: boolean;
+  handleRetryLoad: () => Promise<void>;
 
   // Modal state
   editEvent: BandEvent | null;
@@ -73,6 +77,8 @@ export interface UseEventsPageReturn {
 
   // Ref
   importTabRefreshRef: React.MutableRefObject<(() => void) | null>;
+  /** Fester Platz für den Fokus, wenn ein Neuladen das fokussierte Element entfernt. */
+  newEventButtonRef: React.RefObject<HTMLButtonElement | null>;
 
   // Handlers
   loadEvents: () => Promise<BandEvent[]>;
@@ -112,6 +118,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   // Batch forward dialog state
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
   const [batchEvents, setBatchEvents] = useState<ICloudEvent[]>([]);
+
+  const newEventButtonRef = useRef<HTMLButtonElement>(null);
 
   // Ref to ImportTab's refresh function
   const importTabRefreshRef = useRef<(() => void) | null>(null);
@@ -184,6 +192,9 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   // ältere Calls die UI-State-Setter NACH einem schnelleren neueren Call aufrufen.
   // Separat von refreshCounterRef (Z.157), das eine andere Semantik hat (D-14).
   const loadSeqRef = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
+  const hasLoadedRef = useRef(false);
 
   const loadEvents = useCallback(async (): Promise<BandEvent[]> => {
     // [FE-BUG-05 / D-12] Sequence-Counter: jeder Call kriegt eine eindeutige ID.
@@ -197,18 +208,23 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         if (myId === loadSeqRef.current) {
           showApiError(err, 'Sperrtermine konnten nicht geladen werden');
         }
-        return [] as Blocker[];
+        return null;
       });
       const membersP = api.listMembers().catch((err) => {
         if (myId === loadSeqRef.current) {
           showApiError(err, 'Mitglieder konnten nicht geladen werden');
         }
-        return [] as Member[];
+        return null;
       });
 
       const list = await api.listEvents();
       if (myId !== loadSeqRef.current) return [];
+      hasLoadedRef.current = true;
+      setLoadFailed(false);
       setEvents(list);
+      // Ein offenes Popup folgt den neuen Daten und schließt, wenn sein Termin weg ist.
+      // Offene Dialoge halten ihre eigene Kopie und bleiben unberührt.
+      setPopupEvent((prev) => (prev ? (list.find((e) => e.id === prev.id) ?? null) : null));
 
       // [PERF-01] Die drei ID-basierten Batch-Loads starten gemeinsam (Latenz = max,
       // nicht Summe). allSettled: ein Fehler bricht die anderen nicht ab. Bei leerer
@@ -221,7 +237,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       // memberMap-State unangetastet (kein setMemberMap weiter unten).
       let batchLoadFailed = false;
       let batchError: PromiseRejectedResult | null = null;
-      let cMap = new Map<number, EventConflict[]>();
+      const cMap = new Map<number, EventConflict[]>();
       let conflictsError: PromiseRejectedResult | null = null;
       let sMap = new Map<number, EventSendStatus>();
       let statusError: PromiseRejectedResult | null = null;
@@ -258,7 +274,6 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
           }
         } else {
           conflictsError = conflictsR;
-          cMap = new Map();
         }
         // Batch-load send statuses for all events
         if (statusR.status === 'fulfilled') {
@@ -293,9 +308,10 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       if (!batchLoadFailed) {
         setMemberMap(map);
       }
-      setBlockers(blkrs);
-      setMembers(mbrs);
-      setConflictMap(cMap);
+      // Ein gescheiterter Teil-Load lässt den vorherigen Stand stehen.
+      if (blkrs) setBlockers(blkrs);
+      if (mbrs) setMembers(mbrs);
+      if (!conflictsError) setConflictMap(cMap);
       setSendStatusMap(sMap);
 
       // Increment refreshCounter so SendStatusBadges re-fetch on every reload,
@@ -307,6 +323,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       return list;
     } catch (err) {
       if (myId !== loadSeqRef.current) return [];
+      if (!hasLoadedRef.current) setLoadFailed(true);
       showApiError(err, 'Termine konnten nicht geladen werden');
       return [];
     }
@@ -315,6 +332,16 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   useEffect(() => {
     void loadEvents();
   }, [loadEvents]);
+
+  useReloadAfterSync(loadEvents, () => newEventButtonRef.current);
+
+  // Das Neuladen kann den Balken neu einhängen (anderer Tag): das offene Popup am neuen
+  // verankern. Ohne neuen Balken bleibt es an der letzten Stelle.
+  useEffect(() => {
+    if (!popupEvent || !popupAnchor || popupAnchor.isConnected) return;
+    const bar = document.querySelector<HTMLElement>(`[data-event-id="${popupEvent.id}"]`);
+    if (bar) setPopupAnchor(bar);
+  }, [popupEvent, popupAnchor]);
 
   // Handle Ctrl+N shortcut from AppShell: ?new=true opens new event modal
   useEffect(() => {
@@ -326,6 +353,11 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       setSearchParams({});
     }
   }, [searchParams, setSearchParams]);
+
+  // Bei Erfolg verschwindet der Knopf, den der Fokus trug.
+  function handleRetryLoad() {
+    return reloadKeepingFocus(loadEvents, () => newEventButtonRef.current);
+  }
 
   function handleNewEvent() {
     setEditEvent(null);
@@ -455,6 +487,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     sendStatusMap,
     blockers,
     members,
+    loadFailed,
+    handleRetryLoad,
 
     editEvent,
     modalOpen,
@@ -485,6 +519,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     refreshCounter,
 
     importTabRefreshRef,
+    newEventButtonRef,
 
     loadEvents,
     handleNewEvent,

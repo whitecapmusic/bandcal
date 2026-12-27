@@ -7,7 +7,8 @@ import { MemberModal } from '@/components/members/MemberModal';
 import { MemberDetailPanel } from '@/components/members/MemberDetailPanel';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
-import { useSyncState } from '@/hooks/useSyncState';
+import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { LoadError } from '@/components/LoadError';
 
 type RoleFilter = 'Alle' | 'Manager' | 'Musiker' | 'Crew';
 type SortCol = 'name' | 'role' | 'instrument' | 'email';
@@ -33,27 +34,46 @@ export default function Members() {
   // Fokus-Ziel, wenn der eigentliche Öffner oder alle Zeilen weg sind (D-22).
   const addButtonRef = useRef<HTMLButtonElement>(null);
 
+  // Nur die neueste Antwort schreibt in den State.
+  const loadSeqRef = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
+  const hasLoadedRef = useRef(false);
+
   const loadMembers = useCallback(async (): Promise<Member[]> => {
+    const myId = ++loadSeqRef.current;
     try {
       const list = await api.listMembers();
-      setMembers(list);
+      if (myId === loadSeqRef.current) {
+        hasLoadedRef.current = true;
+        setLoadFailed(false);
+        setMembers(list);
+      }
 
       // Load feeds for all members in parallel
       const feedsMap: Record<number, MemberFeed[]> = {};
+      const failed: number[] = [];
       await Promise.all(
         list.map(async (m) => {
           try {
             feedsMap[m.id] = await api.listMemberFeeds(m.id);
           } catch (err) {
             showApiError(err, `Feeds für ${m.name} konnten nicht geladen werden`);
-            feedsMap[m.id] = [];
+            failed.push(m.id);
           }
         }),
       );
-      setFeedsByMember(feedsMap);
+      if (myId === loadSeqRef.current) {
+        // Ein gescheiterter Feed-Load lässt den vorherigen Stand des Mitglieds stehen.
+        setFeedsByMember((prev) => {
+          for (const id of failed) feedsMap[id] = prev[id] ?? [];
+          return feedsMap;
+        });
+      }
       // Return the fresh list so callers can derive authoritative state from it.
       return list;
     } catch (err) {
+      if (myId === loadSeqRef.current && !hasLoadedRef.current) setLoadFailed(true);
       showApiError(err, 'Mitglieder konnten nicht geladen werden');
       // Callers always receive an array. Return [] on failure (not the current
       // `members` state) to keep loadMembers' identity stable — otherwise it would
@@ -67,17 +87,8 @@ export default function Members() {
   }, [loadMembers]);
 
   // C-WR-01: ein Sync (Header, Auto-Sync beim Start, Einzel-Sync) schreibt
-  // last_error / empty_kept_blockers in member_feeds. Beim Übergang
-  // isSyncing true -> false die Liste samt Feeds neu laden; der Mount-Effekt
-  // oben deckt den ersten Aufruf ab.
-  const { isSyncing } = useSyncState();
-  const wasSyncingRef = useRef(false);
-  useEffect(() => {
-    if (wasSyncingRef.current && !isSyncing) {
-      void loadMembers();
-    }
-    wasSyncingRef.current = isSyncing;
-  }, [isSyncing, loadMembers]);
+  // last_error / empty_kept_blockers in member_feeds, danach neu laden.
+  useReloadAfterSync(loadMembers, () => addButtonRef.current);
 
   // Client-side filter + sort
   const filtered = useMemo(() => {
@@ -230,19 +241,26 @@ export default function Members() {
       </div>
 
       {/* Members table */}
-      <MembersTable
-        members={filtered}
-        feedsByMember={feedsByMember}
-        sortCol={sortCol}
-        sortDir={sortDir}
-        onSort={handleSort}
-        onEdit={handleEdit}
-        onToggleActive={handleToggleActive}
-        onDelete={handleDelete}
-        onNoRowLeft={() => addButtonRef.current?.focus()}
-        onRowClick={handleRowClick}
-        onRoleFilter={handleRoleFilter}
-      />
+      {loadFailed ? (
+        <LoadError
+          message="Mitglieder konnten nicht geladen werden."
+          onRetry={() => void reloadKeepingFocus(loadMembers, () => addButtonRef.current)}
+        />
+      ) : (
+        <MembersTable
+          members={filtered}
+          feedsByMember={feedsByMember}
+          sortCol={sortCol}
+          sortDir={sortDir}
+          onSort={handleSort}
+          onEdit={handleEdit}
+          onToggleActive={handleToggleActive}
+          onDelete={handleDelete}
+          onNoRowLeft={() => addButtonRef.current?.focus()}
+          onRowClick={handleRowClick}
+          onRoleFilter={handleRoleFilter}
+        />
+      )}
 
       {/* Add/Edit modal */}
       <MemberModal
