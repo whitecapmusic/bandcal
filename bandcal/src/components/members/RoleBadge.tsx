@@ -20,7 +20,11 @@ export function RoleBadge({ role, onClick, className }: RoleBadgeProps) {
     return (
       <button
         type="button"
-        onClick={onClick}
+        onClick={(e) => {
+          // Nur filtern, die umgebende Zeile soll nicht aufgehen.
+          e.stopPropagation();
+          onClick();
+        }}
         className={cn(baseClass, 'cursor-pointer hover:opacity-80 transition-opacity')}
       >
         {role}

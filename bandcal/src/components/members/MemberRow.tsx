@@ -14,7 +14,7 @@ interface MemberRowProps {
   onRowClick: () => void;
   onRoleClick: (role: string) => void;
   tabIndex: number;
-  onKeyDown: (e: KeyboardEvent<HTMLTableRowElement>) => void;
+  onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => void;
   onFocus: () => void;
 }
 
@@ -26,7 +26,7 @@ function getFeedStatus(feeds: MemberFeed[]): 'none' | 'error' | 'active' {
   return 'none';
 }
 
-export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(function MemberRow(
+export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function MemberRow(
   {
     member,
     feeds,
@@ -45,32 +45,31 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
   const feedStatus = getFeedStatus(feeds);
   const [confirmOpen, setConfirmOpen] = useState(false);
 
-  function handleRoleCellClick(e: React.MouseEvent) {
-    // Stop propagation so the RoleBadge button click doesn't open detail panel
-    e.stopPropagation();
-    onRoleClick(member.role);
-  }
-
   return (
     <>
       <tr
-        ref={ref}
-        role="button"
-        tabIndex={tabIndex}
-        aria-label={`${member.name} öffnen`}
-        onKeyDown={onKeyDown}
-        onFocus={onFocus}
         onClick={onRowClick}
         className={cn(
           'border-b border-border cursor-pointer hover:bg-muted/50 transition-colors',
-          'outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-inset',
           !isActive && 'opacity-40',
         )}
       >
         {/* Name + feed status icon */}
         <td className="px-4 py-3">
           <div className="flex items-center gap-2">
-            <span className="text-sm font-medium">{member.name}</span>
+            {/* Bewusst ohne onClick: Der Klick (auch aus Enter und Leertaste) steigt
+                zur Zeile auf. Ein zweiter Aufruf würde das Panel gleich wieder schließen. */}
+            <button
+              ref={ref}
+              type="button"
+              tabIndex={tabIndex}
+              aria-label={`${member.name} öffnen`}
+              onKeyDown={onKeyDown}
+              onFocus={onFocus}
+              className="text-sm font-medium text-left rounded cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              {member.name}
+            </button>
             {feedStatus === 'active' && <CircleDot size={12} className="text-green-400 shrink-0" />}
             {feedStatus === 'error' && <CircleDot size={12} className="text-red-400 shrink-0" />}
             {feedStatus === 'none' && (
@@ -79,8 +78,8 @@ export const MemberRow = forwardRef<HTMLTableRowElement, MemberRowProps>(functio
           </div>
         </td>
 
-        {/* Role badge — intercept click to filter by role */}
-        <td className="px-4 py-3" onClick={handleRoleCellClick}>
+        {/* Role badge — its own click filters by role, the cell opens like the row */}
+        <td className="px-4 py-3">
           <RoleBadge role={member.role} onClick={onRoleClick.bind(null, member.role)} />
         </td>
 

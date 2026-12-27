@@ -39,15 +39,8 @@ export function MembersTable({
   onRoleFilter,
 }: MembersTableProps) {
   const [focusedRowIdx, setFocusedRowIdx] = useState(0);
-  const rowRefs = useRef<(HTMLTableRowElement | null)[]>([]);
-
-  // Sync DOM focus to focused row index (skip when target already has focus)
-  useEffect(() => {
-    const target = rowRefs.current[focusedRowIdx];
-    if (target && document.activeElement !== target) {
-      target.focus();
-    }
-  }, [focusedRowIdx]);
+  // Name-Knöpfe nach Mitglieds-ID, weil sich die Reihenfolge durch Filtern ändert.
+  const nameRefs = useRef(new Map<number, HTMLButtonElement>());
 
   // Clamp focusedRowIdx wenn member-Liste schrumpft (z. B. nach Delete)
   useEffect(() => {
@@ -56,23 +49,19 @@ export function MembersTable({
     }
   }, [members.length, focusedRowIdx]);
 
-  function handleRowKeyDown(e: KeyboardEvent<HTMLTableRowElement>, idx: number) {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setFocusedRowIdx(Math.min(idx + 1, members.length - 1));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setFocusedRowIdx(Math.max(idx - 1, 0));
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      setFocusedRowIdx(0);
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      setFocusedRowIdx(members.length - 1);
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      onRowClick(members[idx]);
-    }
+  // Der Fokus wandert nur hier, auf eine Navigationstaste hin. Ein Effekt würde
+  // ihn beim Filtern aus dem Suchfeld ziehen. Enter und Leertaste macht der Knopf.
+  function handleNameKeyDown(e: KeyboardEvent<HTMLButtonElement>, idx: number) {
+    let target: number;
+    if (e.key === 'ArrowDown') target = Math.min(idx + 1, members.length - 1);
+    else if (e.key === 'ArrowUp') target = Math.max(idx - 1, 0);
+    else if (e.key === 'Home') target = 0;
+    else if (e.key === 'End') target = members.length - 1;
+    else return;
+
+    e.preventDefault();
+    setFocusedRowIdx(target);
+    nameRefs.current.get(members[target].id)?.focus();
   }
 
   return (
@@ -129,10 +118,11 @@ export function MembersTable({
               <MemberRow
                 key={member.id}
                 ref={(el) => {
-                  rowRefs.current[idx] = el;
+                  if (el) nameRefs.current.set(member.id, el);
+                  else nameRefs.current.delete(member.id);
                 }}
                 tabIndex={focusedRowIdx === idx ? 0 : -1}
-                onKeyDown={(e) => handleRowKeyDown(e, idx)}
+                onKeyDown={(e) => handleNameKeyDown(e, idx)}
                 onFocus={() => setFocusedRowIdx(idx)}
                 member={member}
                 feeds={feedsByMember[member.id] ?? []}
