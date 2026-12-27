@@ -516,7 +516,10 @@ export function AvailabilityMatrix({
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
                             e.stopPropagation();
-                            onBlockerClick(seg.blocker, e.currentTarget as HTMLElement);
+                            onBlockerClick(seg.blocker, e.currentTarget as HTMLElement, {
+                              keyboard: true,
+                              siblings: [seg.blocker],
+                            });
                           }
                         }}
                       />

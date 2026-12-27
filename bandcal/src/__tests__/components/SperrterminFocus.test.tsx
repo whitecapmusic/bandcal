@@ -3,7 +3,7 @@
  * per Tastatur wieder an eine sinnvolle Stelle zurueck.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import Sperrtermine from '@/routes/Sperrtermine';
@@ -131,6 +131,15 @@ const user = () => userEvent.setup();
 function cell(name: string, day: number): HTMLElement {
   const el = document.querySelector<HTMLElement>(`[aria-label^="${name}, ${day}. Juni 2026,"]`);
   if (!el) throw new Error(`Keine Zelle fuer ${name}, ${day}. Juni`);
+  return el;
+}
+
+/** Kalendertag ueber das Datum in seinem Label. */
+function day(dayOfMonth: number): HTMLElement {
+  const el = [...document.querySelectorAll<HTMLElement>('[role="gridcell"]')].find((c) =>
+    c.getAttribute('aria-label')?.includes(`, ${dayOfMonth}. Juni 2026`),
+  );
+  if (!el) throw new Error(`Kein Kalendertag ${dayOfMonth}. Juni`);
   return el;
 }
 
@@ -411,15 +420,6 @@ describe('Sperrtermine: Fokus aus Kopf und Liste (D-22)', () => {
 });
 
 describe('Sperrtermine: Kalender mit voller Liste und Namen (D-16, D-21)', () => {
-  /** Kalendertag ueber das Datum in seinem Label. */
-  function day(dayOfMonth: number): HTMLElement {
-    const el = [...document.querySelectorAll<HTMLElement>('[role="gridcell"]')].find((c) =>
-      c.getAttribute('aria-label')?.includes(`, ${dayOfMonth}. Juni 2026`),
-    );
-    if (!el) throw new Error(`Kein Kalendertag ${dayOfMonth}. Juni`);
-    return el;
-  }
-
   const dayState = (dayOfMonth: number) => day(dayOfMonth).getAttribute('aria-label') ?? '';
 
   async function renderCalendar() {
@@ -472,5 +472,60 @@ describe('Sperrtermine: Kalender mit voller Liste und Namen (D-16, D-21)', () =>
     await u.keyboard('{Escape}');
 
     await expectFocus(() => day(20));
+  });
+});
+
+describe('Sperrtermine: per Maus offenes Popup, dann Enter auf dem Balken (D-14)', () => {
+  it.each(['{Enter}', ' '])(
+    'matrix: %j moves focus into the popup, Esc to the cell',
+    async (key) => {
+      const u = await renderMatrix();
+      await u.click(bar('Zahnarzt'));
+      await settle();
+      expect(document.activeElement).toBe(bar('Zahnarzt'));
+
+      await u.keyboard(key);
+
+      await expectFocusInside('Zahnarzt');
+      await settle();
+      expect(popup('Zahnarzt')).toContainElement(document.activeElement as HTMLElement);
+      await u.keyboard('{Escape}');
+      await expectFocus(() => cell('Anna', 20));
+    },
+  );
+
+  it('calendar: Enter moves focus into the popup, Esc to the day', async () => {
+    await renderPage();
+    const u = user();
+    const strip = await screen.findByTitle('Zahnarzt');
+    // Kein user.click: react-resizable-panels haelt in jsdom (alle Masse 0) jeden Zeigerdruck
+    // fuer den Trenner und nimmt den Fokus. So wie im Browser: erst Fokus, dann Klick.
+    act(() => strip.focus());
+    fireEvent.click(strip);
+    await settle();
+    expect(document.activeElement).toBe(strip);
+    expect(popup('Zahnarzt')).not.toContainElement(strip);
+
+    await u.keyboard('{Enter}');
+
+    await expectFocusInside('Zahnarzt');
+    await u.keyboard('{Escape}');
+    await expectFocus(() => day(20));
+  });
+
+  it('deleting from there leaves the focus on the cell, not on the header', async () => {
+    backend.blockers = [ZAHNARZT, PROBE];
+    const u = await renderMatrix();
+    await u.click(bar('Probe'));
+    await settle();
+    await u.keyboard('{Enter}');
+    await expectFocusInside('Probe');
+
+    await pressOn(u, within(popup('Probe')).getByRole('button', { name: 'Löschen' }));
+    await waitFor(() => expect(screen.queryByTitle('Probe')).toBeNull());
+    await settle();
+
+    expect(api.deleteBlocker).toHaveBeenCalledWith(PROBE.id, false, false);
+    expect(document.activeElement).toBe(cell('Anna', 20));
   });
 });

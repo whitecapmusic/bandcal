@@ -47,6 +47,8 @@ export interface UseSperrterminePageReturn {
   popupBlocker: Blocker | null;
   popupAnchor: HTMLElement | null;
   popupByKeyboard: boolean;
+  /** `key` für das Popup: wechselt, wenn ein offenes Popup den Fokus übernehmen soll. */
+  popupInstance: number;
   /** Nur bei mehreren Sperren am Tag, `index` ab 1. */
   popupPosition: { index: number; total: number } | undefined;
 
@@ -128,6 +130,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
   const [popupSiblings, setPopupSiblings] = useState<Blocker[]>([]);
   const [popupByKeyboard, setPopupByKeyboard] = useState(false);
+  const [popupInstance, setPopupInstance] = useState(0);
 
   // D-22: Ziel für den Fokus. Gesetzt nur beim Öffnen per Tastatur, jeder Mausweg leert es.
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -239,12 +242,18 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   }, [getModalReturnTarget]);
 
   function handleBlockerClick(blocker: Blocker, el: HTMLElement, opts?: BlockerClickOptions) {
+    const byKeyboard = opts?.keyboard ?? false;
+    // Per Maus geöffnet, dann Enter auf dem Balken: Radix setzt den Fokus nur beim Einhängen
+    // hinein, deshalb das Popup neu einhängen.
+    if (byKeyboard && popupBlocker) setPopupInstance((n) => n + 1);
     setPopupBlocker(blocker);
     setPopupAnchor(el);
     setPopupSiblings(opts?.siblings ?? []);
-    const byKeyboard = opts?.keyboard ?? false;
     setPopupByKeyboard(byKeyboard);
-    returnFocusRef.current = byKeyboard ? el : null;
+    // Ein Balken verschwindet beim Löschen, seine Tageszelle bleibt.
+    returnFocusRef.current = byKeyboard
+      ? (el.closest<HTMLElement>('[role="gridcell"]') ?? el)
+      : null;
   }
 
   const popupPosition =
@@ -420,6 +429,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     popupBlocker,
     popupAnchor,
     popupByKeyboard,
+    popupInstance,
     popupPosition,
 
     modalOpen,

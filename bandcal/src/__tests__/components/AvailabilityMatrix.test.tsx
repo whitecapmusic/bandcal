@@ -408,7 +408,9 @@ describe('AvailabilityMatrix Tastatur (D-13, D-14)', () => {
     const [bar] = bars();
     act(() => bar.focus());
     fireEvent.keyDown(bar, { key: 'Enter' });
-    expect(onBlockerClick.mock.calls).toEqual([[urlaub, bar]]);
+    expect(onBlockerClick.mock.calls).toEqual([
+      [urlaub, bar, { keyboard: true, siblings: [urlaub] }],
+    ]);
     expect(onDayClick).not.toHaveBeenCalled();
     fireEvent.keyDown(bar, { key: 'ArrowRight' });
     expect(document.activeElement).toBe(bar);

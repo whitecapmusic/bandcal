@@ -18,6 +18,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { type Blocker, type BandEvent, type Member, EVENT_TYPE_COLORS } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { parseLocalISO } from '@/lib/dates';
+import type { BlockerClickOptions } from './AvailabilityMatrix';
 
 interface BlockerCalendarProps {
   blockers: Blocker[];
@@ -30,7 +31,7 @@ interface BlockerCalendarProps {
   onPrevMonth: () => void;
   onNextMonth: () => void;
   onToday: () => void;
-  onBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
+  onBlockerClick: (blocker: Blocker, el: HTMLElement, opts?: BlockerClickOptions) => void;
   onDayClick: (date: Date) => void;
   className?: string;
 }
@@ -400,7 +401,10 @@ export function BlockerCalendar({
                               if (e.key === 'Enter' || e.key === ' ') {
                                 e.preventDefault();
                                 e.stopPropagation();
-                                onBlockerClick(blocker, e.currentTarget as HTMLElement);
+                                onBlockerClick(blocker, e.currentTarget as HTMLElement, {
+                                  keyboard: true,
+                                  siblings: [blocker],
+                                });
                               }
                             }}
                           />

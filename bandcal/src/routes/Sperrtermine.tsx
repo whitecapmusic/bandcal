@@ -255,6 +255,7 @@ export default function Sperrtermine() {
 
       {/* Detail popup (shared between views) */}
       <BlockerDetailPopup
+        key={page.popupInstance}
         blocker={page.popupBlocker}
         memberName={page.popupBlocker ? page.memberName(page.popupBlocker.member_id) : ''}
         memberColor={
