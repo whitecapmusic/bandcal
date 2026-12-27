@@ -149,6 +149,9 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const returnFocusRef = useRef<HTMLElement | null>(null);
   // Ersatzziel Kopf-Knopf: nicht, wenn der laufende Weg mit einem Maus-Popup begann.
   const headerFallbackRef = useRef(true);
+  // Aktueller Stand für Rückrufe, die erst nach dem Neuladen laufen.
+  const keyboardPopupRef = useRef(false);
+  keyboardPopupRef.current = popupBlocker !== null && popupByKeyboard;
   const newBlockerButtonRef = useRef<HTMLButtonElement>(null);
 
   // Modal state
@@ -244,9 +247,11 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       const focused = document.activeElement;
       void loadData().then(() => {
         afterCommit(() => {
-          if (focused && !focused.isConnected && document.activeElement === document.body) {
-            newBlockerButtonRef.current?.focus();
-          }
+          if (!focused || focused.isConnected || document.activeElement !== document.body) return;
+          // Ein noch offenes Tastatur-Popup hat nur den fokussierten Knopf verloren. Fokus
+          // außerhalb würde es schließen, neu eingehängt nimmt es ihn wieder auf.
+          if (keyboardPopupRef.current) setPopupInstance((n) => n + 1);
+          else newBlockerButtonRef.current?.focus();
         });
       });
     }

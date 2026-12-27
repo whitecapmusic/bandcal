@@ -709,6 +709,18 @@ describe('Sperrtermine: offenes Popup beim Neuladen nach einem Sync (D-22)', () 
     expect(screen.queryByRole('button', { name: 'Nächste Sperre' })).toBeNull();
   });
 
+  it('keeps the popup open when the focused „Nächste Sperre“ disappears', async () => {
+    backend.blockers = [ZAHNARZT, PROBE];
+    const u = await openByKeyboard();
+    act(() => screen.getByRole('button', { name: 'Nächste Sperre' }).focus());
+
+    await runSync([ZAHNARZT]);
+
+    expect(popup('Zahnarzt')).toContainElement(document.activeElement as HTMLElement);
+    await u.keyboard('{Escape}');
+    await expectFocus(() => cell('Anna', 20));
+  });
+
   it('leaves an open edit dialog alone', async () => {
     const u = await openByKeyboard();
     await pressOn(u, within(popup('Zahnarzt')).getByRole('button', { name: 'Bearbeiten' }));
