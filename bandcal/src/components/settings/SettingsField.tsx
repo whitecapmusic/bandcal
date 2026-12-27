@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { toast } from 'sonner';
 import { Check, Eye, EyeOff, TriangleAlert } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -76,10 +77,15 @@ export function SettingsField({
     setLocalState(next);
   }
 
+  // Ein Speichern kann erst nach dem Reiterwechsel enden; dann gibt es das Feld nicht mehr.
+  const mountedRef = useRef(true);
+
   // Clean up pending "Gespeichert"-Indicator timer on unmount so the timer
   // does not fire setState after the component is gone.
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (savedTimerRef.current !== null) {
         clearTimeout(savedTimerRef.current);
         savedTimerRef.current = null;
@@ -142,11 +148,21 @@ export function SettingsField({
         // Einen inzwischen geladenen Wert nicht überschreiben.
         if (loadCountRef.current === loads) lastSavedRef.current = localValue;
       }
+      if (!mountedRef.current) return;
       setSaved(true);
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
       savedTimerRef.current = setTimeout(() => setSaved(false), 2000);
     } catch (err) {
-      setError(typeof err === 'string' ? err : 'Speichern fehlgeschlagen');
+      const reason = typeof err === 'string' ? err : 'Speichern fehlgeschlagen';
+      if (mountedRef.current) {
+        setError(reason);
+        return;
+      }
+      // Am Feld sähe die Meldung niemand. Passwort und Adresse (mit Zugangsdaten möglich)
+      // dürfen auch dann nicht hinein, wenn der Fehlertext die Eingabe wiederholt.
+      const secret = type === 'password' || settingsKey === 'caldav_url';
+      const safe = secret && localValue ? reason.split(localValue).join('…') : reason;
+      toast.error(`${label} konnte nicht gespeichert werden: ${safe}`, { duration: 10000 });
     }
   }
 

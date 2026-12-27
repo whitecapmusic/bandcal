@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import SettingsPage from '@/routes/Settings';
 import { showApiError } from '@/lib/errors';
+import { toast } from 'sonner';
 import { SettingsProvider } from '@/hooks/useSettings';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { SettingKey, Settings } from '@/lib/api';
@@ -426,5 +427,101 @@ describe('Einstellungen: Speichern und Reiterwechsel', () => {
     expect(
       screen.getByRole('button', { name: 'Server bestätigen und Verbindung testen' }),
     ).toBeInTheDocument();
+  });
+});
+
+// A2: Scheitert das Speichern erst, nachdem das Feld ausgehängt ist, sagt es ein Toast.
+describe('Einstellungen: Speicherfehler nach dem Reiterwechsel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sync.running = false;
+    db = mockSettings;
+    mockGetSettings.mockImplementation(() => Promise.resolve({ ...db }));
+  });
+
+  /** Der nächste Aufruf hängt, bis der Test ihn scheitern lässt. */
+  function holdFailure(mock: typeof mockUpdateSetting, reason: string) {
+    let fail = () => {};
+    mock.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, reject) => {
+          // Tauri lehnt mit Text ab, nicht mit Error.
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          fail = () => reject(reason);
+        }),
+    );
+    return () =>
+      act(() => {
+        fail();
+        return Promise.resolve();
+      });
+  }
+
+  const field = (label: string) => screen.getByLabelText(label);
+  const tab = (name: string) => screen.getByRole('tab', { name });
+  async function enter(user: ReturnType<typeof userEvent.setup>, label: string, value: string) {
+    await user.clear(field(label));
+    await user.type(field(label), value);
+  }
+  const PORT_REASON = "Ungültiger SMTP-Port: '99999' muss zwischen 1 und 65535 liegen";
+
+  it('ungültiger Port und sofortiger Wechsel: ein Toast mit Feldname und Grund', async () => {
+    const user = userEvent.setup();
+    await mount('email');
+    const fail = holdFailure(mockSaveSmtpServer, PORT_REASON);
+    await enter(user, 'Port', '99999');
+    await user.click(tab('iCloud'));
+    await fail();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(
+      `Port konnte nicht gespeichert werden: ${PORT_REASON}`,
+      {
+        duration: 10000,
+      },
+    );
+  });
+
+  it('solange das Feld da ist, steht der Fehler nur am Feld', async () => {
+    const user = userEvent.setup();
+    await mount('email');
+    const fail = holdFailure(mockSaveSmtpServer, PORT_REASON);
+    await enter(user, 'Port', '99999');
+    await user.tab();
+    await fail();
+    expect(screen.getByText(PORT_REASON)).toBeInTheDocument();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('auch ein Feld ohne save-Funktion meldet den Fehler nach dem Wechsel', async () => {
+    const user = userEvent.setup();
+    await mount();
+    const fail = holdFailure(mockUpdateSetting, 'Datenbank gesperrt');
+    await enter(user, 'Bandname', 'Neue Band');
+    await user.click(tab('E-Mail'));
+    await fail();
+    expect(toast.error).toHaveBeenCalledWith(
+      'Bandname konnte nicht gespeichert werden: Datenbank gesperrt',
+      { duration: 10000 },
+    );
+  });
+
+  it.each([
+    ['email', 'Passwort', 'streng-geheim', 'Verschlüsseln von streng-geheim gescheitert'],
+    [
+      'icloud',
+      'CalDAV-URL',
+      'http://ich:streng-geheim@dav.example/',
+      'Unsichere CalDAV-URL (nur HTTPS erlaubt): http://ich:streng-geheim@dav.example/',
+    ],
+  ])('der Toast (%s, %s) enthält kein Passwort', async (tabId, label, value, reason) => {
+    const user = userEvent.setup();
+    await mount(tabId);
+    const fail = holdFailure(mockUpdateSetting, reason);
+    await enter(user, label, value);
+    await user.click(tab('Allgemein'));
+    await fail();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.error).mock.calls[0][0]).toContain(`${label} konnte nicht`);
+    expect(vi.mocked(toast.error).mock.calls[0][0]).not.toContain('streng-geheim');
   });
 });
