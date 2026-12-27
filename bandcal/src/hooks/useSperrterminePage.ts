@@ -147,6 +147,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   // D-22: Ziel für den Fokus. Gesetzt nur beim Öffnen per Tastatur, jeder Mausweg leert es.
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  // Ersatzziel Kopf-Knopf: nicht, wenn der laufende Weg mit einem Maus-Popup begann.
+  const headerFallbackRef = useRef(true);
   const newBlockerButtonRef = useRef<HTMLButtonElement>(null);
 
   // Modal state
@@ -270,7 +272,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   }, []);
 
   const getModalReturnTarget = useCallback(
-    () => getReturnTarget() ?? newBlockerButtonRef.current,
+    () => getReturnTarget() ?? (headerFallbackRef.current ? newBlockerButtonRef.current : null),
     [getReturnTarget],
   );
 
@@ -295,6 +297,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     returnFocusRef.current = byKeyboard
       ? (el.closest<HTMLElement>('[role="gridcell"]') ?? el)
       : null;
+    headerFallbackRef.current = byKeyboard;
   }
 
   const popupPosition =
@@ -316,23 +319,42 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setPopupAnchor(null);
   }
 
-  // PERF-04: stabile Identitaet (nur State-Setter), damit memo(BlockerList) beim Monatswechsel greift.
-  const handlePopupEdit = useCallback((blocker: Blocker) => {
+  // Alle Wege in den Dialog laufen hier durch. „page“ (Kopf, Tag, Liste) vergisst ein früheres
+  // Ziel, aus dem Popup bleibt stehen, was beim Öffnen des Popups gemerkt wurde (D-22).
+  // PERF-04: stabile Identitaet (nur Refs und State-Setter), damit memo(BlockerList) greift.
+  const openModal = useCallback(
+    (from: 'popup' | 'page', blocker: Blocker | null, date: Date | null, memberId?: number) => {
+      if (from === 'page') {
+        returnFocusRef.current = null;
+        headerFallbackRef.current = true;
+      }
+      setEditBlocker(blocker);
+      setModalInitialDate(date);
+      setModalPrefilledMemberId(memberId);
+      setModalOpen(true);
+    },
+    [],
+  );
+
+  const closePopup = useCallback(() => {
     setPopupBlocker(null);
     setPopupAnchor(null);
-    setEditBlocker(blocker);
-    setModalInitialDate(null);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
   }, []);
 
-  // Aus der Liste führt nur die Rückgabe des Dialogs zurück, kein früheres Ziel.
+  const handlePopupEdit = useCallback(
+    (blocker: Blocker) => {
+      closePopup();
+      openModal('popup', blocker, null);
+    },
+    [closePopup, openModal],
+  );
+
   const handleListEdit = useCallback(
     (blocker: Blocker) => {
-      returnFocusRef.current = null;
-      handlePopupEdit(blocker);
+      closePopup();
+      openModal('page', blocker, null);
     },
-    [handlePopupEdit],
+    [closePopup, openModal],
   );
 
   async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean, allMembers: boolean) {
@@ -349,31 +371,19 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   /** Calendar view: day click just pre-fills date (no member pre-selection) */
   function handleCalendarDayClick(date: Date) {
-    returnFocusRef.current = null;
     // Scroll list to this date
     listRef.current?.scrollToDate(date);
     // Open modal with pre-filled date
-    setEditBlocker(null);
-    setModalInitialDate(date);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
+    openModal('page', null, date);
   }
 
   /** Matrix view: day click pre-fills both date AND member */
   function handleMatrixDayClick(date: Date, memberId: number) {
-    returnFocusRef.current = null;
-    setEditBlocker(null);
-    setModalInitialDate(date);
-    setModalPrefilledMemberId(memberId);
-    setModalOpen(true);
+    openModal('page', null, date, memberId);
   }
 
   function handleNewBlocker() {
-    returnFocusRef.current = null;
-    setEditBlocker(null);
-    setModalInitialDate(null);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
+    openModal('page', null, null);
   }
 
   function handleModalOpenChange(open: boolean) {

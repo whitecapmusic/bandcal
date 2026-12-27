@@ -624,3 +624,37 @@ describe('Sperrtermine: das Neuladen nach einem Sync nimmt ein Element weg (D-22
     expect(document.activeElement).toBe(cell('Ben', 10));
   });
 });
+
+describe('Sperrtermine: reine Mausbedienung springt nirgendwohin (D-14)', () => {
+  it.each(['Abbrechen', 'Speichern'])(
+    'leaves the focus alone after popup, „Bearbeiten“ and „%s“ by mouse',
+    async (button) => {
+      const u = await renderMatrix();
+      await u.click(bar('Zahnarzt'));
+      await u.click(within(popup('Zahnarzt')).getByRole('button', { name: 'Bearbeiten' }));
+      const dialog = await screen.findByRole('dialog', { name: 'Blocker bearbeiten' });
+
+      await u.click(within(dialog).getByRole('button', { name: button }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await settle();
+
+      expect(document.activeElement).toBe(document.body);
+    },
+  );
+
+  it('does not disturb the next keyboard round', async () => {
+    backend.blockers = [ZAHNARZT];
+    const u = await renderMatrix();
+    await u.click(bar('Zahnarzt'));
+    await u.click(within(popup('Zahnarzt')).getByRole('button', { name: 'Bearbeiten' }));
+    await u.click(await screen.findByRole('button', { name: 'Abbrechen' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+    await pressOn(u, within(popup('Zahnarzt')).getByRole('button', { name: 'Löschen' }));
+    await screen.findByText(/Noch keine Sperrtermine/);
+
+    await expectFocus(headerButton);
+  });
+});
