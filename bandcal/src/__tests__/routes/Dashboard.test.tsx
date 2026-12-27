@@ -285,6 +285,64 @@ describe('Dashboard: Neuladen nach Sync', () => {
     expect(screen.getByRole('button', { name: /Zukunftsgig/ })).toBeTruthy();
   });
 
+  const NONE = 'Keine bevorstehenden Termine.';
+  const LOAD_ERROR = 'Termine konnten nicht geladen werden.';
+
+  /** Erst ganz ohne Termine (Willkommen), dann meldet die Statistik einen. */
+  async function mountEmpty() {
+    mockGetDashboardStats.mockResolvedValueOnce({ ...stats, total: 0, options: 0 });
+    mockListEvents.mockResolvedValueOnce([]);
+    const page = mount();
+    await screen.findByText('Willkommen bei BandCal!');
+    return page;
+  }
+
+  it('aus dem leeren Zustand: kein Leersatz, solange die Konfliktabfrage läuft', async () => {
+    const page = await mountEmpty();
+    const conflicts = deferred<unknown[]>();
+    mockGetConflictsForEvents.mockReturnValue(conflicts.promise);
+
+    page.startSync();
+    await page.endSync();
+    expect(mockGetConflictsForEvents).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(NONE)).toBeNull();
+    expect(screen.getByText('Gesamt')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Zukunftsgig/ })).toBeTruthy();
+
+    await act(async () => {
+      conflicts.resolve([conflict]);
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Konflikte')).toBeTruthy();
+    expect(screen.queryByText(NONE)).toBeNull();
+  });
+
+  it('aus dem leeren Zustand: scheitern die Termine, steht der Ladefehler statt des Leersatzes', async () => {
+    const page = await mountEmpty();
+    mockListEvents.mockRejectedValue(new Error('kaputt'));
+
+    page.startSync();
+    await page.endSync();
+
+    expect(screen.getByText(LOAD_ERROR)).toBeTruthy();
+    expect(screen.getByText('Gesamt')).toBeTruthy();
+    expect(screen.queryByText(NONE)).toBeNull();
+  });
+
+  it('ohne kommende Termine steht der Leersatz, auch während das Neuladen läuft', async () => {
+    const past = { ...futureEvent, start_at: '2000-03-15T19:00:00.000Z' };
+    mockListEvents.mockResolvedValue([past]);
+    const page = mount();
+    expect(await screen.findByText(NONE)).toBeTruthy();
+
+    mockGetConflictsForEvents.mockReturnValue(deferred<unknown[]>().promise);
+    page.startSync();
+    await page.endSync();
+
+    expect(screen.getByText(NONE)).toBeTruthy();
+    expect(screen.queryByText(LOAD_ERROR)).toBeNull();
+  });
+
   it('entfällt die fokussierte Terminzeile, geht der Fokus an „Neuer Termin“', async () => {
     const page = mount();
     (await screen.findByRole('button', { name: /Zukunftsgig/ })).focus();
