@@ -7,6 +7,7 @@ import {
   EVENT_TYPE_COLORS,
   EVENT_TYPE_LABELS,
 } from '@/lib/api';
+import { LoadError } from '@/components/LoadError';
 import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
 import { CalendarView } from '@/components/events/CalendarView';
@@ -182,7 +183,12 @@ export default function Events({ defaultView }: EventsProps) {
       )}
 
       {/* Main content area */}
-      {page.view === 'list' ? (
+      {page.loadFailed && page.view !== 'icloud' ? (
+        <LoadError
+          message="Termine konnten nicht geladen werden."
+          onRetry={() => void page.handleRetryLoad()}
+        />
+      ) : page.view === 'list' ? (
         <EventList
           events={page.filteredEvents}
           onEdit={page.handleEdit}

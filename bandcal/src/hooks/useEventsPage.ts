@@ -13,7 +13,7 @@ import {
   type EventSendStatus,
 } from '@/lib/api';
 import { useTheme } from '@/hooks/useTheme';
-import { useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { showApiError } from '@/lib/errors';
 import { parseLocalISO } from '@/lib/dates';
 import type { EventPrefill } from '@/hooks/useEventForm';
@@ -36,6 +36,9 @@ export interface UseEventsPageReturn {
   sendStatusMap: Map<number, EventSendStatus>;
   blockers: Blocker[];
   members: Member[];
+  /** Noch nie geladen und der letzte Versuch ist gescheitert. */
+  loadFailed: boolean;
+  handleRetryLoad: () => Promise<void>;
 
   // Modal state
   editEvent: BandEvent | null;
@@ -189,6 +192,9 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   // ältere Calls die UI-State-Setter NACH einem schnelleren neueren Call aufrufen.
   // Separat von refreshCounterRef (Z.157), das eine andere Semantik hat (D-14).
   const loadSeqRef = useRef(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
+  const hasLoadedRef = useRef(false);
 
   const loadEvents = useCallback(async (): Promise<BandEvent[]> => {
     // [FE-BUG-05 / D-12] Sequence-Counter: jeder Call kriegt eine eindeutige ID.
@@ -213,6 +219,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
 
       const list = await api.listEvents();
       if (myId !== loadSeqRef.current) return [];
+      hasLoadedRef.current = true;
+      setLoadFailed(false);
       setEvents(list);
       // Ein offenes Popup folgt den neuen Daten und schließt, wenn sein Termin weg ist.
       // Offene Dialoge halten ihre eigene Kopie und bleiben unberührt.
@@ -315,6 +323,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       return list;
     } catch (err) {
       if (myId !== loadSeqRef.current) return [];
+      if (!hasLoadedRef.current) setLoadFailed(true);
       showApiError(err, 'Termine konnten nicht geladen werden');
       return [];
     }
@@ -344,6 +353,11 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       setSearchParams({});
     }
   }, [searchParams, setSearchParams]);
+
+  // Bei Erfolg verschwindet der Knopf, den der Fokus trug.
+  function handleRetryLoad() {
+    return reloadKeepingFocus(loadEvents, () => newEventButtonRef.current);
+  }
 
   function handleNewEvent() {
     setEditEvent(null);
@@ -473,6 +487,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     sendStatusMap,
     blockers,
     members,
+    loadFailed,
+    handleRetryLoad,
 
     editEvent,
     modalOpen,

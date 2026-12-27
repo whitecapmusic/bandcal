@@ -24,7 +24,8 @@ import {
 import { ConflictBadge } from '@/components/events/ConflictBadge';
 import { useTheme } from '@/hooks/useTheme';
 import { showApiError } from '@/lib/errors';
-import { useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { LoadError } from '@/components/LoadError';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -107,6 +108,9 @@ export default function Dashboard() {
   const loadSeqRef = useRef(0);
   const inFlightRef = useRef(0);
   const newEventButtonRef = useRef<HTMLButtonElement>(null);
+  // Noch nie geladene Termine: kein „Keine bevorstehenden Termine“.
+  const hasEventsRef = useRef(false);
+  const [eventsFailed, setEventsFailed] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     const myId = ++loadSeqRef.current;
@@ -140,7 +144,10 @@ export default function Dashboard() {
 
       if (isStale()) return;
       if (statsResult) setStats(statsResult);
-      if (!events) return;
+      if (!events) {
+        if (!hasEventsRef.current) setEventsFailed(true);
+        return;
+      }
 
       // Filter upcoming events: not cancelled, future only, sorted ASC, max 5
       const now = new Date();
@@ -178,6 +185,8 @@ export default function Dashboard() {
 
       if (isStale()) return;
 
+      hasEventsRef.current = true;
+      setEventsFailed(false);
       setUpcomingEvents(upcoming);
       setAllEvents(events);
       if (conflicts) {
@@ -342,7 +351,12 @@ export default function Dashboard() {
           </button>
         </div>
 
-        {upcomingEvents.length === 0 ? (
+        {eventsFailed ? (
+          <LoadError
+            message="Termine konnten nicht geladen werden."
+            onRetry={() => void reloadKeepingFocus(loadDashboard, () => newEventButtonRef.current)}
+          />
+        ) : upcomingEvents.length === 0 ? (
           <div className="rounded-lg border border-border bg-card p-6 text-center">
             <p className="text-muted-foreground text-sm">Keine bevorstehenden Termine.</p>
           </div>

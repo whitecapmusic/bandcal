@@ -2,7 +2,8 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { List, Calendar, Send, AlertTriangle } from 'lucide-react';
 import { api, type ICloudEvent, type ICloudChangeInfo } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
-import { useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { LoadError } from '@/components/LoadError';
 import { ICloudEmptyState } from './ICloudEmptyState';
 import { ImportListView } from './ImportListView';
 import { ImportCalendarView } from './ImportCalendarView';
@@ -38,6 +39,7 @@ export function ImportTab({
   // seinen Stand.
   const loadGenRef = useRef(0);
   const hasLoadedRef = useRef(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   // `silent` (nach einem Sync): ohne Skelett, damit Ansicht, Monat und Auswahl bleiben.
   const loadData = useCallback(async ({ silent = false }: { silent?: boolean } = {}) => {
@@ -73,6 +75,7 @@ export function ImportTab({
 
       if (myGen !== loadGenRef.current) return;
       hasLoadedRef.current = true;
+      setLoadFailed(false);
       setConnected(isConnected);
       setCalendarName(settings.caldav_calendar_name || '');
       setEvents(icloudEvents);
@@ -85,10 +88,7 @@ export function ImportTab({
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
       showApiError(err, 'iCloud-Daten konnten nicht geladen werden');
-      if (!hasLoadedRef.current) {
-        setConnected(false);
-        setEvents([]);
-      }
+      if (!hasLoadedRef.current) setLoadFailed(true);
     } finally {
       if (myGen === loadGenRef.current) setLoading(false);
     }
@@ -152,6 +152,15 @@ export function ImportTab({
           <div key={i} className="h-14 bg-muted rounded-lg" />
         ))}
       </div>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <LoadError
+        message="iCloud-Termine konnten nicht geladen werden."
+        onRetry={() => void reloadKeepingFocus(() => loadData({ silent: true }), getFocusFallback)}
+      />
     );
   }
 
