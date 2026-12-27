@@ -125,7 +125,7 @@ export function ImportListView({
                 }}
                 className={cn(
                   'flex-1 min-w-0 text-left rounded-md transition-colors',
-                  !isForwarded && 'hover:bg-accent/30 cursor-pointer',
+                  !isForwarded && 'group/import hover:bg-accent/30 cursor-pointer',
                   isForwarded && 'cursor-default',
                 )}
               >
@@ -150,11 +150,11 @@ export function ImportListView({
                   )}
                 </div>
                 <div className="flex items-center gap-3 mt-0.5">
-                  <span className="text-xs text-muted-foreground">
+                  <span className="text-xs text-muted-foreground group-hover/import:text-foreground">
                     {formatEventTime(event.startAt, event.endAt)}
                   </span>
                   {event.location && (
-                    <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground">
+                    <span className="inline-flex items-center gap-0.5 text-xs text-muted-foreground group-hover/import:text-foreground">
                       <MapPin size={10} />
                       {event.location}
                     </span>

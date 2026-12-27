@@ -110,14 +110,14 @@ export function CalendarView({
           <button
             type="button"
             onClick={handleToday}
-            className="px-3 py-1 text-sm rounded-md border border-border hover:bg-accent transition-colors font-medium"
+            className="px-3 py-1 text-sm rounded-md border border-border hover:bg-accent hover:text-accent-foreground transition-colors font-medium"
           >
             Heute
           </button>
           <button
             type="button"
             onClick={handlePrev}
-            className="p-1.5 rounded-md hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+            className="p-1.5 rounded-md hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
             aria-label="Zurück"
           >
             <ChevronLeft size={16} />
@@ -125,7 +125,7 @@ export function CalendarView({
           <button
             type="button"
             onClick={handleNext}
-            className="p-1.5 rounded-md hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+            className="p-1.5 rounded-md hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
             aria-label="Vor"
           >
             <ChevronRight size={16} />
