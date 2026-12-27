@@ -203,6 +203,8 @@ export function BlockerCalendar({
   function handleCellKeyDown(e: KeyboardEvent<HTMLDivElement>, day: Date) {
     // Tasten auf einem Streifen gehören dem Streifen.
     if (e.target !== e.currentTarget) return;
+    // Mit Strg, Alt oder Meta gehören Pfeile, Pos1 und Ende dem Fenster (Alt+Links: zurück).
+    if (e.key !== 'Enter' && e.key !== ' ' && (e.ctrlKey || e.altKey || e.metaKey)) return;
     const index = allDays.indexOf(day);
     const weekStart = index - (index % 7);
     let next: number;

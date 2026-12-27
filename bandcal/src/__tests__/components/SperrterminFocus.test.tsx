@@ -464,6 +464,32 @@ describe('Sperrtermine: Kalender mit voller Liste und Namen (D-16, D-21)', () =>
     expect(screen.getByTitle('Urlaub')).toBeInTheDocument();
   });
 
+  const NAVIGATION = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+
+  it.each(['altKey', 'ctrlKey', 'metaKey'])(
+    'lets arrows, Home and End with %s pass through',
+    async (modifier) => {
+      await renderCalendar();
+      // Mittwoch in der Monatsmitte: jede Taste haette ein anderes Ziel.
+      act(() => day(17).focus());
+
+      for (const key of NAVIGATION) {
+        // fireEvent liefert false, wenn der Handler preventDefault gerufen hat.
+        expect(fireEvent.keyDown(day(17), { key, [modifier]: true }), key).toBe(true);
+        expect(document.activeElement, key).toBe(day(17));
+      }
+    },
+  );
+
+  it.each(['Enter', ' '])('still opens the dialog with %j and a modifier', async (key) => {
+    await renderCalendar();
+    act(() => day(17).focus());
+
+    fireEvent.keyDown(day(17), { key, ctrlKey: true, altKey: true });
+
+    expect(await screen.findByRole('dialog', { name: 'Neuer Blocker' })).toBeInTheDocument();
+  });
+
   it('returns to the day after closing the new blocker dialog', async () => {
     const u = await renderCalendar();
 
