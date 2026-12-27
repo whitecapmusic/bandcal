@@ -7,7 +7,6 @@ import { CalDavSection } from '@/components/settings/CalDavSection';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { showApiError } from '@/lib/errors';
 import { useSettings } from '@/hooks/useSettings';
-import { useSyncState } from '@/hooks/useSyncState';
 
 type TabId = 'allgemein' | 'email' | 'icloud';
 
@@ -49,7 +48,6 @@ function requestedTab(state: unknown): TabId | undefined {
 
 export default function SettingsPage() {
   const location = useLocation();
-  const { isSyncing } = useSyncState();
   const [activeTab, setActiveTab] = useState<TabId>(
     () => requestedTab(location.state) ?? 'allgemein',
   );
@@ -76,13 +74,6 @@ export default function SettingsPage() {
     if (tab) setActiveTab(tab);
     void refreshSettings();
   }, [location.key, location.state, refreshSettings]);
-
-  // Ein Sync kann die Datenbank verändert haben.
-  const wasSyncingRef = useRef(isSyncing);
-  useEffect(() => {
-    if (wasSyncingRef.current && !isSyncing) void refreshSettings();
-    wasSyncingRef.current = isSyncing;
-  }, [isSyncing, refreshSettings]);
 
   // Nur das aktive Panel hat Kinder, deshalb tragen alle Ladehinweis und Fehlermeldung.
   function renderPanel(id: TabId) {

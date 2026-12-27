@@ -108,8 +108,9 @@ export default function Dashboard() {
   const loadSeqRef = useRef(0);
   const inFlightRef = useRef(0);
   const newEventButtonRef = useRef<HTMLButtonElement>(null);
-  // Noch nie geladene Termine: kein „Keine bevorstehenden Termine“.
-  const hasEventsRef = useRef(false);
+  // „Keine bevorstehenden Termine“ nur, wenn das letzte Laden das so ergeben hat. War die
+  // Liste leer und das nächste Laden scheitert, steht dort der Ladefehler.
+  const hasUpcomingRef = useRef(false);
   const [eventsFailed, setEventsFailed] = useState(false);
 
   const loadDashboard = useCallback(async () => {
@@ -145,7 +146,7 @@ export default function Dashboard() {
       if (isStale()) return;
       if (statsResult) setStats(statsResult);
       if (!events) {
-        if (!hasEventsRef.current) setEventsFailed(true);
+        if (!hasUpcomingRef.current) setEventsFailed(true);
         return;
       }
 
@@ -171,6 +172,13 @@ export default function Dashboard() {
         })
         .slice(0, 5);
 
+      // Zahlen und Termine im selben Schritt, vor der Konfliktabfrage: Sonst widerspräche
+      // die neue Zahl bis zu deren Antwort der alten Liste.
+      hasUpcomingRef.current = upcoming.length > 0;
+      setEventsFailed(false);
+      setUpcomingEvents(upcoming);
+      setAllEvents(events);
+
       // Fetch conflicts for ALL event IDs (including past/cancelled)
       const allEventIds = events.map((e) => e.id);
       let conflicts: EventConflict[] | null = [];
@@ -185,10 +193,6 @@ export default function Dashboard() {
 
       if (isStale()) return;
 
-      hasEventsRef.current = true;
-      setEventsFailed(false);
-      setUpcomingEvents(upcoming);
-      setAllEvents(events);
       if (conflicts) {
         // Build conflict map: eventId → EventConflict[]
         const cMap = new Map<number, EventConflict[]>();
