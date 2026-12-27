@@ -15,6 +15,11 @@ vi.mock('@/hooks/useTheme', () => ({
   useTheme: () => ({ theme: 'light', toggle: vi.fn() }),
 }));
 
+const sync = vi.hoisted(() => ({ on: false }));
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ isSyncing: sync.on }),
+}));
+
 const mockGetDashboardStats = vi.fn();
 const mockListEvents = vi.fn();
 const mockGetConflictsForEvents = vi.fn();
@@ -139,5 +144,116 @@ describe('Dashboard', () => {
 
     const location = within(row).getByText(new RegExp(futureEvent.location!));
     expect(location.className).not.toMatch(/text-muted-foreground\//);
+  });
+});
+
+// Ein Sync kann Termine absagen oder verschieben und Konflikte ändern. Das Dashboard wartet
+// dafür nicht auf den nächsten 30-Sekunden-Takt.
+describe('Dashboard: Neuladen nach Sync', () => {
+  const tree = () => (
+    <MemoryRouter>
+      <Dashboard />
+    </MemoryRouter>
+  );
+
+  function mount() {
+    const { rerender, container } = render(tree());
+    return {
+      container,
+      startSync() {
+        sync.on = true;
+        rerender(tree());
+      },
+      async endSync() {
+        sync.on = false;
+        rerender(tree());
+        // Nicht in `act`: Dort käme der React-Commit erst nach den Frames der Fokusprüfung.
+        const since = Date.now();
+        await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      },
+    };
+  }
+
+  const conflict = {
+    eventId: futureEvent.id,
+    memberId: 1,
+    memberName: 'Max Mustermann',
+    blockerTitle: 'Urlaub',
+  };
+  const newer: BandEvent = { ...futureEvent, id: 7, title: 'Neuer Gig' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sync.on = false;
+    mockGetDashboardStats.mockResolvedValue(stats);
+    mockListEvents.mockResolvedValue([futureEvent]);
+    mockGetConflictsForEvents.mockResolvedValue([]);
+  });
+
+  it('lädt nach dem Sync-Ende sofort neu, ohne Skelett', async () => {
+    const page = mount();
+    await screen.findByText('Zukunftsgig');
+    expect(mockListEvents).toHaveBeenCalledTimes(1);
+
+    const eventsD = deferred<BandEvent[]>();
+    mockListEvents.mockReturnValue(eventsD.promise);
+    page.startSync();
+    await page.endSync();
+    expect(mockListEvents).toHaveBeenCalledTimes(2);
+    expect(page.container.querySelector('.animate-pulse')).toBeNull();
+    expect(screen.getByText('Zukunftsgig')).toBeTruthy();
+
+    await act(async () => {
+      eventsD.resolve([newer]);
+      await Promise.resolve();
+    });
+    expect(await screen.findByText('Neuer Gig')).toBeTruthy();
+  });
+
+  it('ein noch laufendes Laden verschluckt das Neuladen nicht und überschreibt es nicht', async () => {
+    const first = deferred<BandEvent[]>();
+    mockListEvents.mockReturnValueOnce(first.promise).mockResolvedValue([newer]);
+    sync.on = true;
+    const page = mount();
+
+    await page.endSync();
+    expect(await screen.findByText('Neuer Gig')).toBeTruthy();
+    await act(async () => {
+      first.resolve([futureEvent]);
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('Zukunftsgig')).toBeNull();
+    expect(screen.getByText('Neuer Gig')).toBeTruthy();
+  });
+
+  it('ein gescheitertes Neuladen lässt Zahlen, Termine und Konflikte stehen', async () => {
+    mockGetConflictsForEvents.mockResolvedValue([conflict]);
+    const page = mount();
+    await screen.findByText('Konflikte');
+
+    mockGetConflictsForEvents.mockRejectedValue(new Error('kaputt'));
+    page.startSync();
+    await page.endSync();
+    expect(screen.getByText('Konflikte')).toBeTruthy();
+
+    mockGetDashboardStats.mockRejectedValue(new Error('kaputt'));
+    mockListEvents.mockRejectedValue(new Error('kaputt'));
+    page.startSync();
+    await page.endSync();
+    expect(screen.getByText('Gesamt')).toBeTruthy();
+    expect(screen.getByText('Konflikte')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Zukunftsgig/ })).toBeTruthy();
+  });
+
+  it('entfällt die fokussierte Terminzeile, geht der Fokus an „Neuer Termin“', async () => {
+    const page = mount();
+    (await screen.findByRole('button', { name: /Zukunftsgig/ })).focus();
+
+    mockListEvents.mockResolvedValue([newer]);
+    page.startSync();
+    await page.endSync();
+
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Neuer Termin' }));
   });
 });
