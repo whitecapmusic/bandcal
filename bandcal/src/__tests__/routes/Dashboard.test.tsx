@@ -227,6 +227,45 @@ describe('Dashboard: Neuladen nach Sync', () => {
     expect(screen.getByText('Neuer Gig')).toBeTruthy();
   });
 
+  it('eine veraltete Antwort schreibt keine alten Statistiken', async () => {
+    const oldStats = deferred<DashboardStats>();
+    mockGetDashboardStats
+      .mockReturnValueOnce(oldStats.promise)
+      .mockResolvedValue({ ...stats, total: 22 });
+    mockListEvents.mockResolvedValueOnce([futureEvent]).mockResolvedValue([newer]);
+    sync.on = true;
+    const page = mount();
+
+    await page.endSync();
+    expect(await screen.findByText('22')).toBeTruthy();
+    await act(async () => {
+      oldStats.resolve({ ...stats, total: 11 });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('11')).toBeNull();
+    expect(screen.getByText('22')).toBeTruthy();
+  });
+
+  it('späte Konflikte eines alten Ladens bringen keine alten Termine zurück', async () => {
+    const oldConflicts = deferred<unknown[]>();
+    mockListEvents.mockResolvedValueOnce([futureEvent]).mockResolvedValue([newer]);
+    mockGetConflictsForEvents.mockReturnValueOnce(oldConflicts.promise).mockResolvedValue([]);
+    sync.on = true;
+    const page = mount();
+    await waitFor(() => expect(mockGetConflictsForEvents).toHaveBeenCalledTimes(1));
+
+    await page.endSync();
+    expect(await screen.findByText('Neuer Gig')).toBeTruthy();
+    await act(async () => {
+      oldConflicts.resolve([]);
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText('Zukunftsgig')).toBeNull();
+    expect(screen.getByText('Neuer Gig')).toBeTruthy();
+  });
+
   it('ein gescheitertes Neuladen lässt Zahlen, Termine und Konflikte stehen', async () => {
     mockGetConflictsForEvents.mockResolvedValue([conflict]);
     const page = mount();

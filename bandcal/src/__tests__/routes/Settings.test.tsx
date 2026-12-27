@@ -246,6 +246,32 @@ describe('Einstellungen: Tastatur', () => {
     expect(mockSaveSmtpServer.mock.calls[0][0]).toBe('getippt.example');
   });
 
+  // `fireEvent` verschiebt den Fokus nicht: Gespeichert würde hier nur, wenn die Seite
+  // selbst das Feld verlässt (`leaveFocusedField`).
+  async function typeHost() {
+    const user = userEvent.setup();
+    mockSaveSmtpServer.mockResolvedValue(undefined);
+    await mount('email');
+    const host = screen.getByLabelText('SMTP-Host');
+    await user.clear(host);
+    await user.type(host, 'getippt.example');
+    return host;
+  }
+
+  it.each([
+    ['Rechtsklick', { button: 2 }],
+    ['Strg+Klick', { button: 0, ctrlKey: true }],
+  ])('%s auf einen Reiter lässt Feld und Reiter, ohne zu speichern', async (_, init) => {
+    const host = await typeHost();
+
+    fireEvent.mouseDown(tab('iCloud'), init);
+    await act(() => Promise.resolve());
+
+    expect(host).toHaveFocus();
+    expect(selected('E-Mail')).toBe(true);
+    expect(mockSaveSmtpServer).not.toHaveBeenCalled();
+  });
+
   it('während des Ladens stehen Hinweis im Panel und Reiter bereit', async () => {
     const user = userEvent.setup();
     mockGetSettings.mockImplementation(() => new Promise(() => {}));

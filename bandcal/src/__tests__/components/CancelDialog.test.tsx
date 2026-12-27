@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { toast } from 'sonner';
 import { CancelDialog } from '@/components/events/CancelDialog';
 import { EventModalDialogs } from '@/components/events/EventModalDialogs';
@@ -610,6 +611,69 @@ describe('CancelDialog variants (EVT-06)', () => {
       />,
     );
     await waitFor(() => expect(screen.getByRole('button', { name: 'Jetzt nicht' })).toHaveFocus());
+  });
+});
+
+// Ein Sync ändert Sendestatus, Mitglieder und Einstellungen unter dem offenen Dialog und
+// damit die Variante. React verwendet Knöpfe an gleicher Stelle wieder: Der fokussierte
+// darf dabei nie zu einem werden, der Mail verschickt.
+describe('CancelDialog: Variantenwechsel unter dem Fokus', () => {
+  const sending = ['Absagen und E-Mail senden', 'Absage senden'];
+  const withMail = {
+    labels: ['Absagen und E-Mail senden', 'Absagen, E-Mail jetzt nicht', 'Termin behalten'],
+    sendStatus: SENT,
+    smtp_host: 'smtp.testband.de',
+  };
+  const noInvite = {
+    labels: ['Termin behalten', 'Termin absagen'],
+    sendStatus: NOT_SENT,
+    smtp_host: 'smtp.testband.de',
+  };
+  const noSmtp = { labels: ['Termin behalten', 'Termin absagen'], sendStatus: SENT, smtp_host: '' };
+
+  const cases = [
+    ['V1 nach V3', withMail, noInvite],
+    ['V3 nach V1', noInvite, withMail],
+    ['V1 nach V2', withMail, noSmtp],
+    ['V2 nach V1', noSmtp, withMail],
+  ].flatMap(([name, from, to]) =>
+    (from as typeof withMail).labels.map(
+      (label) => [name, label, from, to] as [string, string, typeof withMail, typeof withMail],
+    ),
+  );
+
+  it.each(cases)('%s, Fokus auf „%s“: Enter verschickt nichts', async (_, label, from, to) => {
+    const user = userEvent.setup();
+    const tree = (state: typeof withMail) => {
+      settingsHolder.current = {
+        ...mockSettings,
+        ...CATCH_UP_SETTINGS,
+        smtp_host: state.smtp_host,
+      };
+      return (
+        <CancelDialog
+          open
+          onOpenChange={vi.fn()}
+          event={EVENT}
+          onCancelled={vi.fn()}
+          sendStatus={state.sendStatus}
+          eventMemberIds={[1]}
+        />
+      );
+    };
+    const { rerender } = render(tree(from));
+    const button = screen.getByRole('button', { name: label });
+    act(() => button.focus());
+
+    rerender(tree(to));
+    for (const name of to.labels) expect(btn(name)).toBeInTheDocument();
+    // Radix hält den Fokus im Dialog; das läuft über einen MutationObserver.
+    await act(() => Promise.resolve());
+
+    expect(screen.getByRole('alertdialog').contains(document.activeElement)).toBe(true);
+    expect(sending).not.toContain(document.activeElement?.textContent);
+    await user.keyboard('{Enter}');
+    expect(mockSendEventCancel).not.toHaveBeenCalled();
   });
 });
 
