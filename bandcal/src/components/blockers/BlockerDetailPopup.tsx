@@ -79,7 +79,8 @@ export function BlockerDetailPopup({
       return;
     }
     function update() {
-      if (!anchorEl) return;
+      // Ausgehängt misst das Element null: lieber an der letzten Stelle bleiben.
+      if (!anchorEl?.isConnected) return;
       const rect = anchorEl.getBoundingClientRect();
       setAnchorRect({ top: rect.bottom, left: rect.left, width: rect.width });
     }

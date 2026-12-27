@@ -150,8 +150,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   // Ersatzziel Kopf-Knopf: nicht, wenn der laufende Weg mit einem Maus-Popup begann.
   const headerFallbackRef = useRef(true);
   // Aktueller Stand für Rückrufe, die erst nach dem Neuladen laufen.
-  const keyboardPopupRef = useRef(false);
-  keyboardPopupRef.current = popupBlocker !== null && popupByKeyboard;
+  const openPopupRef = useRef<{ id: number; byKeyboard: boolean } | null>(null);
+  openPopupRef.current = popupBlocker && { id: popupBlocker.id, byKeyboard: popupByKeyboard };
   const newBlockerButtonRef = useRef<HTMLButtonElement>(null);
 
   // Modal state
@@ -247,11 +247,20 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       const focused = document.activeElement;
       void loadData().then(() => {
         afterCommit(() => {
+          const open = openPopupRef.current;
+          // Ein Balken wird neu eingehängt, wenn er die Stapelzeile oder den Starttag wechselt:
+          // das Popup am neuen verankern. Ohne neuen Balken bleibt der alte Anker, ohne
+          // Anker wäre das Popup zu.
+          if (open) {
+            const bar = document.querySelector<HTMLElement>(`[data-blocker-id="${open.id}"]`);
+            setPopupAnchor((anchor) => (anchor?.isConnected ? anchor : (bar ?? anchor)));
+          }
           if (!focused || focused.isConnected || document.activeElement !== document.body) return;
-          // Ein noch offenes Tastatur-Popup hat nur den fokussierten Knopf verloren. Fokus
-          // außerhalb würde es schließen, neu eingehängt nimmt es ihn wieder auf.
-          if (keyboardPopupRef.current) setPopupInstance((n) => n + 1);
-          else newBlockerButtonRef.current?.focus();
+          // Fokus außerhalb würde ein offenes Popup schließen. Per Maus geöffnet bleibt er
+          // deshalb, wo er ist. Per Tastatur geöffnet hat es nur den fokussierten Knopf
+          // verloren, neu eingehängt nimmt es ihn wieder auf.
+          if (!open) newBlockerButtonRef.current?.focus();
+          else if (open.byKeyboard) setPopupInstance((n) => n + 1);
         });
       });
     }
