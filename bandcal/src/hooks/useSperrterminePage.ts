@@ -3,6 +3,7 @@ import { addMonths, subMonths } from 'date-fns';
 import { api, type Blocker, type BandEvent, type Member, getMemberColor } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
 import type { BlockerListHandle } from '@/components/blockers/BlockerList';
+import type { BlockerClickOptions } from '@/components/blockers/AvailabilityMatrix';
 import { showApiError } from '@/lib/errors';
 
 export type ViewMode = 'calendar' | 'matrix';
@@ -45,6 +46,9 @@ export interface UseSperrterminePageReturn {
   // Popup state
   popupBlocker: Blocker | null;
   popupAnchor: HTMLElement | null;
+  popupByKeyboard: boolean;
+  /** Nur bei mehreren Sperren am Tag, `index` ab 1. */
+  popupPosition: { index: number; total: number } | undefined;
 
   // Modal state
   modalOpen: boolean;
@@ -54,6 +58,7 @@ export interface UseSperrterminePageReturn {
 
   // Refs
   listRef: React.RefObject<BlockerListHandle | null>;
+  newBlockerButtonRef: React.RefObject<HTMLButtonElement | null>;
 
   // Sync
   triggerFullSync: () => Promise<void>;
@@ -73,9 +78,13 @@ export interface UseSperrterminePageReturn {
   handleMatrixDayClick: (date: Date, memberId: number) => void;
   handleModalOpenChange: (open: boolean) => void;
   handleModalSaved: () => Promise<void>;
-  handleBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
+  handleBlockerClick: (blocker: Blocker, el: HTMLElement, opts?: BlockerClickOptions) => void;
   handlePopupClose: () => void;
+  handleShowNext: () => void;
   handlePopupEdit: (blocker: Blocker) => void;
+  handleListEdit: (blocker: Blocker) => void;
+  getReturnTarget: () => HTMLElement | null;
+  getModalReturnTarget: () => HTMLElement | null;
   handlePopupDelete: (
     blocker: Blocker,
     deleteSeries: boolean,
@@ -118,6 +127,12 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   // Detail popup state
   const [popupBlocker, setPopupBlocker] = useState<Blocker | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
+  const [popupSiblings, setPopupSiblings] = useState<Blocker[]>([]);
+  const [popupByKeyboard, setPopupByKeyboard] = useState(false);
+
+  // D-22: Ziel für den Fokus. Gesetzt nur beim Öffnen per Tastatur, jeder Mausweg leert es.
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const newBlockerButtonRef = useRef<HTMLButtonElement>(null);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -204,9 +219,47 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     });
   }
 
-  function handleBlockerClick(blocker: Blocker, el: HTMLElement) {
+  const getReturnTarget = useCallback(() => {
+    const target = returnFocusRef.current;
+    return target?.isConnected ? target : null;
+  }, []);
+
+  const getModalReturnTarget = useCallback(
+    () => getReturnTarget() ?? newBlockerButtonRef.current,
+    [getReturnTarget],
+  );
+
+  // Nach einer Datenänderung kann das fokussierte Element verschwunden sein. Erst der zweite
+  // Frame liegt sicher hinter dem React-Commit, vorher ist das alte Element noch da.
+  const restoreLostFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body) getModalReturnTarget()?.focus();
+      });
+    });
+  }, [getModalReturnTarget]);
+
+  function handleBlockerClick(blocker: Blocker, el: HTMLElement, opts?: BlockerClickOptions) {
     setPopupBlocker(blocker);
     setPopupAnchor(el);
+    setPopupSiblings(opts?.siblings ?? []);
+    const byKeyboard = opts?.keyboard ?? false;
+    setPopupByKeyboard(byKeyboard);
+    returnFocusRef.current = byKeyboard ? el : null;
+  }
+
+  const popupPosition =
+    popupBlocker && popupSiblings.length > 1
+      ? {
+          index: popupSiblings.findIndex((b) => b.id === popupBlocker.id) + 1,
+          total: popupSiblings.length,
+        }
+      : undefined;
+
+  function handleShowNext() {
+    if (!popupBlocker || popupSiblings.length === 0) return;
+    const current = popupSiblings.findIndex((b) => b.id === popupBlocker.id);
+    setPopupBlocker(popupSiblings[(current + 1) % popupSiblings.length]);
   }
 
   function handlePopupClose() {
@@ -224,12 +277,22 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setModalOpen(true);
   }, []);
 
+  // Aus der Liste führt nur die Rückgabe des Dialogs zurück, kein früheres Ziel.
+  const handleListEdit = useCallback(
+    (blocker: Blocker) => {
+      returnFocusRef.current = null;
+      handlePopupEdit(blocker);
+    },
+    [handlePopupEdit],
+  );
+
   async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean, allMembers: boolean) {
     try {
       await api.deleteBlocker(blocker.id, deleteSeries, allMembers);
       setPopupBlocker(null);
       setPopupAnchor(null);
       await loadData();
+      if (returnFocusRef.current) restoreLostFocus();
     } catch (err) {
       showApiError(err, 'Blocker konnte nicht gelöscht werden');
     }
@@ -237,6 +300,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   /** Calendar view: day click just pre-fills date (no member pre-selection) */
   function handleCalendarDayClick(date: Date) {
+    returnFocusRef.current = null;
     // Scroll list to this date
     listRef.current?.scrollToDate(date);
     // Open modal with pre-filled date
@@ -248,6 +312,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   /** Matrix view: day click pre-fills both date AND member */
   function handleMatrixDayClick(date: Date, memberId: number) {
+    returnFocusRef.current = null;
     setEditBlocker(null);
     setModalInitialDate(date);
     setModalPrefilledMemberId(memberId);
@@ -255,6 +320,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   }
 
   function handleNewBlocker() {
+    returnFocusRef.current = null;
     setEditBlocker(null);
     setModalInitialDate(null);
     setModalPrefilledMemberId(undefined);
@@ -272,6 +338,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   async function handleModalSaved() {
     await loadData();
+    restoreLostFocus();
   }
 
   // Month navigation handlers (shared between calendar and matrix)
@@ -358,6 +425,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
     popupBlocker,
     popupAnchor,
+    popupByKeyboard,
+    popupPosition,
 
     modalOpen,
     editBlocker,
@@ -365,6 +434,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     modalPrefilledMemberId,
 
     listRef,
+    newBlockerButtonRef,
 
     triggerFullSync,
 
@@ -383,7 +453,11 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     handleModalSaved,
     handleBlockerClick,
     handlePopupClose,
+    handleShowNext,
     handlePopupEdit,
+    handleListEdit,
+    getReturnTarget,
+    getModalReturnTarget,
     handlePopupDelete,
     handlePrevMonth,
     handleNextMonth,

@@ -1,0 +1,411 @@
+/**
+ * D-14 und D-22 an der ganzen Seite: Jeder Weg aus Matrix, Kalender und Liste fuehrt
+ * per Tastatur wieder an eine sinnvolle Stelle zurueck.
+ */
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router';
+import Sperrtermine from '@/routes/Sperrtermine';
+import { api, type Blocker, type Member } from '@/lib/api';
+
+const NOW = '2026-06-15T12:00:00.000Z';
+
+const backend = vi.hoisted(() => ({
+  blockers: [] as Blocker[],
+  /** Solange gesetzt, antwortet listBlockers erst, wenn das Versprechen erfuellt ist. */
+  gate: null as Promise<void> | null,
+}));
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  const member = (id: number, name: string): Member => ({
+    id,
+    name,
+    email: `${name.toLowerCase()}@test.local`,
+    role: 'Musiker',
+    instrument: null,
+    tags: '[]',
+    active: 1,
+    created_at: '2026-01-01T00:00:00.000Z',
+    updated_at: '2026-01-01T00:00:00.000Z',
+  });
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      // Filtert wie list_blockers im Backend: nach Mitglied und nach end_at.
+      listBlockers: vi.fn(async (memberId?: number, includePast?: boolean) => {
+        if (backend.gate) await backend.gate;
+        return backend.blockers.filter(
+          (b) =>
+            (memberId === undefined || b.member_id === memberId) &&
+            (includePast || b.end_at >= NOW),
+        );
+      }),
+      listMembers: () => Promise.resolve([member(1, 'Anna'), member(2, 'Ben')]),
+      listEvents: () => Promise.resolve([]),
+      createBlocker: vi.fn(),
+      updateBlocker: vi.fn(),
+      deleteBlocker: vi.fn(),
+      getBlockerSeriesScope: () =>
+        Promise.resolve({ thisMemberCount: 3, totalCount: 3, memberCount: 1 }),
+    },
+  };
+});
+
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({
+    isSyncing: false,
+    triggerFullSync: vi.fn(() => Promise.resolve()),
+  }),
+}));
+
+function blocker(
+  id: number,
+  memberId: number,
+  day: string,
+  title: string,
+  extra: Partial<Blocker> = {},
+): Blocker {
+  return {
+    id,
+    member_id: memberId,
+    start_at: `${day}T00:00:00.000Z`,
+    end_at: `${day}T23:59:59.000Z`,
+    title,
+    note: null,
+    manager_notes: null,
+    all_day: 1,
+    feed_uid: null,
+    source: 'manual',
+    recurrence_group_id: null,
+    created_at: '2026-01-01T00:00:00.000Z',
+    deletable: 1,
+    ...extra,
+  };
+}
+
+const ZAHNARZT = blocker(1, 1, '2026-06-20', 'Zahnarzt');
+const URLAUB = blocker(2, 2, '2026-06-22', 'Urlaub');
+/** Zweite Sperre am Tag von ZAHNARZT. */
+const PROBE = blocker(3, 1, '2026-06-20', 'Probe');
+
+beforeAll(() => {
+  // react-resizable-panels und Radix brauchen ResizeObserver, den jsdom nicht liefert.
+  if (typeof globalThis.ResizeObserver === 'undefined') {
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+  }
+  // Ein Klick auf einen Kalendertag rollt die Liste dorthin.
+  Element.prototype.scrollIntoView = () => {};
+});
+
+beforeEach(() => {
+  // Nur Date einfrieren, Timer bleiben echt.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-06-15T12:00:00'));
+  backend.blockers = [ZAHNARZT, URLAUB];
+  backend.gate = null;
+  vi.mocked(api.listBlockers).mockClear();
+  vi.mocked(api.createBlocker).mockReset();
+  vi.mocked(api.updateBlocker).mockReset();
+  vi.mocked(api.deleteBlocker)
+    .mockReset()
+    .mockImplementation((id) => {
+      backend.blockers = backend.blockers.filter((b) => b.id !== id);
+      return Promise.resolve(null as never);
+    });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const user = () => userEvent.setup();
+
+/** Matrixzelle ueber den Anfang ihres Labels: „Anna, 20. Juni 2026,“. */
+function cell(name: string, day: number): HTMLElement {
+  const el = document.querySelector<HTMLElement>(`[aria-label^="${name}, ${day}. Juni 2026,"]`);
+  if (!el) throw new Error(`Keine Zelle fuer ${name}, ${day}. Juni`);
+  return el;
+}
+
+/** Balken in Matrix oder Kalender ueber seinen Titel. */
+function bar(title: string): HTMLElement {
+  return screen.getByTitle(title);
+}
+
+async function renderPage() {
+  render(
+    <MemoryRouter>
+      <Sperrtermine />
+    </MemoryRouter>,
+  );
+  await waitFor(() => expect(api.listBlockers).toHaveBeenCalled());
+}
+
+/** Seite in der Matrix-Ansicht, geladen. */
+async function renderMatrix() {
+  await renderPage();
+  const u = user();
+  await screen.findByRole('grid');
+  await u.click(screen.getByRole('button', { name: 'Matrix' }));
+  await waitFor(() => expect(cell('Anna', 1)).toBeInTheDocument());
+  return u;
+}
+
+function headerButton(): HTMLElement {
+  return screen.getByRole('button', { name: 'Blocker hinzufügen' });
+}
+
+async function pressOn(u: ReturnType<typeof user>, el: HTMLElement, keys = '{Enter}') {
+  act(() => el.focus());
+  await u.keyboard(keys);
+}
+
+const popup = (title: string) => screen.getByRole('dialog', { name: `Sperre: ${title}` });
+const queryPopup = () => screen.queryByRole('dialog', { name: /^Sperre:/ });
+
+async function expectFocusInside(title: string) {
+  await waitFor(() => expect(popup(title)).toContainElement(document.activeElement as HTMLElement));
+}
+
+async function expectFocus(target: () => HTMLElement) {
+  await waitFor(() => expect(document.activeElement).toBe(target()));
+}
+
+/** Laesst nachlaufende Fokus-Rueckgaben (setTimeout, zwei Frames) durchlaufen. */
+async function settle() {
+  await act(() => new Promise<void>((resolve) => setTimeout(resolve, 80)));
+}
+
+/** Haelt alle folgenden listBlockers-Antworten zurueck, bis die Funktion gerufen wird. */
+function holdBackend() {
+  let release = () => {};
+  backend.gate = new Promise<void>((resolve) => {
+    release = () => {
+      backend.gate = null;
+      resolve();
+    };
+  });
+  return () =>
+    act(async () => {
+      release();
+      await Promise.resolve();
+    });
+}
+
+describe('Sperrtermine: Fokus aus der Matrix (D-14, D-22)', () => {
+  it('Enter on an occupied cell moves focus into the popup, Esc back to the cell', async () => {
+    const u = await renderMatrix();
+
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+
+    await u.keyboard('{Escape}');
+    await expectFocus(() => cell('Anna', 20));
+    expect(queryPopup()).toBeNull();
+  });
+
+  it('Space on an occupied cell leaves the popup open', async () => {
+    const u = await renderMatrix();
+
+    await pressOn(u, cell('Anna', 20), ' ');
+    await expectFocusInside('Zahnarzt');
+    await settle();
+
+    expect(popup('Zahnarzt')).toBeInTheDocument();
+  });
+
+  it('a mouse click on a bar opens the popup without taking the focus', async () => {
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+    await u.keyboard('{Escape}');
+    await expectFocus(() => cell('Anna', 20));
+
+    await u.click(bar('Urlaub'));
+    await settle();
+    expect(popup('Urlaub')).not.toContainElement(document.activeElement as HTMLElement);
+
+    await u.keyboard('{Escape}');
+    await settle();
+    expect(queryPopup()).toBeNull();
+    expect(document.activeElement).not.toBe(cell('Anna', 20));
+  });
+
+  it('closing a mouse-opened popup does not jump to an earlier keyboard target', async () => {
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+    await u.keyboard('{Escape}');
+    await expectFocus(() => cell('Anna', 20));
+
+    await u.click(bar('Urlaub'));
+    await u.click(within(popup('Urlaub')).getByRole('button', { name: 'Schließen' }));
+    await settle();
+
+    expect(queryPopup()).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('returns to the cell after popup, „Bearbeiten“ and Esc in the dialog', async () => {
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+
+    await pressOn(u, within(popup('Zahnarzt')).getByRole('button', { name: 'Bearbeiten' }));
+    await screen.findByRole('dialog', { name: 'Blocker bearbeiten' });
+    await u.keyboard('{Escape}');
+
+    await expectFocus(() => cell('Anna', 20));
+  });
+
+  it('returns to the cell after „Abbrechen“ in the series delete dialog', async () => {
+    backend.blockers = [blocker(1, 1, '2026-06-20', 'Zahnarzt', { recurrence_group_id: 'r1' })];
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+
+    await pressOn(u, within(popup('Zahnarzt')).getByRole('button', { name: 'Löschen' }));
+    const confirm = await screen.findByRole('alertdialog');
+    await pressOn(u, within(confirm).getByRole('button', { name: 'Abbrechen' }));
+
+    await expectFocus(() => cell('Anna', 20));
+    expect(api.deleteBlocker).not.toHaveBeenCalled();
+  });
+
+  it('pages through two blockers of one day with „Nächste Sperre“', async () => {
+    backend.blockers = [ZAHNARZT, PROBE];
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+    expect(screen.getByRole('status')).toHaveTextContent('Sperre 1 von 2');
+
+    await pressOn(u, screen.getByRole('button', { name: 'Nächste Sperre' }));
+    expect(popup('Probe')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Sperre 2 von 2');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Nächste Sperre' }));
+
+    await u.keyboard('{Enter}');
+    expect(popup('Zahnarzt')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Sperre 1 von 2');
+
+    await u.keyboard('{Escape}');
+    await expectFocus(() => cell('Anna', 20));
+  });
+
+  it('deletes the shown blocker after „Nächste Sperre“, then returns to the cell', async () => {
+    backend.blockers = [ZAHNARZT, PROBE];
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+    await pressOn(u, screen.getByRole('button', { name: 'Nächste Sperre' }));
+
+    await pressOn(u, within(popup('Probe')).getByRole('button', { name: 'Löschen' }));
+    await waitFor(() => expect(screen.queryByTitle('Probe')).toBeNull());
+    await settle();
+
+    expect(api.deleteBlocker).toHaveBeenCalledWith(PROBE.id, false, false);
+    expect(document.activeElement).toBe(cell('Anna', 20));
+  });
+
+  it('focuses „Blocker hinzufügen“ after deleting the last blocker', async () => {
+    backend.blockers = [ZAHNARZT];
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+
+    await pressOn(u, within(popup('Zahnarzt')).getByRole('button', { name: 'Löschen' }));
+    await screen.findByText(/Noch keine Sperrtermine/);
+
+    await expectFocus(headerButton);
+  });
+
+  it('moves no focus after deleting the last blocker by mouse', async () => {
+    backend.blockers = [ZAHNARZT];
+    const u = await renderMatrix();
+
+    await u.click(bar('Zahnarzt'));
+    await u.click(within(popup('Zahnarzt')).getByRole('button', { name: 'Löschen' }));
+    await screen.findByText(/Noch keine Sperrtermine/);
+    await settle();
+
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('returns to the free cell after closing the new blocker dialog', async () => {
+    const u = await renderMatrix();
+
+    await pressOn(u, cell('Ben', 10));
+    await screen.findByRole('dialog', { name: 'Neuer Blocker' });
+    await u.keyboard('{Escape}');
+
+    await expectFocus(() => cell('Ben', 10));
+  });
+});
+
+describe('Sperrtermine: Fokus aus Kopf und Liste (D-22)', () => {
+  it('keeps the focus on „Blocker hinzufügen“ after saving the very first blocker', async () => {
+    backend.blockers = [];
+    vi.mocked(api.createBlocker).mockImplementation(() => {
+      backend.blockers = [ZAHNARZT];
+      return Promise.resolve({ truncated: false } as never);
+    });
+    await renderPage();
+    const u = user();
+    await screen.findByText(/Noch keine Sperrtermine/);
+
+    await pressOn(u, headerButton());
+    const dialog = await screen.findByRole('dialog', { name: 'Neuer Blocker' });
+    await u.type(within(dialog).getByPlaceholderText('z.B. Urlaub, Krankheit...'), 'Zahnarzt');
+    await pressOn(u, within(dialog).getByRole('checkbox', { name: 'Anna' }), ' ');
+    await pressOn(u, within(dialog).getByRole('button', { name: 'Speichern' }));
+
+    await waitFor(() => expect(screen.queryByText(/Noch keine Sperrtermine/)).toBeNull());
+    await settle();
+    expect(document.activeElement).toBe(headerButton());
+  });
+
+  /** Kalender-Ansicht: Listenzeile aufklappen und ihr „Bearbeiten“ per Enter druecken. */
+  async function editFromList(u: ReturnType<typeof user>) {
+    await pressOn(u, await screen.findByRole('button', { name: /Zahnarzt.*20\.06\.2026/ }));
+    const edit = screen.getByRole('button', { name: 'Bearbeiten' });
+    await pressOn(u, edit);
+    await screen.findByRole('dialog', { name: 'Blocker bearbeiten' });
+    return edit;
+  }
+
+  it('focuses „Blocker hinzufügen“ when saving removes the list row', async () => {
+    vi.mocked(api.updateBlocker).mockImplementation(() => {
+      backend.blockers = [URLAUB];
+      return Promise.resolve(null as never);
+    });
+    await renderPage();
+    const u = user();
+    const edit = await editFromList(u);
+    // Das Neuladen antwortet erst, wenn der Dialog laengst zu ist (wie ueber IPC).
+    const release = holdBackend();
+
+    await pressOn(u, screen.getByRole('button', { name: 'Speichern' }));
+    await expectFocus(() => edit);
+    await release();
+
+    await waitFor(() => expect(edit).not.toBeInTheDocument());
+    await expectFocus(headerButton);
+  });
+
+  it('returns to the list button after closing the dialog with Esc', async () => {
+    await renderPage();
+    const u = user();
+    const edit = await editFromList(u);
+
+    await u.keyboard('{Escape}');
+
+    await expectFocus(() => edit);
+  });
+});

@@ -58,6 +58,7 @@ export default function Sperrtermine() {
         </div>
 
         <button
+          ref={page.newBlockerButtonRef}
           type="button"
           onClick={page.handleNewBlocker}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
@@ -128,7 +129,7 @@ export default function Sperrtermine() {
               onMemberFilterChange={page.setMemberFilter}
               includePast={page.includePast}
               onIncludePastChange={page.setIncludePast}
-              onEdit={page.handlePopupEdit}
+              onEdit={page.handleListEdit}
               onDeleted={handleListDeleted}
             />
           </ResizablePanel>
@@ -264,6 +265,10 @@ export default function Sperrtermine() {
         onClose={page.handlePopupClose}
         onEdit={page.handlePopupEdit}
         onDelete={page.handlePopupDelete}
+        openedByKeyboard={page.popupByKeyboard}
+        returnFocusTo={page.getReturnTarget}
+        siblingPosition={page.popupPosition}
+        onShowNext={page.handleShowNext}
       />
 
       {/* Create/Edit modal */}
@@ -274,6 +279,7 @@ export default function Sperrtermine() {
         initialDate={page.modalInitialDate}
         members={page.activeMembers}
         onSaved={page.handleModalSaved}
+        returnFocusFallback={page.getModalReturnTarget}
         prefilledMemberId={page.modalPrefilledMemberId}
       />
     </div>
