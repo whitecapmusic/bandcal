@@ -1,0 +1,288 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router';
+import { addMonths, format } from 'date-fns';
+import Events from '@/routes/Events';
+import { mockBlocker, mockEvent, mockMember, mockSettings } from '@/__tests__/fixtures/fixtures';
+import type { BandEvent } from '@/lib/api';
+
+// Ein Sync kann Termine, Konflikte und Sperren ändern. Die Termine-Seite (Liste und
+// Kalender) lädt deshalb bei jedem Sync-Ende neu, ohne Filter, Monat, Fokus, Popup oder
+// offene Dialoge anzufassen.
+
+const sync = vi.hoisted(() => ({ on: false }));
+const mockListEvents = vi.fn();
+const mockListBlockers = vi.fn();
+const mockConflicts = vi.fn();
+
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ isSyncing: sync.on, caldavSyncError: null }),
+}));
+vi.mock('@tauri-apps/api/event', () => ({ listen: () => Promise.resolve(() => undefined) }));
+vi.mock('sonner', () => ({
+  toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
+}));
+vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
+vi.mock('@/hooks/useSettings', () => ({
+  useSettings: () => ({
+    settings: mockSettings,
+    loading: false,
+    refreshSettings: vi.fn(),
+    applyLocalSettingsPatch: vi.fn(),
+  }),
+  SettingsProvider: ({ children }: { children: React.ReactNode }) => children,
+}));
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      listEvents: () => mockListEvents() as Promise<unknown>,
+      listBlockers: () => mockListBlockers() as Promise<unknown>,
+      listMembers: () => Promise.resolve([mockMember]),
+      getEventMembersBatch: () => Promise.resolve({ '1': [1] }),
+      getEventMembers: () => Promise.resolve([1]),
+      getConflictsForEvents: () => mockConflicts() as Promise<unknown>,
+      getSendStatusesBatch: () => Promise.resolve({}),
+      getEventSendStatus: () => Promise.resolve(null),
+      getSettings: () => Promise.resolve(mockSettings),
+      checkConflicts: () => Promise.resolve([]),
+    },
+  };
+});
+
+// Liste (Standard: ohne Vergangene) zeigt nur Zukünftiges.
+const FEST: BandEvent = {
+  ...mockEvent,
+  id: 1,
+  title: 'Sommerfest',
+  event_type: 'Gig',
+  status: 'CONFIRMED',
+  location: 'Stadtpark',
+  start_at: '2099-06-01T18:00:00.000Z',
+  end_at: '2099-06-01T22:00:00.000Z',
+};
+const PROBE: BandEvent = { ...FEST, id: 2, title: 'Zweite Probe', event_type: 'Probe' };
+
+/** Termin am 15. des Monats `offset` Monate ab heute: im Monatsraster sicher sichtbar. */
+function inMonth(offset: number, patch: Partial<BandEvent> = {}): BandEvent {
+  const day = format(addMonths(new Date(), offset), 'yyyy-MM');
+  return {
+    ...FEST,
+    start_at: `${day}-15T18:00:00.000Z`,
+    end_at: `${day}-15T20:00:00.000Z`,
+    ...patch,
+  };
+}
+
+function tree(view?: 'calendar') {
+  return (
+    <MemoryRouter>
+      <Events defaultView={view} />
+    </MemoryRouter>
+  );
+}
+
+function mount(view?: 'calendar') {
+  const user = userEvent.setup();
+  const { rerender } = render(tree(view));
+  return {
+    user,
+    startSync() {
+      sync.on = true;
+      rerender(tree(view));
+    },
+    async endSync() {
+      sync.on = false;
+      rerender(tree(view));
+      // Neuladen samt der zwei Frames danach abwarten. Nicht in `act`: Dort käme der
+      // React-Commit erst nach den Frames.
+      const since = Date.now();
+      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+    },
+  };
+}
+
+const newEventButton = () => screen.getByRole('button', { name: 'Neuer Termin' });
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  sync.on = false;
+  mockListEvents.mockResolvedValue([FEST]);
+  mockListBlockers.mockResolvedValue([]);
+  mockConflicts.mockResolvedValue([]);
+});
+
+describe('Termine: Neuladen nach Sync', () => {
+  it('lädt beim Einhängen einmal und nach jedem Sync-Ende erneut', async () => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    expect(mockListEvents).toHaveBeenCalledTimes(1);
+
+    page.startSync();
+    expect(mockListEvents).toHaveBeenCalledTimes(1);
+
+    mockListEvents.mockResolvedValue([FEST, PROBE]);
+    await page.endSync();
+
+    expect(screen.getByText('Zweite Probe')).toBeInTheDocument();
+    expect(mockListEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it('beim Einhängen mitten im Sync wird nicht doppelt geladen', async () => {
+    sync.on = true;
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    expect(mockListEvents).toHaveBeenCalledTimes(1);
+
+    await page.endSync();
+    expect(mockListEvents).toHaveBeenCalledTimes(2);
+  });
+
+  it('Filter bleiben, und die Liste verschwindet beim Neuladen nicht', async () => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    const probeChip = within(screen.getByRole('group', { name: 'Typ-Filter' })).getByRole(
+      'button',
+      { name: 'Probe' },
+    );
+    await page.user.click(probeChip);
+
+    let answer!: (list: BandEvent[]) => void;
+    mockListEvents.mockReturnValue(new Promise((r) => (answer = r)));
+    page.startSync();
+    await page.endSync();
+    expect(screen.getByText('Sommerfest')).toBeInTheDocument();
+
+    await act(async () => {
+      answer([FEST, PROBE]);
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('Zweite Probe')).not.toBeInTheDocument();
+  });
+
+  it('der Kalender bleibt im gewählten Monat und zeigt den neuen Termin', async () => {
+    mockListEvents.mockResolvedValue([]);
+    const page = mount('calendar');
+    await waitFor(() => expect(mockListEvents).toHaveBeenCalledTimes(1));
+    await page.user.click(screen.getByRole('button', { name: 'Vor' }));
+
+    mockListEvents.mockResolvedValue([inMonth(1)]);
+    page.startSync();
+    await page.endSync();
+
+    expect(screen.getByTitle('Sommerfest')).toBeInTheDocument();
+  });
+
+  it('ein offenes Popup zeigt die neuen Daten', async () => {
+    mockListEvents.mockResolvedValue([inMonth(0)]);
+    const page = mount('calendar');
+    await page.user.click(await screen.findByTitle('Sommerfest'));
+    expect(within(screen.getByRole('dialog')).getByText('Stadtpark')).toBeInTheDocument();
+
+    mockListEvents.mockResolvedValue([inMonth(0, { location: 'Stadthalle' })]);
+    page.startSync();
+    await page.endSync();
+
+    expect(within(screen.getByRole('dialog')).getByText('Stadthalle')).toBeInTheDocument();
+  });
+
+  it('das Popup schließt, wenn der Termin weg ist, der Fokus geht an „Neuer Termin“', async () => {
+    mockListEvents.mockResolvedValue([inMonth(0)]);
+    const page = mount('calendar');
+    await page.user.click(await screen.findByTitle('Sommerfest'));
+    within(screen.getByRole('dialog')).getByRole('button', { name: 'Bearbeiten' }).focus();
+
+    mockListEvents.mockResolvedValue([]);
+    page.startSync();
+    await page.endSync();
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(newEventButton()).toHaveFocus();
+  });
+
+  it('entfällt der fokussierte Popup-Knopf, bleibt das Popup offen und behält den Fokus', async () => {
+    mockListEvents.mockResolvedValue([inMonth(0)]);
+    const page = mount('calendar');
+    await page.user.click(await screen.findByTitle('Sommerfest'));
+    within(screen.getByRole('dialog')).getByRole('button', { name: 'Senden' }).focus();
+
+    mockListEvents.mockResolvedValue([inMonth(0, { status: 'CANCELLED' })]);
+    page.startSync();
+    await page.endSync();
+
+    const popup = screen.getByRole('dialog');
+    expect(within(popup).getByRole('button', { name: 'Absage' })).toBeInTheDocument();
+    expect(popup).toHaveFocus();
+  });
+
+  it('entfällt die fokussierte Zeile, geht der Fokus an „Neuer Termin“', async () => {
+    const page = mount();
+    const row = (await screen.findByText('Sommerfest')).closest<HTMLElement>('[role="button"]')!;
+    row.focus();
+
+    mockListEvents.mockResolvedValue([]);
+    page.startSync();
+    await page.endSync();
+
+    expect(newEventButton()).toHaveFocus();
+  });
+
+  it('bleibt das fokussierte Element, springt nichts, auch nicht von body aus', async () => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    const toggle = screen.getByRole('button', { name: 'Vergangene anzeigen' });
+    toggle.focus();
+    page.startSync();
+    await page.endSync();
+    expect(toggle).toHaveFocus();
+
+    toggle.blur();
+    mockListEvents.mockResolvedValue([]);
+    page.startSync();
+    await page.endSync();
+    expect(document.body).toHaveFocus();
+  });
+
+  it('ein gescheitertes Neuladen lässt Termine, Sperren und Konflikte stehen', async () => {
+    mockListEvents.mockResolvedValue([inMonth(0)]);
+    const day = format(new Date(), 'yyyy-MM');
+    mockListBlockers.mockResolvedValue([
+      { ...mockBlocker, start_at: `${day}-10T00:00:00.000Z`, end_at: `${day}-10T23:59:59.000Z` },
+    ]);
+    mockConflicts.mockResolvedValue([
+      { eventId: 1, memberId: 1, memberName: 'Max Mustermann', blockerTitle: 'Urlaub' },
+    ]);
+    const page = mount('calendar');
+    await screen.findByTitle('Sommerfest');
+    await screen.findByLabelText('Konflikt');
+    const blockerMarks = () => screen.queryAllByTitle(/Max Mustermann/).length;
+    await waitFor(() => expect(blockerMarks()).toBeGreaterThan(0));
+    const before = blockerMarks();
+
+    mockListBlockers.mockRejectedValue('kaputt');
+    mockConflicts.mockRejectedValue('kaputt');
+    page.startSync();
+    await page.endSync();
+
+    expect(screen.getByLabelText('Konflikt')).toBeInTheDocument();
+    expect(blockerMarks()).toBe(before);
+  });
+
+  it('der offene Termin-Dialog behält die getippte Eingabe', async () => {
+    const page = mount();
+    await page.user.click(await screen.findByText('Sommerfest'));
+    const title = await screen.findByDisplayValue('Sommerfest');
+    await page.user.clear(title);
+    await page.user.type(title, 'Mein Entwurf');
+
+    mockListEvents.mockResolvedValue([{ ...FEST, title: 'Vom Sync umbenannt' }]);
+    page.startSync();
+    await page.endSync();
+
+    expect(title).toHaveValue('Mein Entwurf');
+    expect(title).toHaveFocus();
+  });
+});
