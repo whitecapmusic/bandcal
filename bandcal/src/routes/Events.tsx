@@ -205,6 +205,7 @@ export default function Events({ defaultView }: EventsProps) {
           onForwardSingle={page.handleForwardSingle}
           onForwardBatch={page.handleForwardBatch}
           onRefresh={page.handleImportTabRefresh}
+          getFocusFallback={() => page.newEventButtonRef.current}
         />
       )}
 

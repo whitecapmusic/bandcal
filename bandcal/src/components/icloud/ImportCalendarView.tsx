@@ -28,6 +28,7 @@ import {
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
 import { parseLocalISO } from '@/lib/dates';
+import { useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 
 interface ImportCalendarViewProps {
   events: ICloudEvent[];
@@ -107,22 +108,25 @@ export function ImportCalendarView({
   const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
 
-  // Mount guard: prevents setState-after-unmount and stale overlay writes
-  // from a superseded in-flight load on fast back-and-forth navigation.
+  // Mount guard and generation counter: no setState after unmount, and only the
+  // newest load writes the overlay.
   const isMountedRef = useRef(true);
+  const loadGenRef = useRef(0);
 
   const loadOverlayData = useCallback(async () => {
+    const myGen = ++loadGenRef.current;
     try {
       const [evts, blkrs, mbrs] = await Promise.all([
         api.listEvents(),
         api.listBlockers(undefined, true),
         api.listMembers(),
       ]);
-      if (!isMountedRef.current) return;
+      if (!isMountedRef.current || myGen !== loadGenRef.current) return;
       setBandEvents(evts);
       setBlockers(blkrs);
       setMembers(mbrs);
     } catch (err) {
+      if (!isMountedRef.current || myGen !== loadGenRef.current) return;
       showApiError(err, 'Kalender-Overlay konnte nicht geladen werden');
     }
   }, []);
@@ -134,6 +138,9 @@ export function ImportCalendarView({
       isMountedRef.current = false;
     };
   }, [loadOverlayData]);
+
+  // Die Overlays haben nichts Fokussierbares, den Fokus regelt der ImportTab.
+  useReloadAfterSync(loadOverlayData, () => null);
 
   // Build member name map for blocker labels
   const memberNameMap = useMemo(() => {
