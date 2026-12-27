@@ -155,7 +155,7 @@ export const BlockerList = memo(
     const showAllMembersOption = seriesScope === null || seriesScope.memberCount > 1;
     const stackedDeleteOptions = isSeriesTarget && (showThisMemberOption || showAllMembersOption);
     const deleteOptionClass = cn(
-      'px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors',
+      'px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm hover:bg-destructive/90 transition-colors',
       stackedDeleteOptions && 'w-full',
     );
     const cancelButton = (
@@ -201,7 +201,7 @@ export const BlockerList = memo(
             className={`text-xs px-2 py-1 rounded border transition-colors ${
               includePast
                 ? 'border-primary bg-primary/10 text-primary'
-                : 'border-border text-muted-foreground hover:text-foreground hover:bg-accent'
+                : 'border-border text-muted-foreground hover:text-accent-foreground hover:bg-accent'
             }`}
           >
             {includePast ? 'Vergangene aus' : 'Vergangene ein'}

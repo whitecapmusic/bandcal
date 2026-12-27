@@ -390,7 +390,7 @@ export function CancelDialog({
                     void handleCancel();
                   }}
                   disabled={isCancelling}
-                  className="w-full px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                  className="w-full px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm hover:bg-destructive/90 transition-colors disabled:opacity-50"
                 >
                   {isCancelling ? 'Sende…' : 'Absagen und E-Mail senden'}
                 </button>
@@ -441,7 +441,7 @@ export function CancelDialog({
                     else void handleCancelWithoutMail();
                   }}
                   disabled={isCancelling}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors disabled:opacity-50"
+                  className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm hover:bg-destructive/90 transition-colors disabled:opacity-50"
                 >
                   {mode === 'cancel' ? 'Termin absagen' : isCancelling ? 'Sende…' : 'Absage senden'}
                 </button>
