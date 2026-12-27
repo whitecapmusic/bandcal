@@ -227,7 +227,7 @@ export function CalendarMonth({
                       : format(day, 'd. MMMM yyyy', { locale: de })
                   }
                   className={cn(
-                    'border-b border-r border-border p-1 cursor-pointer',
+                    'group/day border-b border-r border-border p-1 cursor-pointer',
                     'hover:bg-accent/20 transition-colors',
                     'flex flex-col gap-0.5 min-h-[100px]',
                     'outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 focus-visible:ring-offset-card',
@@ -238,7 +238,9 @@ export function CalendarMonth({
                     <span
                       className={cn(
                         'text-xs font-medium w-6 h-6 flex items-center justify-center rounded-full',
-                        !isCurrentMonth && 'text-muted-foreground/30',
+                        !isCurrentMonth &&
+                          !isTodayDay &&
+                          'text-muted-foreground group-hover/day:text-foreground',
                         isCurrentMonth && !isTodayDay && 'text-foreground',
                         isTodayDay && 'bg-primary text-primary-foreground ring-2 ring-primary',
                       )}
@@ -273,7 +275,7 @@ export function CalendarMonth({
                       />
                     ))}
                     {hiddenCount > 0 && (
-                      <span className="text-xs text-muted-foreground px-1">
+                      <span className="text-xs text-muted-foreground group-hover/day:text-foreground px-1">
                         +{hiddenCount} weitere
                       </span>
                     )}

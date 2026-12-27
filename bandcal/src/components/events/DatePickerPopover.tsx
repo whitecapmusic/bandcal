@@ -131,7 +131,7 @@ export function DatePickerPopover({
             <button
               type="button"
               onClick={handlePrevMonth}
-              className="p-1 rounded hover:bg-accent transition-colors"
+              className="p-1 rounded hover:bg-accent hover:text-accent-foreground transition-colors"
               aria-label="Vorheriger Monat"
             >
               <ChevronLeft size={14} />
@@ -142,7 +142,7 @@ export function DatePickerPopover({
             <button
               type="button"
               onClick={handleNextMonth}
-              className="p-1 rounded hover:bg-accent transition-colors"
+              className="p-1 rounded hover:bg-accent hover:text-accent-foreground transition-colors"
               aria-label="Nächster Monat"
             >
               <ChevronRight size={14} />
@@ -188,8 +188,10 @@ export function DatePickerPopover({
                         onFocus={() => setFocusedDay(day)}
                         className={cn(
                           'h-8 w-full text-xs rounded transition-colors',
-                          !isCurrentMonth && 'text-muted-foreground/30',
-                          isCurrentMonth && !isSelected && 'hover:bg-accent',
+                          !isCurrentMonth && 'text-muted-foreground',
+                          isCurrentMonth &&
+                            !isSelected &&
+                            'hover:bg-accent hover:text-accent-foreground',
                           isTodayDay && !isSelected && 'ring-1 ring-primary',
                           isSelected && 'bg-primary text-primary-foreground',
                         )}

@@ -40,7 +40,7 @@ function MiniMonth({ month, eventsByDay, onClick }: MiniMonthProps) {
 
   return (
     <div
-      className="rounded-lg border border-border p-3 cursor-pointer hover:bg-accent/20 transition-colors"
+      className="group/month rounded-lg border border-border p-3 cursor-pointer hover:bg-accent/20 transition-colors"
       onClick={onClick}
       role="button"
       tabIndex={0}
@@ -58,7 +58,10 @@ function MiniMonth({ month, eventsByDay, onClick }: MiniMonthProps) {
       {/* Weekday header */}
       <div className="grid grid-cols-7 mb-1">
         {WEEKDAYS_SHORT.map((wd) => (
-          <div key={wd} className="text-center text-[9px] text-muted-foreground">
+          <div
+            key={wd}
+            className="text-center text-[9px] text-muted-foreground group-hover/month:text-foreground"
+          >
             {wd}
           </div>
         ))}
@@ -81,7 +84,6 @@ function MiniMonth({ month, eventsByDay, onClick }: MiniMonthProps) {
               <span
                 className={cn(
                   'w-5 h-5 flex items-center justify-center text-[10px] rounded-full',
-                  !isCurrentMonth && 'text-muted-foreground/20',
                   isCurrentMonth && !isTodayDay && 'text-foreground',
                   isTodayDay && 'bg-primary text-primary-foreground font-bold ring-1 ring-primary',
                 )}
