@@ -143,7 +143,7 @@ export default function Sperrtermine() {
               <button
                 type="button"
                 onClick={page.handlePrevMonth}
-                className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
                 aria-label="Vorheriger Monat"
               >
                 <ChevronLeft size={16} />
@@ -154,7 +154,7 @@ export default function Sperrtermine() {
               <button
                 type="button"
                 onClick={page.handleNextMonth}
-                className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                className="p-1.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
                 aria-label="Nächster Monat"
               >
                 <ChevronRight size={16} />
@@ -162,7 +162,7 @@ export default function Sperrtermine() {
               <button
                 type="button"
                 onClick={page.handleToday}
-                className="px-2 py-0.5 text-xs rounded border border-border hover:bg-accent transition-colors text-muted-foreground hover:text-foreground ml-1"
+                className="px-2 py-0.5 text-xs rounded border border-border hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground ml-1"
               >
                 Heute
               </button>
@@ -239,7 +239,7 @@ export default function Sperrtermine() {
           <div className="flex-1 overflow-auto p-3">
             <AvailabilityMatrix
               members={page.members}
-              blockers={page.blockers}
+              blockers={page.allBlockers}
               currentMonth={page.currentMonth}
               onBlockerClick={page.handleBlockerClick}
               onDayClick={page.handleMatrixDayClick}
