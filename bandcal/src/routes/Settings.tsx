@@ -32,6 +32,15 @@ const TRIGGER_CLASSES = [
   'group-data-[variant=default]/tabs-list:data-[state=active]:shadow-none',
 ].join(' ');
 
+/**
+ * Radix wechselt schon beim Drücken der Maustaste und hängt das Panel aus, bevor das Feld
+ * darin den Fokus verliert. Die Felder speichern aber erst beim Verlassen.
+ */
+function leaveFocusedField(event: React.MouseEvent) {
+  if (event.button !== 0 || event.ctrlKey) return;
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+}
+
 /** Der Reiter, den ein Verweis auf die Einstellungen mitgibt. */
 function requestedTab(state: unknown): TabId | undefined {
   const tab = (state as { tab?: unknown } | null)?.tab;
@@ -125,6 +134,7 @@ export default function SettingsPage() {
                 key={tab.id}
                 value={tab.id}
                 tabIndex={isActive ? 0 : -1}
+                onMouseDown={leaveFocusedField}
                 className={TRIGGER_CLASSES}
               >
                 {/* Active indicator bar */}

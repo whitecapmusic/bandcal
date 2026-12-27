@@ -227,6 +227,19 @@ describe('Einstellungen: Tastatur', () => {
     await expectActive('iCloud');
   });
 
+  it('ein Klick auf einen anderen Reiter speichert die getippte Eingabe', async () => {
+    const user = userEvent.setup();
+    mockSaveSmtpServer.mockResolvedValue(undefined);
+    await mount('email');
+    await user.clear(screen.getByLabelText('SMTP-Host'));
+    await user.type(screen.getByLabelText('SMTP-Host'), 'getippt.example');
+
+    await user.click(tab('iCloud'));
+    expect(selected('iCloud')).toBe(true);
+    await waitFor(() => expect(mockSaveSmtpServer).toHaveBeenCalledTimes(1));
+    expect(mockSaveSmtpServer.mock.calls[0][0]).toBe('getippt.example');
+  });
+
   it('während des Ladens stehen Hinweis im Panel und Reiter bereit', async () => {
     const user = userEvent.setup();
     mockGetSettings.mockImplementation(() => new Promise(() => {}));
