@@ -17,6 +17,13 @@ interface BlockerDetailPopupProps {
   onClose: () => void;
   onEdit: (blocker: Blocker) => void;
   onDelete: (blocker: Blocker, deleteSeries: boolean, allMembers: boolean) => void;
+  /** Nimmt den Fokus beim Öffnen in das Popup. Per Maus bleibt er, wo er ist. */
+  openedByKeyboard?: boolean;
+  /** Ziel für den Fokus, wenn er beim Schließen sonst verloren wäre. */
+  returnFocusTo?: () => HTMLElement | null;
+  /** Position unter mehreren Sperren desselben Tages, `index` ab 1. */
+  siblingPosition?: { index: number; total: number };
+  onShowNext?: () => void;
 }
 
 function formatDateRange(startIso: string, endIso: string): string {
@@ -40,6 +47,10 @@ export function BlockerDetailPopup({
   onClose,
   onEdit,
   onDelete,
+  openedByKeyboard = false,
+  returnFocusTo,
+  siblingPosition,
+  onShowNext,
 }: BlockerDetailPopupProps) {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   // D-03/C2: Umfangs-Vorschau fuer den Serien-Loesch-Dialog + Request-Guard
@@ -88,6 +99,15 @@ export function BlockerDetailPopup({
     ? formatDateRange(displayBlocker.start_at, displayBlocker.end_at)
     : '';
 
+  // D-22: gilt für Popover und Löschdialog, beide haben keinen `Trigger`.
+  // Nur verlorenen Fokus zurückgeben: bei der Übergabe an Modal oder Löschdialog
+  // liegt er schon woanders.
+  function restoreFocus(e: Event) {
+    e.preventDefault();
+    if (document.activeElement !== document.body) return;
+    returnFocusTo?.()?.focus();
+  }
+
   function handleEdit() {
     if (!blockerRef.current) return;
     const b = blockerRef.current;
@@ -108,6 +128,8 @@ export function BlockerDetailPopup({
         showApiError(err, 'Serienumfang konnte nicht ermittelt werden');
       }
       if (myReq !== scopeReqRef.current) return; // out-of-order-Antwort: veralteter Klick, komplett verwerfen
+      // Inzwischen weitergeblättert: der Dialog würde sonst die andere Sperre löschen.
+      if (blockerRef.current?.id !== b.id) return;
       setSeriesScope(scope);
       setDeleteConfirmOpen(true);
     } else {
@@ -145,7 +167,7 @@ export function BlockerDetailPopup({
   const showAllMembersOption = seriesScope === null || seriesScope.memberCount > 1;
   const stackedDeleteOptions = showThisMemberOption || showAllMembersOption;
   const deleteOptionClass = cn(
-    'px-4 py-2 rounded-md bg-destructive text-white text-sm hover:bg-destructive/90 transition-colors',
+    'px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm hover:bg-destructive/90 transition-colors',
     stackedDeleteOptions && 'w-full',
   );
   const cancelButton = (
@@ -190,7 +212,11 @@ export function BlockerDetailPopup({
             sideOffset={6}
             align="start"
             avoidCollisions
-            onOpenAutoFocus={(e) => e.preventDefault()}
+            aria-label={displayBlocker ? `Sperre: ${displayBlocker.title}` : undefined}
+            onOpenAutoFocus={(e) => {
+              if (!openedByKeyboard) e.preventDefault();
+            }}
+            onCloseAutoFocus={restoreFocus}
           >
             {displayBlocker && (
               <>
@@ -209,12 +235,29 @@ export function BlockerDetailPopup({
                   <button
                     type="button"
                     onClick={onClose}
-                    className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+                    className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
                     aria-label="Schließen"
                   >
                     <X size={14} />
                   </button>
                 </div>
+
+                {/* Außerhalb aller blockerabhängigen Teile: der Knopf bleibt beim
+                    Blättern eingehängt und behält den Fokus. */}
+                {siblingPosition && siblingPosition.total > 1 && (
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <span role="status" className="text-xs text-muted-foreground">
+                      {`Sperre ${siblingPosition.index} von ${siblingPosition.total}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onShowNext}
+                      className="px-2 py-1 rounded-md border border-border text-xs hover:bg-muted transition-colors"
+                    >
+                      Nächste Sperre
+                    </button>
+                  </div>
+                )}
 
                 {/* Date range */}
                 <div className="text-xs text-muted-foreground mb-2">
@@ -292,7 +335,10 @@ export function BlockerDetailPopup({
       <AlertDialog.Root open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[100] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[100] -translate-x-1/2 -translate-y-1/2 w-[420px] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Content
+            className="fixed left-1/2 top-1/2 z-[100] -translate-x-1/2 -translate-y-1/2 w-[420px] rounded-lg border border-border bg-card p-6 shadow-xl"
+            onCloseAutoFocus={restoreFocus}
+          >
             <AlertDialog.Title className="text-base font-semibold mb-2">
               Blocker löschen?
             </AlertDialog.Title>
