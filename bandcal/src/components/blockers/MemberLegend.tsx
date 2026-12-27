@@ -52,7 +52,7 @@ export function MemberLegend({
           'px-2 py-0.5 rounded text-xs font-medium transition-colors',
           allVisible
             ? 'text-muted-foreground/40 cursor-default'
-            : 'text-muted-foreground hover:text-foreground hover:bg-accent',
+            : 'text-muted-foreground hover:text-accent-foreground hover:bg-accent',
         )}
       >
         Alle
@@ -66,7 +66,7 @@ export function MemberLegend({
           'px-2 py-0.5 rounded text-xs font-medium transition-colors',
           noneVisible
             ? 'text-muted-foreground/40 cursor-default'
-            : 'text-muted-foreground hover:text-foreground hover:bg-accent',
+            : 'text-muted-foreground hover:text-accent-foreground hover:bg-accent',
         )}
       >
         Keine
@@ -87,7 +87,7 @@ export function MemberLegend({
             aria-pressed={isVisible}
             className={cn(
               'flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium',
-              'transition-all duration-150 hover:bg-accent/50',
+              'transition-all duration-150 hover:bg-accent/50 dark:hover:text-accent-foreground',
               isVisible ? 'opacity-100' : 'opacity-30',
             )}
             title={isVisible ? `${member.name} ausblenden` : `${member.name} einblenden`}

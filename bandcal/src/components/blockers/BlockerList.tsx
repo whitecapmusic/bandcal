@@ -201,7 +201,7 @@ export const BlockerList = memo(
             className={`text-xs px-2 py-1 rounded border transition-colors ${
               includePast
                 ? 'border-primary bg-primary/10 text-primary'
-                : 'border-border text-muted-foreground hover:text-foreground hover:bg-accent'
+                : 'border-border text-muted-foreground hover:text-accent-foreground hover:bg-accent'
             }`}
           >
             {includePast ? 'Vergangene aus' : 'Vergangene ein'}

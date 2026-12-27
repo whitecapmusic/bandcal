@@ -160,7 +160,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
             size="sm"
             onClick={() => void handleMemberSync(memberId)}
             disabled={isSyncing}
-            className="h-6 px-2 text-xs text-muted-foreground hover:text-foreground"
+            className="h-6 px-2 text-xs text-muted-foreground hover:text-accent-foreground"
             title="Feeds dieses Mitglieds synchronisieren"
           >
             <RefreshCw size={12} className={cn('mr-1', isSyncing && 'animate-spin')} />
@@ -213,7 +213,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
 
                 {/* Event count */}
                 {feed.event_count !== null && feed.enabled === 1 && (
-                  <span className="opacity-60">({feed.event_count})</span>
+                  <span>({feed.event_count})</span>
                 )}
 
                 {/* Delete button -- oeffnet FEED-09-Bestaetigung statt Sofort-Delete */}
@@ -318,7 +318,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
         <button
           type="button"
           onClick={() => setShowAddSection(true)}
-          className="inline-flex items-center gap-1 text-xs text-primary hover:text-primary/80 font-medium transition-colors"
+          className="inline-flex items-center gap-1 text-xs text-primary hover:underline font-medium transition-colors"
         >
           <Plus size={14} />
           Feed hinzufügen

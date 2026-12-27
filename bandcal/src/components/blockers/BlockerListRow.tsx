@@ -84,7 +84,7 @@ export const BlockerListRow = memo(function BlockerListRow({
 
         {/* Source icon */}
         <span
-          className="flex-shrink-0 text-muted-foreground/60"
+          className="flex-shrink-0 text-muted-foreground"
           title={isManual ? 'Manuell' : 'Feed-Import'}
         >
           {isManual ? <PenLine size={12} /> : <Rss size={12} />}
@@ -127,7 +127,7 @@ export const BlockerListRow = memo(function BlockerListRow({
                     e.stopPropagation();
                     onEdit(blocker);
                   }}
-                  className="px-2.5 py-1 text-xs rounded border border-border hover:bg-accent transition-colors"
+                  className="px-2.5 py-1 text-xs rounded border border-border hover:bg-accent hover:text-accent-foreground transition-colors"
                 >
                   Bearbeiten
                 </button>
