@@ -5,18 +5,24 @@ import { DatePickerPopover } from '@/components/events/DatePickerPopover';
 import { BlockerRecurrenceSection } from './BlockerRecurrenceSection';
 import { cn } from '@/lib/utils';
 import { useBlockerForm, type UseBlockerFormParams } from '@/hooks/useBlockerForm';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 
-type BlockerModalProps = UseBlockerFormParams;
+type BlockerModalProps = UseBlockerFormParams & {
+  /** Fokusziel nach dem Schließen, falls der Öffner nicht mehr existiert. */
+  returnFocusFallback?: () => HTMLElement | null;
+};
 
 export function BlockerModal(props: BlockerModalProps) {
   const { open, onOpenChange } = props;
   const form = useBlockerForm(props);
+  const returnFocus = useReturnFocus(props.returnFocusFallback);
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
         <Dialog.Content
+          {...returnFocus}
           aria-describedby={undefined}
           className={cn(
             'fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
@@ -138,7 +144,7 @@ export function BlockerModal(props: BlockerModalProps) {
                           'flex items-center gap-2 px-3 py-2 rounded-md border cursor-pointer transition-colors text-sm',
                           isSelected
                             ? 'border-primary bg-primary/10 text-foreground'
-                            : 'border-border hover:bg-accent/50',
+                            : 'border-border hover:bg-accent/50 dark:hover:text-accent-foreground',
                         )}
                       >
                         <input
