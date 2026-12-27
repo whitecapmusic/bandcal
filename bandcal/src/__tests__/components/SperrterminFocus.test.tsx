@@ -719,3 +719,84 @@ describe('Sperrtermine: offenes Popup beim Neuladen nach einem Sync (D-22)', () 
     expect(screen.getByRole('dialog', { name: 'Blocker bearbeiten' })).toBeInTheDocument();
   });
 });
+
+describe('Sperrtermine: Ziel nach dem Speichern (D-22)', () => {
+  it('returns to the cell after popup, „Bearbeiten“ and saving', async () => {
+    vi.mocked(api.updateBlocker).mockResolvedValue(null as never);
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+    await pressOn(u, within(popup('Zahnarzt')).getByRole('button', { name: 'Bearbeiten' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Blocker bearbeiten' });
+
+    await pressOn(u, within(dialog).getByRole('button', { name: 'Speichern' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await settle();
+
+    expect(api.updateBlocker).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(cell('Anna', 20));
+  });
+
+  it('keeps the focus on the free cell after saving a new blocker there', async () => {
+    vi.mocked(api.createBlocker).mockResolvedValue({ truncated: false } as never);
+    const u = await renderMatrix();
+    await pressOn(u, cell('Ben', 10));
+    const dialog = await screen.findByRole('dialog', { name: 'Neuer Blocker' });
+    await u.type(within(dialog).getByPlaceholderText('z.B. Urlaub, Krankheit...'), 'Messe');
+
+    await pressOn(u, within(dialog).getByRole('button', { name: 'Speichern' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await settle();
+
+    expect(api.createBlocker).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(cell('Ben', 10));
+  });
+
+  it('forgets an earlier keyboard target when editing from the list', async () => {
+    vi.mocked(api.updateBlocker).mockImplementation(() => {
+      backend.blockers = [ZAHNARZT];
+      return Promise.resolve(null as never);
+    });
+    await renderPage();
+    const u = user();
+    // Erst ein Tastaturweg im Kalender: Streifen, Enter, Esc. Gemerkt ist der 20. Juni.
+    const strip = await screen.findByTitle('Zahnarzt');
+    act(() => strip.focus());
+    await u.keyboard('{Enter}');
+    await expectFocusInside('Zahnarzt');
+    await u.keyboard('{Escape}');
+    await expectFocus(() => day(20));
+
+    await pressOn(u, screen.getByRole('button', { name: /Urlaub.*22\.06\.2026/ }));
+    const edit = screen.getByRole('button', { name: 'Bearbeiten' });
+    await pressOn(u, edit);
+    const dialog = await screen.findByRole('dialog', { name: 'Blocker bearbeiten' });
+    await pressOn(u, within(dialog).getByRole('button', { name: 'Speichern' }));
+
+    await waitFor(() => expect(edit).not.toBeInTheDocument());
+    await expectFocus(headerButton);
+  });
+
+  it('keeps the header fallback for the list after a mouse-opened popup', async () => {
+    vi.mocked(api.updateBlocker).mockImplementation(() => {
+      backend.blockers = [ZAHNARZT];
+      return Promise.resolve(null as never);
+    });
+    await renderPage();
+    const u = user();
+    // Maus-Popup wie im Browser (erst Fokus, dann Klick), dann wieder zu.
+    const strip = await screen.findByTitle('Zahnarzt');
+    act(() => strip.focus());
+    fireEvent.click(strip);
+    await u.click(within(popup('Zahnarzt')).getByRole('button', { name: 'Schließen' }));
+
+    await pressOn(u, screen.getByRole('button', { name: /Urlaub.*22\.06\.2026/ }));
+    const edit = screen.getByRole('button', { name: 'Bearbeiten' });
+    await pressOn(u, edit);
+    const dialog = await screen.findByRole('dialog', { name: 'Blocker bearbeiten' });
+    await pressOn(u, within(dialog).getByRole('button', { name: 'Speichern' }));
+
+    await waitFor(() => expect(edit).not.toBeInTheDocument());
+    await expectFocus(headerButton);
+  });
+});
