@@ -375,6 +375,7 @@ export function BlockerCalendar({
                             key={blocker.id}
                             role="button"
                             tabIndex={-1}
+                            data-blocker-id={blocker.id}
                             aria-label={
                               blocker.title
                                 ? `Sperre für ${memberName}: ${blocker.title}`

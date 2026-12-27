@@ -480,6 +480,7 @@ export function AvailabilityMatrix({
                         key={`${seg.blocker.id}-${rowIdx}`}
                         role="button"
                         tabIndex={-1}
+                        data-blocker-id={seg.blocker.id}
                         aria-label={label}
                         className={cn(
                           // z-10: sonst übermalen die folgenden Zellen den Balken

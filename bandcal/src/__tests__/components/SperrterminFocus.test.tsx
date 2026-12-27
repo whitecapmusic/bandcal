@@ -812,3 +812,226 @@ describe('Sperrtermine: Ziel nach dem Speichern (D-22)', () => {
     await expectFocus(headerButton);
   });
 });
+
+describe('Sperrtermine: per Maus offenes Popup, der Balken wird beim Sync neu eingehängt', () => {
+  /** Zweite Sperre zuerst: ZAHNARZT rutscht in die zweite Stapelzeile. */
+  const RESTACKED = [PROBE, ZAHNARZT, URLAUB];
+  const MOVED = [
+    { ...ZAHNARZT, start_at: '2026-06-25T00:00:00.000Z', end_at: '2026-06-25T23:59:59.000Z' },
+    URLAUB,
+  ];
+  const NEXT_MONTH = [
+    { ...ZAHNARZT, start_at: '2026-07-20T00:00:00.000Z', end_at: '2026-07-20T23:59:59.000Z' },
+    URLAUB,
+  ];
+
+  /** Der unsichtbare Anker, an dem das Popup hängt. */
+  const anchorSpan = () =>
+    document.querySelector<HTMLElement>(
+      'span[style*="position: fixed"]:not([data-radix-focus-guard])',
+    )!;
+
+  /** jsdom kennt keine Maße: Lage vorgeben und den Anker neu lesen lassen. */
+  function placeAt(el: HTMLElement, left: number) {
+    vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+      left,
+      bottom: 40,
+      width: 10,
+    } as DOMRect);
+    fireEvent(window, new Event('resize'));
+  }
+
+  function expectAnchoredAt(el: HTMLElement) {
+    placeAt(el, 123);
+    expect(anchorSpan().style.left).toBe('123px');
+  }
+
+  async function openByMouse(title: string) {
+    const u = await renderMatrix();
+    await u.click(bar(title));
+    await settle();
+    expect(document.activeElement).toBe(bar(title));
+    return u;
+  }
+
+  it.each([
+    ['in eine neue Stapelzeile rutscht', RESTACKED, '20.06.2026'],
+    ['an einem anderen Tag beginnt', MOVED, '25.06.2026'],
+  ])('bleibt offen, wenn der Balken %s', async (_fall, imported, date) => {
+    await openByMouse('Zahnarzt');
+    const oldBar = bar('Zahnarzt');
+
+    await runSync(imported);
+
+    expect(oldBar).not.toBeInTheDocument();
+    expect(popup('Zahnarzt')).toHaveTextContent(date);
+    expect(document.activeElement).toBe(document.body);
+    expectAnchoredAt(bar('Zahnarzt'));
+  });
+
+  it('folgt dem Balken auch, wenn der Fokus im Popup liegt', async () => {
+    const u = await openByMouse('Zahnarzt');
+    await u.click(within(popup('Zahnarzt')).getByText('20.06.2026'));
+    const inside = document.activeElement as HTMLElement;
+    expect(popup('Zahnarzt')).toContainElement(inside);
+
+    await runSync(RESTACKED);
+
+    expect(document.activeElement).toBe(inside);
+    expectAnchoredAt(bar('Zahnarzt'));
+  });
+
+  it('bleibt im Kalender offen, wenn die Sperre auf einen anderen Tag wandert', async () => {
+    await renderPage();
+    const strip = await screen.findByTitle('Zahnarzt');
+    // Erst Fokus, dann Klick, siehe oben.
+    act(() => strip.focus());
+    fireEvent.click(strip);
+    await settle();
+
+    await runSync(MOVED);
+
+    expect(strip).not.toBeInTheDocument();
+    expect(popup('Zahnarzt')).toHaveTextContent('25.06.2026');
+    expect(document.activeElement).toBe(document.body);
+    expectAnchoredAt(bar('Zahnarzt'));
+  });
+
+  it('bleibt an alter Stelle, wenn es im Monat keinen Balken mehr gibt', async () => {
+    await openByMouse('Zahnarzt');
+    const oldBar = bar('Zahnarzt');
+    placeAt(oldBar, 77);
+
+    await runSync(NEXT_MONTH);
+    // Ein ausgehängtes Element misst im Browser überall null.
+    placeAt(oldBar, 0);
+
+    expect(popup('Zahnarzt')).toHaveTextContent('20.07.2026');
+    expect(anchorSpan().style.left).toBe('77px');
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('schließt wie bisher, wenn die Sperre weg ist', async () => {
+    await openByMouse('Zahnarzt');
+
+    await runSync([URLAUB]);
+
+    expect(queryPopup()).toBeNull();
+    expect(document.activeElement).toBe(headerButton());
+  });
+});
+
+describe('Sperrtermine: das sichtbare Popup bleibt beim Neuladen am Balken', () => {
+  /** Jede Zelle hat ihre eigene Höhe, jede Zeile oder Stelle darin ein Pixel mehr. */
+  function barTop(el: Element): number {
+    const inCell = el.closest('[role="gridcell"]')!;
+    const cells = [...document.querySelectorAll('[role="gridcell"]')];
+    const row = parseFloat((el as HTMLElement).style.top);
+    const offset = Number.isNaN(row) ? [...el.parentElement!.children].indexOf(el) : (row - 7) / 18;
+    return cells.indexOf(inCell) * 100 + offset;
+  }
+
+  /** Wo Radix das Popup hinzeichnet, nicht nur wo sein Platzhalter steht. */
+  // 6 px `sideOffset`, ohne Platz in jsdom nach oben geklappt.
+  async function expectPopupAt(el: Element) {
+    await waitFor(() => {
+      const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')!;
+      const y = parseFloat(wrapper.style.transform.split(',')[1] ?? '');
+      expect(Math.abs(y - barTop(el))).toBe(6);
+    });
+  }
+
+  beforeEach(() => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      // Der Platzhalter misst, wo er steht. Balken messen nach Zelle und Zeile.
+      let top = 0;
+      if (this.style.height === '0px' && this.style.position === 'fixed') {
+        top = parseFloat(this.style.top) || 0;
+      } else if (this.hasAttribute('data-blocker-id')) top = barTop(this);
+      return { top, bottom: top, left: 0, right: 0, width: 10, height: 0, x: 0, y: top } as DOMRect;
+    });
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function openInMatrix(by: 'mouse' | 'keyboard') {
+    const u = await renderMatrix();
+    if (by === 'mouse') await u.click(bar('Zahnarzt'));
+    else await pressOn(u, bar('Zahnarzt'));
+    await expectPopupAt(bar('Zahnarzt'));
+  }
+
+  async function openInCalendar(by: 'mouse' | 'keyboard') {
+    await renderPage();
+    const u = user();
+    const strip = await screen.findByTitle('Zahnarzt');
+    act(() => strip.focus());
+    // Erst Fokus, dann Klick, siehe oben.
+    if (by === 'mouse') fireEvent.click(strip);
+    else await u.keyboard('{Enter}');
+    await expectPopupAt(strip);
+    return strip;
+  }
+
+  const moved = {
+    ...ZAHNARZT,
+    start_at: '2026-06-25T00:00:00.000Z',
+    end_at: '2026-06-25T23:59:59.000Z',
+  };
+
+  it.each(['mouse', 'keyboard'] as const)('neue Stapelzeile (%s)', async (by) => {
+    await openInMatrix(by);
+    const oldBar = bar('Zahnarzt');
+
+    await runSync([PROBE, ZAHNARZT, URLAUB]);
+
+    expect(oldBar).not.toBeInTheDocument();
+    await expectPopupAt(bar('Zahnarzt'));
+  });
+
+  it.each(['mouse', 'keyboard'] as const)('anderer Starttag (%s)', async (by) => {
+    await openInMatrix(by);
+
+    await runSync([moved, URLAUB]);
+
+    await expectPopupAt(bar('Zahnarzt'));
+  });
+
+  it.each(['mouse', 'keyboard'] as const)(
+    'Kalender (%s): der Streifen rutscht in seinem Tag nach unten',
+    async (by) => {
+      const strip = await openInCalendar(by);
+      const before = barTop(strip);
+
+      // Wie über IPC: nach jedem Laden neue Objekte.
+      await runSync([blocker(4, 2, '2026-06-20', 'Messe'), { ...ZAHNARZT }, URLAUB]);
+
+      expect(strip).toBeInTheDocument();
+      expect(barTop(strip)).not.toBe(before);
+      await expectPopupAt(strip);
+    },
+  );
+
+  it('folgt weiter beim Scrollen', async () => {
+    await openInMatrix('mouse');
+    const target = bar('Zahnarzt');
+    vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+      top: 500,
+      bottom: 500,
+      left: 0,
+      right: 0,
+      width: 10,
+      height: 0,
+    } as DOMRect);
+
+    fireEvent.scroll(window);
+
+    await waitFor(() => {
+      const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')!;
+      expect(Math.abs(parseFloat(wrapper.style.transform.split(',')[1]) - 500)).toBe(6);
+    });
+  });
+});
