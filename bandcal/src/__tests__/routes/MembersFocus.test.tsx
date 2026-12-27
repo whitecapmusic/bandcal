@@ -122,6 +122,29 @@ describe('Members: Fokus nach dem Löschdialog', () => {
     await waitFor(() => expect(addButton()).toHaveFocus());
   });
 
+  // So läuft es in der App: Der Dialog ist längst zu, wenn die Zeile verschwindet.
+  it('langsames Löschen: erst auf dem Löschen-Knopf, dann auf der folgenden Zeile', async () => {
+    let finish = () => {};
+    mockDeleteMember.mockImplementation(
+      (id: number) =>
+        new Promise<void>((resolve) => {
+          finish = () => {
+            store = store.filter((m) => m.id !== id);
+            resolve();
+          };
+        }),
+    );
+    const user = await renderPage();
+    await press(user, 'Ben löschen');
+    const dialog = await screen.findByRole('alertdialog');
+    await user.click(within(dialog).getByRole('button', { name: 'Löschen' }));
+    await waitFor(() => expect(button('Ben löschen')).toHaveFocus());
+
+    finish();
+
+    await waitFor(() => expect(button('Cem öffnen')).toHaveFocus());
+  });
+
   it('Löschen schlägt fehl: der Fokus bleibt auf dem Löschen-Knopf', async () => {
     mockDeleteMember.mockRejectedValue('gesperrt');
     const user = await renderPage();
