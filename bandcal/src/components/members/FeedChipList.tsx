@@ -479,7 +479,7 @@ export function FeedChipList({ memberId, feeds, onFeedsChanged }: FeedChipListPr
                     if (deleteConfirmFeed) void handleDelete(deleteConfirmFeed.id);
                     setDeleteConfirmFeed(null);
                   }}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors"
                 >
                   Entfernen
                 </button>

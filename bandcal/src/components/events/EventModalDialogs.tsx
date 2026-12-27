@@ -86,7 +86,7 @@ export function EventModalDialogs({
                   type="button"
                   onClick={onDelete}
                   disabled={isDeleting}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isDeleting ? 'Wird gelöscht...' : confirmLabel}
                 </button>
