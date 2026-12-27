@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type ComponentProps } from 'react';
 import { NavLink } from 'react-router';
 import {
   LayoutDashboard,
@@ -23,6 +23,27 @@ const navItems = [
   { to: '/calendar', label: 'Kalender', icon: CalendarDays, end: false, shortcut: 'Ctrl+5' },
   { to: '/settings', label: 'Einstellungen', icon: Settings, end: false, shortcut: 'Ctrl+6' },
 ];
+
+// `TooltipTrigger asChild` verbindet `className` als Zeichenkette. Die Klassen-Funktion
+// steht deshalb hier unter dem Slot, dessen Props (ref, Handler, aria) an den Link gehen.
+function SidebarLink({
+  collapsed,
+  ...props
+}: Omit<ComponentProps<typeof NavLink>, 'className'> & { collapsed: boolean }) {
+  return (
+    <NavLink
+      {...props}
+      className={({ isActive }) =>
+        cn(
+          'relative flex items-center gap-3 h-10 px-4 rounded-none text-sm font-medium',
+          'hover:bg-sidebar-accent/10 hover:text-sidebar-accent transition-colors',
+          isActive ? 'text-sidebar-accent bg-sidebar-accent/10' : 'text-sidebar-foreground/70',
+          collapsed && 'justify-center px-0',
+        )
+      }
+    />
+  );
+}
 
 export default function Sidebar() {
   const { collapsed, toggle } = useSidebar();
@@ -80,20 +101,11 @@ export default function Sidebar() {
           {navItems.map(({ to, label, icon: Icon, end, shortcut }) => (
             <Tooltip key={to}>
               <TooltipTrigger asChild>
-                <NavLink
+                <SidebarLink
                   to={to}
                   end={end}
+                  collapsed={collapsed}
                   aria-label={collapsed ? label : undefined}
-                  className={({ isActive }) =>
-                    cn(
-                      'relative flex items-center gap-3 h-10 px-4 rounded-none text-sm font-medium',
-                      'hover:bg-sidebar-accent/10 hover:text-sidebar-accent transition-colors',
-                      isActive
-                        ? 'text-sidebar-accent bg-sidebar-accent/10'
-                        : 'text-sidebar-foreground/70',
-                      collapsed && 'justify-center px-0',
-                    )
-                  }
                 >
                   {({ isActive }) => (
                     <>
@@ -105,7 +117,7 @@ export default function Sidebar() {
                       {!collapsed && <span className="truncate">{label}</span>}
                     </>
                   )}
-                </NavLink>
+                </SidebarLink>
               </TooltipTrigger>
               <TooltipContent side="right" sideOffset={8}>
                 {collapsed ? `${label} (${shortcut})` : shortcut}
