@@ -5,6 +5,7 @@ import { api, Settings } from '@/lib/api';
 import { GeneralTab } from '@/components/settings/GeneralTab';
 import { EmailTab } from '@/components/settings/EmailTab';
 import { CalDavSection } from '@/components/settings/CalDavSection';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { showApiError } from '@/lib/errors';
 import { useSyncState } from '@/hooks/useSyncState';
 
@@ -21,6 +22,15 @@ const TABS: NavTab[] = [
   { id: 'email', label: 'E-Mail', icon: <Mail size={16} /> },
   { id: 'icloud', label: 'iCloud', icon: <Cloud size={16} /> },
 ];
+
+// Überschreibt den Wrapper mit denselben Varianten-Präfixen, sonst behält tailwind-merge beide.
+const TRIGGER_CLASSES = [
+  'relative h-auto flex-none gap-2.5 border-0 px-3 py-2 transition-colors',
+  'text-muted-foreground dark:text-muted-foreground hover:bg-secondary hover:text-foreground',
+  'data-[state=active]:bg-primary/10 data-[state=active]:text-primary',
+  'dark:data-[state=active]:bg-primary/10 dark:data-[state=active]:text-primary',
+  'group-data-[variant=default]/tabs-list:data-[state=active]:shadow-none',
+].join(' ');
 
 /** Der Reiter, den ein Verweis auf die Einstellungen mitgibt. */
 function requestedTab(state: unknown): TabId | undefined {
@@ -76,63 +86,71 @@ export default function SettingsPage() {
     wasSyncingRef.current = isSyncing;
   }, [isSyncing, loadSettings]);
 
-  return (
-    <div className="page-enter flex h-full">
-      {/* Vertical tab navigation */}
-      <nav className="w-48 shrink-0 border-r border-border bg-card pt-2 pr-0">
-        <ul role="tablist" aria-orientation="vertical" className="space-y-0.5 px-2">
-          {TABS.map((tab) => {
-            const isActive = activeTab === tab.id;
-            return (
-              <li key={tab.id} role="presentation">
-                <button
-                  type="button"
-                  role="tab"
-                  id={`settings-tab-${tab.id}`}
-                  aria-selected={isActive}
-                  aria-controls={`settings-panel-${tab.id}`}
-                  tabIndex={isActive ? 0 : -1}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={[
-                    'relative w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-sm font-medium transition-colors',
-                    isActive
-                      ? 'text-primary bg-primary/10'
-                      : 'text-muted-foreground hover:text-foreground hover:bg-secondary',
-                  ].join(' ')}
-                >
-                  {/* Active indicator bar */}
-                  {isActive && (
-                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-5 rounded-full bg-primary" />
-                  )}
-                  <span className={isActive ? 'text-primary' : ''}>{tab.icon}</span>
-                  {tab.label}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      </nav>
-
-      {/* Tab content */}
-      <main
-        role="tabpanel"
-        id={`settings-panel-${activeTab}`}
-        aria-labelledby={`settings-tab-${activeTab}`}
-        tabIndex={0}
-        className="flex-1 overflow-auto p-8"
-      >
+  // Nur das aktive Panel hat Kinder, deshalb tragen alle Ladehinweis und Fehlermeldung.
+  function renderPanel(id: TabId) {
+    return (
+      <>
         {loading && <div className="text-muted-foreground text-sm">Lade Einstellungen...</div>}
         {error && <div className="text-red-400 text-sm">{error}</div>}
         {!loading && settings && (
           <>
-            {activeTab === 'allgemein' && <GeneralTab settings={settings} refresh={loadSettings} />}
-            {activeTab === 'email' && <EmailTab settings={settings} refresh={loadSettings} />}
-            {activeTab === 'icloud' && (
-              <CalDavSection settings={settings} onRefresh={loadSettings} />
-            )}
+            {id === 'allgemein' && <GeneralTab settings={settings} refresh={loadSettings} />}
+            {id === 'email' && <EmailTab settings={settings} refresh={loadSettings} />}
+            {id === 'icloud' && <CalDavSection settings={settings} onRefresh={loadSettings} />}
           </>
         )}
-      </main>
-    </div>
+      </>
+    );
+  }
+
+  return (
+    <Tabs
+      orientation="vertical"
+      value={activeTab}
+      onValueChange={(value) => setActiveTab(value as TabId)}
+      className="page-enter flex h-full gap-0"
+    >
+      {/* Vertical tab navigation */}
+      <nav className="w-48 shrink-0 border-r border-border bg-card pt-2 pr-0">
+        <TabsList
+          aria-label="Einstellungsbereiche"
+          className="w-full flex-col items-stretch gap-0.5 rounded-none bg-transparent px-2 py-0"
+        >
+          {TABS.map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              // Radix merkt sich den zuletzt fokussierten Reiter. Nach einem Sprung über die
+              // Navigation führte Shift+Tab sonst auf den alten und wählte ihn wieder aus.
+              <TabsTrigger
+                key={tab.id}
+                value={tab.id}
+                tabIndex={isActive ? 0 : -1}
+                className={TRIGGER_CLASSES}
+              >
+                {/* Active indicator bar */}
+                {isActive && (
+                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-0.5 h-5 rounded-full bg-primary" />
+                )}
+                <span className={isActive ? 'text-primary' : ''}>{tab.icon}</span>
+                {tab.label}
+              </TabsTrigger>
+            );
+          })}
+        </TabsList>
+      </nav>
+
+      {/* Tab content; das main dazu stellt AppShell. */}
+      <div className="flex-1 min-w-0">
+        {TABS.map((tab) => (
+          <TabsContent
+            key={tab.id}
+            value={tab.id}
+            className="h-full overflow-auto p-8 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          >
+            {renderPanel(tab.id)}
+          </TabsContent>
+        ))}
+      </div>
+    </Tabs>
   );
 }
