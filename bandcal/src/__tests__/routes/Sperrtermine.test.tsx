@@ -4,15 +4,15 @@
  * ueber ihren Text (die Balken haben keinen Textinhalt).
  */
 import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import Sperrtermine from '@/routes/Sperrtermine';
-import type { Blocker, Member } from '@/lib/api';
+import { api, type Blocker, type Member } from '@/lib/api';
 
 const NOW = '2026-06-15T12:00:00.000Z';
 
-const backend = vi.hoisted(() => ({ blockers: [] as Blocker[] }));
+const backend = vi.hoisted(() => ({ blockers: [] as Blocker[], isSyncing: false }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -32,7 +32,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     api: {
       ...original.api,
       // Filtert wie list_blockers im Backend: nach Mitglied und nach end_at.
-      listBlockers: (memberId?: number, includePast?: boolean) =>
+      listBlockers: vi.fn((memberId?: number, includePast?: boolean) =>
         Promise.resolve(
           backend.blockers.filter(
             (b) =>
@@ -40,6 +40,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
               (includePast || b.end_at >= NOW),
           ),
         ),
+      ),
       listMembers: () => Promise.resolve([member(1, 'Anna'), member(2, 'Ben')]),
       listEvents: () => Promise.resolve([]),
     },
@@ -47,7 +48,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
 });
 
 vi.mock('@/hooks/useSyncState', () => ({
-  useSyncState: () => ({ triggerFullSync: vi.fn(() => Promise.resolve()) }),
+  useSyncState: () => ({
+    isSyncing: backend.isSyncing,
+    triggerFullSync: vi.fn(() => Promise.resolve()),
+  }),
 }));
 
 function blocker(id: number, memberId: number, day: string, title: string): Blocker {
@@ -87,19 +91,35 @@ beforeEach(() => {
   // Nur Date einfrieren, Timer bleiben echt.
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-06-15T12:00:00'));
+  backend.isSyncing = false;
+  vi.mocked(api.listBlockers).mockClear();
 });
 
 afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Rendert die Seite; `setSyncing` spielt den Zustand des Sync-Providers ein. */
 function renderPage() {
-  render(
+  const tree = () => (
     <MemoryRouter>
       <Sperrtermine />
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  const view = render(tree());
+  return {
+    setSyncing: async (value: boolean) => {
+      backend.isSyncing = value;
+      await act(async () => {
+        view.rerender(tree());
+        await Promise.resolve();
+      });
+    },
+  };
 }
+
+/** Ein Ladevorgang holt zwei Listen: die gefilterte und die vollstaendige. */
+const loads = () => vi.mocked(api.listBlockers).mock.calls.length / 2;
 
 /** Laedt Anna und Ben und filtert die Liste rechts auf Anna. */
 async function renderFilteredToAnna() {
@@ -145,5 +165,61 @@ describe('Sperrtermine: Filter der Liste und Ansichten (D-21)', () => {
     renderPage();
 
     expect(await screen.findByText(/Noch keine Sperrtermine/)).toBeInTheDocument();
+  });
+});
+
+describe('Sperrtermine: nach einem Sync neu laden', () => {
+  it('loads once on mount and not again while nothing syncs', async () => {
+    backend.blockers = [ANNA];
+    const { setSyncing } = renderPage();
+    await screen.findByText('Zahnarzt');
+
+    await setSyncing(false);
+
+    expect(loads()).toBe(1);
+  });
+
+  it('shows newly imported blockers as soon as the sync ends', async () => {
+    backend.blockers = [ANNA];
+    const { setSyncing } = renderPage();
+    await screen.findByText('Zahnarzt');
+
+    await setSyncing(true);
+    expect(loads()).toBe(1);
+    backend.blockers = [ANNA, BEN];
+    await setSyncing(false);
+
+    // Kalender und Liste, ohne Seitenwechsel
+    expect(await screen.findByText('Urlaub')).toBeInTheDocument();
+    expect(screen.getAllByTitle('Urlaub')).toHaveLength(1);
+    expect(loads()).toBe(2);
+  });
+
+  it('reloads once when a sync that ran before mount ends', async () => {
+    backend.blockers = [ANNA];
+    backend.isSyncing = true;
+    const { setSyncing } = renderPage();
+    await screen.findByText('Zahnarzt');
+    expect(loads()).toBe(1);
+
+    backend.blockers = [ANNA, BEN];
+    await setSyncing(false);
+
+    expect(await screen.findByText('Urlaub')).toBeInTheDocument();
+    expect(loads()).toBe(2);
+  });
+
+  it('keeps the list filter for the reload', async () => {
+    backend.blockers = [ANNA];
+    const { setSyncing } = renderPage();
+    await screen.findByText('Zahnarzt');
+    await userEvent.setup().selectOptions(screen.getByLabelText('Mitglied filtern'), '1');
+
+    await setSyncing(true);
+    vi.mocked(api.listBlockers).mockClear();
+    await setSyncing(false);
+
+    expect(api.listBlockers).toHaveBeenCalledWith(1, false);
+    expect(loads()).toBe(1);
   });
 });

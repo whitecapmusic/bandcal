@@ -147,7 +147,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const listRef = useRef<BlockerListHandle>(null);
   // D-07: der Sperrtermine-Sync-Button ist ein Sync ohne Mailversand --
   // notify=true bleibt exklusiv dem Header-Bestaetigungsdialog vorbehalten.
-  const { triggerFullSync: triggerFullSyncNoNotify } = useSyncState();
+  const { isSyncing, triggerFullSync: triggerFullSyncNoNotify } = useSyncState();
   const triggerFullSync = useCallback(
     () => triggerFullSyncNoNotify(false),
     [triggerFullSyncNoNotify],
@@ -208,6 +208,14 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Ein Sync kann Sperren importiert haben, auch ein abgebrochener oder gescheiterter:
+  // bei jedem Ende neu laden. Das erste Laden übernimmt der Effekt oben.
+  const wasSyncingRef = useRef(isSyncing);
+  useEffect(() => {
+    if (wasSyncingRef.current && !isSyncing) void loadData();
+    wasSyncingRef.current = isSyncing;
+  }, [isSyncing, loadData]);
 
   function handleToggleMember(memberId: number) {
     setVisibleMembers((prev) => {
