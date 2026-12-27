@@ -355,7 +355,7 @@ export default function Dashboard() {
                       <p className="text-xs text-muted-foreground mt-0.5">
                         {formatEventDate(event.start_at)}
                         {event.location && (
-                          <span className="ml-2 text-muted-foreground/70">
+                          <span className="ml-2 text-muted-foreground">
                             &bull; {event.location}
                           </span>
                         )}
@@ -364,9 +364,8 @@ export default function Dashboard() {
                     <div className="flex items-center gap-2 shrink-0">
                       {/* Status badge */}
                       <span
-                        className="text-xs font-medium px-2 py-0.5 rounded-full"
+                        className="text-xs font-medium text-foreground px-2 py-0.5 rounded-full"
                         style={{
-                          color: statusColor,
                           backgroundColor: `${statusColor}20`,
                         }}
                       >

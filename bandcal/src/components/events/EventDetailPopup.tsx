@@ -11,6 +11,7 @@ import {
   STATUS_LABELS,
   STATUS_DESCRIPTIONS,
   getStatusColor,
+  getStatusTextClass,
 } from '@/lib/api';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useTheme } from '@/hooks/useTheme';
@@ -125,7 +126,7 @@ export function EventDetailPopup({
             <button
               type="button"
               onClick={onClose}
-              className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+              className="flex-shrink-0 p-0.5 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-accent-foreground"
               aria-label="Schließen"
             >
               <X size={14} />
@@ -151,7 +152,7 @@ export function EventDetailPopup({
               <Tooltip>
                 <TooltipTrigger asChild>
                   <span
-                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium cursor-default ${isCancelled && isDark ? 'text-black' : 'text-white'}`}
+                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium cursor-default ${getStatusTextClass(event.status, isDark)}`}
                     style={{ backgroundColor: statusColor }}
                   >
                     {STATUS_LABELS[event.status]}
@@ -237,7 +238,7 @@ export function EventDetailPopup({
               <button
                 type="button"
                 onClick={() => onRequestCancel(event)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors"
                 title="Absage senden"
               >
                 <Send size={13} />
