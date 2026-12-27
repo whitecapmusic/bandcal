@@ -39,7 +39,10 @@ const ENCRYPTION_NAMES: Record<string, string> = {
   NONE: 'ohne Verschlüsselung',
 };
 
-function serverValues(settings: Settings): SmtpServerValues {
+/** Was zusammen geladen wird: die drei Werte und der Stand zum Server. */
+type ServerSettings = Pick<Settings, 'smtp_host' | 'smtp_port' | 'smtp_encryption' | 'smtp_server'>;
+
+function serverValues(settings: ServerSettings): SmtpServerValues {
   return {
     host: settings.smtp_host,
     port: String(settings.smtp_port),
@@ -61,7 +64,7 @@ function normalizedHost(host: string): string {
 }
 
 /** D-25: merkt geladene, nicht bestätigte Mailserver. */
-function rememberUntrusted(settings: Settings) {
+function rememberUntrusted(settings: ServerSettings) {
   if (settings.smtp_server.state !== 'unconfirmed') return;
   for (const host of [settings.smtp_host, settings.smtp_server.host]) {
     const name = normalizedHost(host);
@@ -120,10 +123,15 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
   }
 
   // Neu geladene Werte erscheinen je Feld, außer dort steht eine ungespeicherte Eingabe.
+  // Hängt nur an den Server-Werten: Ein Patch eines anderen Feldes trägt noch den alten
+  // Server und holte sonst den eben gespeicherten zurück. Nach jedem Nachladen ist
+  // `smtp_server` ein neues Objekt.
+  const { smtp_host, smtp_port, smtp_encryption, smtp_server } = settings;
   useEffect(() => {
     loadCountRef.current += 1;
-    rememberUntrusted(settings);
-    const loaded = serverValues(settings);
+    const server = { smtp_host, smtp_port, smtp_encryption, smtp_server };
+    rememberUntrusted(server);
+    const loaded = serverValues(server);
     const next = { ...currentRef.current };
     for (const key of KEYS) {
       if (next[key] === loaded[key]) dirtyRef.current[key] = false;
@@ -132,12 +140,16 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     currentRef.current = next;
     baseRef.current = loaded;
     setShown(next);
-  }, [settings]);
+  }, [smtp_host, smtp_port, smtp_encryption, smtp_server]);
   // Track user/password to determine if test button should be enabled.
   // M-15: the plaintext password is no longer sent with settings; start empty
   // and rely on settings.smtp_password_state to know a secret is already stored.
   const [smtpUserLocal, setSmtpUserLocal] = useState(settings.smtp_user);
   const [smtpPasswordLocal, setSmtpPasswordLocal] = useState('');
+  // Ein vor dem Reiterwechsel begonnenes Speichern kann erst jetzt fertig werden.
+  useEffect(() => {
+    setSmtpUserLocal(settings.smtp_user);
+  }, [settings.smtp_user]);
 
   const [selectedPreset, setSelectedPreset] = useState('Benutzerdefiniert');
   const [recipientEmail, setRecipientEmail] = useState(settings.organizer_email);
@@ -158,10 +170,12 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
     };
   }, []);
 
-  // Update recipient if organizer email changes (and field is empty)
+  // Der Empfänger folgt der Absender-E-Mail, bis er selbst geändert wird; leer füllt er sich.
+  const recipientTypedRef = useRef(false);
   useEffect(() => {
-    if (settings.organizer_email && recipientEmail === '') {
-      setRecipientEmail(settings.organizer_email);
+    const organizer = settings.organizer_email;
+    if (!recipientTypedRef.current || (organizer && recipientEmail === '')) {
+      setRecipientEmail(organizer);
     }
   }, [settings.organizer_email, recipientEmail]);
 
@@ -547,7 +561,10 @@ export function EmailTab({ settings, refresh }: EmailTabProps) {
               id="test-recipient"
               type="email"
               value={recipientEmail}
-              onChange={(e) => setRecipientEmail(e.target.value)}
+              onChange={(e) => {
+                recipientTypedRef.current = true;
+                setRecipientEmail(e.target.value);
+              }}
               placeholder="name@example.de"
               className="focus-visible:ring-[var(--color-mint)] focus-visible:ring-offset-0"
             />

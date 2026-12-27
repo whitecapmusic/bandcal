@@ -23,6 +23,8 @@ interface SettingsContextValue {
    */
   pendingSettings: Partial<Settings>;
   loading: boolean;
+  /** Fehler des zuletzt gestarteten Ladevorgangs; je Fehlschlag ein neues Objekt. */
+  loadError: { error: unknown } | null;
   refreshSettings: () => Promise<void>;
   /**
    * Apply an optimistic patch to the local settings cache without a DB round-trip.
@@ -42,6 +44,7 @@ const SettingsContext = createContext<SettingsContextValue | null>(null);
 export function SettingsProvider({ children }: { children: React.ReactNode }) {
   const [dbSettings, setDbSettings] = useState<Settings | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<{ error: unknown } | null>(null);
   const [overlay, setOverlay] = useState<Partial<Settings>>({});
   const [confirmedPatch, setConfirmedPatch] = useState<Partial<Settings>>({});
 
@@ -73,10 +76,13 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       }
       hasSettingsRef.current = true;
       setDbSettings(s);
+      if (seq === loadSeqRef.current) setLoadError(null);
       setLoading(false);
-    } catch {
-      // Settings unavailable — consumers handle null
-      if (counts()) setLoading(false);
+    } catch (error) {
+      // Der alte Stand bleibt stehen; ohne Stand behandeln die Verbraucher null.
+      if (seq !== loadSeqRef.current) return;
+      setLoadError({ error });
+      setLoading(false);
     }
   }, []);
 
@@ -142,6 +148,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       settings,
       pendingSettings,
       loading,
+      loadError,
       refreshSettings,
       applyLocalSettingsPatch,
       saveSettingOptimistic,
@@ -150,6 +157,7 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
       settings,
       pendingSettings,
       loading,
+      loadError,
       refreshSettings,
       applyLocalSettingsPatch,
       saveSettingOptimistic,

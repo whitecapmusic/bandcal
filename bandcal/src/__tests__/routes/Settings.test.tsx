@@ -4,9 +4,11 @@ import { render, screen, fireEvent, waitFor, act, within } from '@testing-librar
 import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import SettingsPage from '@/routes/Settings';
+import { showApiError } from '@/lib/errors';
 import { SettingsProvider } from '@/hooks/useSettings';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
-import type { Settings } from '@/lib/api';
+import type { SettingKey, Settings } from '@/lib/api';
+import { settingsPatchFor } from '@/lib/settingsPatch';
 
 // D-25 (Plan 11-17): Die offene Einstellungsseite lädt nach Sync und Navigation neu,
 // ohne Eingaben oder Reiter zu verlieren.
@@ -26,6 +28,7 @@ vi.mock('@/hooks/useSyncState', () => ({
 
 const mockGetSettings = vi.fn();
 const mockSaveSmtpServer = vi.fn();
+const mockUpdateSetting = vi.fn();
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
   return {
@@ -34,6 +37,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
       ...original.api,
       getSettings: () => mockGetSettings() as Promise<unknown>,
       saveSmtpServer: (...args: unknown[]) => mockSaveSmtpServer(...args) as Promise<unknown>,
+      updateSetting: (...args: unknown[]) => mockUpdateSetting(...args) as Promise<unknown>,
+      getBandLogo: () => Promise.resolve(null),
     },
   };
 });
@@ -258,6 +263,10 @@ describe('Einstellungen: Tastatur', () => {
     renderPage();
     await screen.findByText('Datei nicht erreichbar');
     expect(within(panel()).getByText('Datei nicht erreichbar')).toBeInTheDocument();
+    expect(showApiError).toHaveBeenCalledWith(
+      'Datei nicht erreichbar',
+      'Einstellungen konnten nicht geladen werden',
+    );
     await user.tab();
 
     await user.keyboard('{ArrowDown}');
@@ -268,5 +277,154 @@ describe('Einstellungen: Tastatur', () => {
   it('bringt kein eigenes main mit, das hat schon AppShell', async () => {
     await mount();
     expect(document.querySelector('main')).not.toBeInTheDocument();
+  });
+});
+
+// A1: Gespeicherte Werte stehen nach einem Reiterwechsel da, auch wenn das Speichern
+// erst nach dem Wechsel fertig wird.
+describe('Einstellungen: Speichern und Reiterwechsel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    sync.running = false;
+    db = mockSettings;
+    mockGetSettings.mockImplementation(() => Promise.resolve({ ...db }));
+    mockUpdateSetting.mockImplementation((key: SettingKey, value: string) => {
+      write(key, value);
+      return Promise.resolve();
+    });
+  });
+
+  function write(key: SettingKey, value: string) {
+    db = { ...db, ...settingsPatchFor(key, value) };
+  }
+
+  /** Das nächste updateSetting hängt, bis der Test es abschließt. */
+  function holdSave() {
+    let finish = () => {};
+    mockUpdateSetting.mockImplementationOnce(
+      (key: SettingKey, value: string) =>
+        new Promise<void>((resolve) => {
+          finish = () => {
+            write(key, value);
+            resolve();
+          };
+        }),
+    );
+    return () =>
+      act(() => {
+        finish();
+        return Promise.resolve();
+      });
+  }
+
+  const field = (label: string) => screen.getByLabelText(label);
+  const goTo = (user: ReturnType<typeof userEvent.setup>, name: string) =>
+    user.click(screen.getByRole('tab', { name }));
+  async function enter(user: ReturnType<typeof userEvent.setup>, label: string, value: string) {
+    await user.clear(field(label));
+    await user.type(field(label), value);
+  }
+
+  it('der sofort gespeicherte Bandname steht nach der Rückkehr da', async () => {
+    const user = userEvent.setup();
+    await mount();
+    await enter(user, 'Bandname', 'Neue Band');
+    await goTo(user, 'E-Mail');
+    await goTo(user, 'Allgemein');
+    expect(field('Bandname')).toHaveValue('Neue Band');
+  });
+
+  it('der erst nach der Rückkehr gespeicherte Bandname erscheint dann', async () => {
+    const user = userEvent.setup();
+    await mount();
+    const finish = holdSave();
+    await enter(user, 'Bandname', 'Neue Band');
+    await goTo(user, 'E-Mail');
+    await goTo(user, 'Allgemein');
+    await finish();
+    expect(field('Bandname')).toHaveValue('Neue Band');
+  });
+
+  it('der spät gespeicherte SMTP-Benutzername erscheint', async () => {
+    const user = userEvent.setup();
+    await mount('email');
+    const finish = holdSave();
+    await enter(user, 'Benutzername', 'neu@band.example');
+    await goTo(user, 'Allgemein');
+    await goTo(user, 'E-Mail');
+    await finish();
+    expect(field('Benutzername')).toHaveValue('neu@band.example');
+  });
+
+  it('der Test-Empfänger folgt der spät gespeicherten Absender-E-Mail', async () => {
+    const user = userEvent.setup();
+    await mount();
+    const finish = holdSave();
+    await enter(user, 'Absender-E-Mail', 'neu@band.example');
+    await goTo(user, 'E-Mail');
+    await finish();
+    expect(field('Empfänger')).toHaveValue('neu@band.example');
+  });
+
+  it('ein selbst getippter Empfänger bleibt beim späten Speichern stehen', async () => {
+    const user = userEvent.setup();
+    await mount();
+    const finish = holdSave();
+    await enter(user, 'Absender-E-Mail', 'neu@band.example');
+    await goTo(user, 'E-Mail');
+    fireEvent.change(field('Empfänger'), { target: { value: 'test@band.example' } });
+    await finish();
+    expect(field('Empfänger')).toHaveValue('test@band.example');
+  });
+
+  it('nach neu gesetztem SMTP-Passwort ist die Test-E-Mail möglich, ohne Klartext', async () => {
+    const user = userEvent.setup();
+    db = { ...db, smtp_password_state: 'unset' };
+    await mount('email');
+    await user.type(field('Passwort'), 'streng-geheim');
+    await goTo(user, 'Allgemein');
+    await goTo(user, 'E-Mail');
+    expect(field('Passwort')).toHaveValue('');
+    expect(field('Passwort')).toHaveAttribute('placeholder', '••••••••');
+    expect(screen.getByRole('button', { name: 'Test-E-Mail senden' })).toBeEnabled();
+  });
+
+  it('das Speichern eines Feldes überschreibt die Eingabe im nächsten nicht', async () => {
+    const user = userEvent.setup();
+    await mount();
+    const finish = holdSave();
+    await enter(user, 'Bandname', 'Neue Band');
+    await enter(user, 'Absendername', 'Wird gerade getippt');
+    await finish();
+    expect(field('Absendername')).toHaveValue('Wird gerade getippt');
+    expect(field('Bandname')).toHaveValue('Neue Band');
+  });
+
+  // Der Kontext kennt den Server erst nach dem Nachladen.
+  it('ein anderes Speichern holt den alten SMTP-Host nicht zurück', async () => {
+    const user = userEvent.setup();
+    mockSaveSmtpServer.mockResolvedValue(undefined);
+    await mount('email');
+    mockGetSettings.mockImplementation(() => new Promise(() => {}));
+    await enter(user, 'SMTP-Host', 'neu.example');
+    await enter(user, 'Benutzername', 'neu@band.example');
+    await user.tab();
+    await waitFor(() => expect(mockUpdateSetting).toHaveBeenCalled());
+    expect(field('SMTP-Host')).toHaveValue('neu.example');
+  });
+
+  // Die Bestätigung gilt der alten Adresse, nicht der gerade gespeicherten.
+  it('eine gespeicherte neue CalDAV-Adresse gilt vor dem Nachladen nicht als bestätigt', async () => {
+    const user = userEvent.setup();
+    db = { ...db, caldav_url: 'https://alt.example/' };
+    await mount('icloud');
+    mockGetSettings.mockImplementation(() => new Promise(() => {}));
+    await enter(user, 'CalDAV-URL', 'https://neu.example/');
+    await goTo(user, 'Allgemein');
+    await goTo(user, 'iCloud');
+    expect(field('CalDAV-URL')).toHaveValue('https://neu.example/');
+    expect(
+      screen.getByRole('button', { name: 'Server bestätigen und Verbindung testen' }),
+    ).toBeInTheDocument();
   });
 });

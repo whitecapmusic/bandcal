@@ -63,7 +63,7 @@ function serverHost(url: string): string | null {
 }
 
 /** D-25: merkt eine geladene, nicht bestätigte und nicht selbst gespeicherte Adresse. */
-function rememberUntrusted(settings: Settings) {
+function rememberUntrusted(settings: Pick<Settings, 'caldav_url' | 'caldav_server'>) {
   const url = settings.caldav_url;
   if (settings.caldav_server.entered_confirmed || ownCaldavSaves.has(url) || !url.trim()) return;
   const host = serverHost(url);
@@ -123,14 +123,16 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   }
 
   // [FE-BUG-01 / D-03] Re-sync local input state when settings reload. Ein Wert wird
-  // nur übernommen, wenn keine ungespeicherte Eingabe im Feld steht. Hängt am ganzen
-  // Objekt: auch ein alter Einzelwert ist nach einem Speichern ein neuer Stand.
+  // nur übernommen, wenn keine ungespeicherte Eingabe im Feld steht. Hängt auch an
+  // `caldav_server`: Nach jedem Nachladen ist das ein neues Objekt, so ist auch ein alter
+  // Einzelwert nach einem Speichern ein neuer Stand. Patches anderer Felder zählen nicht.
   // The password is intentionally NOT synced here (M-15: not present in the payload).
+  const { caldav_url, caldav_username, caldav_server } = settings;
   useEffect(() => {
     loadCountRef.current += 1;
     const loaded = {
-      url: settings.caldav_url || DEFAULT_CALDAV_URL,
-      username: settings.caldav_username,
+      url: caldav_url || DEFAULT_CALDAV_URL,
+      username: caldav_username,
     };
     for (const key of ['url', 'username'] as const) {
       if (isConnected || currentRef.current[key] === loaded[key]) dirtyRef.current[key] = false;
@@ -139,9 +141,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setCaldavUrlState(currentRef.current.url);
     setUsernameState(currentRef.current.username);
     baseRef.current = loaded;
-    rememberUntrusted(settings);
+    rememberUntrusted({ caldav_url, caldav_server });
     setUntrusted(untrustedSnapshot('caldav'));
-  }, [settings, isConnected]);
+  }, [caldav_url, caldav_username, caldav_server, isConnected]);
 
   // Test state — split per async flow so concurrent runs (event-cal test +
   // blocker-cal load) cannot unlock one button while the other is still in
@@ -235,7 +237,12 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       if (own) ownCaldavSaves.delete(value);
       throw err;
     }
-    applyLocalSettingsPatch(settingsPatchFor(key, value));
+    const patch = settingsPatchFor(key, value);
+    // Die Bestätigung galt der alten Adresse; das Nachladen liefert den echten Stand.
+    if (field === 'url' && serverOrigin(value) !== serverOrigin(settings.caldav_url)) {
+      patch.caldav_server = { ...settings.caldav_server, entered_confirmed: false };
+    }
+    applyLocalSettingsPatch(patch);
     markSaved(field, value, loads);
     void reloadSettings();
     return true;
