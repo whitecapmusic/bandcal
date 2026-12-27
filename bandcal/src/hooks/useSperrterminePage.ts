@@ -3,6 +3,7 @@ import { addMonths, subMonths } from 'date-fns';
 import { api, type Blocker, type BandEvent, type Member, getMemberColor } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
 import type { BlockerListHandle } from '@/components/blockers/BlockerList';
+import type { BlockerClickOptions } from '@/components/blockers/AvailabilityMatrix';
 import { showApiError } from '@/lib/errors';
 
 export type ViewMode = 'calendar' | 'matrix';
@@ -16,6 +17,8 @@ export interface UseSperrterminePageReturn {
   bandEvents: BandEvent[];
   members: Member[];
   loading: boolean;
+  /** Noch nie geladen und der letzte Versuch ist gescheitert. */
+  loadFailed: boolean;
 
   // View mode
   viewMode: ViewMode;
@@ -45,6 +48,11 @@ export interface UseSperrterminePageReturn {
   // Popup state
   popupBlocker: Blocker | null;
   popupAnchor: HTMLElement | null;
+  popupByKeyboard: boolean;
+  /** `key` für das Popup: wechselt, wenn ein offenes Popup den Fokus übernehmen soll. */
+  popupInstance: number;
+  /** Nur bei mehreren Sperren am Tag, `index` ab 1. */
+  popupPosition: { index: number; total: number } | undefined;
 
   // Modal state
   modalOpen: boolean;
@@ -54,13 +62,13 @@ export interface UseSperrterminePageReturn {
 
   // Refs
   listRef: React.RefObject<BlockerListHandle | null>;
+  newBlockerButtonRef: React.RefObject<HTMLButtonElement | null>;
 
   // Sync
   triggerFullSync: () => Promise<void>;
 
   // Derived values
   activeMembers: Member[];
-  calendarBlockers: Blocker[];
   uniqueRoles: string[];
   uniqueTags: string[];
   isEmpty: boolean;
@@ -68,14 +76,19 @@ export interface UseSperrterminePageReturn {
 
   // Handlers
   loadData: () => Promise<void>;
+  handleRetryLoad: () => Promise<void>;
   handleNewBlocker: () => void;
   handleCalendarDayClick: (date: Date) => void;
   handleMatrixDayClick: (date: Date, memberId: number) => void;
   handleModalOpenChange: (open: boolean) => void;
   handleModalSaved: () => Promise<void>;
-  handleBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
+  handleBlockerClick: (blocker: Blocker, el: HTMLElement, opts?: BlockerClickOptions) => void;
   handlePopupClose: () => void;
+  handleShowNext: () => void;
   handlePopupEdit: (blocker: Blocker) => void;
+  handleListEdit: (blocker: Blocker) => void;
+  getReturnTarget: () => HTMLElement | null;
+  getModalReturnTarget: () => HTMLElement | null;
   handlePopupDelete: (
     blocker: Blocker,
     deleteSeries: boolean,
@@ -87,12 +100,22 @@ export interface UseSperrterminePageReturn {
   handleToggleMember: (memberId: number) => void;
 }
 
+/** Läuft im zweiten Frame, also nach dem React-Commit der neuen Daten. */
+function afterCommit(run: () => void) {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(run);
+  });
+}
+
 export function useSperrterminePage(): UseSperrterminePageReturn {
   const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [allBlockers, setAllBlockers] = useState<Blocker[]>([]);
   const [bandEvents, setBandEvents] = useState<BandEvent[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
+  const hasLoadedRef = useRef(false);
 
   // View mode toggle
   const [viewMode, setViewMode] = useState<ViewMode>('calendar');
@@ -118,6 +141,18 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   // Detail popup state
   const [popupBlocker, setPopupBlocker] = useState<Blocker | null>(null);
   const [popupAnchor, setPopupAnchor] = useState<HTMLElement | null>(null);
+  const [popupSiblings, setPopupSiblings] = useState<Blocker[]>([]);
+  const [popupByKeyboard, setPopupByKeyboard] = useState(false);
+  const [popupInstance, setPopupInstance] = useState(0);
+
+  // D-22: Ziel für den Fokus. Gesetzt nur beim Öffnen per Tastatur, jeder Mausweg leert es.
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  // Ersatzziel Kopf-Knopf: nicht, wenn der laufende Weg mit einem Maus-Popup begann.
+  const headerFallbackRef = useRef(true);
+  // Aktueller Stand für Rückrufe, die erst nach dem Neuladen laufen.
+  const keyboardPopupRef = useRef(false);
+  keyboardPopupRef.current = popupBlocker !== null && popupByKeyboard;
+  const newBlockerButtonRef = useRef<HTMLButtonElement>(null);
 
   // Modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -130,7 +165,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const listRef = useRef<BlockerListHandle>(null);
   // D-07: der Sperrtermine-Sync-Button ist ein Sync ohne Mailversand --
   // notify=true bleibt exklusiv dem Header-Bestaetigungsdialog vorbehalten.
-  const { triggerFullSync: triggerFullSyncNoNotify } = useSyncState();
+  const { isSyncing, triggerFullSync: triggerFullSyncNoNotify } = useSyncState();
   const triggerFullSync = useCallback(
     () => triggerFullSyncNoNotify(false),
     [triggerFullSyncNoNotify],
@@ -162,24 +197,34 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
         colorMap[m.id] = getMemberColor(i);
       });
 
+      const firstLoad = !hasLoadedRef.current;
+      hasLoadedRef.current = true;
+      setLoadFailed(false);
       setBlockers(blockerList);
       setAllBlockers(allBlockerList);
+      // Ein offenes Popup folgt den neuen Daten und schließt, wenn seine Sperre weg ist.
+      // Der Bearbeitungsdialog bleibt, er hält seine eigene Kopie.
+      const byId = new Map(allBlockerList.map((b) => [b.id, b]));
+      setPopupBlocker((prev) => (prev ? (byId.get(prev.id) ?? null) : null));
+      setPopupSiblings((prev) => prev.flatMap((b) => byId.get(b.id) ?? []));
       setBandEvents(eventList);
       setMembers(memberList);
       setMemberColorMap(colorMap);
 
-      // Initialize visibleMembers with all active members (only on first load);
+      // Initialize visibleMembers with all active members (only on first load,
+      // „Keine“ in der Legende ist auch eine leere Menge und bleibt);
       // otherwise intersect with current active IDs so deleted members do not
       // linger in the visibility set.
       const activeIds = new Set(activeMbrs.map((m) => m.id));
       setVisibleMembers((prev) => {
-        if (prev.size === 0) return new Set(activeIds);
+        if (firstLoad) return new Set(activeIds);
         const next = new Set<number>();
         for (const id of prev) if (activeIds.has(id)) next.add(id);
         return next;
       });
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
+      if (!hasLoadedRef.current) setLoadFailed(true);
       showApiError(err, 'Sperrtermine konnten nicht geladen werden');
     } finally {
       if (myGen === loadGenRef.current) {
@@ -191,6 +236,33 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // Ein Sync kann Sperren importiert haben, auch ein abgebrochener oder gescheiterter:
+  // bei jedem Ende neu laden. Das erste Laden übernimmt der Effekt oben.
+  const wasSyncingRef = useRef(isSyncing);
+  useEffect(() => {
+    if (wasSyncingRef.current && !isSyncing) {
+      // Nimmt das Neuladen das fokussierte Element weg, geht der Fokus an den Kopf-Knopf.
+      // `body` bleibt immer eingehängt: Lag der Fokus dort, springt nichts.
+      const focused = document.activeElement;
+      void loadData().then(() => {
+        afterCommit(() => {
+          if (!focused || focused.isConnected || document.activeElement !== document.body) return;
+          // Ein noch offenes Tastatur-Popup hat nur den fokussierten Knopf verloren. Fokus
+          // außerhalb würde es schließen, neu eingehängt nimmt es ihn wieder auf.
+          if (keyboardPopupRef.current) setPopupInstance((n) => n + 1);
+          else newBlockerButtonRef.current?.focus();
+        });
+      });
+    }
+    wasSyncingRef.current = isSyncing;
+  }, [isSyncing, loadData]);
+
+  // Bei Erfolg verschwindet der Knopf, den der Fokus trug.
+  async function handleRetryLoad() {
+    await loadData();
+    restoreLostFocus();
+  }
 
   function handleToggleMember(memberId: number) {
     setVisibleMembers((prev) => {
@@ -204,9 +276,52 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     });
   }
 
-  function handleBlockerClick(blocker: Blocker, el: HTMLElement) {
+  const getReturnTarget = useCallback(() => {
+    const target = returnFocusRef.current;
+    return target?.isConnected ? target : null;
+  }, []);
+
+  const getModalReturnTarget = useCallback(
+    () => getReturnTarget() ?? (headerFallbackRef.current ? newBlockerButtonRef.current : null),
+    [getReturnTarget],
+  );
+
+  // Nach einer Datenänderung kann das fokussierte Element verschwunden sein. Erst der zweite
+  // Frame liegt sicher hinter dem React-Commit, vorher ist das alte Element noch da.
+  const restoreLostFocus = useCallback(() => {
+    afterCommit(() => {
+      if (document.activeElement === document.body) getModalReturnTarget()?.focus();
+    });
+  }, [getModalReturnTarget]);
+
+  function handleBlockerClick(blocker: Blocker, el: HTMLElement, opts?: BlockerClickOptions) {
+    const byKeyboard = opts?.keyboard ?? false;
+    // Per Maus geöffnet, dann Enter auf dem Balken: Radix setzt den Fokus nur beim Einhängen
+    // hinein, deshalb das Popup neu einhängen.
+    if (byKeyboard && popupBlocker) setPopupInstance((n) => n + 1);
     setPopupBlocker(blocker);
     setPopupAnchor(el);
+    setPopupSiblings(opts?.siblings ?? []);
+    setPopupByKeyboard(byKeyboard);
+    // Ein Balken verschwindet beim Löschen, seine Tageszelle bleibt.
+    returnFocusRef.current = byKeyboard
+      ? (el.closest<HTMLElement>('[role="gridcell"]') ?? el)
+      : null;
+    headerFallbackRef.current = byKeyboard;
+  }
+
+  const popupPosition =
+    popupBlocker && popupSiblings.length > 1
+      ? {
+          index: popupSiblings.findIndex((b) => b.id === popupBlocker.id) + 1,
+          total: popupSiblings.length,
+        }
+      : undefined;
+
+  function handleShowNext() {
+    if (!popupBlocker || popupSiblings.length === 0) return;
+    const current = popupSiblings.findIndex((b) => b.id === popupBlocker.id);
+    setPopupBlocker(popupSiblings[(current + 1) % popupSiblings.length]);
   }
 
   function handlePopupClose() {
@@ -214,15 +329,43 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setPopupAnchor(null);
   }
 
-  // PERF-04: stabile Identitaet (nur State-Setter), damit memo(BlockerList) beim Monatswechsel greift.
-  const handlePopupEdit = useCallback((blocker: Blocker) => {
+  // Alle Wege in den Dialog laufen hier durch. „page“ (Kopf, Tag, Liste) vergisst ein früheres
+  // Ziel, aus dem Popup bleibt stehen, was beim Öffnen des Popups gemerkt wurde (D-22).
+  // PERF-04: stabile Identitaet (nur Refs und State-Setter), damit memo(BlockerList) greift.
+  const openModal = useCallback(
+    (from: 'popup' | 'page', blocker: Blocker | null, date: Date | null, memberId?: number) => {
+      if (from === 'page') {
+        returnFocusRef.current = null;
+        headerFallbackRef.current = true;
+      }
+      setEditBlocker(blocker);
+      setModalInitialDate(date);
+      setModalPrefilledMemberId(memberId);
+      setModalOpen(true);
+    },
+    [],
+  );
+
+  const closePopup = useCallback(() => {
     setPopupBlocker(null);
     setPopupAnchor(null);
-    setEditBlocker(blocker);
-    setModalInitialDate(null);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
   }, []);
+
+  const handlePopupEdit = useCallback(
+    (blocker: Blocker) => {
+      closePopup();
+      openModal('popup', blocker, null);
+    },
+    [closePopup, openModal],
+  );
+
+  const handleListEdit = useCallback(
+    (blocker: Blocker) => {
+      closePopup();
+      openModal('page', blocker, null);
+    },
+    [closePopup, openModal],
+  );
 
   async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean, allMembers: boolean) {
     try {
@@ -230,6 +373,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       setPopupBlocker(null);
       setPopupAnchor(null);
       await loadData();
+      if (returnFocusRef.current) restoreLostFocus();
     } catch (err) {
       showApiError(err, 'Blocker konnte nicht gelöscht werden');
     }
@@ -240,25 +384,16 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     // Scroll list to this date
     listRef.current?.scrollToDate(date);
     // Open modal with pre-filled date
-    setEditBlocker(null);
-    setModalInitialDate(date);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
+    openModal('page', null, date);
   }
 
   /** Matrix view: day click pre-fills both date AND member */
   function handleMatrixDayClick(date: Date, memberId: number) {
-    setEditBlocker(null);
-    setModalInitialDate(date);
-    setModalPrefilledMemberId(memberId);
-    setModalOpen(true);
+    openModal('page', null, date, memberId);
   }
 
   function handleNewBlocker() {
-    setEditBlocker(null);
-    setModalInitialDate(null);
-    setModalPrefilledMemberId(undefined);
-    setModalOpen(true);
+    openModal('page', null, null);
   }
 
   function handleModalOpenChange(open: boolean) {
@@ -272,6 +407,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   async function handleModalSaved() {
     await loadData();
+    restoreLostFocus();
   }
 
   // Month navigation handlers (shared between calendar and matrix)
@@ -288,11 +424,6 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   }
 
   // Derived values
-  const calendarBlockers = useMemo(
-    () => allBlockers.filter((b) => visibleMembers.has(b.member_id)),
-    [allBlockers, visibleMembers],
-  );
-
   const activeMembers = useMemo(() => members.filter((m) => m.active === 1), [members]);
 
   const uniqueRoles = useMemo(
@@ -320,7 +451,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   // Er hängt an der vollständigen Liste: Ein Listenfilter ohne Treffer blendet so das
   // Layout samt Filter-Select nicht aus, BlockerList zeigt dann intern
   // "Keine Sperrtermine gefunden.".
-  const isEmpty = !loading && allBlockers.length === 0;
+  // Ohne geladene Daten ist „keine Sperre“ nicht bekannt, dann gilt loadFailed.
+  const isEmpty = !loading && !loadFailed && allBlockers.length === 0;
 
   const memberName = useCallback(
     (memberId: number): string => {
@@ -335,6 +467,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     bandEvents,
     members,
     loading,
+    loadFailed,
 
     viewMode,
     setViewMode,
@@ -358,6 +491,9 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
     popupBlocker,
     popupAnchor,
+    popupByKeyboard,
+    popupInstance,
+    popupPosition,
 
     modalOpen,
     editBlocker,
@@ -365,17 +501,18 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     modalPrefilledMemberId,
 
     listRef,
+    newBlockerButtonRef,
 
     triggerFullSync,
 
     activeMembers,
-    calendarBlockers,
     uniqueRoles,
     uniqueTags,
     isEmpty,
     memberName,
 
     loadData,
+    handleRetryLoad,
     handleNewBlocker,
     handleCalendarDayClick,
     handleMatrixDayClick,
@@ -383,7 +520,11 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     handleModalSaved,
     handleBlockerClick,
     handlePopupClose,
+    handleShowNext,
     handlePopupEdit,
+    handleListEdit,
+    getReturnTarget,
+    getModalReturnTarget,
     handlePopupDelete,
     handlePrevMonth,
     handleNextMonth,

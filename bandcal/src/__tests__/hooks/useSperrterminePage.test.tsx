@@ -112,7 +112,6 @@ describe('useSperrterminePage: gefilterte und vollstaendige Liste (D-21)', () =>
     act(() => result.current.setMemberFilter(1));
     await waitFor(() => expect(ids(result.current.blockers)).toEqual([1]));
 
-    expect(ids(result.current.calendarBlockers)).toEqual([1, 2, 3]);
     expect(ids(result.current.allBlockers)).toEqual([1, 2, 3]);
   });
 
@@ -189,14 +188,5 @@ describe('useSperrterminePage: gefilterte und vollstaendige Liste (D-21)', () =>
 
     expect(result.current.memberFilter).toBe(1);
     expect(result.current.isEmpty).toBe(true);
-  });
-
-  it('calendarBlockers omits only the members hidden in the legend', async () => {
-    const { result } = await renderLoaded();
-
-    act(() => result.current.handleToggleMember(2));
-
-    expect(ids(result.current.calendarBlockers)).toEqual([1]);
-    expect(ids(result.current.allBlockers)).toEqual([1, 2, 3]);
   });
 });

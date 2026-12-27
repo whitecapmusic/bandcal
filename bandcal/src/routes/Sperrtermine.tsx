@@ -58,6 +58,7 @@ export default function Sperrtermine() {
         </div>
 
         <button
+          ref={page.newBlockerButtonRef}
           type="button"
           onClick={page.handleNewBlocker}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
@@ -67,8 +68,22 @@ export default function Sperrtermine() {
         </button>
       </div>
 
-      {/* Empty state */}
-      {page.isEmpty ? (
+      {/* Load error and empty state */}
+      {page.loadFailed ? (
+        <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground">
+          <p role="alert" className="text-base">
+            Sperrtermine konnten nicht geladen werden.
+          </p>
+          <button
+            type="button"
+            onClick={() => void page.handleRetryLoad()}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+          >
+            <RefreshCw size={16} />
+            Erneut versuchen
+          </button>
+        </div>
+      ) : page.isEmpty ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground">
           <p className="text-base">
             Noch keine Sperrtermine. Feeds synchen, um Blocker zu importieren.
@@ -90,7 +105,8 @@ export default function Sperrtermine() {
             <div className="flex flex-col h-full overflow-hidden">
               <div className="flex-1 min-h-0 p-3 overflow-hidden">
                 <BlockerCalendar
-                  blockers={page.calendarBlockers}
+                  blockers={page.allBlockers}
+                  members={page.activeMembers}
                   bandEvents={page.bandEvents}
                   memberColorMap={page.memberColorMap}
                   visibleMembers={page.visibleMembers}
@@ -128,7 +144,7 @@ export default function Sperrtermine() {
               onMemberFilterChange={page.setMemberFilter}
               includePast={page.includePast}
               onIncludePastChange={page.setIncludePast}
-              onEdit={page.handlePopupEdit}
+              onEdit={page.handleListEdit}
               onDeleted={handleListDeleted}
             />
           </ResizablePanel>
@@ -253,6 +269,7 @@ export default function Sperrtermine() {
 
       {/* Detail popup (shared between views) */}
       <BlockerDetailPopup
+        key={page.popupInstance}
         blocker={page.popupBlocker}
         memberName={page.popupBlocker ? page.memberName(page.popupBlocker.member_id) : ''}
         memberColor={
@@ -264,6 +281,10 @@ export default function Sperrtermine() {
         onClose={page.handlePopupClose}
         onEdit={page.handlePopupEdit}
         onDelete={page.handlePopupDelete}
+        openedByKeyboard={page.popupByKeyboard}
+        returnFocusTo={page.getReturnTarget}
+        siblingPosition={page.popupPosition}
+        onShowNext={page.handleShowNext}
       />
 
       {/* Create/Edit modal */}
@@ -274,6 +295,7 @@ export default function Sperrtermine() {
         initialDate={page.modalInitialDate}
         members={page.activeMembers}
         onSaved={page.handleModalSaved}
+        returnFocusFallback={page.getModalReturnTarget}
         prefilledMemberId={page.modalPrefilledMemberId}
       />
     </div>

@@ -18,6 +18,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { type Blocker, type BandEvent, type Member, EVENT_TYPE_COLORS } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { parseLocalISO } from '@/lib/dates';
+import type { BlockerClickOptions } from './AvailabilityMatrix';
 
 interface BlockerCalendarProps {
   blockers: Blocker[];
@@ -25,20 +26,17 @@ interface BlockerCalendarProps {
   memberColorMap: Record<number, string>;
   visibleMembers: Set<number>;
   /** Die aktiven Mitglieder: Namen für die Ansagen; wer hier, aber nicht in visibleMembers steht, ist ausgeblendet. */
-  members?: Pick<Member, 'id' | 'name'>[];
+  members: Pick<Member, 'id' | 'name'>[];
   currentMonth: Date;
   onPrevMonth: () => void;
   onNextMonth: () => void;
   onToday: () => void;
-  onBlockerClick: (blocker: Blocker, el: HTMLElement) => void;
+  onBlockerClick: (blocker: Blocker, el: HTMLElement, opts?: BlockerClickOptions) => void;
   onDayClick: (date: Date) => void;
   className?: string;
 }
 
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
-
-// Feste Identität, damit die useMemo-Abhängigkeiten ohne Prop stabil bleiben.
-const NO_MEMBERS: Pick<Member, 'id' | 'name'>[] = [];
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -106,7 +104,7 @@ export function BlockerCalendar({
   bandEvents,
   memberColorMap,
   visibleMembers,
-  members = NO_MEMBERS,
+  members,
   currentMonth,
   onPrevMonth,
   onNextMonth,
@@ -205,6 +203,8 @@ export function BlockerCalendar({
   function handleCellKeyDown(e: KeyboardEvent<HTMLDivElement>, day: Date) {
     // Tasten auf einem Streifen gehören dem Streifen.
     if (e.target !== e.currentTarget) return;
+    // Mit Strg, Alt oder Meta gehören Pfeile, Pos1 und Ende dem Fenster (Alt+Links: zurück).
+    if (e.key !== 'Enter' && e.key !== ' ' && (e.ctrlKey || e.altKey || e.metaKey)) return;
     const index = allDays.indexOf(day);
     const weekStart = index - (index % 7);
     let next: number;
@@ -403,7 +403,10 @@ export function BlockerCalendar({
                               if (e.key === 'Enter' || e.key === ' ') {
                                 e.preventDefault();
                                 e.stopPropagation();
-                                onBlockerClick(blocker, e.currentTarget as HTMLElement);
+                                onBlockerClick(blocker, e.currentTarget as HTMLElement, {
+                                  keyboard: true,
+                                  siblings: [blocker],
+                                });
                               }
                             }}
                           />
