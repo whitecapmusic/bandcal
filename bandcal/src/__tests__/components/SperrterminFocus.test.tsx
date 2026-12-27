@@ -409,3 +409,68 @@ describe('Sperrtermine: Fokus aus Kopf und Liste (D-22)', () => {
     await expectFocus(() => edit);
   });
 });
+
+describe('Sperrtermine: Kalender mit voller Liste und Namen (D-16, D-21)', () => {
+  /** Kalendertag ueber das Datum in seinem Label. */
+  function day(dayOfMonth: number): HTMLElement {
+    const el = [...document.querySelectorAll<HTMLElement>('[role="gridcell"]')].find((c) =>
+      c.getAttribute('aria-label')?.includes(`, ${dayOfMonth}. Juni 2026`),
+    );
+    if (!el) throw new Error(`Kein Kalendertag ${dayOfMonth}. Juni`);
+    return el;
+  }
+
+  const dayState = (dayOfMonth: number) => day(dayOfMonth).getAttribute('aria-label') ?? '';
+
+  async function renderCalendar() {
+    await renderPage();
+    await waitFor(() => expect(screen.getAllByRole('gridcell').length).toBeGreaterThan(0));
+    await screen.findByText('Alle Mitglieder');
+    return user();
+  }
+
+  it('names the blocked member, even when the list is filtered to someone else', async () => {
+    const u = await renderCalendar();
+    await waitFor(() => expect(dayState(20)).toContain('belegt: Anna'));
+
+    await u.selectOptions(screen.getByLabelText('Mitglied filtern'), '2');
+    await waitFor(() => expect(screen.queryByText('Zahnarzt')).toBeNull());
+
+    expect(dayState(20)).toContain('belegt: Anna');
+    expect(bar('Zahnarzt')).toBeInTheDocument();
+  });
+
+  it('says „belegt“ for a past blocker that the list hides', async () => {
+    backend.blockers = [blocker(1, 1, '2026-06-03', 'Messe'), URLAUB];
+    const u = await renderCalendar();
+    await waitFor(() => expect(dayState(3)).toContain('belegt: Anna'));
+    expect(screen.queryByText('Messe')).toBeNull();
+
+    await u.click(screen.getByRole('button', { name: 'Matrix' }));
+    await waitFor(() =>
+      expect(cell('Anna', 3).getAttribute('aria-label')).toContain('belegt: Messe'),
+    );
+  });
+
+  it('never calls a day free while a hidden member is blocked', async () => {
+    const u = await renderCalendar();
+    await waitFor(() => expect(dayState(20)).toContain('belegt: Anna'));
+
+    await u.click(screen.getByRole('button', { name: 'Anna' }));
+
+    expect(dayState(20)).toContain('keine sichtbare Sperre; ausgeblendet und gesperrt: Anna');
+    expect(dayState(20)).not.toContain('frei');
+    expect(screen.queryByTitle('Zahnarzt')).toBeNull();
+    expect(screen.getByTitle('Urlaub')).toBeInTheDocument();
+  });
+
+  it('returns to the day after closing the new blocker dialog', async () => {
+    const u = await renderCalendar();
+
+    await pressOn(u, day(20));
+    await screen.findByRole('dialog', { name: 'Neuer Blocker' });
+    await u.keyboard('{Escape}');
+
+    await expectFocus(() => day(20));
+  });
+});

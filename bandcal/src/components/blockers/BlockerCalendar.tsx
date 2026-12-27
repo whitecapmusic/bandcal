@@ -25,7 +25,7 @@ interface BlockerCalendarProps {
   memberColorMap: Record<number, string>;
   visibleMembers: Set<number>;
   /** Die aktiven Mitglieder: Namen für die Ansagen; wer hier, aber nicht in visibleMembers steht, ist ausgeblendet. */
-  members?: Pick<Member, 'id' | 'name'>[];
+  members: Pick<Member, 'id' | 'name'>[];
   currentMonth: Date;
   onPrevMonth: () => void;
   onNextMonth: () => void;
@@ -36,9 +36,6 @@ interface BlockerCalendarProps {
 }
 
 const WEEKDAYS = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
-
-// Feste Identität, damit die useMemo-Abhängigkeiten ohne Prop stabil bleiben.
-const NO_MEMBERS: Pick<Member, 'id' | 'name'>[] = [];
 
 function chunkArray<T>(arr: T[], size: number): T[][] {
   const chunks: T[][] = [];
@@ -106,7 +103,7 @@ export function BlockerCalendar({
   bandEvents,
   memberColorMap,
   visibleMembers,
-  members = NO_MEMBERS,
+  members,
   currentMonth,
   onPrevMonth,
   onNextMonth,

@@ -91,7 +91,8 @@ export default function Sperrtermine() {
             <div className="flex flex-col h-full overflow-hidden">
               <div className="flex-1 min-h-0 p-3 overflow-hidden">
                 <BlockerCalendar
-                  blockers={page.calendarBlockers}
+                  blockers={page.allBlockers}
+                  members={page.activeMembers}
                   bandEvents={page.bandEvents}
                   memberColorMap={page.memberColorMap}
                   visibleMembers={page.visibleMembers}

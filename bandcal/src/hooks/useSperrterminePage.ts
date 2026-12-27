@@ -65,7 +65,6 @@ export interface UseSperrterminePageReturn {
 
   // Derived values
   activeMembers: Member[];
-  calendarBlockers: Blocker[];
   uniqueRoles: string[];
   uniqueTags: string[];
   isEmpty: boolean;
@@ -355,11 +354,6 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   }
 
   // Derived values
-  const calendarBlockers = useMemo(
-    () => allBlockers.filter((b) => visibleMembers.has(b.member_id)),
-    [allBlockers, visibleMembers],
-  );
-
   const activeMembers = useMemo(() => members.filter((m) => m.active === 1), [members]);
 
   const uniqueRoles = useMemo(
@@ -439,7 +433,6 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     triggerFullSync,
 
     activeMembers,
-    calendarBlockers,
     uniqueRoles,
     uniqueTags,
     isEmpty,
