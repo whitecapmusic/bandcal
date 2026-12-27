@@ -274,6 +274,27 @@ describe('Termine: Neuladen nach Sync', () => {
     expect(blockerMarks()).toBe(before);
   });
 
+  it('der offene Absage-Dialog behält Grund und Fokus', async () => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    // Das Status-Badge trägt denselben Namen wie der Filterchip, aber mit Chevron.
+    const badge = screen
+      .getAllByRole('button', { name: 'Bestätigt' })
+      .find((b) => b.querySelector('svg'))!;
+    await page.user.click(badge);
+    await page.user.click(await screen.findByRole('menuitem', { name: 'Abgesagt' }));
+    const reason = within(await screen.findByRole('alertdialog')).getByRole('textbox');
+    await page.user.type(reason, 'Sänger krank');
+
+    mockListEvents.mockResolvedValue([{ ...FEST, title: 'Vom Sync umbenannt' }]);
+    page.startSync();
+    await page.endSync();
+
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    expect(reason).toHaveValue('Sänger krank');
+    expect(reason).toHaveFocus();
+  });
+
   it('der offene Termin-Dialog behält die getippte Eingabe', async () => {
     const page = mount();
     await page.user.click(await screen.findByText('Sommerfest'));
@@ -310,7 +331,11 @@ describe('Termine: Popup beim Neuladen am Balken halten', () => {
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
       this: HTMLElement,
     ) {
-      const top = this.getAttribute('role') === 'button' ? barTop(this) : 0;
+      // Der Platzhalter des Popups misst, wo er steht. Balken messen nach Zelle und Zeile.
+      const isAnchor = this.style.height === '0px' && this.style.position === 'fixed';
+      let top = 0;
+      if (isAnchor) top = parseFloat(this.style.top) || 0;
+      else if (this.getAttribute('role') === 'button') top = barTop(this);
       return { top, bottom: top, left: 0, right: 0, width: 10, height: 0, x: 0, y: top } as DOMRect;
     });
   });
@@ -321,6 +346,14 @@ describe('Termine: Popup beim Neuladen am Balken halten', () => {
   const day16 = () => {
     const day = format(new Date(), 'yyyy-MM');
     return inMonth(0, { start_at: `${day}-16T18:00:00.000Z`, end_at: `${day}-16T20:00:00.000Z` });
+  };
+
+  /** Wo Radix das Popup tatsächlich hinzeichnet, nicht nur wo sein Platzhalter steht. */
+  // Abstand zum Balken: 6 px `sideOffset`, ohne Platz in jsdom nach oben geklappt.
+  const popupGap = (bar: Element) => {
+    const wrapper = document.querySelector<HTMLElement>('[data-radix-popper-content-wrapper]')!;
+    const y = parseFloat(wrapper.style.transform.split(',')[1] ?? '');
+    return Math.abs(y - barTop(bar));
   };
 
   async function open(by: 'mouse' | 'keyboard') {
@@ -342,6 +375,7 @@ describe('Termine: Popup beim Neuladen am Balken halten', () => {
     'neu eingehängter Balken (%s): Popup offen, Fokus drin, Anker am neuen Balken',
     async (by) => {
       const { page, bar } = await open(by);
+      await waitFor(() => expect(popupGap(bar)).toBe(6));
 
       mockListEvents.mockResolvedValue([day16()]);
       page.startSync();
@@ -352,6 +386,7 @@ describe('Termine: Popup beim Neuladen am Balken halten', () => {
       const popup = screen.getByRole('dialog');
       expect(popup.contains(document.activeElement)).toBe(true);
       await waitFor(() => expect(anchorTop()).toBe(`${barTop(next)}px`));
+      await waitFor(() => expect(popupGap(next)).toBe(6));
     },
   );
 
@@ -360,6 +395,7 @@ describe('Termine: Popup beim Neuladen am Balken halten', () => {
     async (by) => {
       const { page, bar } = await open(by);
       const before = barTop(bar);
+      await waitFor(() => expect(popupGap(bar)).toBe(6));
 
       mockListEvents.mockResolvedValue([
         inMonth(0),
@@ -374,6 +410,7 @@ describe('Termine: Popup beim Neuladen am Balken halten', () => {
 
       expect(barTop(bar)).not.toBe(before);
       await waitFor(() => expect(anchorTop()).toBe(`${barTop(bar)}px`));
+      await waitFor(() => expect(popupGap(bar)).toBe(6));
       expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true);
     },
   );

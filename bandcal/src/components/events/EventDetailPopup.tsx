@@ -118,6 +118,8 @@ export function EventDetailPopup({
           sideOffset={6}
           align="start"
           avoidCollisions
+          // Der Platzhalter ist 0 px hoch, sein Umzug fällt sonst niemandem auf.
+          updatePositionStrategy="always"
         >
           {/* Header: color dot + title + close */}
           <div className="flex items-start gap-2 mb-3">
