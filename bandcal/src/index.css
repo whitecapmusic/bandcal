@@ -29,6 +29,7 @@
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
   --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
@@ -39,6 +40,13 @@
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
 
   --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+
+  /* Nur Schrift, Flächen und Ränder bleiben bei --color-*. Tailwind löst text-* zuerst
+     über --text-color-* auf; das ist undokumentiert, textTokens.test.ts sichert es ab. */
+  --text-color-primary: var(--primary-text);
+  --text-color-destructive: var(--destructive-text);
+  --text-color-sidebar-accent: var(--primary-text);
+  --text-color-muted-foreground: var(--muted-text);
 }
 
 :root {
@@ -52,14 +60,18 @@
   --popover: #ffffff;
   --popover-foreground: #0f0f0f;
   --primary: #00b8b8; /* mint-dark for light mode */
-  --primary-foreground: #ffffff;
+  --primary-foreground: #0a0a0a;
+  --primary-text: #006b6b;
   --secondary: #e9ecef;
   --secondary-foreground: #0f0f0f;
   --muted: #e9ecef;
   --muted-foreground: #6c757d;
+  --muted-text: #5c636a;
   --accent: #00b8b8; /* mint-dark for light mode */
-  --accent-foreground: #ffffff;
+  --accent-foreground: #0a0a0a;
   --destructive: #ef4444;
+  --destructive-foreground: #0a0a0a;
+  --destructive-text: #b91c1c;
   --border: #dee2e6;
   --input: #dee2e6;
   --ring: #00b8b8;
@@ -69,7 +81,7 @@
   --sidebar-foreground: #0f0f0f;
   --sidebar-border: #ced4da;
   --sidebar-accent: #00b8b8;
-  --sidebar-accent-foreground: #ffffff;
+  --sidebar-accent-foreground: #0a0a0a;
 }
 
 .dark {
@@ -82,13 +94,17 @@
   --popover-foreground: #f5f5f5;
   --primary: #66ffff; /* original mint for dark mode */
   --primary-foreground: #0a0a0a;
+  --primary-text: var(--primary);
   --secondary: #2a2a2a;
   --secondary-foreground: #f5f5f5;
   --muted: #2a2a2a;
   --muted-foreground: #a0a0a0;
+  --muted-text: var(--muted-foreground);
   --accent: #66ffff; /* original mint for dark mode */
   --accent-foreground: #0a0a0a;
   --destructive: #f87171;
+  --destructive-foreground: #0a0a0a;
+  --destructive-text: var(--destructive);
   --border: #2a2a2a;
   --input: #2a2a2a;
   --ring: #66ffff;
@@ -170,4 +186,18 @@ body {
 
 .animate-fade-out {
   animation: fade-out-delay 2s ease-out forwards;
+}
+
+/* Reduzierte Bewegung (D-18): ohne @layer und am Ende, damit auch die Tailwind-Transitions
+   überschrieben werden. Ladekreise drehen sich weiter. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-property: none;
+  }
+
+  .page-enter {
+    animation: none;
+  }
 }

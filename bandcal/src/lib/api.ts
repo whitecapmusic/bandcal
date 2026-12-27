@@ -245,6 +245,13 @@ export function getStatusColor(status: EventStatus, isDark: boolean): string {
   return STATUS_COLORS[status];
 }
 
+/** Schriftklasse auf der Statusfarbe (mindestens 4,5:1, D-10). */
+export function getStatusTextClass(status: EventStatus, isDark: boolean): string {
+  if (status === 'CANCELLED') return isDark ? 'text-black' : 'text-white';
+  if (status === 'CONFIRMED') return 'text-white';
+  return 'text-[#0a0a0a]';
+}
+
 /** Return the statuses available for transition based on event type and current status.
  *  - CANCELLED is final: returns empty array (no transitions out).
  *  - NEGOTIATING (Vertrag) only available for Gig and Sonstiges.
