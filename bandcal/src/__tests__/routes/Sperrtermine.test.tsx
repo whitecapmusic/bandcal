@@ -12,7 +12,12 @@ import { api, type Blocker, type Member } from '@/lib/api';
 
 const NOW = '2026-06-15T12:00:00.000Z';
 
-const backend = vi.hoisted(() => ({ blockers: [] as Blocker[], isSyncing: false }));
+const backend = vi.hoisted(() => ({
+  blockers: [] as Blocker[],
+  isSyncing: false,
+  /** Solange true, scheitert listBlockers. */
+  fail: false,
+}));
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -32,15 +37,20 @@ vi.mock('@/lib/api', async (importOriginal) => {
     api: {
       ...original.api,
       // Filtert wie list_blockers im Backend: nach Mitglied und nach end_at.
-      listBlockers: vi.fn((memberId?: number, includePast?: boolean) =>
-        Promise.resolve(
+      listBlockers: vi.fn((memberId?: number, includePast?: boolean) => {
+        if (backend.fail) {
+          // So kommt ein Fehler aus invoke an: als Text.
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+          return Promise.reject('Datenbank gesperrt');
+        }
+        return Promise.resolve(
           backend.blockers.filter(
             (b) =>
               (memberId === undefined || b.member_id === memberId) &&
               (includePast || b.end_at >= NOW),
           ),
-        ),
-      ),
+        );
+      }),
       listMembers: () => Promise.resolve([member(1, 'Anna'), member(2, 'Ben')]),
       listEvents: () => Promise.resolve([]),
     },
@@ -92,6 +102,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-06-15T12:00:00'));
   backend.isSyncing = false;
+  backend.fail = false;
   vi.mocked(api.listBlockers).mockClear();
 });
 
@@ -221,5 +232,95 @@ describe('Sperrtermine: nach einem Sync neu laden', () => {
 
     expect(api.listBlockers).toHaveBeenCalledWith(1, false);
     expect(loads()).toBe(1);
+  });
+});
+
+describe('Sperrtermine: erstes Laden scheitert', () => {
+  const errorHint = () => screen.queryByRole('alert');
+  const retryButton = () => screen.getByRole('button', { name: 'Erneut versuchen' });
+  const emptyState = () => screen.queryByText(/Noch keine Sperrtermine/);
+
+  async function renderFailed() {
+    backend.blockers = [ANNA];
+    backend.fail = true;
+    const page = renderPage();
+    await screen.findByRole('alert');
+    return page;
+  }
+
+  it('shows an error instead of the empty state', async () => {
+    await renderFailed();
+
+    expect(errorHint()).toHaveTextContent('Sperrtermine konnten nicht geladen werden.');
+    expect(retryButton()).toBeInTheDocument();
+    expect(emptyState()).toBeNull();
+    expect(screen.queryByRole('grid')).toBeNull();
+  });
+
+  it('loads on „Erneut versuchen“ and focuses the header button', async () => {
+    await renderFailed();
+    const u = userEvent.setup();
+
+    backend.fail = false;
+    act(() => retryButton().focus());
+    await u.keyboard('{Enter}');
+
+    expect(await screen.findByText('Zahnarzt')).toBeInTheDocument();
+    expect(errorHint()).toBeNull();
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Blocker hinzufügen' }),
+      ),
+    );
+  });
+
+  it('keeps the error and the focus when the retry fails again', async () => {
+    await renderFailed();
+    const u = userEvent.setup();
+
+    act(() => retryButton().focus());
+    await u.keyboard('{Enter}');
+    await waitFor(() => expect(loads()).toBe(2));
+
+    expect(errorHint()).toBeInTheDocument();
+    expect(emptyState()).toBeNull();
+    expect(document.activeElement).toBe(retryButton());
+  });
+
+  it('keeps the error while the retry is still running', async () => {
+    await renderFailed();
+    backend.fail = false;
+    vi.mocked(api.listBlockers).mockImplementationOnce(() => new Promise(() => {}));
+
+    await userEvent.setup().click(retryButton());
+
+    expect(errorHint()).toBeInTheDocument();
+    expect(emptyState()).toBeNull();
+  });
+
+  it('clears the error when a sync ends and the reload succeeds', async () => {
+    const { setSyncing } = await renderFailed();
+
+    backend.fail = false;
+    await setSyncing(true);
+    await setSyncing(false);
+
+    expect(await screen.findByText('Zahnarzt')).toBeInTheDocument();
+    expect(errorHint()).toBeNull();
+  });
+
+  it('keeps the loaded data when a later reload fails', async () => {
+    backend.blockers = [ANNA];
+    const { setSyncing } = renderPage();
+    await screen.findByText('Zahnarzt');
+
+    backend.fail = true;
+    await setSyncing(true);
+    await setSyncing(false);
+    await waitFor(() => expect(loads()).toBe(2));
+
+    expect(screen.getByText('Zahnarzt')).toBeInTheDocument();
+    expect(errorHint()).toBeNull();
+    expect(emptyState()).toBeNull();
   });
 });

@@ -17,6 +17,8 @@ export interface UseSperrterminePageReturn {
   bandEvents: BandEvent[];
   members: Member[];
   loading: boolean;
+  /** Noch nie geladen und der letzte Versuch ist gescheitert. */
+  loadFailed: boolean;
 
   // View mode
   viewMode: ViewMode;
@@ -74,6 +76,7 @@ export interface UseSperrterminePageReturn {
 
   // Handlers
   loadData: () => Promise<void>;
+  handleRetryLoad: () => Promise<void>;
   handleNewBlocker: () => void;
   handleCalendarDayClick: (date: Date) => void;
   handleMatrixDayClick: (date: Date, memberId: number) => void;
@@ -103,6 +106,9 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const [bandEvents, setBandEvents] = useState<BandEvent[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
+  const hasLoadedRef = useRef(false);
 
   // View mode toggle
   const [viewMode, setViewMode] = useState<ViewMode>('calendar');
@@ -179,6 +185,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
         colorMap[m.id] = getMemberColor(i);
       });
 
+      hasLoadedRef.current = true;
+      setLoadFailed(false);
       setBlockers(blockerList);
       setAllBlockers(allBlockerList);
       setBandEvents(eventList);
@@ -197,6 +205,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       });
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
+      if (!hasLoadedRef.current) setLoadFailed(true);
       showApiError(err, 'Sperrtermine konnten nicht geladen werden');
     } finally {
       if (myGen === loadGenRef.current) {
@@ -216,6 +225,12 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     if (wasSyncingRef.current && !isSyncing) void loadData();
     wasSyncingRef.current = isSyncing;
   }, [isSyncing, loadData]);
+
+  // Bei Erfolg verschwindet der Knopf, den der Fokus trug.
+  async function handleRetryLoad() {
+    await loadData();
+    restoreLostFocus();
+  }
 
   function handleToggleMember(memberId: number) {
     setVisibleMembers((prev) => {
@@ -398,7 +413,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   // Er hängt an der vollständigen Liste: Ein Listenfilter ohne Treffer blendet so das
   // Layout samt Filter-Select nicht aus, BlockerList zeigt dann intern
   // "Keine Sperrtermine gefunden.".
-  const isEmpty = !loading && allBlockers.length === 0;
+  // Ohne geladene Daten ist „keine Sperre“ nicht bekannt, dann gilt loadFailed.
+  const isEmpty = !loading && !loadFailed && allBlockers.length === 0;
 
   const memberName = useCallback(
     (memberId: number): string => {
@@ -413,6 +429,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     bandEvents,
     members,
     loading,
+    loadFailed,
 
     viewMode,
     setViewMode,
@@ -457,6 +474,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     memberName,
 
     loadData,
+    handleRetryLoad,
     handleNewBlocker,
     handleCalendarDayClick,
     handleMatrixDayClick,

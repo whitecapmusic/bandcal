@@ -68,8 +68,22 @@ export default function Sperrtermine() {
         </button>
       </div>
 
-      {/* Empty state */}
-      {page.isEmpty ? (
+      {/* Load error and empty state */}
+      {page.loadFailed ? (
+        <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground">
+          <p role="alert" className="text-base">
+            Sperrtermine konnten nicht geladen werden.
+          </p>
+          <button
+            type="button"
+            onClick={() => void page.handleRetryLoad()}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors"
+          >
+            <RefreshCw size={16} />
+            Erneut versuchen
+          </button>
+        </div>
+      ) : page.isEmpty ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground">
           <p className="text-base">
             Noch keine Sperrtermine. Feeds synchen, um Blocker zu importieren.
