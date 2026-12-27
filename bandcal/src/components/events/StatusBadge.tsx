@@ -7,6 +7,7 @@ import {
   STATUS_LABELS,
   STATUS_DESCRIPTIONS,
   getStatusColor,
+  getStatusTextClass,
   getAvailableStatuses,
 } from '@/lib/api';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
@@ -45,7 +46,7 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
                 <DropdownMenu.Trigger asChild disabled={disabled || isFinal}>
                   <button
                     type="button"
-                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium transition-opacity hover:opacity-90 disabled:cursor-default disabled:opacity-70 ${status === 'CANCELLED' && isDark ? 'text-black' : 'text-white'}`}
+                    className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium transition-shadow enabled:hover:ring-2 enabled:hover:ring-foreground/30 disabled:cursor-default disabled:opacity-70 ${getStatusTextClass(status, isDark)}`}
                     style={{ backgroundColor: badgeColor }}
                   >
                     {STATUS_LABELS[status]}
@@ -63,7 +64,7 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
                       <DropdownMenu.Item
                         key={s}
                         onSelect={() => handleSelect(s)}
-                        className="px-3 py-1.5 text-sm cursor-pointer outline-none hover:bg-accent hover:text-accent-foreground flex items-center gap-2"
+                        className="px-3 py-1.5 text-sm cursor-pointer outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[highlighted]:ring-2 data-[highlighted]:ring-inset data-[highlighted]:ring-foreground flex items-center gap-2"
                       >
                         <span
                           className="w-2 h-2 rounded-full flex-shrink-0"
