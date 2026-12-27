@@ -13,6 +13,7 @@ const NOW = '2026-06-15T12:00:00.000Z';
 
 const backend = vi.hoisted(() => ({
   blockers: [] as Blocker[],
+  isSyncing: false,
   /** Solange gesetzt, antwortet listBlockers erst, wenn das Versprechen erfuellt ist. */
   gate: null as Promise<void> | null,
 }));
@@ -56,7 +57,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 
 vi.mock('@/hooks/useSyncState', () => ({
   useSyncState: () => ({
-    isSyncing: false,
+    isSyncing: backend.isSyncing,
     triggerFullSync: vi.fn(() => Promise.resolve()),
   }),
 }));
@@ -110,6 +111,7 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-06-15T12:00:00'));
   backend.blockers = [ZAHNARZT, URLAUB];
   backend.gate = null;
+  backend.isSyncing = false;
   vi.mocked(api.listBlockers).mockClear();
   vi.mocked(api.createBlocker).mockReset();
   vi.mocked(api.updateBlocker).mockReset();
@@ -148,12 +150,16 @@ function bar(title: string): HTMLElement {
   return screen.getByTitle(title);
 }
 
+const page = () => (
+  <MemoryRouter>
+    <Sperrtermine />
+  </MemoryRouter>
+);
+
+let view: ReturnType<typeof render>;
+
 async function renderPage() {
-  render(
-    <MemoryRouter>
-      <Sperrtermine />
-    </MemoryRouter>,
-  );
+  view = render(page());
   await waitFor(() => expect(api.listBlockers).toHaveBeenCalled());
 }
 
@@ -190,6 +196,20 @@ async function expectFocus(target: () => HTMLElement) {
 /** Laesst nachlaufende Fokus-Rueckgaben (setTimeout, zwei Frames) durchlaufen. */
 async function settle() {
   await act(() => new Promise<void>((resolve) => setTimeout(resolve, 80)));
+}
+
+/** Ein Sync laeuft und endet, dabei aendert sich der Bestand. */
+async function runSync(imported: Blocker[]) {
+  const setSyncing = (value: boolean) =>
+    act(async () => {
+      backend.isSyncing = value;
+      view.rerender(page());
+      await Promise.resolve();
+    });
+  await setSyncing(true);
+  backend.blockers = imported;
+  await setSyncing(false);
+  await settle();
 }
 
 /** Haelt alle folgenden listBlockers-Antworten zurueck, bis die Funktion gerufen wird. */
@@ -553,5 +573,54 @@ describe('Sperrtermine: per Maus offenes Popup, dann Enter auf dem Balken (D-14)
 
     expect(api.deleteBlocker).toHaveBeenCalledWith(PROBE.id, false, false);
     expect(document.activeElement).toBe(cell('Anna', 20));
+  });
+});
+
+describe('Sperrtermine: das Neuladen nach einem Sync nimmt ein Element weg (D-22)', () => {
+  const syncButton = () => screen.getByRole('button', { name: 'Feeds synchen' });
+
+  it('focuses the header button when „Feeds synchen“ disappears', async () => {
+    backend.blockers = [];
+    await renderPage();
+    const u = user();
+    await screen.findByText(/Noch keine Sperrtermine/);
+    await pressOn(u, syncButton());
+
+    await runSync([ZAHNARZT]);
+
+    expect(screen.queryByText(/Noch keine Sperrtermine/)).toBeNull();
+    expect(document.activeElement).toBe(headerButton());
+  });
+
+  it('moves no focus after a sync when nothing was focused', async () => {
+    backend.blockers = [];
+    await renderPage();
+    await screen.findByText(/Noch keine Sperrtermine/);
+    expect(document.activeElement).toBe(document.body);
+
+    await runSync([ZAHNARZT]);
+
+    expect(screen.queryByText(/Noch keine Sperrtermine/)).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it('does the same for a focused list row that the sync removes', async () => {
+    await renderPage();
+    const row = await screen.findByRole('button', { name: /Zahnarzt.*20\.06\.2026/ });
+    act(() => row.focus());
+
+    await runSync([URLAUB]);
+
+    expect(row).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(headerButton());
+  });
+
+  it('leaves the focus on an element that survives the sync', async () => {
+    await renderMatrix();
+    act(() => cell('Ben', 10).focus());
+
+    await runSync([ZAHNARZT]);
+
+    expect(document.activeElement).toBe(cell('Ben', 10));
   });
 });

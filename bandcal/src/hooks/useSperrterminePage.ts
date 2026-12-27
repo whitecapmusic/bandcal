@@ -100,6 +100,13 @@ export interface UseSperrterminePageReturn {
   handleToggleMember: (memberId: number) => void;
 }
 
+/** Läuft im zweiten Frame, also nach dem React-Commit der neuen Daten. */
+function afterCommit(run: () => void) {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(run);
+  });
+}
+
 export function useSperrterminePage(): UseSperrterminePageReturn {
   const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [allBlockers, setAllBlockers] = useState<Blocker[]>([]);
@@ -224,7 +231,18 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   // bei jedem Ende neu laden. Das erste Laden übernimmt der Effekt oben.
   const wasSyncingRef = useRef(isSyncing);
   useEffect(() => {
-    if (wasSyncingRef.current && !isSyncing) void loadData();
+    if (wasSyncingRef.current && !isSyncing) {
+      // Nimmt das Neuladen das fokussierte Element weg, geht der Fokus an den Kopf-Knopf.
+      // `body` bleibt immer eingehängt: Lag der Fokus dort, springt nichts.
+      const focused = document.activeElement;
+      void loadData().then(() => {
+        afterCommit(() => {
+          if (focused && !focused.isConnected && document.activeElement === document.body) {
+            newBlockerButtonRef.current?.focus();
+          }
+        });
+      });
+    }
     wasSyncingRef.current = isSyncing;
   }, [isSyncing, loadData]);
 
@@ -259,10 +277,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   // Nach einer Datenänderung kann das fokussierte Element verschwunden sein. Erst der zweite
   // Frame liegt sicher hinter dem React-Commit, vorher ist das alte Element noch da.
   const restoreLostFocus = useCallback(() => {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        if (document.activeElement === document.body) getModalReturnTarget()?.focus();
-      });
+    afterCommit(() => {
+      if (document.activeElement === document.body) getModalReturnTarget()?.focus();
     });
   }, [getModalReturnTarget]);
 
