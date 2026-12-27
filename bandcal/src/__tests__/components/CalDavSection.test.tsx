@@ -735,6 +735,18 @@ describe('CalDavSection: Server bestätigen', () => {
     expectUnseenBlocked('https://anders.example');
   });
 
+  // „Verbindung testen“ speichert die Adresse, der Kontext kennt sie erst nach dem Nachladen.
+  it('ein Patch eines anderen Feldes holt die alte Adresse nicht zurück', async () => {
+    const view = render(<CalDavSection settings={form} onRefresh={vi.fn()} />);
+    typeUrl('https://neu.example/');
+    await clickTest();
+
+    view.rerender(
+      <CalDavSection settings={{ ...form, band_name: 'Andere' }} onRefresh={vi.fn()} />,
+    );
+    expect(urlField()).toHaveValue('https://neu.example/');
+  });
+
   it.each(['dav.eigen.example', 'http://eigen.example/', 'kein server'])(
     'nicht lesbare oder unverschlüsselte Eingabe „%s“ übergibt nie true',
     async (value) => {

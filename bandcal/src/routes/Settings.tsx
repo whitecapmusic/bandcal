@@ -1,12 +1,12 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router';
 import { Settings as SettingsIcon, Mail, Cloud } from 'lucide-react';
-import { api, Settings } from '@/lib/api';
 import { GeneralTab } from '@/components/settings/GeneralTab';
 import { EmailTab } from '@/components/settings/EmailTab';
 import { CalDavSection } from '@/components/settings/CalDavSection';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { showApiError } from '@/lib/errors';
+import { useSettings } from '@/hooks/useSettings';
 import { useSyncState } from '@/hooks/useSyncState';
 
 type TabId = 'allgemein' | 'email' | 'icloud';
@@ -53,47 +53,36 @@ export default function SettingsPage() {
   const [activeTab, setActiveTab] = useState<TabId>(
     () => requestedTab(location.state) ?? 'allgemein',
   );
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  // Ein Stand für die ganze App: Gespeichertes ist sofort da, auch wenn das Speichern erst
+  // nach einem Reiterwechsel fertig wird.
+  const { settings, loading, loadError, refreshSettings } = useSettings();
+  const error = loadError
+    ? typeof loadError.error === 'string'
+      ? loadError.error
+      : 'Einstellungen konnten nicht geladen werden'
+    : null;
 
-  const loadSeqRef = useRef(0);
-  const hasSettingsRef = useRef(false);
-
-  // Nur der zuletzt gestartete Ladevorgang gilt, auch bei Fehlern; eine ältere Antwort
-  // zählt nur, solange noch nichts da ist. `loading` wird nie erneut gesetzt.
-  const loadSettings = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    try {
-      const s = await api.getSettings();
-      const latest = seq === loadSeqRef.current;
-      if (!latest && hasSettingsRef.current) return;
-      hasSettingsRef.current = true;
-      setSettings(s);
-      if (latest) setError(null);
-      setLoading(false);
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      const msg = typeof err === 'string' ? err : 'Einstellungen konnten nicht geladen werden';
-      setError(msg);
-      showApiError(err, 'Einstellungen konnten nicht geladen werden');
-      setLoading(false);
-    }
-  }, []);
+  // Die Meldung kommt nur auf dieser Seite; ein Fehler von vor dem Öffnen zählt nicht.
+  const seenErrorRef = useRef(loadError);
+  useEffect(() => {
+    if (loadError === seenErrorRef.current) return;
+    seenErrorRef.current = loadError;
+    if (loadError) showApiError(loadError.error, 'Einstellungen konnten nicht geladen werden');
+  }, [loadError]);
 
   // Beim Öffnen und bei jeder neuen Navigation, auch auf dieselbe Seite.
   useEffect(() => {
     const tab = requestedTab(location.state);
     if (tab) setActiveTab(tab);
-    void loadSettings();
-  }, [location.key, location.state, loadSettings]);
+    void refreshSettings();
+  }, [location.key, location.state, refreshSettings]);
 
   // Ein Sync kann die Datenbank verändert haben.
   const wasSyncingRef = useRef(isSyncing);
   useEffect(() => {
-    if (wasSyncingRef.current && !isSyncing) void loadSettings();
+    if (wasSyncingRef.current && !isSyncing) void refreshSettings();
     wasSyncingRef.current = isSyncing;
-  }, [isSyncing, loadSettings]);
+  }, [isSyncing, refreshSettings]);
 
   // Nur das aktive Panel hat Kinder, deshalb tragen alle Ladehinweis und Fehlermeldung.
   function renderPanel(id: TabId) {
@@ -103,9 +92,9 @@ export default function SettingsPage() {
         {error && <div className="text-red-400 text-sm">{error}</div>}
         {!loading && settings && (
           <>
-            {id === 'allgemein' && <GeneralTab settings={settings} refresh={loadSettings} />}
-            {id === 'email' && <EmailTab settings={settings} refresh={loadSettings} />}
-            {id === 'icloud' && <CalDavSection settings={settings} onRefresh={loadSettings} />}
+            {id === 'allgemein' && <GeneralTab settings={settings} refresh={refreshSettings} />}
+            {id === 'email' && <EmailTab settings={settings} refresh={refreshSettings} />}
+            {id === 'icloud' && <CalDavSection settings={settings} onRefresh={refreshSettings} />}
           </>
         )}
       </>

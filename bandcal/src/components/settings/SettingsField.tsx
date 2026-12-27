@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { toast } from 'sonner';
 import { Check, Eye, EyeOff, TriangleAlert } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -65,7 +66,6 @@ export function SettingsField({
   // Nur echte Eingabe setzt den Merker; die Nummer zählt die übernommenen `value`-Stände.
   const dirtyRef = useRef(false);
   const loadCountRef = useRef(0);
-  const fieldRef = useRef<HTMLDivElement>(null);
   const { applyLocalSettingsPatch } = useSettings();
   // Ob eine Elternkomponente den Stand mitführt, und ob sie die Eingabe selbst schützt.
   const controlled = onValueChange !== undefined;
@@ -76,10 +76,15 @@ export function SettingsField({
     setLocalState(next);
   }
 
+  // Ein Speichern kann erst nach dem Reiterwechsel enden; dann gibt es das Feld nicht mehr.
+  const mountedRef = useRef(true);
+
   // Clean up pending "Gespeichert"-Indicator timer on unmount so the timer
   // does not fire setState after the component is gone.
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (savedTimerRef.current !== null) {
         clearTimeout(savedTimerRef.current);
         savedTimerRef.current = null;
@@ -90,20 +95,16 @@ export function SettingsField({
   // Sync with prop changes (e.g. when settings reload from DB or preset fills in value)
   // useEffect only fires when the `value` prop actually changes — not on every render.
   // While a secret is revealed (M-15), skip the reset so it isn't clobbered.
-  // Use contains() instead of id-equality so the focus check also passes when
-  // the eye-toggle (a sibling button) has focus — without this, an in-place
-  // edit + tab to the eye would let an upstream reload clobber the input.
   useEffect(() => {
     if (revealed) return;
     loadCountRef.current += 1;
     // Mit `save` immer folgen, sonst zeigte das Feld etwas anderes, als gesendet wird.
     if (!parentGuards) {
-      const focusInsideField = !!fieldRef.current?.contains(document.activeElement);
       const unsaved = dirtyRef.current && localValueRef.current !== lastSavedRef.current;
-      if (controlled && focusInsideField && unsaved) return;
-      if (!controlled && unsaved) {
-        // Die Eingabe bleibt stehen; das nächste Verlassen speichert sie.
-        lastSavedRef.current = value;
+      if (unsaved) {
+        // Die Eingabe bleibt stehen; das nächste Verlassen speichert sie. Ein fremder Wert ist
+        // der neue gespeicherte Stand, das Echo der eigenen Eingabe (`onValueChange`) nicht.
+        if (!controlled || value !== localValueRef.current) lastSavedRef.current = value;
         return;
       }
     }
@@ -142,11 +143,25 @@ export function SettingsField({
         // Einen inzwischen geladenen Wert nicht überschreiben.
         if (loadCountRef.current === loads) lastSavedRef.current = localValue;
       }
+      if (!mountedRef.current) return;
       setSaved(true);
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
       savedTimerRef.current = setTimeout(() => setSaved(false), 2000);
     } catch (err) {
-      setError(typeof err === 'string' ? err : 'Speichern fehlgeschlagen');
+      const reason = typeof err === 'string' ? err : 'Speichern fehlgeschlagen';
+      if (mountedRef.current) {
+        setError(reason);
+        return;
+      }
+      // Am Feld sähe die Meldung niemand. Passwort und Adresse (mit Zugangsdaten möglich)
+      // dürfen auch dann nicht hinein, wenn der Fehlertext die Eingabe wiederholt.
+      const secret = type === 'password' || settingsKey === 'caldav_url';
+      let detail = `: ${reason}`;
+      if (secret && localValue) {
+        // Bei sehr kurzen Werten verriete das Ersetzen, wo sie zufällig vorkommen.
+        detail = localValue.length < 4 ? '' : detail.split(localValue).join('…');
+      }
+      toast.error(`${label} konnte nicht gespeichert werden${detail}`, { duration: 10000 });
     }
   }
 
@@ -206,7 +221,7 @@ export function SettingsField({
         : placeholder;
 
   return (
-    <div ref={fieldRef} className="space-y-1.5">
+    <div className="space-y-1.5">
       <Label htmlFor={`field-${settingsKey}`} className="text-sm font-medium text-foreground">
         {label}
       </Label>

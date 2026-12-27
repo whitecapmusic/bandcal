@@ -12,8 +12,8 @@ import type { BandEvent, EventSendStatus, Settings } from '@/lib/api';
 // den Einstellungen die alte Variante, weil der globale SettingsContext nur beim
 // Mount lädt. Nahttest: echter SettingsProvider, echte Settings-Tabs, echter
 // CancelDialog. Der Provider wird nie neu gemountet und api.getSettings genau
-// einmal gerufen; die Route-Kopie wird nur aus der Fake-DB neu gesetzt (wie
-// Settings.tsx `refresh={loadSettings}`), NICHT über den Context.
+// einmal gerufen; die Tabs bekommen ihren Stand hier aus einer eigenen
+// Kopie, die nur aus der Fake-DB neu gesetzt wird, NICHT über den Context.
 
 const mockGetSettings = vi.fn();
 const mockUpdateSetting = vi.fn();
