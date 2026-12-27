@@ -217,6 +217,20 @@ describe('AvailabilityMatrix Grid (D-13, D-15, D-17)', () => {
     }
   });
 
+  it('kappt eine Sperre, die nach dem angezeigten Monat endet, am Monatsletzten', () => {
+    const tour = sperre(3, '2027-01-30T00:00', '2027-02-03T23:59', 'Tour');
+    renderMatrix({ blockers: [tour] });
+
+    expect(label('Anna', 29)).toBe('Anna, 29. Januar 2027, frei');
+    expect(label('Anna', 30)).toBe('Anna, 30. Januar 2027, belegt: Tour');
+    expect(label('Anna', 31)).toBe('Anna, 31. Januar 2027, belegt: Tour');
+    const [bar] = bars();
+    expect(bars()).toHaveLength(1);
+    expect(cell('Anna', 30)).toContainElement(bar);
+    // Zwei Tage breit: der 30. und der 31.
+    expect(bar.style.width).toBe('calc(200% - 2px)');
+  });
+
   it('meldet beim Klick auf den Balken nur die Sperre, ohne drittes Argument', () => {
     const { onBlockerClick, onDayClick } = renderMatrix({ blockers: [urlaub] });
     const [bar] = bars();
