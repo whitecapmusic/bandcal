@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { EventListRow } from '@/components/events/EventListRow';
 import { mockEvent } from '@/__tests__/fixtures/fixtures';
@@ -88,6 +88,70 @@ describe('EventListRow: Tasten auf dem Status-Badge', () => {
     expect(onStatusChange).toHaveBeenCalledTimes(1);
     expect(onStatusChange).toHaveBeenCalledWith(event.id, expected);
     expect(onEdit).not.toHaveBeenCalled();
+  });
+});
+
+// Eine gehaltene Taste wiederholt sich. Ohne Schutz öffnet sie das Menü, wählt ohne
+// Rückfrage den ersten Status und öffnet wieder.
+describe('EventListRow: gehaltene Tasten am Status-Badge', () => {
+  /** Die Wiederholung geht an das Element, das gerade den Fokus hat. */
+  const holdKey = (key: string) => {
+    for (let i = 0; i < 3; i += 1) {
+      fireEvent.keyDown(document.activeElement!, { key, repeat: true });
+    }
+  };
+  const focusedItem = (index: number) =>
+    waitFor(() => expect(screen.getAllByRole('menuitem')[index]).toHaveFocus());
+
+  async function openWith(key: string, badge: HTMLElement) {
+    badge.focus();
+    fireEvent.keyDown(badge, { key });
+    await focusedItem(0);
+  }
+
+  it.each([
+    ['Enter', 'Enter'],
+    ['Leertaste', ' '],
+  ])('%s gehalten: öffnet das Menü und wählt nichts', async (_name, key) => {
+    const { badge, onStatusChange, onEdit } = renderRow();
+
+    await openWith(key, badge);
+    holdKey(key);
+
+    expect(onStatusChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    expect(onEdit).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Enter', 'Enter'],
+    ['Leertaste', ' '],
+  ])('%s nach der Auswahl gehalten: eine Änderung, Menü bleibt zu', async (_name, key) => {
+    const { badge, onStatusChange, onEdit } = renderRow();
+
+    await openWith(key, badge);
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    await focusedItem(1);
+    fireEvent.keyDown(document.activeElement!, { key });
+    await waitFor(() => expect(badge).toHaveFocus());
+    holdKey(key);
+
+    expect(onStatusChange).toHaveBeenCalledTimes(1);
+    expect(onStatusChange).toHaveBeenCalledWith(
+      event.id,
+      getAvailableStatuses('Gig', 'TENTATIVE')[1],
+    );
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+    expect(onEdit).not.toHaveBeenCalled();
+  });
+
+  it('gehaltene Pfeiltaste wandert weiter durch das Menü', async () => {
+    const { badge } = renderRow();
+
+    await openWith('Enter', badge);
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown', repeat: true });
+
+    await focusedItem(1);
   });
 });
 

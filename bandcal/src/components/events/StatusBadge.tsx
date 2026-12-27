@@ -13,6 +13,14 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { useTheme } from '@/hooks/useTheme';
 
+/**
+ * Eine gehaltene Enter- oder Leertaste öffnete das Menü, wählte ohne Rückfrage den ersten
+ * Status und öffnete wieder. Radix übergeht Tasten, die hier verworfen wurden.
+ */
+function ignoreRepeatedSelect(event: React.KeyboardEvent) {
+  if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+}
+
 interface StatusBadgeProps {
   status: EventStatus;
   eventType: EventType;
@@ -43,7 +51,11 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
           <TooltipTrigger asChild>
             <span>
               <DropdownMenu.Root open={dropdownOpen} onOpenChange={setDropdownOpen}>
-                <DropdownMenu.Trigger asChild disabled={disabled || isFinal}>
+                <DropdownMenu.Trigger
+                  asChild
+                  disabled={disabled || isFinal}
+                  onKeyDown={ignoreRepeatedSelect}
+                >
                   <button
                     type="button"
                     className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium transition-shadow enabled:hover:ring-2 enabled:hover:ring-foreground/30 disabled:cursor-default disabled:opacity-70 ${getStatusTextClass(status, isDark)}`}
@@ -64,6 +76,7 @@ export function StatusBadge({ status, eventType, onStatusChange, disabled }: Sta
                       <DropdownMenu.Item
                         key={s}
                         onSelect={() => handleSelect(s)}
+                        onKeyDown={ignoreRepeatedSelect}
                         className="px-3 py-1.5 text-sm cursor-pointer outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground data-[highlighted]:ring-2 data-[highlighted]:ring-inset data-[highlighted]:ring-foreground flex items-center gap-2"
                       >
                         <span
