@@ -1,5 +1,13 @@
 import { useState, useRef, forwardRef, type KeyboardEvent } from 'react';
-import { Pencil, UserX, UserCheck, CircleDot, Trash2 } from 'lucide-react';
+import {
+  Pencil,
+  UserX,
+  UserCheck,
+  CircleCheck,
+  TriangleAlert,
+  CircleDashed,
+  Trash2,
+} from 'lucide-react';
 import { AlertDialog } from 'radix-ui';
 import { RoleBadge } from './RoleBadge';
 import { type Member, type MemberFeed } from '@/lib/api';
@@ -26,6 +34,13 @@ function getFeedStatus(feeds: MemberFeed[]): 'none' | 'error' | 'active' {
   return 'none';
 }
 
+// Jeder Stand hat eine eigene Form und einen Text, die Farbe allein sagt nichts (D-07).
+const FEED_STATUS = {
+  active: { label: 'Feed aktiv', Icon: CircleCheck, color: 'text-green-400' },
+  error: { label: 'Feed-Fehler', Icon: TriangleAlert, color: 'text-red-400' },
+  none: { label: 'Kein Feed', Icon: CircleDashed, color: 'text-muted-foreground' },
+} as const;
+
 export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function MemberRow(
   {
     member,
@@ -42,7 +57,7 @@ export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function 
   ref,
 ) {
   const isActive = member.active === 1;
-  const feedStatus = getFeedStatus(feeds);
+  const { label: feedLabel, Icon: FeedIcon, color: feedColor } = FEED_STATUS[getFeedStatus(feeds)];
   const [confirmOpen, setConfirmOpen] = useState(false);
   const deleteButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -71,11 +86,11 @@ export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function 
             >
               {member.name}
             </button>
-            {feedStatus === 'active' && <CircleDot size={12} className="text-green-400 shrink-0" />}
-            {feedStatus === 'error' && <CircleDot size={12} className="text-red-400 shrink-0" />}
-            {feedStatus === 'none' && (
-              <CircleDot size={12} className="text-muted-foreground/40 shrink-0" />
-            )}
+            {/* `relative` hält den absolut liegenden sr-only-Text in der Zelle. */}
+            <span title={feedLabel} className="relative inline-flex shrink-0">
+              <FeedIcon size={12} aria-hidden="true" className={feedColor} />
+              <span className="sr-only">{feedLabel}</span>
+            </span>
           </div>
         </td>
 
@@ -170,7 +185,7 @@ export const MemberRow = forwardRef<HTMLButtonElement, MemberRowProps>(function 
                     onDelete();
                     setConfirmOpen(false);
                   }}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors"
                 >
                   Löschen
                 </button>

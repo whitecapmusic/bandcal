@@ -200,3 +200,43 @@ describe('Members: Fokus nach dem Mitglied-Dialog', () => {
     await waitFor(() => expect(addButton()).toHaveFocus());
   });
 });
+
+describe('MemberModal: Rollenwahl ohne Farbe erkennbar', () => {
+  const ROLES = ['Manager', 'Musiker', 'Crew'];
+
+  async function openRoleGroup() {
+    const user = await renderPage();
+    await press(user, 'Ben bearbeiten');
+    const modal = await screen.findByRole('dialog');
+    const group = within(modal).getByRole('group', { name: /^Rolle/ });
+    const role = (name: string) => within(group).getByRole('button', { name });
+    return { user, role };
+  }
+
+  function expectSelected(role: (name: string) => HTMLElement, selected: string) {
+    for (const name of ROLES) {
+      const isSelected = name === selected;
+      expect(role(name)).toHaveAttribute('aria-pressed', String(isSelected));
+      expect(role(name).querySelectorAll('svg')).toHaveLength(isSelected ? 1 : 0);
+    }
+  }
+
+  it('nur die gewählte Rolle trägt den Haken, keine ist abgeschwächt', async () => {
+    const { role } = await openRoleGroup();
+
+    expectSelected(role, 'Musiker');
+    for (const name of ROLES) {
+      for (const element of [role(name), within(role(name)).getByText(name)]) {
+        expect(element.className).not.toMatch(/(^|[\s:])opacity-/);
+      }
+    }
+  });
+
+  it('beim Wählen wandern Haken und aria-pressed mit', async () => {
+    const { user, role } = await openRoleGroup();
+
+    await user.click(role('Crew'));
+
+    expectSelected(role, 'Crew');
+  });
+});

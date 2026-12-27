@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { Dialog, AlertDialog } from 'radix-ui';
-import { X } from 'lucide-react';
+import { X, Check } from 'lucide-react';
 import { api, type Member, type MemberFeed, parseTags } from '@/lib/api';
 import { Input } from '@/components/ui/input';
 import { TagsInput } from './TagsInput';
@@ -290,16 +290,14 @@ export function MemberModal({
                         }}
                         aria-pressed={role === r}
                         className={cn(
-                          'flex-1 py-1.5 rounded-md border-2 text-sm font-medium transition-all',
+                          'flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-md border-2 text-sm font-medium transition-all',
                           role === r
                             ? 'border-primary ring-1 ring-primary/50'
                             : 'border-border hover:border-muted-foreground/50 bg-transparent text-muted-foreground',
                         )}
                       >
-                        <RoleBadge
-                          role={r}
-                          className={cn('w-full justify-center', role !== r && 'opacity-50')}
-                        />
+                        {role === r && <Check size={14} aria-hidden="true" className="shrink-0" />}
+                        <RoleBadge role={r} />
                       </button>
                     ))}
                   </div>
@@ -408,7 +406,7 @@ export function MemberModal({
                 <button
                   type="button"
                   onClick={handleDiscard}
-                  className="px-4 py-2 rounded-md bg-destructive text-white text-sm font-medium hover:bg-destructive/90 transition-colors"
+                  className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors"
                 >
                   Verwerfen
                 </button>

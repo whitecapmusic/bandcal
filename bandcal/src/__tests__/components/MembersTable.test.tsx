@@ -1,7 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MembersTable } from '@/components/members/MembersTable';
+import { RoleBadge } from '@/components/members/RoleBadge';
+import { composite, contrastRatio } from '@/__tests__/helpers/contrast';
 import type { Member, MemberFeed } from '@/lib/api';
 
 // UX-02: Jede Taste wirkt nur dort, wo der Fokus steht. Tasten auf den Aktionen
@@ -238,5 +242,160 @@ describe('MembersTable: Navigation und Fokus', () => {
     expect(row).not.toHaveAttribute('role');
     expect(row).not.toHaveAttribute('aria-label');
     expect(row).not.toHaveAttribute('tabindex');
+  });
+});
+
+function feed(id: number, enabled: number, lastError: string | null = null): MemberFeed {
+  return {
+    id,
+    member_id: BEN.id,
+    url: `https://feed.test/${id}.ics`,
+    label: `Feed ${id}`,
+    enabled,
+    last_synced_at: null,
+    event_count: null,
+    last_error: lastError,
+    filter_mode: 'all',
+    empty_kept_blockers: null,
+  };
+}
+
+const HEALTHY = feed(1, 1);
+const BROKEN = feed(2, 1, 'HTTP 404');
+const DISABLED = feed(3, 0, 'alter Fehler');
+const FEED_TEXTS = ['Feed aktiv', 'Feed-Fehler', 'Kein Feed'] as const;
+
+/** Text und Icon-Form der Namenszelle für die Feeds von Ben. */
+function feedState(feeds: MemberFeed[]) {
+  const view = render(
+    <MembersTable
+      members={[BEN]}
+      feedsByMember={{ [BEN.id]: feeds }}
+      sortCol="name"
+      sortDir="asc"
+      onSort={() => {}}
+      onEdit={() => {}}
+      onToggleActive={() => {}}
+      onDelete={() => {}}
+      onRowClick={() => {}}
+      onRoleFilter={() => {}}
+    />,
+  );
+  const name = nameButton(BEN);
+  const cell = within(name.closest('td')!);
+  const texts = FEED_TEXTS.filter((text) => cell.queryByText(text) !== null);
+  const icon = name.closest('td')!.querySelector('svg')!;
+  const state = {
+    texts,
+    shape: icon.innerHTML,
+    iconClass: icon.getAttribute('class') ?? '',
+    hidden: icon.getAttribute('aria-hidden'),
+    title: texts.length === 1 ? cell.getByText(texts[0]).parentElement?.title : undefined,
+    insideName: texts.some((text) => within(name).queryByText(text) !== null),
+  };
+  view.unmount();
+  return state;
+}
+
+describe('MembersTable: Feed-Stand ohne Farbe erkennbar', () => {
+  it.each([
+    ['ein gesunder Feed', [HEALTHY], 'Feed aktiv'],
+    ['ein fehlerhafter Feed', [BROKEN], 'Feed-Fehler'],
+    ['kein Feed', [], 'Kein Feed'],
+    ['nur abgeschaltete Feeds', [DISABLED], 'Kein Feed'],
+    ['fehlerhaft vor gesund', [BROKEN, HEALTHY], 'Feed-Fehler'],
+    ['gesund vor fehlerhaft', [HEALTHY, BROKEN], 'Feed-Fehler'],
+  ])('%s', (_label, feeds, expected) => {
+    const state = feedState(feeds);
+
+    expect(state.texts).toEqual([expected]);
+    expect(state.title).toBe(expected);
+    expect(state.hidden).toBe('true');
+    expect(state.insideName).toBe(false);
+  });
+
+  it('jeder Zustand hat eine eigene Icon-Form', () => {
+    const shapes = [[HEALTHY], [BROKEN], []].map((feeds) => feedState(feeds).shape);
+
+    expect(new Set(shapes).size).toBe(3);
+  });
+
+  it('das Icon für „Kein Feed“ ist nicht abgeschwächt', () => {
+    const { iconClass } = feedState([]);
+
+    expect(iconClass).toContain('text-muted-foreground');
+    expect(iconClass).not.toContain('text-muted-foreground/');
+  });
+});
+
+// Tailwind-Farben aus `tailwindcss/theme.css` (oklch), nach sRGB umgerechnet.
+const PALETTE: Record<string, string> = {
+  'blue-400': '#51a2ff',
+  'blue-500': '#2b7fff',
+  'blue-700': '#1447e6',
+  'purple-400': '#c27aff',
+  'purple-500': '#ad46ff',
+  'purple-700': '#8200db',
+  'gray-400': '#99a1af',
+  'gray-500': '#6a7282',
+  'gray-700': '#364153',
+};
+
+const CSS = readFileSync(path.resolve(__dirname, '../../index.css'), 'utf8');
+
+function token(selector: ':root' | '.dark', name: string): string {
+  const block = new RegExp(`^\\${selector} \\{([^}]*)\\}`, 'm').exec(CSS)?.[1];
+  const value = new RegExp(`--${name}:\\s*(#[0-9a-f]+);`, 'i').exec(block ?? '')?.[1];
+  if (!value) throw new Error(`Token --${name} in ${selector} nicht gefunden`);
+  return value;
+}
+
+function paletteColor(classes: string[], pattern: RegExp): string | undefined {
+  const match = classes.map((cls) => pattern.exec(cls)).find(Boolean);
+  if (!match) return undefined;
+  const hex = PALETTE[match[1]];
+  if (!hex) throw new Error(`Farbe ${match[1]} fehlt in der Tabelle`);
+  return hex;
+}
+
+describe('RoleBadge: Kontrast der Schrift', () => {
+  const ROLE_CASES = ['Manager', 'Musiker', 'Crew', 'Tontechnik'].flatMap((role) => [
+    { role, mode: 'hell', selector: ':root' as const },
+    { role, mode: 'dunkel', selector: '.dark' as const },
+  ]);
+
+  it.each(ROLE_CASES)('$role, $mode: mindestens 4,5:1', ({ role, selector }) => {
+    render(<RoleBadge role={role} />);
+    const classes = screen.getByText(role).className.split(/\s+/);
+    const light = paletteColor(classes, /^text-([a-z]+-\d+)$/);
+    const dark = paletteColor(classes, /^dark:text-([a-z]+-\d+)$/);
+    const text = selector === '.dark' ? (dark ?? light) : light;
+    const tone = paletteColor(classes, /^bg-([a-z]+-\d+)\/20$/);
+
+    const card = token(selector, 'card');
+    const hoveredRow = composite(token(selector, 'muted'), 0.5, token(selector, 'background'));
+    for (const surface of [card, hoveredRow]) {
+      expect(contrastRatio(text!, composite(tone!, 0.2, surface))).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('beim Überfahren erscheint ein Ring, die Schrift wird nicht abgeschwächt', () => {
+    // `role` ist hier eine Prop der Komponente, ein Literal hielte die a11y-Regel für ARIA.
+    const crew = 'Crew';
+    render(<RoleBadge role={crew} onClick={() => {}} />);
+    const badge = screen.getByRole('button', { name: 'Crew' });
+
+    expect(badge.className).not.toMatch(/(^|[\s:])opacity-/);
+    expect(badge).toHaveClass('hover:ring-1', 'hover:ring-current');
+  });
+});
+
+describe('MembersTable: Leerhinweis', () => {
+  it('der Untertext ist nicht abgeschwächt', () => {
+    setup([]);
+
+    expect(screen.getByText(/um das erste Mitglied anzulegen/).className).not.toMatch(
+      /(^|[\s:])opacity-/,
+    );
   });
 });

@@ -131,7 +131,7 @@ export function MembersTable({
             <tr>
               <td colSpan={5} className="px-4 py-12 text-center text-muted-foreground">
                 <p>Keine Mitglieder gefunden</p>
-                <p className="text-xs mt-1 opacity-70">
+                <p className="text-xs mt-1">
                   Klicke &ldquo;Mitglied hinzufügen&rdquo; um das erste Mitglied anzulegen.
                 </p>
               </td>
