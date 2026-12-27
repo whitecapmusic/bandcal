@@ -199,6 +199,11 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       setLoadFailed(false);
       setBlockers(blockerList);
       setAllBlockers(allBlockerList);
+      // Ein offenes Popup folgt den neuen Daten und schließt, wenn seine Sperre weg ist.
+      // Der Bearbeitungsdialog bleibt, er hält seine eigene Kopie.
+      const byId = new Map(allBlockerList.map((b) => [b.id, b]));
+      setPopupBlocker((prev) => (prev ? (byId.get(prev.id) ?? null) : null));
+      setPopupSiblings((prev) => prev.flatMap((b) => byId.get(b.id) ?? []));
       setBandEvents(eventList);
       setMembers(memberList);
       setMemberColorMap(colorMap);

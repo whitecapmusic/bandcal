@@ -658,3 +658,64 @@ describe('Sperrtermine: reine Mausbedienung springt nirgendwohin (D-14)', () => 
     await expectFocus(headerButton);
   });
 });
+
+describe('Sperrtermine: offenes Popup beim Neuladen nach einem Sync (D-22)', () => {
+  /** Popup per Tastatur auf Annas 20. Juni. */
+  async function openByKeyboard() {
+    const u = await renderMatrix();
+    await pressOn(u, cell('Anna', 20));
+    await expectFocusInside('Zahnarzt');
+    return u;
+  }
+
+  it('closes it when the sync removed the blocker, focus on the cell', async () => {
+    await openByKeyboard();
+
+    await runSync([URLAUB]);
+
+    expect(queryPopup()).toBeNull();
+    expect(document.activeElement).toBe(cell('Anna', 20));
+  });
+
+  it('focuses the header button when the cell is gone as well', async () => {
+    backend.blockers = [ZAHNARZT];
+    await openByKeyboard();
+
+    await runSync([]);
+
+    expect(queryPopup()).toBeNull();
+    expect(screen.getByText(/Noch keine Sperrtermine/)).toBeInTheDocument();
+    expect(document.activeElement).toBe(headerButton());
+  });
+
+  it('shows the new data of a blocker that still exists and keeps the focus', async () => {
+    const u = await openByKeyboard();
+
+    await runSync([{ ...ZAHNARZT, title: 'Kieferorthopäde' }, URLAUB]);
+
+    expect(popup('Kieferorthopäde')).toContainElement(document.activeElement as HTMLElement);
+    await u.keyboard('{Escape}');
+    await expectFocus(() => cell('Anna', 20));
+  });
+
+  it('drops a sibling that the sync removed', async () => {
+    backend.blockers = [ZAHNARZT, PROBE];
+    await openByKeyboard();
+    expect(screen.getByRole('status')).toHaveTextContent('Sperre 1 von 2');
+
+    await runSync([ZAHNARZT]);
+
+    expect(popup('Zahnarzt')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Nächste Sperre' })).toBeNull();
+  });
+
+  it('leaves an open edit dialog alone', async () => {
+    const u = await openByKeyboard();
+    await pressOn(u, within(popup('Zahnarzt')).getByRole('button', { name: 'Bearbeiten' }));
+    await screen.findByRole('dialog', { name: 'Blocker bearbeiten' });
+
+    await runSync([URLAUB]);
+
+    expect(screen.getByRole('dialog', { name: 'Blocker bearbeiten' })).toBeInTheDocument();
+  });
+});
