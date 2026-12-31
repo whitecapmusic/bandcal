@@ -2179,6 +2179,73 @@ mod tests {
         }
     }
 
+    /// Zahl der SQL-Literale und die Zeilen derer, die zwischen zwei Zeichen
+    /// mehr als ein Leerzeichen enthalten (D-34).
+    fn sql_space_runs(source: &str) -> (usize, Vec<usize>) {
+        const VERBS: [&str; 6] = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "PRAGMA"];
+        let sql: Vec<_> = log_scan::literals(source)
+            .into_iter()
+            .filter(|literal| {
+                let first = literal.text.split_whitespace().next();
+                first.is_some_and(|word| VERBS.contains(&word))
+            })
+            .collect();
+        let runs = sql
+            .iter()
+            .filter(|literal| {
+                let text = &literal.text;
+                text.match_indices("  ").any(|(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at..].trim_start_matches(' ').chars().next();
+                    [before, after]
+                        .iter()
+                        .all(|c| c.is_some_and(|c| !c.is_whitespace()))
+                })
+            })
+            .map(|literal| literal.line)
+            .collect();
+        (sql.len(), runs)
+    }
+
+    #[test]
+    fn sql_literals_flags_artificial_source() {
+        let run = "fn a() { q(\"SELECT a  FROM b\"); }";
+        assert_eq!(sql_space_runs(run), (1, vec![1]));
+        let continued = "fn a() {\n    q(\"SELECT a \\\n           FROM b\");\n}";
+        assert_eq!(sql_space_runs(continued), (1, vec![]));
+        let indented = "fn a() {\n    q(r#\"\n        SELECT a\n        FROM b\n    \"#);\n}";
+        assert_eq!(sql_space_runs(indented), (1, vec![]));
+        let xml = "fn a() { q(\"<d:prop>    <d:getetag/></d:prop>\"); }";
+        assert_eq!(sql_space_runs(xml), (0, vec![]));
+    }
+
+    #[test]
+    fn sql_literals_without_space_runs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        files.sort();
+
+        let mut checked = 0;
+        let mut found = Vec::new();
+        for path in &files {
+            let file = path
+                .strip_prefix(&root)
+                .expect("unter src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = fs::read_to_string(path).expect("Quelltext");
+            let (count, runs) = sql_space_runs(&source);
+            checked += count;
+            found.extend(runs.into_iter().map(|line| format!("{file}:{line}")));
+        }
+
+        // Fällt der Scanner aus, soll das auffallen.
+        assert!(files.len() >= 30, "nur {} Dateien gelesen", files.len());
+        assert!(checked >= 250, "nur {checked} SQL-Literale gefunden");
+        assert!(found.is_empty(), "Leerzeichenläufe in SQL: {found:?}");
+    }
+
     #[test]
     fn sec08_paths_hide_the_profile() {
         let home = dirs_home();

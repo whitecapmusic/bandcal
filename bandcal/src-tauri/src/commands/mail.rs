@@ -489,7 +489,8 @@ pub(crate) async fn recipient_had_request(
     member_id: i64,
 ) -> std::result::Result<bool, sqlx::Error> {
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM event_send_log          WHERE event_id = ? AND member_id = ? AND method = 'REQUEST' AND status = 'sent'",
+        "SELECT COUNT(*) FROM event_send_log \
+         WHERE event_id = ? AND member_id = ? AND method = 'REQUEST' AND status = 'sent'",
     )
     .bind(event_id)
     .bind(member_id)
