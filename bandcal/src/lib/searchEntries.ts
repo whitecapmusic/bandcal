@@ -44,6 +44,23 @@ const fold = (value: string) => value.normalize('NFC').toLocaleLowerCase('de-DE'
 
 const dayText = (date: Date) => format(date, 'dd.MM.yyyy');
 
+/** Tag und Monat, mit oder ohne Jahr. */
+const DATE_WORD = /^(\d{1,2})\.(\d{1,2})(?=\.\d{0,4}$|$)/;
+
+/**
+ * Ein Datumswort gilt auch ohne führende Nullen („1.7.2099“) und beginnt nie
+ * mitten in einer Zahl, sonst fände „1.07.“ auch den 11.07.
+ */
+function contains(text: string, word: string): boolean {
+  if (!DATE_WORD.test(word)) return text.includes(word);
+  const padded = word.replace(
+    DATE_WORD,
+    (_, day: string, month: string) => `${day.padStart(2, '0')}.${month.padStart(2, '0')}`,
+  );
+  // Ein Datumswort besteht nur aus Ziffern und Punkten.
+  return [word, padded].some((w) => new RegExp(`(?<!\\d)${w.split('.').join('\\.')}`).test(text));
+}
+
 function readDate(iso: string): Date | null {
   try {
     return parseLocalISO(iso);
@@ -131,7 +148,7 @@ export function searchEntries({ query, events, blockers, members, now }: SearchI
   ];
 
   const matches = candidates
-    .filter((c) => words.every((word) => c.text.includes(word)))
+    .filter((c) => words.every((word) => contains(c.text, word)))
     .sort(compare);
   return { hits: matches.slice(0, MAX_HITS).map((c) => c.hit), total: matches.length };
 }

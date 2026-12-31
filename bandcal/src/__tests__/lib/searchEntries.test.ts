@@ -115,6 +115,19 @@ describe('searchEntries', () => {
     expect(ids(search('14.02.2027', events))).toEqual(['event-1']);
   });
 
+  it('findet den Tag auch ohne führende Nullen', () => {
+    const on = (day: string) => ({
+      start_at: `${day}T20:00:00.000Z`,
+      end_at: `${day}T23:00:00.000Z`,
+    });
+    const events = [event(1, on('2099-07-01')), event(2, on('2099-07-11'))];
+    for (const query of ['1.7.2099', '1.07.2099', '01.7.2099', '1.7.']) {
+      expect(ids(search(query, events)), query).toEqual(['event-1']);
+    }
+    const version = [event(3, { title: 'Fassung 1.7' })];
+    expect(ids(search('1.7', version))).toEqual(['event-3']);
+  });
+
   it('findet einen mehrtägigen Eintrag auch über einen Tag in der Mitte', () => {
     const blockers = [
       blocker(3, { start_at: '2027-02-10T00:00:00.000Z', end_at: '2027-02-20T23:59:59.000Z' }),

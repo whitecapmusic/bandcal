@@ -450,3 +450,113 @@ describe('Treffer öffnen', () => {
     expect(router.state.location.pathname).toBe('/events');
   });
 });
+
+/**
+ * Stellt die Schließ-Animation nach: Radix-Presence hält den Inhalt gemountet,
+ * solange sich `animationName` mit `data-state` ändert und kein `animationend` kommt.
+ */
+function animateExit() {
+  let running = true;
+  const real = window.getComputedStyle.bind(window);
+  const spy = vi.spyOn(window, 'getComputedStyle').mockImplementation((element, pseudo) => {
+    return new Proxy(real(element, pseudo), {
+      get(style, property) {
+        if (property === 'animationName') {
+          if (!running) return 'none';
+          return element.getAttribute('data-state') === 'closed' ? 'exit' : 'enter';
+        }
+        const value: unknown = Reflect.get(style, property);
+        return typeof value === 'function' ? (value.bind(style) as unknown) : value;
+      },
+    });
+  });
+  return {
+    /** Ab jetzt hängt ein Schließen den Inhalt sofort aus. */
+    stop: () => {
+      running = false;
+    },
+    restore: () => spy.mockRestore(),
+  };
+}
+
+describe('Wiederöffnen während der Schließ-Animation', () => {
+  let exit: ReturnType<typeof animateExit>;
+  beforeEach(() => {
+    exit = animateExit();
+  });
+  afterEach(() => exit.restore());
+
+  /** Wartet nach dem Schließen und belegt: zu, aber noch gemountet. */
+  async function expectClosing(dialog: HTMLElement) {
+    await settle();
+    expect(dialog).toBeInTheDocument();
+    expect(dialog).toHaveAttribute('data-state', 'closed');
+  }
+
+  function reopen(dialog: HTMLElement) {
+    press('f', { ctrlKey: true });
+    expect(searchDialog()).toBe(dialog);
+    expect(dialog).toHaveAttribute('data-state', 'open');
+  }
+
+  it('verwirft den gewählten Treffer: Das nächste Esc springt nicht', async () => {
+    const router = renderShell();
+    const field = await screen.findByLabelText('Seitenfeld');
+    field.focus();
+    await openAndSearch('sommer');
+    const dialog = searchDialog()!;
+    press('Enter');
+    await expectClosing(dialog);
+    reopen(dialog);
+    exit.stop();
+    press('Escape');
+    await waitFor(() => expect(searchDialog()).toBeNull());
+    await settle();
+    expect(jumps).toEqual([]);
+    expect(router.state.location.pathname).toBe('/');
+    expect(field).toHaveFocus();
+  });
+
+  it('beginnt mit leerer Eingabe, neuen Daten und dem Fokus im Feld', async () => {
+    renderShell();
+    await screen.findByLabelText('Seitenfeld');
+    await openAndSearch('fest');
+    const dialog = searchDialog()!;
+    const close = screen.getByRole('button', { name: 'Schließen' });
+    close.focus();
+    fireEvent.click(close);
+    await expectClosing(dialog);
+    mockListEvents.mockResolvedValue([event(9, 'Neues Fest', '2099-01-01')]);
+    reopen(dialog);
+    expect(searchField()).toHaveValue('');
+    expect(searchField()).toHaveFocus();
+    await waitFor(() => expect(screen.queryByText('Wird geladen')).toBeNull());
+    type('neues');
+    expect(options()).toHaveLength(1);
+  });
+
+  it('verwirft eine Ladung aus dem vorigen Öffnen', async () => {
+    let finishOld: (events: BandEvent[]) => void = () => {};
+    mockListEvents.mockReturnValueOnce(
+      new Promise<BandEvent[]>((resolve) => {
+        finishOld = resolve;
+      }),
+    );
+    renderShell();
+    await screen.findByLabelText('Seitenfeld');
+    press('f', { ctrlKey: true });
+    const dialog = searchDialog()!;
+    press('Escape');
+    await expectClosing(dialog);
+    reopen(dialog);
+    await waitFor(() => expect(screen.queryByText('Wird geladen')).toBeNull());
+    await act(async () => {
+      finishOld([event(9, 'Veraltetes Fest', '2099-01-01')]);
+      await Promise.resolve();
+    });
+    await settle();
+    type('fest');
+    expect(screen.queryByText('Veraltetes Fest')).toBeNull();
+    expect(screen.getByText('Sommerfest')).toBeInTheDocument();
+  });
+});

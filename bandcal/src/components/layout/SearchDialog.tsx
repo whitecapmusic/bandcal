@@ -30,17 +30,38 @@ const hitKey = (hit: SearchHit) => `${hit.kind}-${hit.id}`;
 const optionId = (key: string) => `search-option-${key}`;
 
 interface SearchPanelProps {
+  open: boolean;
   inputRef: RefObject<HTMLInputElement | null>;
   onPick: (hit: SearchHit) => void;
 }
 
-/** Lebt nur, solange die Suche offen ist: Jedes Öffnen lädt frisch. */
-function SearchPanel({ inputRef, onPick }: SearchPanelProps) {
+/**
+ * Jedes Öffnen beginnt frisch. Wird während der Schließ-Animation erneut geöffnet,
+ * bleibt die Komponente gemountet und setzt ihren Zustand selbst zurück.
+ */
+function SearchPanel({ open, inputRef, onPick }: SearchPanelProps) {
   const isEventHidden = useEventHidden();
   const [data, setData] = useState<SearchData | 'loading' | 'failed'>('loading');
   const [attempt, setAttempt] = useState(0);
   const [query, setQuery] = useState('');
   const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [wasOpen, setWasOpen] = useState(open);
+  const [reopened, setReopened] = useState(0);
+
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) {
+      setReopened((n) => n + 1);
+      setData('loading');
+      setQuery('');
+      setActiveKey(null);
+    }
+  }
+
+  // Beim ersten Öffnen setzt `onOpenAutoFocus` den Fokus, danach läuft es nicht mehr.
+  useEffect(() => {
+    if (reopened > 0) inputRef.current?.focus();
+  }, [reopened, inputRef]);
 
   useEffect(() => {
     let alive = true;
@@ -56,7 +77,7 @@ function SearchPanel({ inputRef, onPick }: SearchPanelProps) {
     return () => {
       alive = false;
     };
-  }, [attempt]);
+  }, [attempt, reopened]);
 
   const ready = typeof data === 'object' ? data : null;
   const { hits, total } = useMemo(() => {
@@ -190,6 +211,12 @@ export function SearchDialog({ open, onOpenChange }: SearchDialogProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const picked = useRef<SearchHit | null>(null);
 
+  // Ein Treffer aus dem vorigen Öffnen verfällt: Wird während der Schließ-Animation
+  // erneut geöffnet, lief `onCloseAutoFocus` nie.
+  useEffect(() => {
+    if (open) picked.current = null;
+  }, [open]);
+
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -239,6 +266,7 @@ export function SearchDialog({ open, onOpenChange }: SearchDialogProps) {
             </Dialog.Close>
           </div>
           <SearchPanel
+            open={open}
             inputRef={inputRef}
             onPick={(hit) => {
               picked.current = hit;
