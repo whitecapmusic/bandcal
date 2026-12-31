@@ -6,6 +6,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { api, type Settings, type CalendarInfo } from '@/lib/api';
 import { parseLocalISO } from '@/lib/dates';
 import { useSettings } from '@/hooks/useSettings';
+import { runAfterPendingDeletes } from '@/lib/pendingDeletes';
 import { settingsPatchFor } from '@/lib/settingsPatch';
 import {
   freeHost,
@@ -232,7 +233,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     const own = field === 'url' && !(host && untrustedSnapshot('caldav').has(host));
     if (own) ownCaldavSaves.add(value);
     try {
-      await api.updateSetting(key, value);
+      // G4: Server und Benutzername wechseln das Konto.
+      await runAfterPendingDeletes('abort', () => api.updateSetting(key, value));
     } catch (err) {
       if (own) ownCaldavSaves.delete(value);
       throw err;
@@ -280,7 +282,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     setSelectedCalendar(null);
 
     try {
-      const result = await api.testCaldavConnection(caldavUrl, username, pw, serverConfirmed);
+      const result = await runAfterPendingDeletes('abort', () =>
+        api.testCaldavConnection(caldavUrl, username, pw, serverConfirmed),
+      );
       // Der Test hat diese Zugangsdaten gespeichert und das Ziel bestätigt.
       markSaved('url', caldavUrl, loads);
       markSaved('username', username, loads);
@@ -309,7 +313,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
     setIsConnecting(true);
     try {
-      const response = await api.selectCaldavCalendar(cal.href, cal.displayName);
+      const response = await runAfterPendingDeletes('abort', () =>
+        api.selectCaldavCalendar(cal.href, cal.displayName),
+      );
       applyLocalSettingsPatch({ caldav_connected: 1, caldav_calendar_name: cal.displayName });
       if (response.syncWarning) {
         // BE-ERR-01 / D-07 (Phase 15): kein roter Fehler -- Auswahl OK. Der erste
@@ -335,7 +341,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   async function handleDisconnect() {
     setIsDisconnecting(true);
     try {
-      const { remaining } = await api.disconnectCaldav();
+      const { remaining } = await runAfterPendingDeletes('abort', () => api.disconnectCaldav());
       applyLocalSettingsPatch({
         caldav_connected: 0,
         caldav_calendar_name: '',
@@ -449,7 +455,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
     setIsConnectingBlocker(true);
     try {
-      const { remaining } = await api.selectCaldavBlockerCalendar(cal.href, cal.displayName);
+      const { remaining } = await runAfterPendingDeletes('abort', () =>
+        api.selectCaldavBlockerCalendar(cal.href, cal.displayName),
+      );
       const title = `Sperrtermin-Kalender "${cal.displayName}" verbunden`;
       if (remaining > 0) {
         toast.warning(title, { description: remainingText(remaining), duration: Infinity });
@@ -472,7 +480,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   async function handlePushEvents() {
     setIsPushingEvents(true);
     try {
-      const result = await api.pushEventsToCaldav();
+      const result = await runAfterPendingDeletes('proceed', () => api.pushEventsToCaldav());
       if (result.errors.length > 0) {
         toast.warning(
           `${result.pushed} Events gepusht, ${result.errors.length} Fehler:\n${result.errors.join('\n')}`,
@@ -496,7 +504,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   async function handlePushBlockers() {
     setIsPushingBlockers(true);
     try {
-      const result = await api.pushBlockersToCaldav();
+      const result = await runAfterPendingDeletes('proceed', () => api.pushBlockersToCaldav());
       if (result.errors.length > 0) {
         toast.warning(
           `${result.pushed} Sperrtermine gepusht, ${result.errors.length} Fehler:\n${result.errors.join('\n')}`,
