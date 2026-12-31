@@ -26,7 +26,7 @@ interface SyncState {
   caldavSyncError: string | null;
   /** SYNC-01/D-13: alleiniger Voll-Sync-Einstieg -- ersetzt die vormals getrennten
    *  Trigger-Funktionen fuer Nur-Sync und Sync-mit-Mailversand.
-   *  notify=false: nur synchronisieren (Header "Nur synchronisieren", Ctrl+S, Sperrtermine-
+   *  notify=false: nur synchronisieren (Header "Nur synchronisieren", Strg+S, Sperrtermine-
    *  Button, Auto-Start). notify=true: zusaetzlich E-Mails versenden (Header-Dialog). */
   triggerFullSync: (notify: boolean) => Promise<void>;
   triggerMemberSync: (memberId: number) => Promise<void>;
@@ -262,8 +262,17 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     try {
       // D-04: Ausstehende Löschungen zuerst, sonst sieht der Sync (und der
       // Mailversand) einen Termin, den der Nutzer schon gelöscht hat.
-      await flushPendingDeletes();
+      const { failed, unreadable } = await flushPendingDeletes();
       if (stopIfCancelled()) return;
+      // D-36: Nach einer gescheiterten Löschung geht keine E-Mail raus. Ohne Versand
+      // läuft der Sync weiter, auch der Autostart.
+      if (notify && failed + unreadable > 0) {
+        toast.error(
+          'Nicht synchronisiert: Ein gelöschter Termin konnte nicht entfernt werden. Es wurde keine E-Mail verschickt.',
+          { id: 'sync', duration: Infinity },
+        );
+        return;
+      }
 
       // D-06/UI-SPEC S5: einmaliger Hinweis, solange der Re-Push nach dem Update
       // aussteht (Backend-Flag `repush_pending`, erst von einem vollstaendigen

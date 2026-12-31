@@ -17,6 +17,25 @@ import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { EventSendStatus, FullSyncResult, SyncResult } from '@/lib/api';
 
 const LS_KEY = 'bandcal-last-sync-at';
+const DB_PATH = 'C:\\Band\\bandcal.sqlite';
+const DB_INFO = { path: DB_PATH, isNetwork: false, isCustom: false };
+
+/** Merker eines früheren Laufs für `mockEvent`. */
+function seedMarker() {
+  localStorage.setItem(
+    'bandcal-pending-deletes',
+    JSON.stringify([
+      {
+        dbPath: DB_PATH,
+        id: mockEvent.id,
+        uid: mockEvent.uid,
+        title: mockEvent.title,
+        sequence: mockEvent.sequence,
+        updatedAt: mockEvent.updated_at,
+      },
+    ]),
+  );
+}
 
 const { ipc, mockToast } = vi.hoisted(() => ({
   ipc: {
@@ -25,6 +44,7 @@ const { ipc, mockToast } = vi.hoisted(() => ({
     sync_single_member_feed: vi.fn(),
     cancel_sync: vi.fn(),
     delete_event: vi.fn(),
+    get_db_path: vi.fn(),
     get_event_send_status: vi.fn(),
     get_event_members: vi.fn(),
     update_event_status: vi.fn(),
@@ -173,6 +193,7 @@ beforeEach(() => {
   ipc.sync_single_member_feed.mockResolvedValue(MEMBER_SYNC_OK);
   ipc.cancel_sync.mockResolvedValue(undefined);
   ipc.delete_event.mockResolvedValue(undefined);
+  ipc.get_db_path.mockResolvedValue(DB_INFO);
   ipc.get_event_send_status.mockResolvedValue(NEVER_INVITED);
   ipc.get_event_members.mockResolvedValue([]);
   ipc.update_event_status.mockResolvedValue(undefined);
@@ -304,6 +325,21 @@ describe('Rückgängig beim Löschen: Naht zwischen Dialog und Sync', () => {
   });
 });
 
+describe('Rückgängig beim Löschen: abgelehnter Voll-Sync', () => {
+  it('löscht sofort, wenn nach einem erfolgreichen Sync der nächste abgelehnt wird', async () => {
+    const seam = await renderSeam();
+    ipc.full_sync.mockRejectedValueOnce('Es läuft bereits ein Sync — bitte warten oder abbrechen');
+    await act(async () => {
+      await seam.result.current.sync.triggerFullSync(false);
+    });
+
+    await deleteEventInDialog(seam);
+
+    expect(ipc.delete_event).toHaveBeenCalledTimes(1);
+    expect(undoToasts()).toBe(0);
+  });
+});
+
 describe('Rückgängig beim Löschen: „Abbrechen“ während des Wartens', () => {
   type Trigger = (seam: Seam) => Promise<void>;
   const paths: { name: string; command: 'full_sync' | 'sync_single_member_feed'; run: Trigger }[] =
@@ -395,6 +431,48 @@ describe('Rückgängig beim Löschen: „Abbrechen“ während des Wartens', () 
       await seam.result.current.sync.triggerFullSync(true);
     });
     expect(ipc.full_sync).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('Merker eines früheren Laufs: Naht zum Autostart', () => {
+  it('löscht vor full_sync, auch wenn get_db_path verspätet antwortet', async () => {
+    seedMarker();
+    const path = deferred<typeof DB_INFO>();
+    ipc.get_db_path.mockReturnValueOnce(path.promise);
+    renderHook(() => useSyncState(), { wrapper: SyncProvider });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(ipc.full_sync).not.toHaveBeenCalled();
+
+    await act(async () => {
+      path.resolve(DB_INFO);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(ipc.full_sync).toHaveBeenCalledTimes(1));
+    expect(ipc.delete_event).toHaveBeenCalledTimes(1);
+    expect(ipc.delete_event.mock.invocationCallOrder[0]).toBeLessThan(
+      ipc.full_sync.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('„Abbrechen“ während des Wartens auf den Pfad verhindert full_sync', async () => {
+    seedMarker();
+    const path = deferred<typeof DB_INFO>();
+    ipc.get_db_path.mockReturnValueOnce(path.promise);
+    const { result } = renderHook(() => useSyncState(), { wrapper: SyncProvider });
+    await waitFor(() => expect(ipc.get_db_path).toHaveBeenCalledTimes(1));
+
+    act(() => result.current.cancel());
+    await act(async () => {
+      path.resolve(DB_INFO);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(result.current.isSyncing).toBe(false));
+
+    expect(ipc.full_sync).not.toHaveBeenCalled();
+    expect(ipc.delete_event).toHaveBeenCalledTimes(1);
+    expect(lastSyncToast()).toEqual(['info', 'Sync abgebrochen']);
   });
 });
 
