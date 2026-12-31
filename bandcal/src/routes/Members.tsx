@@ -7,8 +7,11 @@ import { MemberModal } from '@/components/members/MemberModal';
 import { MemberDetailPanel } from '@/components/members/MemberDetailPanel';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
 import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { LoadError } from '@/components/LoadError';
+import { EmptyState } from '@/components/EmptyState';
+import { ListSkeleton } from '@/components/ListSkeleton';
 
 type RoleFilter = 'Alle' | 'Manager' | 'Musiker' | 'Crew';
 type SortCol = 'name' | 'role' | 'instrument' | 'email';
@@ -33,12 +36,17 @@ export default function Members() {
 
   // Fokus-Ziel, wenn der eigentliche Öffner oder alle Zeilen weg sind (D-22).
   const addButtonRef = useRef<HTMLButtonElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
 
   // Nur die neueste Antwort schreibt in den State.
   const loadSeqRef = useRef(0);
   const [loadFailed, setLoadFailed] = useState(false);
-  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
+  // Bis zum ersten Erfolg ist „leer“ nicht bekannt, so lange steht das Skelett (D-19).
+  const [hasLoaded, setHasLoaded] = useState(false);
   const hasLoadedRef = useRef(false);
+  // Ein gefüllter Stand bleibt bei Fehlern stehen, dann genügt der Toast. Ein leerer
+  // Stand zeigt stattdessen den Ladefehler (D-22).
+  const loadedCountRef = useRef(0);
 
   const loadMembers = useCallback(async (): Promise<Member[]> => {
     const myId = ++loadSeqRef.current;
@@ -46,6 +54,8 @@ export default function Members() {
       const list = await api.listMembers();
       if (myId === loadSeqRef.current) {
         hasLoadedRef.current = true;
+        loadedCountRef.current = list.length;
+        setHasLoaded(true);
         setLoadFailed(false);
         setMembers(list);
       }
@@ -58,7 +68,8 @@ export default function Members() {
           try {
             feedsMap[m.id] = await api.listMemberFeeds(m.id);
           } catch (err) {
-            showApiError(err, `Feeds für ${m.name} konnten nicht geladen werden`);
+            // Ohne Namen: Gleiche Fehler fallen zu einer Meldung zusammen (D-23).
+            showApiError(err, 'Feeds konnten nicht geladen werden', { id: loadErrorId(err) });
             failed.push(m.id);
           }
         }),
@@ -73,8 +84,9 @@ export default function Members() {
       // Return the fresh list so callers can derive authoritative state from it.
       return list;
     } catch (err) {
-      if (myId === loadSeqRef.current && !hasLoadedRef.current) setLoadFailed(true);
-      showApiError(err, 'Mitglieder konnten nicht geladen werden');
+      const nothingToShow = !hasLoadedRef.current || loadedCountRef.current === 0;
+      if (myId === loadSeqRef.current && nothingToShow) setLoadFailed(true);
+      showApiError(err, 'Mitglieder konnten nicht geladen werden', { id: loadErrorId(err) });
       // Callers always receive an array. Return [] on failure (not the current
       // `members` state) to keep loadMembers' identity stable — otherwise it would
       // re-trigger the useEffect that depends on it.
@@ -131,6 +143,13 @@ export default function Members() {
     setModalOpen(true);
   }
 
+  // „Erstes Mitglied anlegen“ verschwindet mit dem ersten Mitglied. Darum ist schon beim
+  // Öffnen „Mitglied hinzufügen“ das Ziel, an das der Dialog den Fokus zurückgibt.
+  function handleAddFirst() {
+    addButtonRef.current?.focus();
+    handleAddNew();
+  }
+
   async function handleToggleActive(member: Member) {
     try {
       await api.toggleMemberActive(member.id, member.active === 0);
@@ -170,6 +189,13 @@ export default function Members() {
 
   function handleRoleFilter(role: string) {
     setRoleFilter(role as RoleFilter);
+  }
+
+  function handleResetFilters() {
+    setSearch('');
+    setRoleFilter('Alle');
+    // Der Knopf verschwindet mit der leeren Zeile.
+    searchRef.current?.focus();
   }
 
   function handleModalOpenChange(open: boolean) {
@@ -213,6 +239,7 @@ export default function Members() {
             className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
           />
           <input
+            ref={searchRef}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Suchen..."
@@ -246,6 +273,14 @@ export default function Members() {
           message="Mitglieder konnten nicht geladen werden."
           onRetry={() => void reloadKeepingFocus(loadMembers, () => addButtonRef.current)}
         />
+      ) : !hasLoaded ? (
+        <ListSkeleton label="Mitglieder werden geladen" />
+      ) : members.length === 0 ? (
+        <EmptyState
+          title="Noch keine Mitglieder"
+          actionLabel="Erstes Mitglied anlegen"
+          onAction={handleAddFirst}
+        />
       ) : (
         <MembersTable
           members={filtered}
@@ -259,6 +294,7 @@ export default function Members() {
           onNoRowLeft={() => addButtonRef.current?.focus()}
           onRowClick={handleRowClick}
           onRoleFilter={handleRoleFilter}
+          onResetFilters={handleResetFilters}
         />
       )}
 

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
 
 // Mock sonner toast
 const mockToastError = vi.fn();
@@ -71,5 +72,48 @@ describe('showApiError', () => {
       expect.any(String),
       expect.objectContaining({ duration: 10000 }),
     );
+  });
+});
+
+describe('showApiError mit id (D-23)', () => {
+  beforeEach(() => {
+    mockToastError.mockClear();
+    mockToastCustom.mockClear();
+  });
+
+  it('gibt die id an toast.error', () => {
+    showApiError('kaputt', undefined, { id: 'x' });
+
+    expect(mockToastError).toHaveBeenCalledWith('kaputt', { duration: 10000, id: 'x' });
+  });
+
+  it('gibt die id an toast.custom', () => {
+    showApiError('SMTP: Connection refused', 'E-Mail senden', { id: 'x' });
+
+    expect(mockToastCustom).toHaveBeenCalledWith(expect.any(Function), {
+      duration: 10000,
+      id: 'x',
+    });
+  });
+
+  it('ohne Option bleiben die Optionen unverändert', () => {
+    showApiError('kaputt');
+    showApiError('SMTP: Connection refused', 'E-Mail senden');
+
+    // toStrictEqual: auch kein `id: undefined`.
+    expect(mockToastError.mock.calls[0][1]).toStrictEqual({ duration: 10000 });
+    expect(mockToastCustom.mock.calls[0][1]).toStrictEqual({ duration: 10000 });
+  });
+});
+
+describe('loadErrorId (D-23)', () => {
+  it('gleiche Eingabe ergibt gleiche id', () => {
+    expect(loadErrorId('kaputt')).toBe('load:kaputt');
+    expect(loadErrorId(new Error('kaputt'))).toBe(loadErrorId(new Error('kaputt')));
+  });
+
+  it('verschiedene Fehlertexte ergeben verschiedene ids', () => {
+    expect(loadErrorId('kaputt')).not.toBe(loadErrorId('anders'));
+    expect(loadErrorId(new Error('kaputt'))).not.toBe(loadErrorId('anders'));
   });
 });

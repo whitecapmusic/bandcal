@@ -38,6 +38,7 @@ function setup(members: Member[] = THREE, feeds: Record<number, MemberFeed[]> = 
     onDelete: vi.fn(),
     onRowClick: vi.fn(),
     onRoleFilter: vi.fn(),
+    onResetFilters: vi.fn(),
   };
   const ui = (list: Member[]) => (
     <>
@@ -279,6 +280,7 @@ function feedState(feeds: MemberFeed[]) {
       onDelete={() => {}}
       onRowClick={() => {}}
       onRoleFilter={() => {}}
+      onResetFilters={() => {}}
     />,
   );
   const name = nameButton(BEN);
@@ -391,11 +393,13 @@ describe('RoleBadge: Kontrast der Schrift', () => {
 });
 
 describe('MembersTable: Leerhinweis', () => {
-  it('der Untertext ist nicht abgeschwächt', () => {
-    setup([]);
+  it('leere Liste heißt „gefiltert“: Text ohne Abschwächung und „Filter zurücksetzen“', async () => {
+    const { user, onResetFilters } = setup([]);
 
-    expect(screen.getByText(/um das erste Mitglied anzulegen/).className).not.toMatch(
+    expect(screen.getByText('Keine Mitglieder für diese Filter').className).not.toMatch(
       /(^|[\s:])opacity-/,
     );
+    await user.click(screen.getByRole('button', { name: 'Filter zurücksetzen' }));
+    expect(onResetFilters).toHaveBeenCalledTimes(1);
   });
 });
