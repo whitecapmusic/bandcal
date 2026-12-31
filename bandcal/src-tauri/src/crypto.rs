@@ -62,7 +62,7 @@ pub fn encrypt_secret(plaintext: &str) -> Result<String, String> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|e| format!("DPAPI-Verschluesselung fehlgeschlagen: {}", e))?;
+        .map_err(|e| format!("DPAPI-Verschlüsselung fehlgeschlagen: {}", e))?;
 
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         // Pitfall 3 (windows-rs Issue #2787): Rueckgabewert von LocalFree ist in

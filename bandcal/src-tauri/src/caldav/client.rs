@@ -181,7 +181,7 @@ impl std::fmt::Display for CaldavError {
             CaldavError::Unauthorized => {
                 write!(
                     f,
-                    "App-Passwort ungueltig -- bitte in Einstellungen aktualisieren"
+                    "App-Passwort ungültig -- bitte in Einstellungen aktualisieren"
                 )
             }
             CaldavError::ForeignAddress(s) | CaldavError::Other(s) => write!(f, "{}", s),
@@ -795,7 +795,7 @@ pub fn resolve_url(base_url: &str, path: &str) -> Result<String, String> {
         };
     }
 
-    let invalid_base = || format!("Ungueltige CalDAV-URL: {}", base_url);
+    let invalid_base = || format!("Ungültige CalDAV-URL: {}", base_url);
     // e.g., "https://caldav.icloud.com/foo" → "https://caldav.icloud.com"
     let authority_start = base_url.find("://").ok_or_else(invalid_base)? + 3;
     let authority_len = base_url[authority_start..]
@@ -881,7 +881,7 @@ fn registrable_domain(host: &str) -> String {
 /// (caldav.icloud.com) differs from the calendar-home host (pNN-caldav.icloud.com)
 /// but shares the `icloud.com` registrable domain.
 pub(crate) fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(), String> {
-    let no_host = || format!("Discovery-Ziel hat keinen gueltigen Host: {}", candidate);
+    let no_host = || format!("Discovery-Ziel hat keinen gültigen Host: {}", candidate);
     let parsed = reqwest::Url::parse(candidate).map_err(|_| no_host())?;
     if parsed.scheme() != "https" {
         return Err(format!(
@@ -893,14 +893,14 @@ pub(crate) fn validate_discovered_url(anchor: &str, candidate: &str) -> Result<(
     let candidate_host = url_host(&parsed).ok_or_else(no_host)?.to_string();
     let anchor_host = host_of(anchor).ok_or_else(|| {
         format!(
-            "Konfigurierte CalDAV-URL hat keinen gueltigen Host: {}",
+            "Konfigurierte CalDAV-URL hat keinen gültigen Host: {}",
             anchor
         )
     })?;
 
     if registrable_domain(&candidate_host) != registrable_domain(&anchor_host) {
         return Err(format!(
-            "Discovery-Ziel liegt ausserhalb der konfigurierten Domain: {}",
+            "Discovery-Ziel liegt außerhalb der konfigurierten Domain: {}",
             candidate
         ));
     }
@@ -991,7 +991,7 @@ pub async fn caldav_put(
             retry_status
         ))
     } else if status.as_u16() == 401 {
-        Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
+        Err("App-Passwort ungültig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
         let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
@@ -1063,12 +1063,12 @@ pub async fn caldav_delete(
         } else {
             log::error!("CalDAV DELETE-Fehler nach Retry: {}", retry_status);
             Err(format!(
-                "CalDAV DELETE-Fehler nach Retry {}: Kalender-Eintrag konnte nicht geloescht werden",
+                "CalDAV DELETE-Fehler nach Retry {}: Kalender-Eintrag konnte nicht gelöscht werden",
                 retry_status
             ))
         }
     } else if status.as_u16() == 401 {
-        Err("App-Passwort ungueltig -- bitte in Einstellungen aktualisieren".to_string())
+        Err("App-Passwort ungültig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
         let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
             .await
@@ -1177,7 +1177,7 @@ mod tests {
         assert!(!CaldavError::Other("boom".to_string()).is_unauthorized());
 
         let auth_msg: String = CaldavError::Unauthorized.into();
-        assert!(auth_msg.contains("App-Passwort ungueltig"));
+        assert!(auth_msg.contains("App-Passwort ungültig"));
 
         let other_msg: String = CaldavError::Other("CalDAV-Fehler 500: x".to_string()).into();
         assert_eq!(other_msg, "CalDAV-Fehler 500: x");
