@@ -169,6 +169,7 @@ describe('Sidebar: Tastenkürzel', () => {
       ['Strg+6', 'Einstellungen'],
       ['Strg+N', 'Neuer Termin'],
       ['Strg+S', 'Synchronisieren, ohne E-Mails'],
+      ['Strg+F', 'Suchen'],
       ['Alt+T', 'Zur Meldung springen'],
       ['Esc', 'Dialog schließen'],
     ]);

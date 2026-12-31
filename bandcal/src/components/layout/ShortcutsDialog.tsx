@@ -14,6 +14,7 @@ export const SHORTCUTS: { keys: string; label: string }[] = [
   { keys: 'Strg+6', label: 'Einstellungen' },
   { keys: 'Strg+N', label: 'Neuer Termin' },
   { keys: 'Strg+S', label: 'Synchronisieren, ohne E-Mails' },
+  { keys: 'Strg+F', label: 'Suchen' },
   { keys: 'Alt+T', label: 'Zur Meldung springen' },
   { keys: 'Esc', label: 'Dialog schließen' },
 ];
