@@ -6,6 +6,7 @@ import { mockEvent } from '@/__tests__/fixtures/fixtures';
 import { showApiError } from '@/lib/errors';
 import { loadErrorId } from '@/lib/loadErrorId';
 import { getStatusColor, STATUS_LABELS, type BandEvent, type DashboardStats } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 vi.mock('@/lib/errors', () => ({
   showApiError: vi.fn(),
@@ -171,8 +172,7 @@ describe('Dashboard: Neuladen nach Sync', () => {
         sync.on = false;
         rerender(tree());
         // Nicht in `act`: Dort käme der React-Commit erst nach den Frames der Fokusprüfung.
-        const since = Date.now();
-        await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+        await settleFrames();
       },
     };
   }

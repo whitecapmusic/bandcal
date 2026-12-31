@@ -6,6 +6,7 @@ import { addMonths, format } from 'date-fns';
 import Events from '@/routes/Events';
 import { mockBlocker, mockEvent, mockMember, mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { BandEvent } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 // Ein Sync kann Termine, Konflikte und Sperren ändern. Die Termine-Seite (Liste und
 // Kalender) lädt deshalb bei jedem Sync-Ende neu, ohne Filter, Monat, Fokus, Popup oder
@@ -102,8 +103,7 @@ function mount(view?: 'calendar') {
       rerender(tree(view));
       // Neuladen samt der zwei Frames danach abwarten. Nicht in `act`: Dort käme der
       // React-Commit erst nach den Frames.
-      const since = Date.now();
-      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      await settleFrames();
     },
   };
 }
@@ -169,8 +169,8 @@ describe('Termine: Neuladen nach Sync', () => {
   it('der Kalender bleibt im gewählten Monat und zeigt den neuen Termin', async () => {
     mockListEvents.mockResolvedValue([]);
     const page = mount('calendar');
-    await waitFor(() => expect(mockListEvents).toHaveBeenCalledTimes(1));
-    await page.user.click(screen.getByRole('button', { name: 'Vor' }));
+    // Bis zum ersten Laden steht dort ein Platzhalter.
+    await page.user.click(await screen.findByRole('button', { name: 'Vor' }));
 
     mockListEvents.mockResolvedValue([inMonth(1)]);
     page.startSync();

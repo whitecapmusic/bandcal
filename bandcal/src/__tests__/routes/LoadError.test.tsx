@@ -8,6 +8,7 @@ import Dashboard from '@/routes/Dashboard';
 import { ImportTab } from '@/components/icloud/ImportTab';
 import { mockEvent, mockMember, mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { BandEvent, Member } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 // Scheitert das erste Laden, ist „leer“ nicht bekannt: Fehlerhinweis mit „Erneut
 // versuchen“ statt Leertext. Spätere Fehler lassen den geladenen Stand stehen.
@@ -82,8 +83,7 @@ function mount(node: () => React.ReactElement) {
     async endSync() {
       sync.on = false;
       rerender(tree());
-      const since = Date.now();
-      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      await settleFrames();
     },
   };
 }

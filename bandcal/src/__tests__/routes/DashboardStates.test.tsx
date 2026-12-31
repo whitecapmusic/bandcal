@@ -14,6 +14,7 @@ import {
 } from '@/lib/pendingDeletes';
 import { resetSyncActivityForTests } from '@/lib/syncActivity';
 import type { BandEvent, DashboardStats } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 // Ausgeblendete Termine zählen im Dashboard nirgends mit (D-07). Scheitert das Laden,
 // bleibt es ehrlich (D-22) und meldet sich je Fehlertext nur einmal (D-23).
@@ -122,8 +123,7 @@ function mount() {
       sync.on = false;
       rerender(tree());
       // Nicht in `act`: Dort käme der React-Commit erst nach den Frames der Fokusprüfung.
-      const since = Date.now();
-      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      await settleFrames();
     },
   };
 }

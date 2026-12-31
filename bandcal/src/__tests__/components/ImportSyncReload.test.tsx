@@ -5,6 +5,7 @@ import { addMonths, format } from 'date-fns';
 import { ImportTab } from '@/components/icloud/ImportTab';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { ICloudEvent } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 // Ein Sync importiert iCloud-Termine. Der Import-Reiter lädt danach still neu: ohne
 // Skelett, Ansicht, Monat und Auswahl bleiben.
@@ -92,8 +93,7 @@ function mount() {
       sync.on = false;
       rerender(tree());
       // Nicht in `act`: Dort käme der React-Commit erst nach den Frames der Fokusprüfung.
-      const since = Date.now();
-      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      await settleFrames();
     },
   };
 }

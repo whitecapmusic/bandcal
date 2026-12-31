@@ -5,6 +5,7 @@ import Members from '@/routes/Members';
 import { showApiError } from '@/lib/errors';
 import { mockMember, mockMemberManager } from '@/__tests__/fixtures/fixtures';
 import type { Member } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 // UX-10, UX-11, UX-16: Die Mitgliederseite unterscheidet „lädt“, „leer“, „gefiltert“
 // und „Fehler“ (D-19, D-21, D-22) und fasst gleiche Ladefehler zusammen (D-23).
@@ -55,8 +56,7 @@ function mount() {
       rerender(<Members />);
       sync.on = false;
       rerender(<Members />);
-      const since = Date.now();
-      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      await settleFrames();
     },
   };
 }

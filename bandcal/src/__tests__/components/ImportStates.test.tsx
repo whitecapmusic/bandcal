@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import { format } from 'date-fns';
@@ -13,6 +13,7 @@ import {
 } from '@/lib/pendingDeletes';
 import { resetSyncActivityForTests } from '@/lib/syncActivity';
 import type { BandEvent, ICloudEvent } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 // Ausgeblendete Termine (D-40) und ehrliche Zustände nach einem Ladefehler (D-22, D-23).
 // Store, `showApiError` und `loadErrorId` sind echt, nur Backend und sonner sind ersetzt.
@@ -131,8 +132,7 @@ function mount() {
       rerender(tree(onForwardBatch));
       sync.on = false;
       rerender(tree(onForwardBatch));
-      const since = Date.now();
-      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      await settleFrames();
     },
   };
 }

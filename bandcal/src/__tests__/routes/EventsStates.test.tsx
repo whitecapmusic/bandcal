@@ -15,6 +15,7 @@ import {
 import { resetSyncActivityForTests } from '@/lib/syncActivity';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { BandEvent } from '@/lib/api';
+import { settleFrames } from '@/test/settleFrames';
 
 // UX-10, UX-11, UX-16: Die Terminseite unterscheidet laden, leer, gefiltert und Fehler.
 
@@ -91,8 +92,7 @@ function mount(node: () => React.ReactElement = () => <Events />) {
       rerender(tree());
       sync.on = false;
       rerender(tree());
-      const since = Date.now();
-      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+      await settleFrames();
     },
   };
 }
