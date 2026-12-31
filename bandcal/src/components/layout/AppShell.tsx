@@ -111,7 +111,7 @@ function AppShellInner() {
 
       // UI-01 (D-04/D-08): bei offenem Dialog bleibt das Kuerzel stumm inert
       // (kein Toast, UI-SPEC S3). preventDefault verhindert Browser-Defaults
-      // wie Ctrl+S/Ctrl+N. Entscheidung zur Tastenzeit aus dem DOM.
+      // wie Strg+S/Strg+N. Entscheidung zur Tastenzeit aus dem DOM.
       if (isAnyDialogOpen()) {
         e.preventDefault();
         return;
@@ -136,6 +136,29 @@ function AppShellInner() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [navigate, triggerFullSync]);
+
+  // D-11: "Zurück" und "Vorwärts" von WebView2 (Alt+Pfeil, Seitentasten der Maus)
+  // würden den offenen Dialog samt Eingaben abbauen. Eigener Effekt, weil
+  // handleKeyDown ohne Strg sofort aussteigt. Capture-Phase, damit kein Feld das
+  // Ereignis vorher abfängt. Bei der Maus wirkt nur `mouseup` (Probe in 15-01).
+  useEffect(() => {
+    function blockHistoryKey(e: KeyboardEvent) {
+      if (!e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+      if (isAnyDialogOpen()) e.preventDefault();
+    }
+
+    function blockHistoryButton(e: MouseEvent) {
+      if (e.button !== 3 && e.button !== 4) return;
+      if (isAnyDialogOpen()) e.preventDefault();
+    }
+
+    window.addEventListener('keydown', blockHistoryKey, true);
+    window.addEventListener('mouseup', blockHistoryButton, true);
+    return () => {
+      window.removeEventListener('keydown', blockHistoryKey, true);
+      window.removeEventListener('mouseup', blockHistoryButton, true);
+    };
+  }, []);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">

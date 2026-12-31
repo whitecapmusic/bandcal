@@ -70,6 +70,7 @@ function HomePage({ open }: { open: boolean }) {
         <Dialog.Portal>
           <Dialog.Content aria-describedby={undefined}>
             <Dialog.Title>Test-Dialog</Dialog.Title>
+            <input aria-label="Testfeld" />
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
@@ -150,6 +151,84 @@ describe('AppShell Tastenkuerzel (UI-01)', () => {
     await screen.findByText('Test-Dialog');
     pressCtrl('n');
     expect(router.state.location.pathname).toBe('/');
+  });
+});
+
+// D-11: Alt+Links, Alt+Rechts und die Seitentasten der Maus sind in WebView2 "Zurück"
+// und "Vorwärts". Sie dürfen keinen offenen Dialog samt Eingaben abbauen. jsdom
+// navigiert nicht, geprüft wird deshalb `defaultPrevented`.
+describe('AppShell: kein Seitenwechsel aus einem Dialog', () => {
+  beforeEach(() => {
+    mockGetSettings.mockRejectedValue('nicht verfügbar');
+  });
+
+  function dispatch<E extends Event>(target: EventTarget, ev: E): E {
+    act(() => {
+      target.dispatchEvent(ev);
+    });
+    return ev;
+  }
+  const key = (target: EventTarget, init: KeyboardEventInit) =>
+    dispatch(target, new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }));
+  const mouseUp = (target: EventTarget, button: number) =>
+    dispatch(target, new MouseEvent('mouseup', { bubbles: true, cancelable: true, button }));
+
+  async function openDialog() {
+    renderShell(true);
+    return screen.findByRole('textbox', { name: 'Testfeld' });
+  }
+  async function noDialog() {
+    renderShell(false);
+    await screen.findByTestId('loc');
+    return document.body;
+  }
+
+  const historyInputs: [string, (target: EventTarget) => Event][] = [
+    ['Alt+Links', (t) => key(t, { key: 'ArrowLeft', altKey: true })],
+    ['Alt+Rechts', (t) => key(t, { key: 'ArrowRight', altKey: true })],
+    ['Maustaste 3 (zurück)', (t) => mouseUp(t, 3)],
+    ['Maustaste 4 (vorwärts)', (t) => mouseUp(t, 4)],
+  ];
+
+  it.each(historyInputs)('%s wird bei offenem Dialog verhindert', async (_name, send) => {
+    const input = await openDialog();
+    expect(send(input).defaultPrevented).toBe(true);
+  });
+
+  it.each(historyInputs)('%s bleibt ohne Dialog unberührt', async (_name, send) => {
+    const body = await noDialog();
+    expect(send(body).defaultPrevented).toBe(false);
+  });
+
+  it.each(historyInputs)(
+    '%s wird auch verhindert, wenn das Feld die Weitergabe stoppt',
+    async (_name, send) => {
+      const input = await openDialog();
+      for (const type of ['keydown', 'mouseup']) {
+        input.addEventListener(type, (e) => e.stopPropagation());
+      }
+      expect(send(input).defaultPrevented).toBe(true);
+    },
+  );
+
+  it.each([
+    ['Linksklick', 0],
+    ['Mittelklick', 1],
+    ['Rechtsklick', 2],
+  ])('%s bleibt bei offenem Dialog unberührt', async (_name, button) => {
+    const input = await openDialog();
+    expect(mouseUp(input, button).defaultPrevented).toBe(false);
+  });
+
+  it.each([
+    ['Alt+Hoch', { key: 'ArrowUp', altKey: true }],
+    ['Alt+T', { key: 't', altKey: true }],
+    ['Alt+F4', { key: 'F4', altKey: true }],
+    ['Pfeil links', { key: 'ArrowLeft' }],
+    ['Pfeil rechts', { key: 'ArrowRight' }],
+  ])('%s bleibt bei offenem Dialog unberührt', async (_name, init) => {
+    const input = await openDialog();
+    expect(key(input, init).defaultPrevented).toBe(false);
   });
 });
 
