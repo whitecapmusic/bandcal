@@ -2922,6 +2922,101 @@ pub(crate) async fn delete_blocker_inner(
     Ok(deleted)
 }
 
+/// D-09: legt von `delete_blocker` gelieferte Zeilen wieder an ("Rückgängig").
+#[tauri::command]
+pub async fn restore_blockers(state: State<'_, AppState>, rows: Vec<BlockerRow>) -> Result<()> {
+    restore_blockers_inner(&state.db, rows).await
+}
+
+/// Kern von `restore_blockers`. Die Zeilen kommen vom Aufrufer und werden
+/// einzeln geprüft: dieselbe Herkunftsregel wie beim Löschen, lesbares Datum,
+/// Mitglied vorhanden, id frei. Eine Transaktion: jeder Fehler verwirft alles.
+///
+/// Die Werte gehen unverändert in die Tabelle. Anders als beim Anlegen ist
+/// `end_at == start_at` erlaubt, sonst ließe sich eine ältere Zeile ohne Dauer
+/// löschen, aber nicht wiederherstellen.
+///
+/// Kein iCloud-Aufruf: ids und Inhalte sind gleich, der nächste Sync gleicht ab.
+pub(crate) async fn restore_blockers_inner(
+    pool: &sqlx::SqlitePool,
+    rows: Vec<BlockerRow>,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Err(AppError::Other(
+            "Es gibt nichts wiederherzustellen.".to_string(),
+        ));
+    }
+
+    let mut tx = pool.begin().await?;
+    sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
+
+    for row in &rows {
+        let deletable = row.feed_id.is_none() && matches!(row.source.as_str(), "manual" | "feed");
+        if !deletable {
+            return Err(AppError::Other(
+                "Diesen Sperrtermin verwaltet ein Sync. Er lässt sich nicht wiederherstellen."
+                    .to_string(),
+            ));
+        }
+
+        let start = chrono::DateTime::parse_from_rfc3339(&row.start_at);
+        let end = chrono::DateTime::parse_from_rfc3339(&row.end_at);
+        if !matches!((start, end), (Ok(start), Ok(end)) if start <= end) {
+            return Err(AppError::Other(
+                "Beginn und Ende des Sperrtermins sind ungültig. Er lässt sich nicht wiederherstellen."
+                    .to_string(),
+            ));
+        }
+
+        let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = ?")
+            .bind(row.member_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if members == 0 {
+            return Err(AppError::Other(
+                "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen."
+                    .to_string(),
+            ));
+        }
+
+        let taken: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE id = ?")
+            .bind(row.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if taken != 0 {
+            return Err(AppError::Other(
+                "Der Sperrtermin ist schon wieder da.".to_string(),
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO blockers (id, member_id, start_at, end_at, title, note, all_day, \
+             feed_uid, source, created_at, recurrence_group_id, manager_notes, feed_id, \
+             last_seen_sync) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(row.id)
+        .bind(row.member_id)
+        .bind(&row.start_at)
+        .bind(&row.end_at)
+        .bind(&row.title)
+        .bind(&row.note)
+        .bind(row.all_day)
+        .bind(&row.feed_uid)
+        .bind(&row.source)
+        .bind(&row.created_at)
+        .bind(&row.recurrence_group_id)
+        .bind(&row.manager_notes)
+        .bind(row.feed_id)
+        .bind(&row.last_seen_sync)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    log::info!("Sperrtermine wiederhergestellt: {}", rows.len());
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Helper: days in month (for monthly recurrence)
 // ---------------------------------------------------------------------------
@@ -9374,6 +9469,199 @@ END:VCALENDAR
                         );
                     }
                 }
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------
+    // D-09 (Phase 15): restore_blockers
+    // -------------------------------------------------------------------
+
+    /// Löscht und gibt die Zeilen so weiter wie die Oberfläche: als JSON.
+    async fn delete_for_restore(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        delete_series: bool,
+        all_members: Option<bool>,
+    ) -> Vec<BlockerRow> {
+        let deleted = delete_blocker_inner(pool, id, delete_series, all_members)
+            .await
+            .expect("delete");
+        let json = serde_json::to_string(&deleted).expect("to json");
+        serde_json::from_str(&json).expect("from json")
+    }
+
+    async fn assert_restore_round_trip(rows: &[BlockerRow], delete_series: bool) {
+        let pool = setup_pool().await;
+        seed_members_and_feed(&pool).await;
+        for row in rows {
+            insert_row(&pool, row).await;
+        }
+        let before = all_rows(&pool).await;
+
+        let deleted = delete_for_restore(&pool, rows[0].id, delete_series, Some(true)).await;
+        assert!(all_rows(&pool).await.is_empty());
+        restore_blockers_inner(&pool, deleted)
+            .await
+            .expect("restore");
+
+        assert_eq!(all_rows(&pool).await, before);
+    }
+
+    #[test]
+    fn restore_blockers_round_trip_single() {
+        block_on(assert_restore_round_trip(&[probe_row(7, 1, 1)], false));
+    }
+
+    #[test]
+    fn restore_blockers_round_trip_series() {
+        block_on(assert_restore_round_trip(
+            &[
+                series_row(101, 1, 20),
+                series_row(102, 1, 10),
+                series_row(201, 2, 15),
+            ],
+            true,
+        ));
+    }
+
+    #[test]
+    fn restore_blockers_round_trip_legacy_feed_row() {
+        block_on(assert_restore_round_trip(&[legacy_row(3, 1, 1)], false));
+    }
+
+    /// Ältere Zeilen ohne Dauer lassen sich löschen, also auch wiederherstellen.
+    #[test]
+    fn restore_blockers_round_trip_row_without_duration() {
+        let row = BlockerRow {
+            end_at: "2099-06-01T00:00:00.000Z".to_string(),
+            ..legacy_row(3, 1, 1)
+        };
+        block_on(assert_restore_round_trip(&[row], false));
+    }
+
+    #[test]
+    fn restore_blockers_missing_member_creates_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            for row in [
+                series_row(1, 1, 1),
+                series_row(2, 2, 2),
+                series_row(3, 1, 3),
+            ] {
+                insert_row(&pool, &row).await;
+            }
+            let deleted = delete_for_restore(&pool, 1, true, Some(true)).await;
+            assert_eq!(deleted[1].member_id, 2, "Fehler in der Mitte");
+            sqlx::query("DELETE FROM members WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("delete member");
+
+            let err = restore_blockers_inner(&pool, deleted)
+                .await
+                .expect_err("member is gone");
+
+            assert_eq!(
+                err.to_string(),
+                "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen."
+            );
+            assert!(all_rows(&pool).await.is_empty());
+        });
+    }
+
+    /// `rows` wird abgelehnt, und die Tabelle bleibt, wie sie war.
+    async fn assert_restore_rejected(
+        pool: &sqlx::SqlitePool,
+        rows: Vec<BlockerRow>,
+        message: &str,
+    ) {
+        let before = all_rows(pool).await;
+        let case = format!("{:?}", rows.last());
+        let err = restore_blockers_inner(pool, rows).await.expect_err(&case);
+        assert_eq!(err.to_string(), message, "{case}");
+        assert_eq!(all_rows(pool).await, before, "{case}");
+    }
+
+    #[test]
+    fn restore_blockers_taken_id_changes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            insert_row(&pool, &probe_row(2, 2, 2)).await;
+            let message = "Der Sperrtermin ist schon wieder da.";
+
+            // Die erste Zeile wäre frei, die zweite ist vergeben.
+            assert_restore_rejected(&pool, vec![probe_row(1, 1, 1), probe_row(2, 1, 3)], message)
+                .await;
+            // Dieselbe id zweimal in einem Aufruf.
+            assert_restore_rejected(&pool, vec![probe_row(1, 1, 1), probe_row(1, 1, 1)], message)
+                .await;
+        });
+    }
+
+    #[test]
+    fn restore_blockers_rejects_rows_delete_would_not_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            let with = |source: &str, feed_id: Option<i64>| BlockerRow {
+                source: source.to_string(),
+                feed_id,
+                feed_uid: Some("fremd".to_string()),
+                ..probe_row(2, 1, 2)
+            };
+
+            for row in [
+                with("caldav", None),
+                with("feed", Some(10)),
+                with("manual", Some(10)),
+                with("sonstwas", None),
+            ] {
+                assert_restore_rejected(
+                    &pool,
+                    vec![probe_row(1, 1, 1), row],
+                    "Diesen Sperrtermin verwaltet ein Sync. Er lässt sich nicht wiederherstellen.",
+                )
+                .await;
+            }
+        });
+    }
+
+    #[test]
+    fn restore_blockers_rejects_empty_list() {
+        block_on(async {
+            let pool = setup_pool().await;
+            assert_restore_rejected(&pool, Vec::new(), "Es gibt nichts wiederherzustellen.").await;
+        });
+    }
+
+    #[test]
+    fn restore_blockers_rejects_bad_dates() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            let with = |start: &str, end: &str| BlockerRow {
+                start_at: start.to_string(),
+                end_at: end.to_string(),
+                ..probe_row(2, 1, 2)
+            };
+            let start = "2099-06-02T10:00:00.000Z";
+            let end = "2099-06-02T11:00:00.000Z";
+
+            for row in [
+                with(end, start),
+                with("kein-datum", end),
+                with(start, "2099-13-45T99:99:99.000Z"),
+                with("", end),
+            ] {
+                assert_restore_rejected(
+                    &pool,
+                    vec![probe_row(1, 1, 1), row],
+                    "Beginn und Ende des Sperrtermins sind ungültig. Er lässt sich nicht wiederherstellen.",
+                )
+                .await;
             }
         });
     }
