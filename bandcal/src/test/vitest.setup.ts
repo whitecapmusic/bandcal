@@ -48,7 +48,7 @@ beforeEach(() => {
       case 'create_event':
         return 1;
       case 'update_event':
-        return null;
+        return { kind: 'saved', sequence: 1 };
       case 'delete_event':
         return null;
       case 'create_blocker':

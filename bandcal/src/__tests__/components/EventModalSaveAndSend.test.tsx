@@ -80,6 +80,12 @@ const NOT_SENT: EventSendStatus = {
 };
 
 const SAVE_AND_SEND = 'Speichern und senden';
+const SAVED = { kind: 'saved', sequence: 1 };
+const SENT: EventSendStatus = {
+  ...NOT_SENT,
+  last_sent_at: '2026-01-01T10:00:00.000Z',
+  has_sent_request: true,
+};
 const RELOAD_FAILED = 'Gespeichert. Der Sendedialog konnte nicht geöffnet werden.';
 const TYPED_MEANWHILE =
   'Termin gespeichert. Du hast inzwischen weitergeschrieben, bitte noch einmal „Speichern und senden“ wählen.';
@@ -143,7 +149,7 @@ function savedRows(): BandEvent[] {
 beforeEach(() => {
   vi.clearAllMocks();
   calls.length = 0;
-  mockUpdateEvent.mockResolvedValue(undefined);
+  mockUpdateEvent.mockResolvedValue(SAVED);
   // reset statt clear: nicht verbrauchte `…Once` gehörten sonst dem nächsten Fall.
   mockListEvents.mockReset();
   mockListEvents.mockImplementation(() => Promise.resolve(savedRows()));
@@ -305,7 +311,7 @@ describe('EventModal: Speichern und senden (D-13)', () => {
 
       typeTitle('Abgeschickt und mehr');
       await act(async () => {
-        pending.resolve(hanging === 'update_event' ? undefined : savedRows());
+        pending.resolve(hanging === 'update_event' ? SAVED : savedRows());
         await pending.promise;
       });
       await tick();
@@ -320,7 +326,7 @@ describe('EventModal: Speichern und senden (D-13)', () => {
   );
 
   it('zurückgetippt auf den abgeschickten Stand gilt als gespeichert', async () => {
-    const pending = deferred<undefined>();
+    const pending = deferred<typeof SAVED>();
     mockUpdateEvent.mockReturnValue(pending.promise);
     await renderModal();
     typeTitle('Abgeschickt');
@@ -329,7 +335,7 @@ describe('EventModal: Speichern und senden (D-13)', () => {
     typeTitle('Abgeschickt!');
     typeTitle('Abgeschickt');
     await act(async () => {
-      pending.resolve(undefined);
+      pending.resolve(SAVED);
       await pending.promise;
     });
 
@@ -338,7 +344,7 @@ describe('EventModal: Speichern und senden (D-13)', () => {
   });
 
   it('wechselt während des Speicherns der Termin, öffnet kein Sendedialog', async () => {
-    const pending = deferred<undefined>();
+    const pending = deferred<typeof SAVED>();
     mockUpdateEvent.mockReturnValue(pending.promise);
     const other: BandEvent = { ...mockEvent, id: 2, uid: 'anderer', title: 'Anderer Termin' };
     const { onSaved, rerender } = await renderModal();
@@ -348,7 +354,7 @@ describe('EventModal: Speichern und senden (D-13)', () => {
     rerender(true, other);
     await tick();
     await act(async () => {
-      pending.resolve(undefined);
+      pending.resolve(SAVED);
       await pending.promise;
     });
     await tick();
@@ -389,5 +395,141 @@ describe('EventModal: Speichern und senden (D-13)', () => {
     await clickAndSettle('Speichern');
 
     expect(mockUpdateEvent).toHaveBeenCalledTimes(2);
+  });
+});
+
+/** Argument 12 von `update_event`: die erwartete Sequenz. */
+const expectedSequences = () => mockUpdateEvent.mock.calls.map((c) => c[11] as number);
+
+async function closeSendDialog() {
+  fireEvent.click(within(sendDialog()!).getByRole('button', { name: 'Abbrechen' }));
+  await tick();
+}
+
+describe('EventModal: erwartete Sequenz (D-14, G6)', () => {
+  const EVENT: BandEvent = { ...mockEvent, sequence: 3 };
+
+  it.each([
+    ['gelingt', () => mockListEvents.mockResolvedValue([{ ...EVENT, sequence: 4 }])],
+    ['scheitert', () => mockListEvents.mockRejectedValue('weg')],
+    // Ein Sync war schneller: Seine Sequenz darf nicht in den Aufruf wandern.
+    ['liefert schon Neueres', () => mockListEvents.mockResolvedValue([{ ...EVENT, sequence: 9 }])],
+  ])('Nachladen %s: das nächste Speichern schickt die eigene Sequenz', async (_name, arrange) => {
+    arrange();
+    mockUpdateEvent.mockResolvedValueOnce({ kind: 'saved', sequence: 4 });
+    const { onOpenChange } = await renderModal(EVENT);
+    typeTitle('Erste Änderung');
+    await clickAndSettle(SAVE_AND_SEND);
+    if (sendDialog()) await closeSendDialog();
+
+    typeTitle('Zweite Änderung');
+    await clickAndSettle('Speichern');
+
+    expect(expectedSequences()).toEqual([3, 4]);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('ein fremder Konflikt nach gescheitertem Neuladen wird erkannt', async () => {
+    mockListEvents.mockRejectedValue('weg');
+    mockUpdateEvent
+      .mockResolvedValueOnce({ kind: 'saved', sequence: 4 })
+      .mockResolvedValueOnce({ kind: 'conflict', sequence: 6, status: 'TENTATIVE' });
+    const { onOpenChange, onSaved } = await renderModal(EVENT);
+    typeTitle('Erste Änderung');
+    await clickAndSettle(SAVE_AND_SEND);
+
+    typeTitle('Zweite Änderung');
+    await clickAndSettle('Speichern');
+
+    expect(expectedSequences()).toEqual([3, 4]);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledOnce();
+    expect(toast.success).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('EventModal: „Einladung senden“ nach gescheitertem Neuladen', () => {
+  /** Speichert, ohne neu lesen zu können; danach hängt das Nachholen. */
+  async function openSendWithHangingRead() {
+    mockListEvents.mockRejectedValueOnce('weg');
+    const pending = deferred<BandEvent[]>();
+    const view = await renderModal();
+    typeTitle('Gespeichert');
+    await clickAndSettle(SAVE_AND_SEND);
+    mockListEvents.mockReturnValue(pending.promise);
+    await clickAndSettle('Einladung senden');
+    const finish = async () => {
+      await act(async () => {
+        pending.resolve(savedRows());
+        await pending.promise;
+      });
+      await tick();
+    };
+    return { ...view, finish };
+  }
+
+  it('sperrt, solange der Stand gelesen wird', async () => {
+    const { finish } = await openSendWithHangingRead();
+
+    expect(button('Einladung senden')).toBeDisabled();
+    expect(button('Speichern...')).toBeDisabled();
+    expect(button('Termin löschen')).toBeDisabled();
+
+    await finish();
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent('Gespeichert');
+  });
+
+  it('weitergetippt, während gelesen wird: Hinweis statt Sendedialog', async () => {
+    const { finish } = await openSendWithHangingRead();
+
+    typeTitle('Gespeichert und mehr');
+    await finish();
+
+    expect(sendDialog()).not.toBeInTheDocument();
+    expect(toast.warning).toHaveBeenLastCalledWith(TYPED_MEANWHILE);
+    expect(button(SAVE_AND_SEND)).toBeEnabled();
+  });
+});
+
+describe('EventModal: Versandstand im offenen Dialog', () => {
+  async function saveAndClose(title: string) {
+    typeTitle(title);
+    await clickAndSettle(SAVE_AND_SEND);
+    await closeSendDialog();
+  }
+
+  it('wird nach dem Speichern erneuert', async () => {
+    await renderModal();
+    mockGetEventSendStatus.mockResolvedValue(SENT);
+
+    await saveAndClose('Neuer Titel');
+
+    expect(button('Update senden')).toBeInTheDocument();
+  });
+
+  it('bleibt, wenn die Abfrage nach dem Speichern scheitert', async () => {
+    mockGetEventSendStatus.mockResolvedValue(SENT);
+    await renderModal();
+    mockGetEventSendStatus.mockRejectedValue('weg');
+    typeTitle('Neuer Titel');
+    await clickAndSettle(SAVE_AND_SEND);
+    await closeSendDialog();
+
+    expect(button('Update senden')).toBeInTheDocument();
+  });
+
+  it('kennt den Versand aus diesem Dialog, auch wenn die nächste Abfrage scheitert', async () => {
+    await renderModal();
+    await clickAndSettle('Einladung senden');
+    mockGetEventSendStatus.mockResolvedValue(SENT);
+    fireEvent.click(within(sendDialog()!).getByRole('button', { name: 'Senden' }));
+    await waitFor(() => expect(sendDialog()).not.toBeInTheDocument());
+    await tick();
+    expect(button('Update senden')).toBeInTheDocument();
+
+    mockGetEventSendStatus.mockRejectedValue('weg');
+    await saveAndClose('Neuer Titel');
+
+    expect(button('Update senden')).toBeInTheDocument();
   });
 });

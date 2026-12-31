@@ -337,6 +337,14 @@ export interface RecipientStatus {
   error: string | null;
 }
 
+/**
+ * Ergebnis von `update_event` (D-14). Bei `conflict` und `gone` wurde nichts geschrieben.
+ */
+export type UpdateEventOutcome =
+  | { kind: 'saved'; sequence: number }
+  | { kind: 'conflict'; sequence: number; status: EventStatus }
+  | { kind: 'gone' };
+
 export interface EventSendStatus {
   last_sent_at: string | null;
   /**
@@ -833,7 +841,8 @@ export const api = {
     eventType: string,
     status: string,
     recipientIds: number[],
-  ): Promise<void> =>
+    expectedSequence: number,
+  ): Promise<UpdateEventOutcome> =>
     invoke('update_event', {
       id,
       title,
@@ -846,6 +855,7 @@ export const api = {
       eventType,
       status,
       recipientIds,
+      expectedSequence,
     }),
   updateEventStatus: (id: number, status: string): Promise<void> =>
     invoke('update_event_status', { id, status }),

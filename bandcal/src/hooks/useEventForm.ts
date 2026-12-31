@@ -27,6 +27,16 @@ export interface EventPrefill {
   icloudEventId: number;
 }
 
+/** Welcher Knopf gespeichert hat; „Meinen behalten“ wiederholt genau ihn. */
+type SaveIntent = 'save' | 'send';
+
+/** Der gespeicherte Termin ist nicht mehr der, den der Dialog kennt (D-14). */
+export interface SaveConflict {
+  sequence: number;
+  status: EventStatus;
+  intent: SaveIntent;
+}
+
 export interface UseEventFormParams {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -107,12 +117,17 @@ export interface UseEventFormReturn {
   // Conflicts
   conflicts: ConflictInfo[];
 
+  /** Offene Wahl nach einem Speichern, das nichts geschrieben hat. */
+  conflict: SaveConflict | null;
+
   // Actions
   handleSave: () => Promise<void>;
   /** Speichert und öffnet dann den Sendedialog mit dem gespeicherten Stand (D-13). */
   handleSaveAndSend: () => Promise<void>;
   /** Öffnet den Sendedialog ohne zu speichern. */
   handleOpenSend: () => Promise<void>;
+  /** Nach einem Versand aus dem Sendedialog. */
+  handleSent: () => void;
   handleDelete: () => Promise<void>;
 
   // Enabled event types from settings
@@ -125,6 +140,11 @@ export interface UseEventFormReturn {
   onSaved: () => void;
   onOpenChange: (open: boolean) => void;
 }
+
+const GONE_TEXT =
+  'Der Termin wurde inzwischen gelöscht. Deine Eingaben sind noch da, sie lassen sich hier aber nicht mehr speichern.';
+const TYPED_MEANWHILE_TEXT =
+  'Termin gespeichert. Du hast inzwischen weitergeschrieben, bitte noch einmal „Speichern und senden“ wählen.';
 
 function getDefaultDate(): Date {
   return addDays(new Date(), 1);
@@ -224,7 +244,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // Delete confirmation dialog
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
-  const deleteStatusRequestRef = useRef(0);
+  const statusRequestRef = useRef(0);
   const [isDeleting, setIsDeleting] = useState(false);
   // Synchronous in-flight guard. setState is batched, so a rapid double-click
   // can let two handleDelete() calls both observe isDeleting === false.
@@ -267,6 +287,16 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // Neu bei jedem Öffnen, Schließen und Terminwechsel: ältere Antworten gehören nicht mehr her.
   const formRunRef = useRef<object>({});
 
+  // Worauf sich das nächste Speichern bezieht (D-14). Getrennt von `event` und nie aus
+  // einer Nachladung nach dem Speichern: Die kann eine fremde Änderung enthalten (G6).
+  const baseRef = useRef<{ sequence: number; status: EventStatus } | null>(null);
+  const intentRef = useRef<SaveIntent>('save');
+  const [conflict, setConflict] = useState<SaveConflict | null>(null);
+  if (!open && conflict) setConflict(null);
+  // „Einladung senden“ liest nach gescheitertem Neuladen erst nach; solange ist gesperrt.
+  const [openingSend, setOpeningSend] = useState(false);
+  const openingSendRef = useRef(false);
+
   const [baseline, setBaseline] = useState<Baseline | null>(null);
   // Neu/Weiterleiten: true, solange listMembers offen ist. Speichern legte sonst einen
   // Termin ohne Teilnehmer an.
@@ -308,6 +338,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // Save flow via useModalForm
   const { saving, saveError, setSaveError, handleSubmit, submitWith } = useModalForm({
     onSubmit: async () => {
+      // Vor dem ersten `await` festgehalten.
+      const intent = intentRef.current;
+      const run = formRunRef.current;
       if (!isEdit && membersPendingRef.current) {
         throw new Error('Teilnehmer werden noch geladen, bitte gleich noch einmal speichern');
       }
@@ -375,7 +408,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         if (currentEvent.status === 'CANCELLED') {
           throw new Error('Abgesagte Termine können nicht mehr bearbeitet werden');
         }
-        await api.updateEvent(
+        const base = baseRef.current ?? currentEvent;
+        const outcome = await api.updateEvent(
           currentEvent.id,
           title.trim(),
           startAt,
@@ -385,9 +419,26 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           managerNotes.trim() || null,
           allDay,
           eventType,
-          currentEvent.status,
+          base.status,
           recipientIds,
+          base.sequence,
         );
+        // Inzwischen ist ein anderes Formular offen, das bleibt unberührt.
+        if (run !== formRunRef.current) {
+          if (outcome.kind === 'saved') return;
+          toast.warning('Nicht gespeichert: Der Termin wurde inzwischen geändert oder gelöscht.');
+          return false;
+        }
+        if (outcome.kind === 'conflict') {
+          setConflict({ sequence: outcome.sequence, status: outcome.status, intent });
+          return false;
+        }
+        if (outcome.kind === 'gone') {
+          setSaveError(GONE_TEXT);
+          onSaved();
+          return false;
+        }
+        baseRef.current = { sequence: outcome.sequence, status: base.status };
       } else if (icloudEventId !== null) {
         // [D-23] Weiterleiten: Anlegen und Verknuepfen in einer Transaktion,
         // der Status (Option) kommt aus dem Backend.
@@ -481,6 +532,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
     async function initForm() {
       setReloaded(null);
+      setConflict(null);
+      baseRef.current = event ? { sequence: event.sequence, status: event.status } : null;
       if (event) {
         // [D-06c] Zuruecksetzen VOR dem Aufloesen -- ein stales true von einem
         // vorherigen Event darf nicht ueber ein Wieder-Oeffnen hinweg bestehen
@@ -605,7 +658,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       setSaveError(null);
       setSendStatus(null);
       setSendStatusLoaded(false);
-      deleteStatusRequestRef.current++; // laufende Abfrage eines anderen Termins verwerfen
+      statusRequestRef.current++; // laufende Abfrage eines anderen Termins verwerfen
 
       // Load send status in edit mode to determine button label + dialog wording.
       // On failure we deliberately leave sendStatusLoaded=false so "unknown"
@@ -637,8 +690,15 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     };
   }, [open, event, initialDate, prefill, setSaveError]);
 
+  async function handleSave(): Promise<void> {
+    if (openingSendRef.current) return;
+    intentRef.current = 'save';
+    await handleSubmit();
+  }
+
   async function handleSaveAndSend(): Promise<void> {
-    if (!event) return;
+    if (!event || openingSendRef.current) return;
+    intentRef.current = 'send';
     // Festgehalten beim Absenden: Die Felder bleiben offen, später Getipptes ist ungespeichert.
     const saved = currentSnapshot();
     const savedRecipients = recipientIds;
@@ -660,16 +720,16 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         }
         setReloaded({ source: event, row });
         setOriginalRecipientIds(savedRecipients);
-        setSendStatus(status);
+        // Ohne Antwort bleibt der bekannte Stand, sonst hieße ein schon versendeter Termin
+        // wieder „Einladung senden“. Für das Löschen gilt er dann als unbekannt.
+        if (status) setSendStatus(status);
         setSendStatusLoaded(status !== null);
         markPristine(saved);
         onSaved();
         if (!row) {
           toast.warning('Gespeichert. Der Sendedialog konnte nicht geöffnet werden.');
         } else if (snapshotRef.current !== saved) {
-          toast.warning(
-            'Termin gespeichert. Du hast inzwischen weitergeschrieben, bitte noch einmal „Speichern und senden“ wählen.',
-          );
+          toast.warning(TYPED_MEANWHILE_TEXT);
         } else {
           setSendDialogOpen(true);
         }
@@ -678,19 +738,54 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   }
 
   async function handleOpenSend(): Promise<void> {
+    if (saving || openingSendRef.current) return;
     // Fehlt nach dem Speichern noch der neue Stand, wird er erst geholt: Der Sendedialog
     // zeigt nie Älteres als das zuletzt Gespeicherte.
     if (event && reloadedHere && !reloadedHere.row) {
       const run = formRunRef.current;
-      const row = await readEvent(event);
-      if (run !== formRunRef.current) return;
-      if (!row) {
-        toast.warning('Der Sendedialog konnte nicht geöffnet werden.');
-        return;
+      const shown = currentSnapshot();
+      openingSendRef.current = true;
+      setOpeningSend(true);
+      try {
+        const row = await readEvent(event);
+        if (run !== formRunRef.current) return;
+        if (!row) {
+          toast.warning('Der Sendedialog konnte nicht geöffnet werden.');
+          return;
+        }
+        setReloaded({ source: event, row });
+        if (snapshotRef.current !== shown) {
+          toast.warning(TYPED_MEANWHILE_TEXT);
+          return;
+        }
+      } finally {
+        openingSendRef.current = false;
+        setOpeningSend(false);
       }
-      setReloaded({ source: event, row });
     }
     setSendDialogOpen(true);
+  }
+
+  // Bis die Antwort da ist oder wenn sie ausbleibt, gilt „unbekannt“ = Absagen ankündigen.
+  function refreshSendStatus(id: number) {
+    const request = ++statusRequestRef.current;
+    setSendStatusLoaded(false);
+    api
+      .getEventSendStatus(id)
+      .then((s) => {
+        if (request !== statusRequestRef.current) return;
+        setSendStatus(s);
+        setSendStatusLoaded(true);
+      })
+      .catch((err) => {
+        console.warn('[useEventForm] getEventSendStatus failed', err);
+      });
+  }
+
+  function handleSent() {
+    setSendDialogOpen(false);
+    if (event) refreshSendStatus(event.id);
+    onSaved();
   }
 
   async function handleDelete(): Promise<void> {
@@ -785,22 +880,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // Der Stand vom Öffnen des Fensters kann veraltet sein, etwa nach einer Einladung aus
   // demselben Fenster. Sonst hiesse es nur „Löschen“, obwohl handleDelete Absagen verschickt.
-  // Bis die Antwort da ist oder wenn sie ausbleibt, gilt „unbekannt“ = Absagen ankündigen.
   function changeDeleteConfirmOpen(v: boolean) {
     setDeleteConfirmOpen(v);
-    if (!v || !currentEvent) return;
-    const request = ++deleteStatusRequestRef.current;
-    setSendStatusLoaded(false);
-    api
-      .getEventSendStatus(currentEvent.id)
-      .then((s) => {
-        if (request !== deleteStatusRequestRef.current) return;
-        setSendStatus(s);
-        setSendStatusLoaded(true);
-      })
-      .catch((err) => {
-        console.warn('[useEventForm] getEventSendStatus failed', err);
-      });
+    if (v && currentEvent) refreshSendStatus(currentEvent.id);
   }
 
   // Dialog wording must match the fail-safe ACTION in handleDelete:
@@ -846,7 +928,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     titleError,
     setTitleError,
 
-    saving,
+    saving: saving || openingSend,
     saveError,
     setSaveError,
 
@@ -864,9 +946,12 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
     enabledTypes,
 
-    handleSave: handleSubmit,
+    conflict,
+
+    handleSave,
     handleSaveAndSend,
     handleOpenSend,
+    handleSent,
     handleDelete,
 
     event: currentEvent,

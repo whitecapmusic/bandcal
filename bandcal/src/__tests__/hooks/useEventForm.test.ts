@@ -81,7 +81,7 @@ describe('useEventForm', () => {
     vi.clearAllMocks();
     resetPendingDeletesForTests();
     resetSyncActivityForTests();
-    mockUpdateEvent.mockResolvedValue(undefined);
+    mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1 });
     mockCreateEvent.mockResolvedValue(99);
     mockCreateEventFromIcloud.mockResolvedValue(99);
     mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
@@ -1115,6 +1115,58 @@ describe('useEventForm', () => {
         expect(result.current.eventType).toBe('Gig');
       });
       expect(result.current.accentColor).toBe(EVENT_TYPE_COLORS['Gig']);
+    });
+  });
+
+  describe('erwartete Sequenz (D-14)', () => {
+    const EVENT = { ...mockEvent, sequence: 3 };
+
+    async function renderEdit() {
+      const params = makeParams({ event: EVENT, eventMemberIds: [1] });
+      const view = renderHook(() => useEventForm(params));
+      await waitFor(() => expect(view.result.current.title).toBe('Bandprobe'));
+      act(() => view.result.current.setTitle('Neuer Titel'));
+      return { ...view, params };
+    }
+
+    const save = (form: { current: ReturnType<typeof useEventForm> }) =>
+      act(() => form.current.handleSave());
+
+    it('das erste Speichern schickt die Sequenz und den Status der Prop', async () => {
+      const { result } = await renderEdit();
+
+      await save(result);
+
+      expect(mockUpdateEvent.mock.lastCall?.[9]).toBe(EVENT.status);
+      expect(mockUpdateEvent.mock.lastCall?.[11]).toBe(3);
+    });
+
+    it('conflict: nichts gilt als gespeichert, der Hook hält den Konflikt', async () => {
+      mockUpdateEvent.mockResolvedValue({ kind: 'conflict', sequence: 7, status: 'CONFIRMED' });
+      const { result, params } = await renderEdit();
+
+      await save(result);
+
+      expect(result.current.conflict).toMatchObject({ sequence: 7, status: 'CONFIRMED' });
+      expect(result.current.saveError).toBeNull();
+      expect(params.onSaved).not.toHaveBeenCalled();
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockToastSuccess).not.toHaveBeenCalled();
+    });
+
+    it('gone: Hinweis im Dialog, Eingaben bleiben, die Liste lädt neu', async () => {
+      mockUpdateEvent.mockResolvedValue({ kind: 'gone' });
+      const { result, params } = await renderEdit();
+
+      await save(result);
+
+      expect(result.current.saveError).toBe(
+        'Der Termin wurde inzwischen gelöscht. Deine Eingaben sind noch da, sie lassen sich hier aber nicht mehr speichern.',
+      );
+      expect(result.current.title).toBe('Neuer Titel');
+      expect(params.onSaved).toHaveBeenCalledOnce();
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockToastSuccess).not.toHaveBeenCalled();
     });
   });
 });
