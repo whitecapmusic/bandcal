@@ -121,15 +121,68 @@ describe('reduced motion', () => {
     expect(before.split('{').length).toBe(before.split('}').length);
   });
 
-  it('schaltet die Transition überall und die Animation nur für .page-enter ab', () => {
-    const rules = [...ruleBody(css, query).matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => [
+  const rules = () =>
+    [...ruleBody(css, query).matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => [
       m[1].trim().replace(/\s+/g, ' '),
       m[2].trim(),
     ]);
 
-    expect(rules).toEqual([
+  /** Ob eine Regel des Blocks ein Element mit diesen Klassen die Animation nimmt. */
+  function stopsAnimation(className: string): boolean {
+    const element = document.createElement('div');
+    element.className = className;
+    return rules()
+      .filter(([, body]) => body.includes('animation'))
+      .some(([selector]) => element.matches(selector));
+  }
+
+  it('schaltet Transition, Überblendung und Zieranimationen ab', () => {
+    expect(rules()).toEqual([
       ['*, *::before, *::after', 'transition-property: none;'],
+      ['.icon-crossfade', 'transition-property: none;'],
       ['.page-enter', 'animation: none;'],
+      [
+        "[class*='animate-in'], [class*='animate-out'], [class*='animate-pulse']",
+        'animation: none;',
+      ],
     ]);
+  });
+
+  it.each([
+    'data-[state=open]:animate-in data-[state=open]:fade-in-0',
+    'data-[state=closed]:animate-out',
+    'h-9 rounded bg-muted animate-pulse',
+  ])('nimmt "%s" die Animation', (className) => {
+    expect(stopsAnimation(className)).toBe(true);
+  });
+
+  it.each(['animate-spin', 'text-primary animate-spin', 'mr-1 animate-spin'])(
+    'lässt den Ladekreis "%s" drehen',
+    (className) => {
+      expect(stopsAnimation(className)).toBe(false);
+    },
+  );
+});
+
+// UX-11, D-20: Symbole blenden ineinander über.
+describe('icon-crossfade', () => {
+  const css = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\r\n/g, '\n');
+  const before = css.slice(0, css.indexOf('@media (prefers-reduced-motion: reduce)'));
+
+  it('steht hinter der globalen Transition und hinter .page-enter, außerhalb jedes @layer', () => {
+    const rule = before.indexOf('.icon-crossfade');
+
+    expect(rule).toBeGreaterThan(before.indexOf('transition-property: background-color'));
+    expect(rule).toBeGreaterThan(before.indexOf('animation: page-fade-in'));
+    const head = before.slice(0, rule);
+    expect(head.split('{').length).toBe(head.split('}').length);
+  });
+
+  it('blendet Deckkraft und Größe in 200 ms über', () => {
+    const body = ruleBody(before, '.icon-crossfade');
+
+    // Tailwind 4 setzt mit scale-* die Eigenschaft scale, nicht transform.
+    expect(body).toContain('transition-property: opacity, scale;');
+    expect(body).toContain('transition-duration: 200ms;');
   });
 });

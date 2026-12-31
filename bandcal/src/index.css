@@ -142,6 +142,14 @@ body {
   /* override the blanket transition for animations */
 }
 
+/* Übereinanderliegende Symbole blenden ineinander über (D-20). scale-* setzt in
+   Tailwind 4 die Eigenschaft scale, nicht transform. */
+.icon-crossfade {
+  transition-property: opacity, scale;
+  transition-duration: 200ms;
+  transition-timing-function: ease;
+}
+
 /* Scrollbar styling */
 ::-webkit-scrollbar {
   width: 6px;
@@ -188,8 +196,10 @@ body {
   animation: fade-out-delay 2s ease-out forwards;
 }
 
-/* Reduzierte Bewegung (D-18): ohne @layer und am Ende, damit auch die Tailwind-Transitions
-   überschrieben werden. Ladekreise drehen sich weiter. */
+/* Reduzierte Bewegung (D-18, D-20): ohne @layer und am Ende, damit auch die Tailwind-Transitions
+   und -Animationen überschrieben werden. .icon-crossfade braucht eine eigene Zeile, weil die
+   Klasse stärker ist als *. Die Klassen heißen data-[state=open]:animate-in, deshalb
+   Attribut-Selektoren. Ladekreise (animate-spin) drehen sich weiter. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -197,7 +207,17 @@ body {
     transition-property: none;
   }
 
+  .icon-crossfade {
+    transition-property: none;
+  }
+
   .page-enter {
+    animation: none;
+  }
+
+  [class*='animate-in'],
+  [class*='animate-out'],
+  [class*='animate-pulse'] {
     animation: none;
   }
 }
