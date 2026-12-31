@@ -45,7 +45,7 @@ pub async fn create_member(
 ) -> Result<i64> {
     if !is_valid_email(&email) {
         return Err(AppError::Other(
-            "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format".to_string(),
+            "Ungültige E-Mail-Adresse — bitte prüfe das Format".to_string(),
         ));
     }
     let result = sqlx::query(
@@ -98,7 +98,7 @@ pub(crate) async fn update_member_inner(
 ) -> Result<()> {
     if !is_valid_email(email) {
         return Err(AppError::Other(
-            "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format".to_string(),
+            "Ungültige E-Mail-Adresse — bitte prüfe das Format".to_string(),
         ));
     }
     let mut tx = db.begin().await?;
@@ -552,7 +552,7 @@ mod tests {
                 .expect_err("invalid email");
             assert_eq!(
                 err.to_string(),
-                "Ungültige E-Mail-Adresse — bitte prüfen Sie das Format"
+                "Ungültige E-Mail-Adresse — bitte prüfe das Format"
             );
             assert_eq!(member_name_email_role(&pool).await.0, "Anna Meier");
 
