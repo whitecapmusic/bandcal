@@ -9,6 +9,8 @@ import { ImportListView } from './ImportListView';
 import { ImportCalendarView } from './ImportCalendarView';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
+import { useEventIdHidden } from '@/lib/pendingDeletes';
 
 interface ImportTabProps {
   onForwardSingle: (event: ICloudEvent) => void;
@@ -34,11 +36,15 @@ export function ImportTab({
   const [changeMap, setChangeMap] = useState<Map<number, ICloudChangeInfo>>(new Map());
 
   const { caldavSyncError } = useSyncState();
+  const isEventIdHidden = useEventIdHidden();
+  // D-40: Die Quelle eines ausgeblendeten Termins erscheint nirgends und ist nicht weiterleitbar.
+  const visibleEvents = events.filter(
+    (e) => e.forwardedEventId === null || !isEventIdHidden(e.forwardedEventId),
+  );
 
-  // Nur die neueste Antwort gilt. Nach dem ersten Erfolg behält der Reiter bei Fehlern
-  // seinen Stand.
+  // Nur die neueste Antwort gilt. Bei Fehlern behält der Reiter seinen Stand.
+  // `loadFailed` meint das letzte Laden; ohne sichtbare Zeile steht dann der Fehler da (D-22).
   const loadGenRef = useRef(0);
-  const hasLoadedRef = useRef(false);
   const [loadFailed, setLoadFailed] = useState(false);
 
   // `silent` (nach einem Sync): ohne Skelett, damit Ansicht, Monat und Auswahl bleiben.
@@ -68,13 +74,14 @@ export function ImportTab({
           }
         } catch (err) {
           if (myGen !== loadGenRef.current) return;
-          showApiError(err, 'iCloud-Änderungen konnten nicht geprüft werden');
+          showApiError(err, 'iCloud-Änderungen konnten nicht geprüft werden', {
+            id: loadErrorId(err),
+          });
           changes = null;
         }
       }
 
       if (myGen !== loadGenRef.current) return;
-      hasLoadedRef.current = true;
       setLoadFailed(false);
       setConnected(isConnected);
       setCalendarName(settings.caldav_calendar_name || '');
@@ -87,8 +94,8 @@ export function ImportTab({
       setSelectedIds((prev) => new Set([...prev].filter((id) => selectable.has(id))));
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
-      showApiError(err, 'iCloud-Daten konnten nicht geladen werden');
-      if (!hasLoadedRef.current) setLoadFailed(true);
+      showApiError(err, 'iCloud-Daten konnten nicht geladen werden', { id: loadErrorId(err) });
+      setLoadFailed(true);
     } finally {
       if (myGen === loadGenRef.current) setLoading(false);
     }
@@ -123,7 +130,7 @@ export function ImportTab({
   }
 
   function handleSelectAll() {
-    const selectableIds = events.filter((e) => e.forwardedEventId === null).map((e) => e.id);
+    const selectableIds = visibleEvents.filter((e) => e.forwardedEventId === null).map((e) => e.id);
     setSelectedIds(new Set(selectableIds));
   }
 
@@ -136,7 +143,7 @@ export function ImportTab({
     // handleSelectAll already enforces this. A delayed reload (selectedIds
     // can briefly include now-forwarded events) would otherwise create
     // duplicate BandCal-Termine.
-    const selectedEvents = events.filter(
+    const selectedEvents = visibleEvents.filter(
       (e) => selectedIds.has(e.id) && e.forwardedEventId === null,
     );
     if (selectedEvents.length > 0) {
@@ -155,7 +162,8 @@ export function ImportTab({
     );
   }
 
-  if (loadFailed) {
+  // `null` = noch nie geladen. „Nicht verbunden“ bleibt stehen, weil es gelesen wurde.
+  if (loadFailed && connected !== false && visibleEvents.length === 0) {
     return (
       <LoadError
         message="iCloud-Termine konnten nicht geladen werden."
@@ -170,7 +178,7 @@ export function ImportTab({
   }
 
   // Connected but no events
-  if (events.length === 0) {
+  if (visibleEvents.length === 0) {
     return <ICloudEmptyState variant="empty-calendar" calendarName={calendarName} />;
   }
 
@@ -244,7 +252,7 @@ export function ImportTab({
       <div className="flex-1 min-h-0 relative">
         {subView === 'list' ? (
           <ImportListView
-            events={events}
+            events={visibleEvents}
             selectedIds={selectedIds}
             onToggleSelect={handleToggleSelect}
             onSelectAll={handleSelectAll}
@@ -254,7 +262,7 @@ export function ImportTab({
           />
         ) : (
           <ImportCalendarView
-            events={events}
+            events={visibleEvents}
             selectedIds={selectedIds}
             onToggleSelect={handleToggleSelect}
             onForwardSingle={onForwardSingle}
