@@ -2399,10 +2399,7 @@ pub(crate) async fn persist_caldav_connection(
     password: &str,
 ) -> Result<()> {
     let encrypted = crate::crypto::encrypt_secret(password).map_err(|e| {
-        AppError::Other(format!(
-            "Passwort konnte nicht verschluesselt werden: {}",
-            e
-        ))
+        AppError::Other(format!("Passwort konnte nicht verschlüsselt werden: {}", e))
     })?;
     let principal = normalize_principal(principal_path);
 
@@ -3458,7 +3455,7 @@ pub(crate) async fn ingest_blocker_events(
         // (B8), NICHT in `errors` (sonst kippt `compute_success`, D-12).
         if target_member_ids.is_empty() {
             let message = format!(
-                "Blocker '{}' konnte keinem Mitglied zugeordnet werden (kein Kuerzel-Match) — uebersprungen",
+                "Blocker '{}' konnte keinem Mitglied zugeordnet werden (kein Kürzel-Match) — übersprungen",
                 occ.title
             );
             if warned_titles.insert(occ.title.clone()) {
@@ -3894,7 +3891,7 @@ async fn forward_icloud_event_inner(
     let uid: String = row.get("uid");
     if uid.ends_with("@bandcal.app") {
         return Err(AppError::Other(format!(
-            "iCloud-Event {} ist ein BandCal-eigenes Event ({}); Forwarding nicht zulaessig",
+            "iCloud-Event {} ist ein BandCal-eigenes Event ({}); Forwarding nicht zulässig",
             icloud_event_id, uid
         )));
     }
@@ -3918,7 +3915,7 @@ async fn forward_icloud_event_inner(
         }
         Some("CANCELLED") => {
             return Err(AppError::Other(format!(
-                "BandCal-Event {} ist abgesagt; iCloud-Event kann nicht damit verknuepft werden",
+                "BandCal-Event {} ist abgesagt; iCloud-Event kann nicht damit verknüpft werden",
                 bandcal_event_id
             )));
         }

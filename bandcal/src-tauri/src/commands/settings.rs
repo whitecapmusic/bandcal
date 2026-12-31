@@ -1044,10 +1044,7 @@ pub(crate) async fn update_setting_inner(
         // returns "" unchanged, no caller-side special case needed.
         "smtp_password" | "caldav_password" => {
             let ciphertext = crate::crypto::encrypt_secret(&value).map_err(|e| {
-                AppError::Other(format!(
-                    "Passwort konnte nicht verschluesselt werden: {}",
-                    e
-                ))
+                AppError::Other(format!("Passwort konnte nicht verschlüsselt werden: {}", e))
             })?;
             // AssertSqlSafe: `key` ist hier auf die Literale dieses match-Arms beschraenkt (unbekannte Keys landen im Fehler-Arm); der Wert wird gebunden.
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1062,7 +1059,7 @@ pub(crate) async fn update_setting_inner(
         "theme" => {
             if value != "light" && value != "dark" {
                 return Err(AppError::Other(format!(
-                    "Ungueltiger Theme-Wert: '{}'. Erlaubt: light, dark",
+                    "Ungültiger Theme-Wert: '{}'. Erlaubt: light, dark",
                     value
                 )));
             }
@@ -1075,7 +1072,7 @@ pub(crate) async fn update_setting_inner(
         "organizer_email" => {
             if !value.is_empty() && !is_valid_email(&value) {
                 return Err(AppError::Other(
-                    "Ungueltige E-Mail-Adresse -- bitte pruefen Sie das Format".to_string(),
+                    "Ungültige E-Mail-Adresse -- bitte prüfe das Format".to_string(),
                 ));
             }
             sqlx::query("UPDATE settings SET organizer_email = ? WHERE id = 1")
@@ -1427,7 +1424,7 @@ fn build_test_mail(settings: &Settings, recipient: &str) -> Result<lettre::Messa
         .subject("BandCal Test-E-Mail")
         .header(ContentType::TEXT_PLAIN)
         .body(
-            "Dies ist eine Test-E-Mail von BandCal. Ihre SMTP-Konfiguration funktioniert korrekt."
+            "Dies ist eine Test-E-Mail von BandCal. Deine SMTP-Konfiguration funktioniert korrekt."
                 .to_string(),
         )?;
     Ok(email)
@@ -1458,7 +1455,7 @@ pub(crate) async fn send_test_email_inner(
     }
     if recipient.trim().is_empty() {
         return Err(AppError::Other(
-            "Empfanger-E-Mail ist erforderlich".to_string(),
+            "Empfänger-E-Mail ist erforderlich".to_string(),
         ));
     }
     if settings.organizer_email.trim().is_empty() {
@@ -1500,7 +1497,7 @@ const MAX_LOGO_BYTES: usize = 5 * 1024 * 1024;
 pub(crate) fn check_logo_size(bytes: &[u8]) -> Result<()> {
     if bytes.len() > MAX_LOGO_BYTES {
         return Err(AppError::Other(
-            "Logo zu gross (maximal 5 MB erlaubt)".to_string(),
+            "Logo zu groß (maximal 5 MB erlaubt)".to_string(),
         ));
     }
     Ok(())
@@ -1527,7 +1524,7 @@ pub async fn upload_band_logo(
     let data_dir = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
     std::fs::create_dir_all(&data_dir)
         .map_err(|e| AppError::Other(format!("Logo konnte nicht gespeichert werden: {}", e)))?;
@@ -1566,7 +1563,7 @@ pub async fn get_band_logo(
     let data_dir = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
     let logo_path = data_dir.join("band_logo.png");
 
@@ -1595,7 +1592,7 @@ pub async fn remove_band_logo(
     let data_dir = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
     let logo_path = data_dir.join("band_logo.png");
 
@@ -1874,7 +1871,7 @@ pub async fn get_db_path(
     let data_dir = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
     Ok(build_db_path_info(&state.db_path, &data_dir))
 }
@@ -2833,12 +2830,12 @@ pub async fn restore_backup(
     let data_dir = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
     let source = std::path::PathBuf::from(&path);
     if !is_managed_backup_path(&source, &data_dir) {
         return Err(AppError::Other(
-            "Ungueltige Sicherungsdatei -- nur automatische Sicherungen im Anwendungsordner koennen wiederhergestellt werden"
+            "Ungültige Sicherungsdatei -- nur automatische Sicherungen im Anwendungsordner können wiederhergestellt werden"
                 .to_string(),
         ));
     }
@@ -2947,7 +2944,7 @@ pub async fn list_backups(
     let data_dir = app_handle
         .path()
         .app_data_dir()
-        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgeloest werden: {}", e)))?;
+        .map_err(|e| AppError::Other(format!("Pfad konnte nicht aufgelöst werden: {}", e)))?;
 
     let db_is_custom = is_custom_db_path(&state.db_path, &data_dir);
     build_backup_list(&data_dir, db_is_custom)
@@ -3267,6 +3264,21 @@ mod tests {
             // Any other field name (even a real settings column) is rejected.
             assert!(select_password_field(&settings, "organizer_email").is_err());
             assert!(select_password_field(&settings, "bogus").is_err());
+        });
+    }
+
+    #[test]
+    fn update_setting_rejects_invalid_organizer_email_in_du_form() {
+        block_on(async {
+            let pool = mem_pool().await;
+
+            let result = update_setting_inner(&pool, "organizer_email", "ohne-at".into()).await;
+            match result {
+                Err(AppError::Other(msg)) => {
+                    assert_eq!(msg, "Ungültige E-Mail-Adresse -- bitte prüfe das Format")
+                }
+                other => panic!("expected AppError::Other, got {other:?}"),
+            }
         });
     }
 

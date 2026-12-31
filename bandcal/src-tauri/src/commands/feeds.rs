@@ -89,7 +89,7 @@ pub(crate) async fn validate_feed_body(body: String) -> Result<usize> {
                 // Nur die Fehlerart: hinter dem `:` steht Text aus dem Feed.
                 let kind = reason.split(':').next().unwrap_or_default();
                 log::warn!("Feed-Validierung: ICS abgelehnt: {kind}");
-                AppError::Other("Ungultiges ICS-Format".to_string())
+                AppError::Other("Ungültiges ICS-Format".to_string())
             })?;
 
     // Count VEVENT components
@@ -136,7 +136,7 @@ pub(crate) async fn add_member_feed_inner(
 
     let Some(host) = crate::feed_url::https_host(&normalized) else {
         return Err(AppError::Other(
-            "Ungueltige Feed-URL: erwartet eine https://-URL mit gueltigem Host".to_string(),
+            "Ungültige Feed-URL: erwartet eine https://-URL mit gültigem Host".to_string(),
         ));
     };
     // D-02: Abgelehnt wird nur ein Ziel, das sicher intern ist, also ein
@@ -168,7 +168,7 @@ pub(crate) async fn add_member_feed_inner(
             .await?;
     if dup_count > 0 {
         return Err(AppError::Other(
-            "Dieser Feed ist fuer dieses Mitglied bereits hinterlegt".to_string(),
+            "Dieser Feed ist für dieses Mitglied bereits hinterlegt".to_string(),
         ));
     }
 
@@ -362,7 +362,7 @@ pub(crate) async fn update_member_feed_filter_inner(
     const ALLOWED: &[&str] = &["all", "all_day"];
     if !ALLOWED.contains(&filter_mode.as_str()) {
         return Err(AppError::Other(format!(
-            "Ungueltiger filter_mode: {:?} (erlaubt: {:?})",
+            "Ungültiger filter_mode: {:?} (erlaubt: {:?})",
             filter_mode, ALLOWED
         )));
     }
@@ -475,13 +475,13 @@ mod tests {
         }
         ics.push_str("END:VCALENDAR\r\n");
         let err = block_on(validate_feed_body(ics)).expect_err("zu tief");
-        assert!(err.to_string().contains("Ungultiges ICS-Format"), "{err}");
+        assert!(err.to_string().contains("Ungültiges ICS-Format"), "{err}");
     }
 
     #[test]
     fn ics_guard_validate_feed_body_rejects_garbage() {
         let err = block_on(validate_feed_body("kein ics".to_string())).expect_err("Muell");
-        assert!(err.to_string().contains("Ungultiges ICS-Format"), "{err}");
+        assert!(err.to_string().contains("Ungültiges ICS-Format"), "{err}");
     }
 
     /// Seed one member, two enabled feeds, two feed_id-belegte Feed-Blocker
@@ -1055,7 +1055,7 @@ mod tests {
             let err = update_member_feed_filter_inner(&pool, feed_id, "bogus".to_string())
                 .await
                 .expect_err("ungueltiger filter_mode muss abgelehnt werden");
-            assert!(err.to_string().contains("Ungueltiger filter_mode"));
+            assert!(err.to_string().contains("Ungültiger filter_mode"));
 
             let etag: Option<String> =
                 sqlx::query_scalar("SELECT etag FROM member_feeds WHERE id = ?")

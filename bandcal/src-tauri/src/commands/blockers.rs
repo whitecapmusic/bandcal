@@ -916,7 +916,7 @@ pub(crate) fn map_calendar_to_feed_budgeted(
         }
         let group = groups
             .get(uid)
-            .expect("Gruppe existiert fuer jede UID aus group_order");
+            .expect("Gruppe existiert für jede UID aus group_order");
 
         let Some(master) = group.master else {
             // Override(s) ohne zugehoerigen Master -- je Standalone-Eintrag
@@ -1085,7 +1085,7 @@ pub(crate) fn map_calendar_to_feed_budgeted(
         let (dates, outcome) = if has_rrule {
             let rrule_value = master
                 .property_value("RRULE")
-                .expect("has_rrule wurde soeben geprueft");
+                .expect("has_rrule wurde gerade geprüft");
             match crate::recurrence::build_rruleset(dtstart_anchor, rrule_value, &exdates, &rdates)
             {
                 Ok(set) => {
@@ -1362,7 +1362,7 @@ pub(crate) async fn ingest_feed_body(
         // Nur die Fehlerart: hinter dem `:` steht Text aus dem Feed.
         let kind = reason.split(':').next().unwrap_or_default();
         log::warn!("Feed {}: ICS abgelehnt: {kind}", feed.id);
-        "Ungultiges ICS-Format".to_string()
+        "Ungültiges ICS-Format".to_string()
     })?;
 
     // D-18: ein Panic im Mapping bricht nur DIESEN Feed ab (Err), nicht den Sync-Lauf.
@@ -1681,7 +1681,7 @@ pub(crate) async fn persist_feed_occurrences_guarded(
                 // die Kaskade raeumt die Teilergebnisse des gelöschten Feeds
                 // selbst auf (kein Datenschaden), der Lauf fuer diesen Feed bricht
                 // hier lediglich ab.
-                "Feed wurde waehrend des Syncs geloescht -- der Lauf fuer diesen Feed wurde abgebrochen (bereits importierte Sperrtermine des Feeds entfernt die aktive Kaskade)".to_string()
+                "Feed wurde während des Syncs gelöscht -- der Lauf für diesen Feed wurde abgebrochen (bereits importierte Sperrtermine des Feeds entfernt die aktive Kaskade)".to_string()
             } else {
                 format!("DB-Fehler: {}", msg)
             }
@@ -1730,7 +1730,7 @@ pub(crate) async fn persist_feed_occurrences_guarded(
         .bind(format!("{uid}#"))
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("DB-Fehler beim Schuetzen uebersprungener Serien: {}", e))?;
+        .map_err(|e| format!("DB-Fehler beim Schützen übersprungener Serien: {}", e))?;
     }
 
     let mut kept_empty: Option<i64> = None;
@@ -2416,7 +2416,7 @@ fn validate_blocker_times(start_at: &str, end_at: &str) -> Result<()> {
     for (label, value) in [("Startzeit", start_at), ("Endzeit", end_at)] {
         chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.3fZ").map_err(|_| {
             AppError::Other(format!(
-                "Ungueltiges Datum/Uhrzeit-Format: '{}' ({})",
+                "Ungültiges Datum/Uhrzeit-Format: '{}' ({})",
                 value, label
             ))
         })?;
@@ -2492,12 +2492,12 @@ pub(crate) async fn create_blocker_inner(
     // Validate date input length before string slicing (INTG-06)
     if start_at.len() < 10 {
         return Err(AppError::Other(
-            format!("Ungueltiges Startdatum-Format: '{}' (erwartet mind. 10 Zeichen, z.B. 2026-03-01T19:00:00.000Z)", start_at)
+            format!("Ungültiges Startdatum-Format: '{}' (erwartet mind. 10 Zeichen, z.B. 2026-03-01T19:00:00.000Z)", start_at)
         ));
     }
     if end_at.len() < 10 {
         return Err(AppError::Other(
-            format!("Ungueltiges Enddatum-Format: '{}' (erwartet mind. 10 Zeichen, z.B. 2026-03-01T21:00:00.000Z)", end_at)
+            format!("Ungültiges Enddatum-Format: '{}' (erwartet mind. 10 Zeichen, z.B. 2026-03-01T21:00:00.000Z)", end_at)
         ));
     }
 
@@ -5376,7 +5376,7 @@ DTEND;TZID=Europe/Berlin:20270115T180000"]);
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains("Ungueltiges"),
+                err.contains("Ungültiges"),
                 "unexpected error message for '{}': {}",
                 bad,
                 err
@@ -6871,7 +6871,7 @@ SUMMARY:23:59 h",
             .await;
             assert_eq!(
                 result.err().as_deref(),
-                Some("Ungultiges ICS-Format"),
+                Some("Ungültiges ICS-Format"),
                 "Tiefe-9-Body muss vor dem Parse abgelehnt werden"
             );
             assert_eq!(
@@ -8661,7 +8661,7 @@ END:VCALENDAR
             assert_eq!(feeds, 0, "der Lauf legt den Feed nicht wieder an");
             let err = result.expect_err("der Lauf endet mit einem Feed-Fehler");
             assert!(
-                err.contains("Feed wurde waehrend des Syncs geloescht"),
+                err.contains("Feed wurde während des Syncs gelöscht"),
                 "{err}"
             );
         });
@@ -8729,7 +8729,7 @@ END:VCALENDAR
                 assert_eq!(result.failed.len(), 1);
                 assert_eq!(result.failed[0].member_name, "Klarname-Probe");
                 let error = &result.failed[0].error;
-                assert!(error.contains("keine oeffentliche Adresse"), "{error}");
+                assert!(error.contains("keine öffentliche Adresse"), "{error}");
                 let last_error: Option<String> =
                     sqlx::query_scalar("SELECT last_error FROM member_feeds WHERE id = 815")
                         .fetch_one(&pool)

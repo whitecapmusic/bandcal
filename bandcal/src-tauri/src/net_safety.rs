@@ -95,7 +95,7 @@ pub(crate) async fn validate_public_feed_url_pinned(url: &str) -> Result<IpAddr,
     // IP literal → check directly, no DNS.
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_ip(&ip) {
-            return Err(format!("Feed-Host {} ist keine oeffentliche Adresse.", ip));
+            return Err(format!("Feed-Host {} ist keine öffentliche Adresse.", ip));
         }
         return Ok(ip);
     }
@@ -103,17 +103,17 @@ pub(crate) async fn validate_public_feed_url_pinned(url: &str) -> Result<IpAddr,
     // Hostname → resolve and reject if ANY address is non-public.
     let mut resolved = tokio::net::lookup_host((host.as_str(), 443u16))
         .await
-        .map_err(|e| format!("DNS-Aufloesung fuer {} fehlgeschlagen: {}", host, e))?
+        .map_err(|e| format!("DNS-Auflösung für {} fehlgeschlagen: {}", host, e))?
         .peekable();
 
     if resolved.peek().is_none() {
-        return Err(format!("Feed-Host {} loest auf keine Adresse auf.", host));
+        return Err(format!("Feed-Host {} löst auf keine Adresse auf.", host));
     }
     let mut pin: Option<IpAddr> = None;
     for addr in resolved {
         if is_blocked_ip(&addr.ip()) {
             return Err(format!(
-                "Feed-Host {} loest auf eine nicht-oeffentliche Adresse ({}) auf.",
+                "Feed-Host {} löst auf eine nicht-öffentliche Adresse ({}) auf.",
                 host,
                 addr.ip()
             ));
@@ -122,7 +122,7 @@ pub(crate) async fn validate_public_feed_url_pinned(url: &str) -> Result<IpAddr,
             pin = Some(addr.ip());
         }
     }
-    pin.ok_or_else(|| format!("Feed-Host {} loest auf keine Adresse auf.", host))
+    pin.ok_or_else(|| format!("Feed-Host {} löst auf keine Adresse auf.", host))
 }
 
 /// Conditional-GET headers for a feed fetch (FEED-11, wired up in Plan 03-06).
@@ -240,7 +240,7 @@ where
             is_timeout: false,
         });
     }
-    unreachable!("jeder Zweig der Schleife (0..=MAX_HOPS) gibt bereits zurueck")
+    unreachable!("jeder Zweig der Schleife (0..=MAX_HOPS) gibt bereits zurück")
 }
 
 /// Wraps [`fetch_with_hops`] with the FEED-05 retry rule: exactly one retry
@@ -472,7 +472,7 @@ mod tests {
                 Ok(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)))
             } else {
                 Err(format!(
-                    "Feed-Host {} loest auf eine nicht-oeffentliche Adresse auf.",
+                    "Feed-Host {} löst auf eine nicht-öffentliche Adresse auf.",
                     url
                 ))
             }
@@ -495,7 +495,7 @@ mod tests {
         ));
 
         let err = result.unwrap_err();
-        assert!(err.message.contains("nicht-oeffentliche"));
+        assert!(err.message.contains("nicht-öffentliche"));
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,

@@ -42,7 +42,7 @@ fn validate_event_status(
     // 1. Whitelist check
     if !VALID_STATUSES.contains(&status) {
         return Err(crate::error::AppError::Other(format!(
-            "Ungueltiger Status: {}",
+            "Ungültiger Status: {}",
             status
         )));
     }
@@ -50,14 +50,14 @@ fn validate_event_status(
     // 2. NEGOTIATING only for Gig/Sonstiges
     if status == "NEGOTIATING" && event_type != "Gig" && event_type != "Sonstiges" {
         return Err(crate::error::AppError::Other(
-            "Status 'Vertrag' ist nur fuer Gig und Sonstiges erlaubt".to_string(),
+            "Status 'Vertrag' ist nur für Gig und Sonstiges erlaubt".to_string(),
         ));
     }
 
     // 3. CANCELLED is final — no transitions out
     if current_status == Some("CANCELLED") {
         return Err(crate::error::AppError::Other(
-            "Abgesagte Termine koennen nicht mehr geaendert werden".to_string(),
+            "Abgesagte Termine können nicht mehr geändert werden".to_string(),
         ));
     }
 
@@ -596,7 +596,7 @@ async fn delete_remote_resource(
     let absolute_url = caldav::client::resolve_url(&calendar_url, href)
         // SEC-08: Der Text geht nur ins Log; href und der Fehler von resolve_url,
         // der ihn zitiert, bleiben weg.
-        .map_err(|_| "URL-Aufloesung fehlgeschlagen".to_string())?;
+        .map_err(|_| "URL-Auflösung fehlgeschlagen".to_string())?;
     let client = super::caldav::caldav_home_client(db)
         .await
         .map_err(|e| format!("HTTP-Client konnte nicht erstellt werden: {}", e))?;
@@ -2477,7 +2477,7 @@ mod tests {
             )
             .await
             .expect_err("unsicherer href");
-            assert!(error.contains("URL-Aufloesung fehlgeschlagen"), "{error}");
+            assert!(error.contains("URL-Auflösung fehlgeschlagen"), "{error}");
             assert!(!error.contains("privatpfad"), "{error}");
             assert!(!error.contains("geheimer-gig"), "{error}");
         });
