@@ -325,6 +325,21 @@ describe('Rückgängig beim Löschen: Naht zwischen Dialog und Sync', () => {
   });
 });
 
+describe('Rückgängig beim Löschen: abgelehnter Voll-Sync', () => {
+  it('löscht sofort, wenn nach einem erfolgreichen Sync der nächste abgelehnt wird', async () => {
+    const seam = await renderSeam();
+    ipc.full_sync.mockRejectedValueOnce('Es läuft bereits ein Sync — bitte warten oder abbrechen');
+    await act(async () => {
+      await seam.result.current.sync.triggerFullSync(false);
+    });
+
+    await deleteEventInDialog(seam);
+
+    expect(ipc.delete_event).toHaveBeenCalledTimes(1);
+    expect(undoToasts()).toBe(0);
+  });
+});
+
 describe('Rückgängig beim Löschen: „Abbrechen“ während des Wartens', () => {
   type Trigger = (seam: Seam) => Promise<void>;
   const paths: { name: string; command: 'full_sync' | 'sync_single_member_feed'; run: Trigger }[] =

@@ -16,9 +16,13 @@ import { useSyncExternalStore } from 'react';
 import { toast } from 'sonner';
 import { api, type BandEvent } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
-import { isBackendBusy } from '@/lib/syncActivity';
+import { beginBackendWork, isBackendBusy } from '@/lib/syncActivity';
 
 export const UNDO_MS = 10_000;
+
+/** D-36: Ablehnung von `runAfterPendingDeletes`. */
+export const PENDING_DELETE_ABORTED =
+  'Ein gelöschter Termin konnte nicht entfernt werden. Es wurde nichts ausgeführt.';
 
 const LS_KEY = 'bandcal-pending-deletes';
 
@@ -39,6 +43,12 @@ export interface FlushResult {
   unreadable: number;
 }
 
+/** Wie `FlushResult`, aber mit den betroffenen Merkern. */
+interface FlushOutcome {
+  failed: number;
+  unreadable: Marker[];
+}
+
 interface PendingDelete {
   id: number;
   uid: string;
@@ -54,7 +64,9 @@ const listeners = new Set<() => void>();
 
 /** Merker ohne Frist in diesem Lauf. null: localStorage noch nicht gelesen. */
 let carried: Marker[] | null = null;
-let running: Promise<FlushResult> | null = null;
+let running: Promise<FlushOutcome> | null = null;
+/** Nicht prüfbare Merker, wegen denen eine Aktion schon einmal abgelehnt wurde. */
+const refused = new WeakSet<Marker>();
 
 function isMarker(value: unknown): value is Marker {
   if (typeof value !== 'object' || value === null) return false;
@@ -261,23 +273,23 @@ export function undoEventDelete(id: number): boolean {
 async function runCarried(
   marks: Marker[],
   results: Promise<boolean>[],
-): Promise<{ changed: number; unreadable: number }> {
+): Promise<{ changed: number; unreadable: Marker[] }> {
   let path = '';
   try {
     path = (await api.getDbPath()).path;
   } catch {
     // Unbekannter Pfad: Die Merker bleiben.
   }
-  if (!path) return { changed: 0, unreadable: marks.length };
+  if (!path) return { changed: 0, unreadable: marks };
   // Merker anderer Datenbanken bleiben liegen.
   const here = marks.filter((m) => m.dbPath === path);
-  if (here.length === 0) return { changed: 0, unreadable: 0 };
+  if (here.length === 0) return { changed: 0, unreadable: [] };
 
   let rows: Map<number, BandEvent>;
   try {
     rows = new Map((await api.listEvents()).map((r) => [r.id, r]));
   } catch {
-    return { changed: 0, unreadable: here.length };
+    return { changed: 0, unreadable: here };
   }
 
   let changed = 0;
@@ -311,10 +323,10 @@ async function runCarried(
     entries.set(mark.id, entry);
     results.push(start(entry));
   }
-  return { changed, unreadable: 0 };
+  return { changed, unreadable: [] };
 }
 
-async function runFlush(): Promise<FlushResult> {
+async function runFlush(): Promise<FlushOutcome> {
   const results: Promise<boolean>[] = [];
   // Die Löschungen dieses Laufs beginnen vor dem ersten await.
   for (const entry of [...entries.values()]) {
@@ -324,21 +336,57 @@ async function runFlush(): Promise<FlushResult> {
   const marks = loadCarried();
   // Ohne Merker kein IPC-Aufruf.
   const { changed, unreadable } =
-    marks.length > 0 ? await runCarried(marks, results) : { changed: 0, unreadable: 0 };
+    marks.length > 0 ? await runCarried(marks, results) : { changed: 0, unreadable: [] };
   const outcomes = await Promise.all(results);
   return { failed: changed + outcomes.filter((ok) => !ok).length, unreadable };
 }
 
-/**
- * Führt alle ausstehenden Löschungen jetzt aus, auch die aus früheren Läufen (G1),
- * und wartet auf die laufenden. Lehnt nie ab; gleichzeitige Aufrufe teilen sich
- * einen Durchgang.
- */
-export function flushPendingDeletes(): Promise<FlushResult> {
+/** Gleichzeitige Aufrufe teilen sich einen Durchgang. */
+function sharedFlush(): Promise<FlushOutcome> {
   running ??= runFlush().finally(() => {
     running = null;
   });
   return running;
+}
+
+/**
+ * Führt alle ausstehenden Löschungen jetzt aus, auch die aus früheren Läufen (G1),
+ * und wartet auf die laufenden. Lehnt nie ab.
+ */
+export async function flushPendingDeletes(): Promise<FlushResult> {
+  const { failed, unreadable } = await sharedFlush();
+  return { failed, unreadable: unreadable.length };
+}
+
+/**
+ * Führt eine Datenbank-Aktion erst nach den ausstehenden Löschungen aus (D-36).
+ * Mit 'abort' unterbleibt sie, wenn eine davon scheitert. Ließ sich ein Merker
+ * nicht prüfen, verwirft ihn der nächste Versuch und läuft: Sonst ließe sich eine
+ * beschädigte Datenbank nie durch eine Sicherung ersetzen, und ein behaltener
+ * Merker könnte danach einen Termin aus der Sicherung löschen.
+ */
+export async function runAfterPendingDeletes<T>(
+  onFailure: 'abort' | 'proceed',
+  action: () => Promise<T>,
+): Promise<T> {
+  const release = beginBackendWork();
+  try {
+    const { failed, unreadable } = await sharedFlush();
+    if (onFailure === 'abort') {
+      const firstTime = unreadable.some((m) => !refused.has(m));
+      unreadable.forEach((m) => refused.add(m));
+      // Abgelehnt wird mit dem reinen Text, so wie es auch Tauri-Befehle tun.
+      // eslint-disable-next-line @typescript-eslint/only-throw-error
+      if (failed > 0 || firstTime) throw PENDING_DELETE_ABORTED;
+      if (unreadable.length > 0) {
+        carried = loadCarried().filter((m) => !unreadable.includes(m));
+        persist();
+      }
+    }
+    return await action();
+  } finally {
+    release();
+  }
 }
 
 export function resetPendingDeletesForTests(): void {

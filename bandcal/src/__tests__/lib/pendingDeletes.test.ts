@@ -558,3 +558,139 @@ describe('pendingDeletes: Merker früherer Läufe', () => {
     expect(mockDeleteEvent).not.toHaveBeenCalled();
   });
 });
+
+describe('runAfterPendingDeletes', () => {
+  const FOREIGN = { ...MARK, dbPath: 'D:\\Andere\\bandcal.sqlite' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    mockBackend();
+  });
+
+  const action = () => vi.fn().mockResolvedValue('fertig');
+
+  it('nennt im Abbruchtext nicht „Abgebrochen“', async () => {
+    const { store } = await restart();
+    expect(store.PENDING_DELETE_ABORTED).toBe(
+      'Ein gelöschter Termin konnte nicht entfernt werden. Es wurde nichts ausgeführt.',
+    );
+  });
+
+  it('führt ohne ausstehende Löschung aus und reicht das Ergebnis durch', async () => {
+    const { store } = await restart();
+    await expect(store.runAfterPendingDeletes('abort', action())).resolves.toBe('fertig');
+  });
+
+  it('löscht vor der Aktion', async () => {
+    const { store } = await restart();
+    await store.scheduleEventDelete(EVENT);
+    const run = action();
+    await store.runAfterPendingDeletes('abort', run);
+    expect(mockDeleteEvent.mock.invocationCallOrder[0]).toBeLessThan(
+      run.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('lehnt bei abort ab, wenn delete_event scheitert', async () => {
+    const { store } = await restart();
+    await store.scheduleEventDelete(EVENT);
+    mockDeleteEvent.mockRejectedValueOnce('nein');
+    const run = action();
+    await expect(store.runAfterPendingDeletes('abort', run)).rejects.toBe(
+      store.PENDING_DELETE_ABORTED,
+    );
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('lehnt bei abort ab, wenn der Termin sich geändert hat', async () => {
+    seed([MARK]);
+    mockListEvents.mockResolvedValue([{ ...ROW, sequence: 4 }]);
+    const { store } = await restart();
+    const run = action();
+    await expect(store.runAfterPendingDeletes('abort', run)).rejects.toBe(
+      store.PENDING_DELETE_ABORTED,
+    );
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('lehnt bei nicht lesbarem Pfad einmal ab, verwirft dann die Merker und führt aus', async () => {
+    seed([MARK]);
+    mockGetDbPath.mockRejectedValue('kaputt');
+    const { store } = await restart();
+    const run = action();
+
+    await expect(store.runAfterPendingDeletes('abort', run)).rejects.toBe(
+      store.PENDING_DELETE_ABORTED,
+    );
+    expect(run).not.toHaveBeenCalled();
+    expect(stored()).toEqual([MARK]);
+
+    await expect(store.runAfterPendingDeletes('abort', run)).resolves.toBe('fertig');
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+    expect(mockDeleteEvent).not.toHaveBeenCalled();
+  });
+
+  it('verwirft bei nicht lesbarer Terminliste nur die Merker dieser Datenbank', async () => {
+    seed([FOREIGN, MARK]);
+    mockListEvents.mockRejectedValue('kaputt');
+    const { store } = await restart();
+    const run = action();
+
+    await expect(store.runAfterPendingDeletes('abort', run)).rejects.toBeDefined();
+    await store.runAfterPendingDeletes('abort', run);
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(stored()).toEqual([FOREIGN]);
+  });
+
+  it('verwirft keinen Merker, den ein Sync oder ein proceed-Lauf nicht prüfen konnte', async () => {
+    seed([MARK]);
+    mockGetDbPath.mockRejectedValue('kaputt');
+    const { store } = await restart();
+    await store.flushPendingDeletes();
+    await store.runAfterPendingDeletes('proceed', action());
+
+    const run = action();
+    await expect(store.runAfterPendingDeletes('abort', run)).rejects.toBeDefined();
+    expect(run).not.toHaveBeenCalled();
+    expect(stored()).toEqual([MARK]);
+  });
+
+  it.each([
+    ['failed', () => mockDeleteEvent.mockRejectedValue('nein'), []],
+    ['unreadable', () => mockGetDbPath.mockRejectedValue('kaputt'), [MARK]],
+  ])('führt bei proceed trotz %s aus', async (_name, arrange, left) => {
+    seed([MARK]);
+    arrange();
+    const { store } = await restart();
+    await expect(store.runAfterPendingDeletes('proceed', action())).resolves.toBe('fertig');
+    expect(stored()).toEqual(left);
+  });
+
+  it.each(['abort', 'proceed'] as const)(
+    'hält das Backend während der Aktion beschäftigt (%s), auch wenn sie scheitert',
+    async (mode) => {
+      const { store, activity } = await restart();
+      expect(activity.isBackendBusy()).toBe(false);
+      const seen: boolean[] = [];
+      await expect(
+        store.runAfterPendingDeletes(mode, async () => {
+          seen.push(activity.isBackendBusy());
+          await Promise.resolve();
+          throw new Error('kaputt');
+        }),
+      ).rejects.toThrow('kaputt');
+      expect(seen).toEqual([true]);
+      expect(activity.isBackendBusy()).toBe(false);
+    },
+  );
+
+  it('gibt das Backend auch nach einem Abbruch wieder frei', async () => {
+    seed([MARK]);
+    mockDeleteEvent.mockRejectedValue('nein');
+    const { store, activity } = await restart();
+    await expect(store.runAfterPendingDeletes('abort', action())).rejects.toBeDefined();
+    expect(activity.isBackendBusy()).toBe(false);
+  });
+});
