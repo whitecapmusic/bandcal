@@ -345,12 +345,18 @@ export function EventModal(props: EventModalProps) {
                 {form.isEdit && form.event && form.event.status !== 'CANCELLED' && (
                   <button
                     type="button"
-                    onClick={() => form.setSendDialogOpen(true)}
+                    onClick={() =>
+                      void (form.isDirty ? form.handleSaveAndSend() : form.handleOpenSend())
+                    }
                     disabled={form.saving}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50"
                   >
                     <Send size={14} />
-                    {form.sendStatus?.last_sent_at ? 'Update senden' : 'Einladung senden'}
+                    {form.isDirty
+                      ? 'Speichern und senden'
+                      : form.sendStatus?.last_sent_at
+                        ? 'Update senden'
+                        : 'Einladung senden'}
                   </button>
                 )}
                 {form.isEdit && form.event && form.event.status === 'CANCELLED' && (
