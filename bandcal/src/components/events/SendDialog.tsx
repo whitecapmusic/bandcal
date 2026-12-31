@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { Send, TriangleAlert } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
@@ -48,6 +48,16 @@ export function SendDialog({
   const [liveStatus, setLiveStatus] = useState('');
 
   const unlistenRef = useRef<(() => void) | null>(null);
+
+  // Termin, für den dieser Dialog gerade offen ist. „Erneut senden“ aus einer stehenden
+  // Meldung läuft auch dann noch, wenn er längst zu ist oder ein anderer offen steht.
+  const shownEventIdRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    shownEventIdRef.current = open ? event.id : null;
+    return () => {
+      shownEventIdRef.current = null;
+    };
+  }, [open, event.id]);
 
   // Load conflict data and send status when dialog opens
   useEffect(() => {
@@ -193,8 +203,9 @@ export function SendDialog({
     // Callbacks AUSSERHALB des try/catch (FE-B02 / LOW-002): eine Exception
     // im Caller-Handler darf nicht als Versand-Fehler gemeldet werden.
     if (apiSucceeded) {
+      const own = shownEventIdRef.current === event.id;
       onSent();
-      onOpenChange(false);
+      if (own) onOpenChange(false);
     }
   }
 

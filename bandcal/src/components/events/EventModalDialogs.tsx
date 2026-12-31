@@ -34,6 +34,8 @@ interface EventModalDialogsProps {
   sendStatus?: EventSendStatus | null;
   /** Gespeicherte Mitglieder-IDs des Termins (useEventForm.originalRecipientIds). */
   eventMemberIds?: number[];
+  /** D-24: wie auf der Terminseite, siehe CancelDialog. */
+  reportIfGone?: () => Promise<boolean>;
 }
 
 export function EventModalDialogs({
@@ -53,6 +55,7 @@ export function EventModalDialogs({
   onCancelled,
   sendStatus,
   eventMemberIds,
+  reportIfGone,
 }: EventModalDialogsProps) {
   // Title + description + button label switch based on whether the event has
   // already been sent. The cancel-and-delete path also flips the event to
@@ -132,6 +135,7 @@ export function EventModalDialogs({
           onCancelled={onCancelled}
           sendStatus={sendStatus ?? undefined}
           eventMemberIds={eventMemberIds}
+          reportIfGone={reportIfGone}
         />
       )}
     </>

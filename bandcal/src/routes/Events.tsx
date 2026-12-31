@@ -277,6 +277,7 @@ export default function Events({ defaultView }: EventsProps) {
         event={page.editEvent}
         eventMemberIds={page.editEvent ? page.memberMap[page.editEvent.id] : undefined}
         returnFocusFallback={dialogFocusFallback}
+        reportIfGone={page.reportIfGone}
         onSaved={() => {
           reloadAfterDialog(page.handleSaved);
           // Refresh ImportTab to update forwarded status
@@ -295,10 +296,7 @@ export default function Events({ defaultView }: EventsProps) {
             if (!open) page.handleSendDialogClose();
           }}
           event={page.sendDialogEvent}
-          onSent={() => {
-            page.handleSendDialogClose();
-            reloadAfterDialog(page.loadEvents);
-          }}
+          onSent={() => reloadAfterDialog(page.loadEvents)}
           returnFocusFallback={dialogFocusFallback}
         />
       )}

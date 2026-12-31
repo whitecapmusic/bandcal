@@ -18,6 +18,8 @@ export { type EventPrefill } from '@/hooks/useEventForm';
 type EventModalProps = UseEventFormParams & {
   /** Fokusziel, falls der Öffner beim Schließen nicht mehr existiert (D-16). */
   returnFocusFallback?: () => HTMLElement | null;
+  /** D-24: `true`: Termin ist weg, der Aufrufer hat gemeldet und neu geladen. */
+  reportIfGone?: (id: number) => Promise<boolean>;
 };
 
 export function EventModal(props: EventModalProps) {
@@ -36,6 +38,15 @@ export function EventModal(props: EventModalProps) {
     if (!next && (form.saving || form.isDeleting)) return;
     if (!next && form.isDirty) setDiscardOpen(true);
     else onOpenChange(next);
+  }
+
+  // D-24: Ist der Termin weg, schließen Absagedialog und Termin-Dialog.
+  async function reportEventGone(): Promise<boolean> {
+    const id = form.event?.id;
+    if (id === undefined || !(await props.reportIfGone?.(id))) return false;
+    form.setCancelDialogOpen(false);
+    onOpenChange(false);
+    return true;
   }
 
   return (
@@ -423,6 +434,7 @@ export function EventModal(props: EventModalProps) {
         onCancelDialogOpenChange={form.setCancelDialogOpen}
         sendStatus={form.knownSendStatus}
         eventMemberIds={form.recipientsLoaded ? form.originalRecipientIds : undefined}
+        reportIfGone={reportEventGone}
         onCancelled={() => {
           form.setCancelDialogOpen(false);
           form.onSaved();
