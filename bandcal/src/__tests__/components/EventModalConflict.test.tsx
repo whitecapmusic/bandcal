@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { act, render, screen, fireEvent, within } from '@testing-library/react';
 import { toast } from 'sonner';
+import { mockIPC } from '@tauri-apps/api/mocks';
 import { EventModal } from '@/components/events/EventModal';
 import { showApiError } from '@/lib/errors';
 import { mockEvent, mockMember, mockSettings } from '@/__tests__/fixtures/fixtures';
@@ -342,5 +343,26 @@ describe('EventModal: Konflikt beim Speichern (D-14)', () => {
 
     expect(staleChoice()).not.toBeInTheDocument();
     expect(titleInput()).toHaveValue('Anderer Termin');
+  });
+});
+
+// Das Backend nimmt `expected_sequence` als `Option`: Ein falsch benanntes Feld schaltete den
+// Vergleich still ab. Darum hier das echte `api.updateEvent` bis zum IPC-Aufruf.
+describe('EventModal: Aufruf von update_event', () => {
+  it('schickt die Sequenz des geöffneten Termins als `expectedSequence`', async () => {
+    const { api } = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
+    mockUpdateEvent.mockImplementation(api.updateEvent);
+    const payloads: unknown[] = [];
+    mockIPC((cmd, payload) => {
+      if (cmd !== 'update_event') return null;
+      payloads.push(payload);
+      return { kind: 'saved', sequence: 4 };
+    });
+    await renderModal();
+    typeTitle('Meine Eingabe');
+
+    await clickAndSettle('Speichern');
+
+    expect(payloads).toEqual([expect.objectContaining({ expectedSequence: EVENT.sequence })]);
   });
 });

@@ -1170,3 +1170,77 @@ describe('useEventForm', () => {
     });
   });
 });
+
+// Die Meldung „Erneut senden“ hält das `onSent` des Termins fest, aus dem gesendet wurde.
+describe('useEventForm: Versandstand nach einem Terminwechsel', () => {
+  const OTHER = { ...mockEvent, id: 2, uid: 'anderer', title: 'Anderer Termin' };
+  const SENT: EventSendStatus = {
+    ...NEVER_INVITED,
+    last_sent_at: '2026-01-01T10:00:00.000Z',
+    has_sent_request: true,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetEventSendStatus.mockReset();
+    mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
+  });
+
+  async function renderA() {
+    const params = makeParams({ event: mockEvent, eventMemberIds: [1] });
+    const view = renderHook((p: UseEventFormParams) => useEventForm(p), { initialProps: params });
+    await waitFor(() => expect(view.result.current.sendStatus).toEqual(NEVER_INVITED));
+    return { ...view, params };
+  }
+
+  it('ein später Aufruf für A fragt nicht ab und lässt B unberührt', async () => {
+    const { result, rerender, params } = await renderA();
+    const sentForA = result.current.handleSent;
+    rerender({ ...params, open: false });
+    rerender({ ...params, event: OTHER });
+    await waitFor(() => expect(result.current.title).toBe('Anderer Termin'));
+    await waitFor(() => expect(result.current.sendStatus).toEqual(NEVER_INVITED));
+    act(() => result.current.setSendDialogOpen(true));
+    mockGetEventSendStatus.mockClear();
+    mockGetEventSendStatus.mockResolvedValue(SENT);
+
+    await act(async () => {
+      sentForA();
+      await Promise.resolve();
+    });
+
+    expect(mockGetEventSendStatus).not.toHaveBeenCalled();
+    expect(result.current.sendStatus).toEqual(NEVER_INVITED);
+    expect(result.current.sendDialogOpen).toBe(true);
+  });
+
+  it('eine Antwort für A, die erst bei B eintrifft, wird verworfen', async () => {
+    const { result, rerender, params } = await renderA();
+    let answer!: (s: EventSendStatus) => void;
+    mockGetEventSendStatus.mockReturnValueOnce(new Promise((r) => (answer = r)));
+    act(() => result.current.handleSent());
+    // B liest seine Teilnehmer noch: Bis dahin hat sein Öffnen nichts Neues abgefragt.
+    mockGetEventMembers.mockReturnValueOnce(new Promise(() => undefined));
+    rerender({ ...params, event: OTHER, eventMemberIds: undefined });
+    await waitFor(() => expect(result.current.title).toBe('Anderer Termin'));
+
+    await act(async () => {
+      answer(SENT);
+      await Promise.resolve();
+    });
+
+    expect(result.current.sendStatus).not.toEqual(SENT);
+  });
+
+  it('beim offenen Termin wird der Stand übernommen', async () => {
+    const { result } = await renderA();
+    mockGetEventSendStatus.mockResolvedValue(SENT);
+
+    await act(async () => {
+      result.current.handleSent();
+      await Promise.resolve();
+    });
+
+    expect(result.current.sendStatus).toEqual(SENT);
+  });
+});

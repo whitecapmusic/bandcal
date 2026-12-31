@@ -313,6 +313,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const currentEvent = reloadedHere?.row ?? event;
   // Neu bei jedem Öffnen, Schließen und Terminwechsel: ältere Antworten gehören nicht mehr her.
   const formRunRef = useRef<object>({});
+  // `uid` des gerade offenen Termins, für Aufrufe aus einem früheren Render.
+  const openUidRef = useRef<string | null>(null);
 
   // Worauf sich das nächste Speichern bezieht (D-14). Getrennt von `event` und nie aus
   // einer Nachladung nach dem Speichern: Die kann eine fremde Änderung enthalten (G6).
@@ -452,7 +454,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           recipientIds,
           base.sequence,
         );
-        // Inzwischen ist ein anderes Formular offen, das bleibt unberührt.
+        // Inzwischen ist ein anderes Formular offen: Ausgangsstand, Wahl und Fehlertext sind
+        // seine. `saved` läuft trotzdem in den Erfolg, beim einfachen „Speichern“ schließt
+        // der den Dialog samt dem neuen Formular.
         if (run !== formRunRef.current) {
           if (outcome.kind === 'saved') return;
           toast.warning('Nicht gespeichert: Der Termin wurde inzwischen geändert oder gelöscht.');
@@ -555,6 +559,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // Reset form on open/close
   useEffect(() => {
     formRunRef.current = {};
+    openUidRef.current = open ? (event?.uid ?? null) : null;
     if (!open) return;
     const currentEventMemberIds = eventMemberIdsRef.current;
 
@@ -792,13 +797,16 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   }
 
   // Bis die Antwort da ist oder wenn sie ausbleibt, gilt „unbekannt“ = Absagen ankündigen.
-  function refreshSendStatus(id: number) {
+  // Zählt nur für den offenen Termin, beim Aufruf und nach der Antwort: „Erneut senden“ in
+  // einer stehenden Meldung ruft noch für den Termin, aus dem gesendet wurde.
+  function refreshSendStatus(target: BandEvent) {
+    if (openUidRef.current !== target.uid) return;
     const request = ++statusRequestRef.current;
     setSendStatusLoaded(false);
     api
-      .getEventSendStatus(id)
+      .getEventSendStatus(target.id)
       .then((s) => {
-        if (request !== statusRequestRef.current) return;
+        if (request !== statusRequestRef.current || openUidRef.current !== target.uid) return;
         setSendStatus(s);
         setSendStatusLoaded(true);
       })
@@ -808,8 +816,10 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   }
 
   function handleSent() {
-    setSendDialogOpen(false);
-    if (event) refreshSendStatus(event.id);
+    if (event && openUidRef.current === event.uid) {
+      setSendDialogOpen(false);
+      refreshSendStatus(event);
+    }
     onSaved();
   }
 
@@ -837,7 +847,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       setTitleError(null);
       setSaveError(null);
       setConflict(null);
-      refreshSendStatus(row.id);
+      refreshSendStatus(row);
       onSaved();
     } catch (err) {
       showApiError(err, 'Neuer Stand konnte nicht geladen werden');
@@ -948,7 +958,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // demselben Fenster. Sonst hiesse es nur „Löschen“, obwohl handleDelete Absagen verschickt.
   function changeDeleteConfirmOpen(v: boolean) {
     setDeleteConfirmOpen(v);
-    if (v && currentEvent) refreshSendStatus(currentEvent.id);
+    if (v && currentEvent) refreshSendStatus(currentEvent);
   }
 
   // Dialog wording must match the fail-safe ACTION in handleDelete:
