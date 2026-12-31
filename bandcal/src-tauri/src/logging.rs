@@ -2155,15 +2155,19 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    /// Volllauf über `src` (D-32). Ein Treffer ist ein übersehener Text: den
+    /// Text ändern, nicht die Ausnahmeliste.
     #[test]
-    #[ignore = "wird in 15-10 zum scharfen Test"]
-    fn umlaut_report() {
+    fn umlaut_no_transcriptions_in_user_texts() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         rust_files(&root, &mut files);
         files.sort();
 
+        let (mut checked, mut literals) = (0, 0);
+        let mut found = Vec::new();
         for path in &files {
+            // Test-Attrappe, ihre Texte erreichen keine Nutzer.
             if path.file_name().is_some_and(|name| name == "smtp_fake.rs") {
                 continue;
             }
@@ -2173,10 +2177,22 @@ mod tests {
                 .to_string_lossy()
                 .replace('\\', "/");
             let source = fs::read_to_string(path).expect("Quelltext");
+            checked += 1;
+            literals += log_scan::literals(&source).len();
             for (line, word) in log_scan::umlaut_hits(&source) {
-                println!("UMLAUT {file}:{line}: {word}");
+                found.push(format!("{file}:{line}: {word}"));
             }
         }
+
+        // Fällt der Scanner aus, soll das auffallen.
+        assert!(checked >= 32, "nur {checked} Dateien geprüft");
+        assert!(literals >= 1750, "nur {literals} Literale geprüft");
+        assert!(
+            found.is_empty(),
+            "{} Treffer:\n{}",
+            found.len(),
+            found.join("\n")
+        );
     }
 
     /// Zahl der SQL-Literale und die Zeilen derer, die zwischen zwei Zeichen
