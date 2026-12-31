@@ -17,7 +17,8 @@ const Toaster = ({ ...props }: ToasterProps) => {
     <Sonner
       theme={theme}
       className="toaster group"
-      visibleToasts={3}
+      // Undo toasts must stay reachable when several entries are deleted in a row.
+      visibleToasts={6}
       toastOptions={{
         duration: 5000,
       }}
