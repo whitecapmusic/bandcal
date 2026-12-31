@@ -57,6 +57,32 @@ function overlay(): Element {
   return element;
 }
 
+/**
+ * Meldung ohne `pointer-events-auto`: Über einem offenen Dialog geht der echte Klick durch sie
+ * hindurch, Ziel ist das Overlay. Nur die Fläche verrät, dass die Meldung gemeint war.
+ * jsdom hat kein Layout, deshalb ist das Rechteck vorgegeben.
+ */
+function showToast(attributes: Record<string, string> = {}, width = 300, height = 60) {
+  const li = document.createElement('li');
+  const all = {
+    'data-sonner-toast': '',
+    'data-visible': 'true',
+    'data-removed': 'false',
+    ...attributes,
+  };
+  Object.entries(all).forEach(([name, value]) => li.setAttribute(name, value));
+  li.getBoundingClientRect = () =>
+    ({ left: 700, top: 500, width, height, right: 700 + width, bottom: 500 + height }) as DOMRect;
+  toaster.appendChild(li);
+}
+
+const ON_TOAST = { clientX: 850, clientY: 530 };
+const BESIDE_TOAST = { clientX: 650, clientY: 530 };
+
+/** Ein `MouseEvent`, weil jsdom die Koordinaten eines `pointerdown` sonst verwirft. */
+const pointerDownAt = (target: Element, point: { clientX: number; clientY: number }) =>
+  fireEvent(target, new MouseEvent('pointerdown', { bubbles: true, cancelable: true, ...point }));
+
 beforeAll(() => {
   globalThis.ResizeObserver ??= class {
     observe() {}
@@ -413,5 +439,100 @@ describe('Weiterleiten-Dialog: Auswahl während des Ladens', () => {
     await renderForwardDialog();
 
     expect(screen.getByRole('button', { name: /Teilnehmer/ })).toHaveTextContent('Alle');
+  });
+});
+
+describe.each([
+  ['Sperrtermin-Dialog', () => renderModal(), () => typeTitle('Geändert')],
+  [
+    'Mitglied-Dialog',
+    renderMemberModal,
+    () => fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Neu' } }),
+  ],
+])('%s: Klick auf die Fläche einer Meldung', (_name, open, change) => {
+  it.each([
+    ['unverändert', false],
+    ['geändert', true],
+  ])('bleibt offen, ohne Rückfrage (%s)', async (_state, dirty) => {
+    const { onOpenChange } = await open();
+    if (dirty) change();
+    showToast();
+
+    pointerDownAt(overlay(), ON_TOAST);
+    await tick();
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('daneben fragt geändert nach', async () => {
+    await open();
+    change();
+    showToast();
+
+    pointerDownAt(overlay(), BESIDE_TOAST);
+
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent(PROMPT);
+  });
+
+  it('daneben schließt unverändert', async () => {
+    const { onOpenChange } = await open();
+    showToast();
+
+    pointerDownAt(overlay(), BESIDE_TOAST);
+
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('Weiterleiten-Dialog: Klick auf die Fläche einer Meldung', () => {
+  it('bleibt offen', async () => {
+    const { onOpenChange } = await renderForwardDialog();
+    showToast();
+
+    pointerDownAt(overlay(), ON_TOAST);
+    await tick();
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('daneben schließt', async () => {
+    const { onOpenChange } = await renderForwardDialog();
+    showToast();
+
+    pointerDownAt(overlay(), BESIDE_TOAST);
+
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('Unsichtbare Meldungen schützen nicht', () => {
+  it.each([
+    ['verdeckt im Stapel', () => showToast({ 'data-visible': 'false' })],
+    ['wird entfernt', () => showToast({ 'data-removed': 'true' })],
+    ['ohne Breite', () => showToast({}, 0, 60)],
+    ['ohne Höhe', () => showToast({}, 300, 0)],
+  ])('%s', async (_name, show) => {
+    const { onOpenChange } = await renderModal();
+    show();
+
+    // Ohne Ausdehnung liegt der Punkt auf der Kante, mit Ausdehnung in der Fläche.
+    pointerDownAt(overlay(), { clientX: 700, clientY: 500 });
+
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('BlockerModal: nach einem Speicherfehler', () => {
+  it('lässt sich der Dialog wieder schließen und fragt nach', async () => {
+    mockCreateBlocker.mockRejectedValue(new Error('kaputt'));
+    await renderModal();
+    typeTitle('Geändert');
+    fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+    await screen.findByText('kaputt');
+
+    fireEvent.keyDown(titleInput(), { key: 'Escape' });
+
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent(PROMPT);
   });
 });

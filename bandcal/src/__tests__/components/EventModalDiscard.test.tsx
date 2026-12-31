@@ -101,6 +101,32 @@ const closeWays: [string, () => void][] = [
 
 let toaster: HTMLElement;
 
+/**
+ * Meldung ohne `pointer-events-auto`: Über einem offenen Dialog geht der echte Klick durch sie
+ * hindurch, Ziel ist das Overlay. Nur die Fläche verrät, dass die Meldung gemeint war.
+ * jsdom hat kein Layout, deshalb ist das Rechteck vorgegeben.
+ */
+function showToast(attributes: Record<string, string> = {}, width = 300, height = 60) {
+  const li = document.createElement('li');
+  const all = {
+    'data-sonner-toast': '',
+    'data-visible': 'true',
+    'data-removed': 'false',
+    ...attributes,
+  };
+  Object.entries(all).forEach(([name, value]) => li.setAttribute(name, value));
+  li.getBoundingClientRect = () =>
+    ({ left: 700, top: 500, width, height, right: 700 + width, bottom: 500 + height }) as DOMRect;
+  toaster.appendChild(li);
+}
+
+const ON_TOAST = { clientX: 850, clientY: 530 };
+const BESIDE_TOAST = { clientX: 650, clientY: 530 };
+
+/** Ein `MouseEvent`, weil jsdom die Koordinaten eines `pointerdown` sonst verwirft. */
+const pointerDownAt = (target: Element, point: { clientX: number; clientY: number }) =>
+  fireEvent(target, new MouseEvent('pointerdown', { bubbles: true, cancelable: true, ...point }));
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockListMembers.mockResolvedValue([mockMember]);
@@ -271,5 +297,32 @@ describe('EventModal: Meldungen über dem Dialog (G9)', () => {
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
     expect(titleInput()).toHaveValue('Geändert');
+  });
+});
+
+describe('EventModal: Klick auf die Fläche einer Meldung (G9)', () => {
+  it.each([
+    ['unverändert', null],
+    ['geändert', 'Geändert'],
+  ])('bleibt offen, ohne Rückfrage (%s)', async (_name, title) => {
+    const { onOpenChange } = await renderModal();
+    if (title) typeTitle(title);
+    showToast();
+
+    pointerDownAt(overlay(), ON_TOAST);
+    await tick();
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('daneben fragt geändert nach', async () => {
+    await renderModal();
+    typeTitle('Geändert');
+    showToast();
+
+    pointerDownAt(overlay(), BESIDE_TOAST);
+
+    expect(await screen.findByRole('alertdialog')).toHaveTextContent(PROMPT);
   });
 });
