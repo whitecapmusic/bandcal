@@ -4,14 +4,15 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import React from 'react';
-import { renderHook, act, waitFor } from '@testing-library/react';
+import { render, renderHook, screen, act, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { SyncProvider, useSyncState } from '@/hooks/useSyncState';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
 import { useEventsPage } from '@/hooks/useEventsPage';
 import { SettingsProvider } from '@/hooks/useSettings';
+import { EventModalDialogs } from '@/components/events/EventModalDialogs';
 import { isEventHidden, resetPendingDeletesForTests } from '@/lib/pendingDeletes';
-import { resetSyncActivityForTests } from '@/lib/syncActivity';
+import { beginBackendWork, resetSyncActivityForTests } from '@/lib/syncActivity';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
 import type { EventSendStatus, FullSyncResult, SyncResult } from '@/lib/api';
 
@@ -350,6 +351,26 @@ describe('Rückgängig beim Löschen: „Abbrechen“ während des Wartens', () 
     expect(ipc[command]).toHaveBeenCalledTimes(callsBefore + 1);
   });
 
+  it('behält „Abbrechen“, auch wenn währenddessen ein zweiter Sync ausgelöst wird', async () => {
+    const seam = await renderSeam();
+    await deleteEventInDialog(seam);
+    const running = deferred<void>();
+    ipc.delete_event.mockReturnValueOnce(running.promise);
+
+    let sync!: Promise<void>;
+    act(() => {
+      sync = seam.result.current.sync.triggerFullSync(true);
+    });
+    act(() => seam.result.current.sync.cancel());
+    await act(async () => {
+      await seam.result.current.sync.triggerFullSync(true);
+      running.resolve();
+      await sync;
+    });
+
+    expect(ipc.full_sync).toHaveBeenCalledTimes(1);
+  });
+
   it('verhindert full_sync, während get_caldav_repush_pending hängt', async () => {
     const seam = await renderSeam();
     const repush = deferred<boolean>();
@@ -418,5 +439,61 @@ describe('Rückgängig beim Löschen: Terminseite', () => {
       await result.current.page.handleStatusChange(mockEvent.id, 'CANCELLED');
     });
     expect(result.current.page.cancelDialogEvent).toBeNull();
+  });
+});
+
+describe('Rückgängig beim Löschen: Text der Löschrückfrage', () => {
+  const UNDOABLE = 'Der Termin wird gelöscht. Du kannst das 10 Sekunden lang rückgängig machen.';
+  const FINAL =
+    'Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.';
+  const CANCEL = /Allen Teilnehmern wird eine Absage-E-Mail/;
+
+  function renderConfirm(hasBeenSent: boolean) {
+    render(
+      <EventModalDialogs
+        isEdit={false}
+        deleteConfirmOpen
+        onDeleteConfirmOpenChange={vi.fn()}
+        onDelete={vi.fn()}
+        hasBeenSent={hasBeenSent}
+        sendDialogOpen={false}
+        onSendDialogOpenChange={vi.fn()}
+        onSent={vi.fn()}
+        cancelDialogOpen={false}
+        onCancelDialogOpenChange={vi.fn()}
+        onCancelled={vi.fn()}
+      />,
+    );
+  }
+
+  it('nennt die Frist, wenn nie eingeladen und nichts läuft', () => {
+    resetSyncActivityForTests({ idle: true });
+    renderConfirm(false);
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(UNDOABLE);
+  });
+
+  it('nennt die Endgültigkeit, solange das Backend beschäftigt ist', () => {
+    renderConfirm(false);
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(FINAL);
+  });
+
+  it.each([true, false])('bleibt bei eingeladenen Terminen beim Absage-Text (idle %s)', (idle) => {
+    resetSyncActivityForTests({ idle });
+    renderConfirm(true);
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(CANCEL);
+  });
+
+  it('wechselt den Text bei offener Rückfrage mit dem Zustand', () => {
+    resetSyncActivityForTests({ idle: true });
+    renderConfirm(false);
+
+    let release!: () => void;
+    act(() => {
+      release = beginBackendWork();
+    });
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(FINAL);
+
+    act(() => release());
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(UNDOABLE);
   });
 });
