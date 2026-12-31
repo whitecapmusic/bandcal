@@ -12,6 +12,8 @@ interface BlockerListRowProps {
   memberColor: string;
   onEdit: (blocker: Blocker) => void;
   onDelete: (blocker: Blocker) => void;
+  /** Wechselt der Wert, klappt die Zeile auf. */
+  revealToken?: number;
 }
 
 function formatDateRange(startIso: string, endIso: string): string {
@@ -33,8 +35,15 @@ export const BlockerListRow = memo(function BlockerListRow({
   memberColor,
   onEdit,
   onDelete,
+  revealToken,
 }: BlockerListRowProps) {
   const [expanded, setExpanded] = useState(false);
+  // Nur ein Wechsel zählt: Eine neu eingehängte Zeile klappt nicht von selbst auf.
+  const [seenToken, setSeenToken] = useState(revealToken);
+  if (revealToken !== seenToken) {
+    setSeenToken(revealToken);
+    if (revealToken !== undefined) setExpanded(true);
+  }
   const isManual = blocker.source === 'manual';
   const isDeletable = blocker.deletable === 1;
   const dateRange = useMemo(
@@ -45,6 +54,7 @@ export const BlockerListRow = memo(function BlockerListRow({
 
   return (
     <div
+      data-list-blocker-id={blocker.id}
       className={cn(
         'border-b border-border last:border-0 transition-colors',
         expanded ? 'bg-accent/5' : 'hover:bg-accent/5',
@@ -54,6 +64,10 @@ export const BlockerListRow = memo(function BlockerListRow({
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
+        onKeyDown={(e) => {
+          // Das Enter, das den Suchtreffer wählt, kann noch gehalten sein.
+          if (e.repeat && e.key === 'Enter') e.preventDefault();
+        }}
         aria-expanded={expanded}
         aria-controls={detailId}
         className="w-full flex items-center gap-2 px-3 py-2 text-left"

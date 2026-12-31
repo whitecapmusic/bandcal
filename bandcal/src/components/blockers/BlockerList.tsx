@@ -23,6 +23,8 @@ import { LoadError } from '@/components/LoadError';
 
 export interface BlockerListHandle {
   scrollToDate: (date: Date) => void;
+  /** Scrollt zur Zeile, klappt sie auf und fokussiert sie. `false`, wenn es sie nicht gibt. */
+  revealBlocker: (id: number) => boolean;
 }
 
 interface BlockerListProps {
@@ -103,6 +105,8 @@ export const BlockerList = memo(
     // gegen veraltete Antworten bei schnellem Zielwechsel (Runde 4, Luecke 3).
     const [seriesScope, setSeriesScope] = useState<BlockerSeriesScope | null>(null);
     const scopeReqRef = useRef(0);
+    // Ein neuer `token` klappt die Zeile auf, auch wenn es dieselbe wie vorher ist.
+    const [revealed, setRevealed] = useState<{ id: number; token: number } | null>(null);
 
     useImperativeHandle(ref, () => ({
       scrollToDate(date: Date) {
@@ -113,6 +117,17 @@ export const BlockerList = memo(
         if (el) {
           el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
+      },
+      revealBlocker(id: number) {
+        const row = scrollContainerRef.current?.querySelector<HTMLElement>(
+          `[data-list-blocker-id="${id}"]`,
+        );
+        if (!row) return false;
+        // Ohne Animation, damit reduzierte Bewegung keine Sonderregel braucht.
+        row.scrollIntoView({ block: 'center' });
+        row.querySelector('button')?.focus({ preventScroll: true });
+        setRevealed((prev) => ({ id, token: (prev?.token ?? 0) + 1 }));
+        return true;
       },
     }));
 
@@ -271,6 +286,7 @@ export const BlockerList = memo(
                     memberColor={memberColorMap[blocker.member_id] ?? '#6B7280'}
                     onEdit={onEdit}
                     onDelete={handleDeleteRequest}
+                    revealToken={revealed?.id === blocker.id ? revealed.token : undefined}
                   />
                 ))}
               </div>

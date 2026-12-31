@@ -33,7 +33,9 @@ export function useJumpTarget(kind: JumpTarget['kind']): JumpTarget | null {
   return useSyncExternalStore(subscribe, () => (current?.kind === kind ? current : null));
 }
 
-export function clearJumpTarget(): void {
+/** Mit `only` wird nur genau dieses Ziel gelöscht, ein inzwischen neueres bleibt. */
+export function clearJumpTarget(only?: JumpTarget): void {
+  if (only && current !== only) return;
   current = null;
   emit();
 }
