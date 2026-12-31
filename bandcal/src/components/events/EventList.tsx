@@ -4,10 +4,15 @@ import {
   type EventConflict,
   type EventSendStatus,
 } from '@/lib/api';
+import { EmptyState } from '@/components/EmptyState';
 import { EventListRow } from './EventListRow';
 
 interface EventListProps {
   events: BandEvent[];
+  /** Es gibt Termine, auch wenn die Filter alle verbergen (D-21). */
+  hasEvents: boolean;
+  onCreate: () => void;
+  onResetFilters: () => void;
   onEdit: (event: BandEvent) => void;
   onStatusChange: (id: number, status: EventStatus) => void;
   /** Increment to force all SendStatusBadges to re-fetch after a send */
@@ -20,6 +25,9 @@ interface EventListProps {
 
 export function EventList({
   events,
+  hasEvents,
+  onCreate,
+  onResetFilters,
   onEdit,
   onStatusChange,
   refreshCounter,
@@ -30,9 +38,19 @@ export function EventList({
     <div className="space-y-4">
       {/* Event list */}
       {events.length === 0 ? (
-        <div className="text-center py-12 text-muted-foreground text-sm">
-          Keine Termine gefunden
-        </div>
+        hasEvents ? (
+          <EmptyState
+            title="Keine Termine für diese Filter"
+            actionLabel="Filter zurücksetzen"
+            onAction={onResetFilters}
+          />
+        ) : (
+          <EmptyState
+            title="Noch keine Termine"
+            actionLabel="Ersten Termin anlegen"
+            onAction={onCreate}
+          />
+        )
       ) : (
         <div className="space-y-2">
           {events.map((event) => (

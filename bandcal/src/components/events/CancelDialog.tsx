@@ -16,6 +16,8 @@ interface CancelDialogProps {
   sendStatus?: EventSendStatus;
   /** Mitglieder-IDs des Termins (Events-Route: memberMap). Unbekannt = undefined. */
   eventMemberIds?: number[];
+  /** D-24: Nach gescheiterter Absage. `true`: Termin ist weg, der Aufrufer hat gemeldet. */
+  reportIfGone?: () => Promise<boolean>;
 }
 
 /**
@@ -33,6 +35,7 @@ export function CancelDialog({
   onCancelled,
   sendStatus,
   eventMemberIds,
+  reportIfGone,
 }: CancelDialogProps) {
   // [EVT-06 / D-05] Ein Dialog, zwei Modi: Der Termin ist noch nicht abgesagt
   // (Badge-Absage) oder bereits CANCELLED (nur die Absage-Mail nachholen).
@@ -150,6 +153,7 @@ export function CancelDialog({
    * behauptet wird.
    */
   async function reportSendFailure(err: unknown) {
+    if (await reportIfGone?.()) return;
     const headline = `Absage fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`;
     if (mode === 'mailOnly') {
       // Der Termin war schon abgesagt, es gibt nichts über den Status zu sagen.
@@ -269,6 +273,7 @@ export function CancelDialog({
     } catch (err) {
       // Status bleibt unverändert, Dialog bleibt offen.
       setLiveStatus('Absage fehlgeschlagen');
+      if (await reportIfGone?.()) return;
       showApiError(err, 'Termin konnte nicht abgesagt werden');
     } finally {
       setIsCancelling(false);

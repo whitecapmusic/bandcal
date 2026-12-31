@@ -7,6 +7,7 @@ import {
   EVENT_TYPE_COLORS,
   EVENT_TYPE_LABELS,
 } from '@/lib/api';
+import { ListSkeleton } from '@/components/ListSkeleton';
 import { LoadError } from '@/components/LoadError';
 import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
@@ -27,6 +28,12 @@ interface EventsProps {
 
 export default function Events({ defaultView }: EventsProps) {
   const page = useEventsPage({ defaultView });
+
+  function handleResetFilters() {
+    page.resetFilters();
+    // Der Knopf verschwindet mit dem gefilterten Zustand.
+    page.newEventButtonRef.current?.focus();
+  }
 
   return (
     <div className="flex flex-col h-full p-6 gap-4">
@@ -104,6 +111,7 @@ export default function Events({ defaultView }: EventsProps) {
                       <button
                         type="button"
                         onClick={() => page.toggleStatus(status)}
+                        aria-pressed={isActive}
                         className={cn(
                           'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
                           isActive
@@ -143,6 +151,7 @@ export default function Events({ defaultView }: EventsProps) {
                   key={type}
                   type="button"
                   onClick={() => page.toggleType(type)}
+                  aria-pressed={isActive}
                   className={cn(
                     'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
                     isActive
@@ -170,6 +179,7 @@ export default function Events({ defaultView }: EventsProps) {
           <button
             type="button"
             onClick={() => page.setShowPast((prev) => !prev)}
+            aria-pressed={page.showPast}
             className={cn(
               'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
               page.showPast
@@ -188,9 +198,14 @@ export default function Events({ defaultView }: EventsProps) {
           message="Termine konnten nicht geladen werden."
           onRetry={() => void page.handleRetryLoad()}
         />
+      ) : !page.hasLoaded && page.view !== 'icloud' ? (
+        <ListSkeleton label="Termine werden geladen" />
       ) : page.view === 'list' ? (
         <EventList
           events={page.filteredEvents}
+          hasEvents={page.hasEvents}
+          onCreate={page.handleNewEvent}
+          onResetFilters={handleResetFilters}
           onEdit={page.handleEdit}
           onStatusChange={page.handleStatusChange}
           refreshCounter={page.refreshCounter}
@@ -268,6 +283,7 @@ export default function Events({ defaultView }: EventsProps) {
           event={page.cancelDialogEvent}
           sendStatus={page.sendStatusMap.get(page.cancelDialogEvent.id)}
           eventMemberIds={page.memberMap[page.cancelDialogEvent.id]}
+          reportIfGone={() => page.reportIfGone(page.cancelDialogEvent!.id)}
           onCancelled={() => {
             page.setCancelDialogEvent(null);
             void page.loadEvents();
