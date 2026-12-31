@@ -644,6 +644,28 @@ describe('runAfterPendingDeletes', () => {
     expect(stored()).toEqual([FOREIGN]);
   });
 
+  it('lehnt alle abort-Aufrufe desselben Durchgangs ab, erst der nächste Versuch läuft', async () => {
+    seed([MARK]);
+    mockGetDbPath.mockRejectedValue('kaputt');
+    const { store } = await restart();
+    const first = action();
+    const second = action();
+
+    const results = await Promise.allSettled([
+      store.runAfterPendingDeletes('abort', first),
+      store.runAfterPendingDeletes('abort', second),
+    ]);
+
+    const refusal = { status: 'rejected', reason: store.PENDING_DELETE_ABORTED };
+    expect(results).toEqual([refusal, refusal]);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+    expect(stored()).toEqual([MARK]);
+
+    await expect(store.runAfterPendingDeletes('abort', first)).resolves.toBe('fertig');
+    expect(localStorage.getItem(LS_KEY)).toBeNull();
+  });
+
   it('verwirft keinen Merker, den ein Sync oder ein proceed-Lauf nicht prüfen konnte', async () => {
     seed([MARK]);
     mockGetDbPath.mockRejectedValue('kaputt');

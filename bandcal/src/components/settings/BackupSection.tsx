@@ -32,8 +32,8 @@ export function BackupSection() {
   const [restoreTarget, setRestoreTarget] = useState<BackupEntry | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
 
-  // Ein zweiter Klick während des Wartens auf ausstehende Löschungen gälte bei
-  // nicht prüfbarem Merker als zweiter Versuch und liefe durch.
+  // Während eine Aktion auf ausstehende Löschungen wartet oder läuft, startet
+  // keine zweite.
   const isBusy = isExporting || isImporting || isRestoring;
 
   async function loadBackups() {

@@ -36,8 +36,7 @@ export function DatabasePathSection() {
   const [fallbackRequestedPath, setFallbackRequestedPath] = useState<string | null>(null);
 
   // Die Bestätigungsdialoge schließen beim Klick, deshalb sperren auch die Knöpfe
-  // der Seite bis zum Ende der Aktion: Ein zweiter Klick gälte bei nicht prüfbarem
-  // Merker als zweiter Versuch und liefe durch.
+  // der Seite bis zum Ende der Aktion.
   const isBusy = isChanging || isApplyingConflict || isResetting;
 
   useEffect(() => {

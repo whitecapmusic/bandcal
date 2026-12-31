@@ -335,8 +335,8 @@ describe('Datenbank-Aktionen warten auf ausstehende Löschungen', () => {
   );
 });
 
-// Zwei gleichzeitige 'abort'-Aufrufe teilen sich den Flush. Bei nicht prüfbarem
-// Merker gälte der zweite als „zweiter Versuch“ und liefe durch.
+// Während eine Aktion wartet oder läuft, startet keine zweite. Ein Doppelklick
+// darf auch nicht als „zweiter Versuch“ nach einer Ablehnung gelten.
 describe('Sperre vom ersten Klick bis zum Ende der Aktion', () => {
   it.each(ACTIONS)('$name: Doppelklick löst genau einen Aufruf aus', async (action) => {
     const trigger = await action.open();
