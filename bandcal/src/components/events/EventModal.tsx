@@ -412,7 +412,7 @@ export function EventModal(props: EventModalProps) {
         onSent={form.handleSent}
         cancelDialogOpen={form.cancelDialogOpen}
         onCancelDialogOpenChange={form.setCancelDialogOpen}
-        sendStatus={form.sendStatus}
+        sendStatus={form.knownSendStatus}
         eventMemberIds={form.recipientsLoaded ? form.originalRecipientIds : undefined}
         onCancelled={() => {
           form.setCancelDialogOpen(false);

@@ -107,6 +107,11 @@ export interface UseEventFormReturn {
   setCancelDialogOpen: (v: boolean) => void;
   sendStatus: EventSendStatus | null;
   /**
+   * `sendStatus`, sofern die letzte Abfrage geantwortet hat, sonst null = unbekannt. Für
+   * den Absage-Dialog; `sendStatus` selbst beschriftet nur den Sendeknopf.
+   */
+  knownSendStatus: EventSendStatus | null;
+  /**
    * Drives the delete-confirmation dialog wording. True means the dialog shows
    * the "absagen und löschen" variant. Fail-safe: when the open-effect status
    * fetch has not yet resolved (or failed), this is `true` so the dialog never
@@ -1001,6 +1006,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     cancelDialogOpen,
     setCancelDialogOpen,
     sendStatus,
+    knownSendStatus: sendStatusLoaded ? sendStatus : null,
     deleteIsCancelAndDelete,
 
     conflicts,

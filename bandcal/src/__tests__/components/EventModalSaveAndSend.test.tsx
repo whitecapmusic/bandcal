@@ -518,6 +518,16 @@ describe('EventModal: Versandstand im offenen Dialog', () => {
     expect(button('Update senden')).toBeInTheDocument();
   });
 
+  it('gilt für den Absage-Dialog als unbekannt, wenn die Abfrage scheitert', async () => {
+    await renderModal();
+    expect(cancelDialogProps.mock.lastCall?.[0]).toMatchObject({ sendStatus: NOT_SENT });
+    mockGetEventSendStatus.mockRejectedValue('weg');
+
+    await saveAndClose('Neuer Titel');
+
+    expect(cancelDialogProps.mock.lastCall?.[0]).toMatchObject({ sendStatus: undefined });
+  });
+
   it('kennt den Versand aus diesem Dialog, auch wenn die nächste Abfrage scheitert', async () => {
     await renderModal();
     await clickAndSettle('Einladung senden');
