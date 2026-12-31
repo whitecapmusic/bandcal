@@ -1,4 +1,7 @@
+import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+
+import guard from '../../../umlaut-guard.json';
 
 // Guard: UI-Strings tragen echte Umlaute (ä, ö, ü, ß) und keine ASCII-Umschreibung.
 // Gescannt wird der Quelltext unter src/ ohne Tests; Kommentare werden ignoriert.
@@ -9,132 +12,17 @@ const sources = import.meta.glob<string>('/src/**/*.{ts,tsx}', {
   eager: true,
 });
 
-const BANNED = [
-  'geaendert',
-  'geaenderte',
-  'geloescht',
-  'waehlen',
-  'Waehle',
-  'ausgewaehlt',
-  'auswaehlen',
-  'fuer',
-  'Fuer',
-  'ueber',
-  'Aenderung',
-  'Aenderungen',
-  'Anderungen',
-  'geprueft',
-  'pruefen',
-  'Verschluesselung',
-  'Unterstuetzung',
-  'muessen',
-  'ausgefuellt',
-  'ganztaegig',
-  'Ganztaegig',
-  'schliessen',
-  'Schliessen',
-  'schliesst',
-];
-
-const BANNED_RE = new RegExp(`\\b(${BANNED.join('|')})\\b`, 'g');
-
-// Weggelassene Umlaute (O-2 aus 05-UAT): "fur" statt "für", "Empfanger" statt "Empfänger".
-// Ganze Wortformen, kein Präfix-Matching, case-sensitiv (Groß-/Kleinform explizit), damit die
-// Marke "Uber", englische Wörter (further, furniture) und camelCase-Bezeichner (uberMode) nicht
-// anschlagen. Jede Form hier muss ohne Umlaut KEIN gültiges heutiges Deutsch sein; sonst gehört
-// sie in VALID_WITHOUT_UMLAUT (Prüfregel: auch großgeschrieben am Satzanfang, als Präteritum/
-// Konjunktiv, Nebensatzform eines trennbaren Verbs, Substantivplural oder flektiertes Adjektiv).
-// Einzige bewusste Ausnahme: loschen/Loschen bleiben hier, weil die starke Präteritumform
-// "losch/loschen" veraltet ist (heute "erlosch") und "Löschen" ein häufiges UI-Label ist.
-const OMITTED = [
-  'fur',
-  'Fur',
-  'uber',
-  'ubereinstimmen',
-  'ubereinstimmt',
-  'Ubersicht',
-  'uberschreiben',
-  'Uberschreiben',
-  'uberschrieben',
-  'ubernehmen',
-  'Ubernehmen',
-  'ubertragen',
-  'ubersprungen',
-  'mussen',
-  'Mussen',
-  'konnen',
-  'Konnen',
-  'auswahlen',
-  'Auswahlen',
-  'ausgewahlt',
-  'wahlen',
-  'Wahle',
-  'Anderung',
-  'geandert',
-  'Empfanger',
-  'empfanger',
-  'Schlussel',
-  'Verschlusselung',
-  'verschlusselt',
-  'entschlusselt',
-  'loschen',
-  'Loschen',
-  'geloscht',
-  'zuruck',
-  'Zuruck',
-  'zurucksetzen',
-  'Zurucksetzen',
-  'ruckgangig',
-  'hinzufugen',
-  'Hinzufugen',
-  'hinzugefugt',
-  'einfugen',
-  'Einfugen',
-  'ungultig',
-  'Ungultig',
-  'gultig',
-  'Gultig',
-  'ausfullen',
-  'auszufullen',
-  'ausgefullt',
-  'Gerat',
-  'spater',
-  'Spater',
-  'prufen',
-  'Prufen',
-  'Prufung',
-  'gepruft',
-  'offnen',
-  'Offnen',
-  'geoffnet',
-  'ganztagig',
-  'Ganztagig',
-  'verfugbar',
-  'Verfugbar',
-  'benotigt',
-  'moglich',
-  'Moglich',
-  'unmoglich',
-  'unterstutzt',
-  'nachste',
-  'nachsten',
-  'Nachste',
-  'bestatigt',
-  'Bestatigt',
-  'bestatigen',
-  'Bestatigung',
-  'Eintrage',
-  'Marz',
-  'grun',
-  'Grun',
-  'fruh',
-  'fruher',
-  'lauft',
-  'enthalt',
-  'ausgefuhrt',
-  'kunftig',
-  'Kunftig',
-];
+// Wortliste und Ausnahmen liegen in bandcal/umlaut-guard.json, die auch der Rust-Guard liest (D-32).
+//
+// Regel für neue Einträge in `words` (O-2 aus 05-UAT: "fur" statt "für", "Empfanger" statt
+// "Empfänger"): ganze Wortformen, kein Präfix-Matching, case-sensitiv (Groß-/Kleinform explizit),
+// damit die Marke "Uber", englische Wörter (further, furniture) und camelCase-Bezeichner
+// (uberMode) nicht anschlagen. Jede Form muss ohne Umlaut KEIN gültiges heutiges Deutsch sein;
+// sonst gehört sie in VALID_WITHOUT_UMLAUT (Prüfregel: auch großgeschrieben am Satzanfang, als
+// Präteritum/Konjunktiv, Nebensatzform eines trennbaren Verbs, Substantivplural oder flektiertes
+// Adjektiv). Einzige bewusste Ausnahme: loschen/Loschen stehen darin, weil die starke
+// Präteritumform "losch/loschen" veraltet ist (heute "erlosch") und "Löschen" ein häufiges
+// UI-Label ist.
 
 // Formen, die ohne Umlaut gültiges heutiges Deutsch sind und NIE in OMITTED stehen dürfen.
 const VALID_WITHOUT_UMLAUT = [
@@ -162,11 +50,11 @@ const VALID_WITHOUT_UMLAUT = [
   'Standard',
 ];
 
-const OMITTED_RE = new RegExp(`\\b(${OMITTED.join('|')})\\b`, 'g');
+const LISTED_RE = new RegExp(`\\b(${guard.words.join('|')})\\b`, 'g');
 
-/** Liefert das erste Wort mit weggelassenem Umlaut in der Zeile oder null. */
-function findOmittedUmlaut(line: string): string | null {
-  const m = new RegExp(OMITTED_RE.source).exec(line);
+/** Liefert das erste Wort der Liste in der Zeile oder null. */
+function findListedWord(line: string): string | null {
+  const m = new RegExp(LISTED_RE.source).exec(line);
   return m ? m[1] : null;
 }
 
@@ -180,17 +68,93 @@ function isScanned(path: string): boolean {
   return !path.includes('/__tests__/') && !/\.test\./.test(path) && !path.startsWith('/src/test/');
 }
 
+const scanned = Object.entries(sources).filter(([path]) => isScanned(path));
+
+interface UiText {
+  line: number;
+  text: string;
+}
+
+/** Modulpfade und Schlüssel sind keine Texte der Oberfläche. */
+function isSkipped(node: ts.Node): boolean {
+  const parent = node.parent;
+  if (ts.isImportDeclaration(parent) || ts.isExportDeclaration(parent)) return true;
+  if (ts.isCallExpression(parent)) return parent.expression.kind === ts.SyntaxKind.ImportKeyword;
+  if (ts.isLiteralTypeNode(parent)) return ts.isImportTypeNode(parent.parent);
+  return (
+    (ts.isPropertyAssignment(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isPropertyDeclaration(parent)) &&
+    parent.name === node
+  );
+}
+
+/**
+ * Alle Texte eines Quelltexts aus dem Syntaxbaum: Strings, Template-Teile und JSX-Text.
+ * Bezeichner, Kommentare und Attributnamen sind keine solchen Knoten.
+ */
+function uiTexts(source: string, kind: ts.ScriptKind = ts.ScriptKind.TSX): UiText[] {
+  const file = ts.createSourceFile('quelle.tsx', source, ts.ScriptTarget.Latest, true, kind);
+  const texts: UiText[] = [];
+  const visit = (node: ts.Node) => {
+    const isText =
+      ts.isStringLiteralLike(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node) ||
+      ts.isJsxText(node);
+    if (isText && node.text.trim() !== '' && !isSkipped(node)) {
+      // JsxText beginnt bei pos: getStart() würde die führenden Zeilenumbrüche überspringen.
+      const start = ts.isJsxText(node) ? node.pos : node.getStart(file);
+      texts.push({ line: file.getLineAndCharacterOfPosition(start).line + 1, text: node.text });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return texts;
+}
+
+/** Jedes Wort der Texte mit der Zeile, in der es steht. */
+function words(texts: UiText[]): { line: number; word: string }[] {
+  return texts.flatMap(({ line, text }) =>
+    [...text.matchAll(/[A-Za-zÄÖÜäöüß]+/g)].map((m) => ({
+      line: line + text.slice(0, m.index).split('\n').length - 1,
+      word: m[0],
+    })),
+  );
+}
+
+// `.ts` nicht als TSX lesen: `<T>(x: T) => x` gälte dort als JSX und verschluckte den Rest.
+const parsed = scanned.map(
+  ([path, source]) =>
+    [path, uiTexts(source, path.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)] as const,
+);
+
+/** `ae`, `oe` oder `ue`; `ue` nach Vokal oder q ist gewöhnliches Deutsch („neue“, „Quelle“). */
+const TRANSCRIBED_RE = /[ao]e|(?<![aeiouäöüq])ue/;
+
+function isTranscribed(word: string): boolean {
+  const lower = word.toLowerCase();
+  if (guard.allow.exact.includes(lower)) return false;
+  if (guard.allow.prefix.some((p) => lower.startsWith(p))) return false;
+  return TRANSCRIBED_RE.test(lower);
+}
+
+/** Umschreibungen in den Texten eines Quelltexts, auch ohne Listeneintrag (D-32). */
+function transcriptionHits(source: string): string[] {
+  return words(uiTexts(source))
+    .map(({ word }) => word)
+    .filter(isTranscribed);
+}
+
 describe('UI-Strings: echte Umlaute statt ASCII-Umschreibung', () => {
   it('findet in nicht-kommentiertem Quelltext keine Wörter aus der Sperrliste', () => {
     const treffer: string[] = [];
-    const scanned = Object.entries(sources).filter(([path]) => isScanned(path));
     expect(scanned.length).toBeGreaterThan(50);
 
     for (const [path, source] of scanned) {
       stripComments(source).forEach((line, idx) => {
-        for (const re of [BANNED_RE, OMITTED_RE]) {
-          for (const m of line.matchAll(re)) treffer.push(`${path}:${idx + 1}: ${m[1]}`);
-        }
+        for (const m of line.matchAll(LISTED_RE)) treffer.push(`${path}:${idx + 1}: ${m[1]}`);
       });
     }
 
@@ -210,7 +174,7 @@ describe('UI-Strings: echte Umlaute statt ASCII-Umschreibung', () => {
       'mit dem SMTP-Absender ubereinstimmen.',
       'Hinzufugen',
     ];
-    for (const line of positive) expect(findOmittedUmlaut(line), line).not.toBeNull();
+    for (const line of positive) expect(findListedWord(line), line).not.toBeNull();
 
     const negative = [
       'further',
@@ -230,11 +194,51 @@ describe('UI-Strings: echte Umlaute statt ASCII-Umschreibung', () => {
       'Hinzufügen',
       'auswählen',
     ];
-    for (const line of negative) expect(findOmittedUmlaut(line), line).toBeNull();
+    for (const line of negative) expect(findListedWord(line), line).toBeNull();
 
-    for (const form of VALID_WITHOUT_UMLAUT) expect(findOmittedUmlaut(form), form).toBeNull();
+    for (const form of VALID_WITHOUT_UMLAUT) expect(findListedWord(form), form).toBeNull();
 
-    const overlap = OMITTED.filter((w) => VALID_WITHOUT_UMLAUT.includes(w));
+    const overlap = guard.words.filter((w) => VALID_WITHOUT_UMLAUT.includes(w));
     expect(overlap).toEqual([]);
+  });
+
+  it.each([
+    ['String', "const a = 'Zubehoer fehlt';", ['Zubehoer']],
+    ['Template', 'const a = `Die Tuer ${x} ist zu`;', ['Tuer']],
+    ['Template-Teile', 'const a = `${x} im Zubehoer ${y} der Tuer`;', ['Zubehoer', 'Tuer']],
+    ['JSX-Text', 'const a = <p>\n  Raeume waehlbar\n</p>;', ['Raeume', 'waehlbar']],
+    ['Attributwert', 'const a = <input placeholder="Zubehoer" />;', ['Zubehoer']],
+  ])('findet Umschreibungen ohne Listeneintrag: %s', (_art, source, expected) => {
+    expect(transcriptionHits(source)).toEqual(expected);
+    for (const word of expected) expect(guard.words).not.toContain(word);
+  });
+
+  it('übergeht Bezeichner, Kommentare, Modulpfade, Schlüssel und Attributnamen', () => {
+    const negative = [
+      'const zubehoerListe = 1;',
+      '// Zubehoer',
+      'const a = <p>{/* Zubehoer */}</p>;',
+      "import x from './zubehoer';",
+      "export * from './zubehoer';",
+      "const a = import('./zubehoer');",
+      "type A = import('./zubehoer').B;",
+      "const a = { 'zubehoer-liste': 1 };",
+      'const a = <p data-zubehoer="1" />;',
+      "const a = 'neue Quelle, aktuell, Manuell';",
+      'const a = <p className="text-blue-500" />;',
+    ];
+    for (const source of negative) expect(transcriptionHits(source), source).toEqual([]);
+  });
+
+  it('findet im Volllauf keine Umschreibung', () => {
+    expect(parsed.length).toBeGreaterThan(50);
+    expect(parsed.reduce((sum, [, texts]) => sum + texts.length, 0)).toBeGreaterThan(1000);
+
+    const treffer = parsed.flatMap(([path, texts]) =>
+      words(texts)
+        .filter(({ word }) => isTranscribed(word))
+        .map(({ line, word }) => `${path}:${line}: ${word}`),
+    );
+    expect(treffer).toEqual([]);
   });
 });
