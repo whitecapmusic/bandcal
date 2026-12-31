@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import Sidebar from './Sidebar';
 import Header from './Header';
 import { ErrorFallback } from './ErrorFallback';
+import { SearchDialog } from './SearchDialog';
 import { Toaster } from '../ui/sonner';
 import { IcloudTransferDialog } from '../icloud/IcloudTransferDialog';
 import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
@@ -56,6 +57,7 @@ function AppShellInner() {
   const { settings, refreshSettings } = useSettings();
   const servers = unconfirmedServers(settings);
   const [startupStatus, setStartupStatus] = useState<StartupStatus | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
   // Guards against a double toast on React-StrictMode double-mount -- the
   // effect below must show the D-14 post-import warning exactly once.
   const credentialWarningShown = useRef(false);
@@ -136,6 +138,24 @@ function AppShellInner() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [navigate, triggerFullSync]);
+
+  // D-27: Strg+F sucht, auch aus Eingabefeldern. F3 und Strg+G werden nur
+  // unterdrückt, damit sich die eingebaute Suche von WebView2 nie öffnet. Eigener
+  // Effekt in der Capture-Phase, damit kein Feld die Taste vorher abfängt.
+  // `altKey` ausgenommen: AltGr meldet sich als Strg+Alt.
+  useEffect(() => {
+    function handleFindKey(e: KeyboardEvent) {
+      const ctrl = e.ctrlKey && !e.altKey;
+      const key = e.key.toLowerCase();
+      const isSearch = ctrl && key === 'f';
+      if (!isSearch && !(ctrl && key === 'g') && e.key !== 'F3') return;
+      e.preventDefault();
+      if (isSearch && !isAnyDialogOpen()) setSearchOpen(true);
+    }
+
+    window.addEventListener('keydown', handleFindKey, true);
+    return () => window.removeEventListener('keydown', handleFindKey, true);
+  }, []);
 
   // D-11: "Zurück" und "Vorwärts" von WebView2 (Alt+Pfeil, Seitentasten der Maus)
   // würden den offenen Dialog samt Eingaben abbauen. Eigener Effekt, weil
@@ -253,6 +273,7 @@ function AppShellInner() {
           </ErrorBoundary>
         </main>
       </div>
+      <SearchDialog open={searchOpen} onOpenChange={setSearchOpen} />
     </div>
   );
 }
