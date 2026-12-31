@@ -4,6 +4,7 @@ import { CancelDialog } from './CancelDialog';
 import type { BandEvent, EventSendStatus } from '@/lib/api';
 import { UNDO_MS } from '@/lib/pendingDeletes';
 import { useBackendBusy } from '@/lib/syncActivity';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 
 interface EventModalDialogsProps {
   isEdit: boolean;
@@ -24,6 +25,8 @@ interface EventModalDialogsProps {
   sendDialogOpen: boolean;
   onSendDialogOpenChange: (open: boolean) => void;
   onSent: () => void;
+  /** Sende-Knopf des Termin-Dialogs: Nach „Speichern und senden“ gibt es keinen Öffner. */
+  getSendFocusFallback?: () => HTMLElement | null;
   cancelDialogOpen: boolean;
   onCancelDialogOpenChange: (open: boolean) => void;
   onCancelled: () => void;
@@ -44,6 +47,7 @@ export function EventModalDialogs({
   sendDialogOpen,
   onSendDialogOpenChange,
   onSent,
+  getSendFocusFallback,
   cancelDialogOpen,
   onCancelDialogOpenChange,
   onCancelled,
@@ -57,6 +61,8 @@ export function EventModalDialogs({
   // Ohne laufenden Sync lässt sich das Löschen eines nie eingeladenen Termins
   // zurücknehmen (UX-13), dann darf der Text nicht „endgültig“ sagen.
   const backendBusy = useBackendBusy();
+  // Ohne Ersatzziel: Schließt der Termin-Dialog mit, gibt er selbst den Fokus weiter (D-16).
+  const returnFocus = useReturnFocus();
   const dialogTitle = hasBeenSent ? 'Termin absagen und löschen?' : 'Termin löschen?';
   const dialogDescription = hasBeenSent
     ? 'Allen Teilnehmern wird eine Absage-E-Mail (ICS METHOD:CANCEL) gesendet, die iCloud-Kopie wird entfernt und der Termin wird als „Abgesagt" markiert. Diese Aktion kann nicht rückgängig gemacht werden.'
@@ -71,7 +77,10 @@ export function EventModalDialogs({
       <AlertDialog.Root open={deleteConfirmOpen} onOpenChange={onDeleteConfirmOpenChange}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[60] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[440px] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Content
+            {...returnFocus}
+            className="fixed left-1/2 top-1/2 z-[60] -translate-x-1/2 -translate-y-1/2 w-[440px] rounded-lg border border-border bg-card p-6 shadow-xl"
+          >
             <AlertDialog.Title className="text-base font-semibold mb-2">
               {dialogTitle}
             </AlertDialog.Title>
@@ -110,6 +119,7 @@ export function EventModalDialogs({
           onOpenChange={onSendDialogOpenChange}
           event={event}
           onSent={onSent}
+          returnFocusFallback={getSendFocusFallback}
         />
       )}
 

@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { Plus, List, Calendar, Cloud } from 'lucide-react';
 import {
   STATUS_LABELS,
@@ -20,6 +21,7 @@ import { BatchForwardDialog } from '@/components/icloud/BatchForwardDialog';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { useEventsPage, ALL_STATUSES, ALL_TYPES } from '@/hooks/useEventsPage';
+import { reloadThenRestoreFocus } from '@/hooks/useReloadAfterSync';
 
 interface EventsProps {
   /** Pre-select a view mode (used by /calendar route) */
@@ -28,6 +30,32 @@ interface EventsProps {
 
 export default function Events({ defaultView }: EventsProps) {
   const page = useEventsPage({ defaultView });
+
+  // D-16: Beim Schließen ist der Termin schon aus dem Zustand, deshalb hier gemerkt. Ein neuer
+  // Termin (Strg+N, Tageszelle, Weiterleiten) hat keine id.
+  const openedIdRef = useRef<number | null>(null);
+  const dialogEvent = page.sendDialogEvent ?? page.cancelDialogEvent;
+  if (page.modalOpen) openedIdRef.current = page.editEvent?.id ?? null;
+  else if (dialogEvent) openedIdRef.current = dialogEvent.id;
+
+  /** Ersatzziel: Zeile oder Balken des Termins, sonst „Neuer Termin“. */
+  function focusTargetFor(id: number | null): HTMLElement | null {
+    const own =
+      id === null
+        ? null
+        : document.querySelector<HTMLElement>(
+            `[data-list-event-id="${id}"], [data-event-id="${id}"]`,
+          );
+    return own ?? page.newEventButtonRef.current;
+  }
+
+  const dialogFocusFallback = () => focusTargetFor(openedIdRef.current);
+
+  /** Das Neuladen kann Zeile oder Balken nach der Fokus-Rückgabe noch aushängen. */
+  function reloadAfterDialog(reload: () => Promise<unknown>) {
+    const id = openedIdRef.current;
+    void reloadThenRestoreFocus(reload, () => focusTargetFor(id));
+  }
 
   function handleResetFilters() {
     page.resetFilters();
@@ -248,8 +276,9 @@ export default function Events({ defaultView }: EventsProps) {
         onOpenChange={page.handleModalOpenChange}
         event={page.editEvent}
         eventMemberIds={page.editEvent ? page.memberMap[page.editEvent.id] : undefined}
+        returnFocusFallback={dialogFocusFallback}
         onSaved={() => {
-          void page.handleSaved();
+          reloadAfterDialog(page.handleSaved);
           // Refresh ImportTab to update forwarded status
           page.importTabRefreshRef.current?.();
         }}
@@ -268,8 +297,9 @@ export default function Events({ defaultView }: EventsProps) {
           event={page.sendDialogEvent}
           onSent={() => {
             page.handleSendDialogClose();
-            void page.loadEvents();
+            reloadAfterDialog(page.loadEvents);
           }}
+          returnFocusFallback={dialogFocusFallback}
         />
       )}
 
@@ -286,8 +316,9 @@ export default function Events({ defaultView }: EventsProps) {
           reportIfGone={() => page.reportIfGone(page.cancelDialogEvent!.id)}
           onCancelled={() => {
             page.setCancelDialogEvent(null);
-            void page.loadEvents();
+            reloadAfterDialog(page.loadEvents);
           }}
+          returnFocusFallback={dialogFocusFallback}
         />
       )}
 

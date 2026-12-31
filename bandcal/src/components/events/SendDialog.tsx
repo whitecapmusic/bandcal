@@ -14,6 +14,7 @@ import {
   type SendProgress,
 } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { sendErrorText } from '@/lib/sendErrors';
 
 interface SendDialogProps {
@@ -21,9 +22,18 @@ interface SendDialogProps {
   onOpenChange: (open: boolean) => void;
   event: BandEvent;
   onSent: () => void;
+  /** Fokusziel, falls der Öffner beim Schließen nicht mehr existiert (D-16). */
+  returnFocusFallback?: () => HTMLElement | null;
 }
 
-export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProps) {
+export function SendDialog({
+  open,
+  onOpenChange,
+  event,
+  onSent,
+  returnFocusFallback,
+}: SendDialogProps) {
+  const returnFocus = useReturnFocus(returnFocusFallback);
   const [conflicts, setConflicts] = useState<ConflictMember[]>([]);
   const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -223,7 +233,10 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     >
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
-        <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
+        <AlertDialog.Content
+          {...returnFocus}
+          className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
+        >
           {/* aria-live Region — IMMER im DOM (nicht innerhalb von isSending), damit SR den Mount-stabilen Container sieht */}
           <div role="status" aria-live="polite" className="sr-only">
             {liveStatus}
