@@ -25,6 +25,8 @@ import { ConflictBadge } from '@/components/events/ConflictBadge';
 import { useTheme } from '@/hooks/useTheme';
 import { showApiError } from '@/lib/errors';
 import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
+import { loadErrorId } from '@/lib/loadErrorId';
+import { useEventHidden } from '@/lib/pendingDeletes';
 import { LoadError } from '@/components/LoadError';
 
 // ---------------------------------------------------------------------------
@@ -39,6 +41,42 @@ function formatEventDate(isoString: string): string {
   } catch {
     return 'Datum ungültig';
   }
+}
+
+// Die fünf nächsten: ohne abgesagte, nur künftige, aufsteigend sortiert.
+function nextEvents(events: BandEvent[]): BandEvent[] {
+  const now = new Date();
+  return events
+    .filter((e) => {
+      if (e.status === 'CANCELLED') return false;
+      // [FE-BUG-04 / D-10] Render-Pfad: kaputtes start_at → Event nicht filtern.
+      try {
+        return parseLocalISO(e.start_at) > now;
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => {
+      // [FE-BUG-04 / D-10] Render-Pfad: kaputtes ISO → ans Ende sortieren.
+      try {
+        return parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime();
+      } catch {
+        return 0;
+      }
+    })
+    .slice(0, 5);
+}
+
+// Dieselben Regeln wie `get_dashboard_stats` (conflicts.rs): „Gesamt“ zählt jeden Termin.
+function countStats(events: BandEvent[]): DashboardStats {
+  const count = (status: BandEvent['status']) => events.filter((e) => e.status === status).length;
+  return {
+    total: events.length,
+    options: count('TENTATIVE'),
+    negotiating: count('NEGOTIATING'),
+    confirmed: count('CONFIRMED'),
+    cancelled: count('CANCELLED'),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -97,9 +135,9 @@ export default function Dashboard() {
 
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState<DashboardStats | null>(null);
-  const [upcomingEvents, setUpcomingEvents] = useState<BandEvent[]>([]);
   const [conflictMap, setConflictMap] = useState<Map<number, EventConflict[]>>(new Map());
-  const [allEvents, setAllEvents] = useState<BandEvent[]>([]);
+  // `null` = noch nie geladen. Ausgeblendete Termine (D-07) stehen hier noch drin.
+  const [allEvents, setAllEvents] = useState<BandEvent[] | null>(null);
   const { theme } = useTheme();
   const isDark = theme === 'dark';
 
@@ -108,10 +146,10 @@ export default function Dashboard() {
   const loadSeqRef = useRef(0);
   const inFlightRef = useRef(0);
   const newEventButtonRef = useRef<HTMLButtonElement>(null);
-  // „Keine bevorstehenden Termine“ nur, wenn das letzte Laden das so ergeben hat. War die
-  // Liste leer und das nächste Laden scheitert, steht dort der Ladefehler.
-  const hasUpcomingRef = useRef(false);
-  const [eventsFailed, setEventsFailed] = useState(false);
+  // Ob das letzte Laden der Liste gescheitert ist (D-22): Dann ist „leer“ nur geraten.
+  const [listFailed, setListFailed] = useState(false);
+  const isHidden = useEventHidden();
+  const [sawHidden, setSawHidden] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     const myId = ++loadSeqRef.current;
@@ -134,49 +172,28 @@ export default function Dashboard() {
       try {
         statsResult = await statsP;
       } catch (err) {
-        if (!isStale()) showApiError(err, 'Dashboard-Statistiken konnten nicht geladen werden');
+        if (!isStale()) {
+          showApiError(err, 'Dashboard-Statistiken konnten nicht geladen werden', {
+            id: loadErrorId(err),
+          });
+        }
       }
 
       try {
         events = await eventsP;
       } catch (err) {
-        if (!isStale()) showApiError(err, 'Termine konnten nicht geladen werden');
+        if (!isStale()) {
+          showApiError(err, 'Termine konnten nicht geladen werden', { id: loadErrorId(err) });
+        }
       }
 
       if (isStale()) return;
       if (statsResult) setStats(statsResult);
-      if (!events) {
-        if (!hasUpcomingRef.current) setEventsFailed(true);
-        return;
-      }
-
-      // Filter upcoming events: not cancelled, future only, sorted ASC, max 5
-      const now = new Date();
-      const upcoming = events
-        .filter((e) => {
-          if (e.status === 'CANCELLED') return false;
-          // [FE-BUG-04 / D-10] Render-Pfad: kaputtes start_at → Event nicht filtern.
-          try {
-            return parseLocalISO(e.start_at) > now;
-          } catch {
-            return false;
-          }
-        })
-        .sort((a, b) => {
-          // [FE-BUG-04 / D-10] Render-Pfad: kaputtes ISO → ans Ende sortieren.
-          try {
-            return parseLocalISO(a.start_at).getTime() - parseLocalISO(b.start_at).getTime();
-          } catch {
-            return 0;
-          }
-        })
-        .slice(0, 5);
+      setListFailed(!events);
+      if (!events) return;
 
       // Zahlen und Termine im selben Schritt, vor der Konfliktabfrage: Sonst widerspräche
       // die neue Zahl bis zu deren Antwort der alten Liste.
-      hasUpcomingRef.current = upcoming.length > 0;
-      setEventsFailed(false);
-      setUpcomingEvents(upcoming);
       setAllEvents(events);
 
       // Fetch conflicts for ALL event IDs (including past/cancelled)
@@ -186,7 +203,9 @@ export default function Dashboard() {
         try {
           conflicts = await api.getConflictsForEvents(allEventIds);
         } catch (err) {
-          if (!isStale()) showApiError(err, 'Konflikte konnten nicht geladen werden');
+          if (!isStale()) {
+            showApiError(err, 'Konflikte konnten nicht geladen werden', { id: loadErrorId(err) });
+          }
           conflicts = null;
         }
       }
@@ -204,7 +223,9 @@ export default function Dashboard() {
         setConflictMap(cMap);
       }
     } catch (err) {
-      if (!isStale()) showApiError(err, 'Dashboard konnte nicht geladen werden');
+      if (!isStale()) {
+        showApiError(err, 'Dashboard konnte nicht geladen werden', { id: loadErrorId(err) });
+      }
     } finally {
       inFlightRef.current -= 1;
       if (!isStale()) setLoading(false);
@@ -231,20 +252,36 @@ export default function Dashboard() {
 
   useReloadAfterSync(loadDashboard, () => newEventButtonRef.current);
 
+  // Erst beim Anzeigen filtern: So rückt der nächste Termin nach, und jedes Neuladen, das
+  // den Termin noch liefert, bleibt ohne Wirkung.
+  const visibleEvents = useMemo(
+    () => (allEvents ?? []).filter((e) => !isHidden(e)),
+    [allEvents, isHidden],
+  );
+  const upcomingEvents = useMemo(() => nextEvents(visibleEvents), [visibleEvents]);
+
   // All non-cancelled events that have at least one conflict (CANCELLED events keep
   // their old conflict records but should not be surfaced here — they are no longer
   // actionable).
   const allConflictEvents = useMemo(
     () =>
-      allEvents.filter((e) => e.status !== 'CANCELLED' && (conflictMap.get(e.id)?.length ?? 0) > 0),
-    [allEvents, conflictMap],
+      visibleEvents.filter(
+        (e) => e.status !== 'CANCELLED' && (conflictMap.get(e.id)?.length ?? 0) > 0,
+      ),
+    [visibleEvents, conflictMap],
   );
+
+  // Sobald einmal ein Termin ausgeblendet war, kommen die Zahlen aus der Liste: Statistik
+  // und Liste laden getrennt und dürfen sich während und nach der Frist nicht widersprechen.
+  const hasHidden = visibleEvents.length < (allEvents?.length ?? 0);
+  if (hasHidden && !sawHidden) setSawHidden(true);
+  const shownStats = hasHidden || sawHidden ? countStats(visibleEvents) : stats;
 
   // ---------------------------------------------------------------------------
   // Empty state (no events at all)
   // ---------------------------------------------------------------------------
 
-  if (!loading && stats?.total === 0) {
+  if (!loading && !listFailed && allEvents !== null && visibleEvents.length === 0) {
     return (
       <div className="page-enter p-8 flex flex-col items-center justify-center min-h-[60vh] text-center">
         <Calendar className="size-16 text-muted-foreground mb-4" />
@@ -312,30 +349,30 @@ export default function Dashboard() {
       </div>
 
       {/* Stats cards */}
-      {stats && (
+      {shownStats && (
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-          <StatsCard label="Gesamt" value={stats.total} icon={<Calendar size={18} />} />
+          <StatsCard label="Gesamt" value={shownStats.total} icon={<Calendar size={18} />} />
           <StatsCard
             label="Optionen"
-            value={stats.options}
+            value={shownStats.options}
             icon={<CircleDashed size={18} />}
             color="#16A34A"
           />
           <StatsCard
             label="Vertrag"
-            value={stats.negotiating}
+            value={shownStats.negotiating}
             icon={<Handshake size={18} />}
             color="#CA8A04"
           />
           <StatsCard
             label="Bestätigt"
-            value={stats.confirmed}
+            value={shownStats.confirmed}
             icon={<CircleCheck size={18} />}
             color="#DC2626"
           />
           <StatsCard
             label="Abgesagt"
-            value={stats.cancelled}
+            value={shownStats.cancelled}
             icon={<CircleX size={18} />}
             color={getStatusColor('CANCELLED', isDark)}
           />
@@ -355,7 +392,7 @@ export default function Dashboard() {
           </button>
         </div>
 
-        {eventsFailed ? (
+        {listFailed && upcomingEvents.length === 0 ? (
           <LoadError
             message="Termine konnten nicht geladen werden."
             onRetry={() => void reloadKeepingFocus(loadDashboard, () => newEventButtonRef.current)}
