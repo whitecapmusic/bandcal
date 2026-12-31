@@ -42,11 +42,9 @@ export function ImportTab({
     (e) => e.forwardedEventId === null || !isEventIdHidden(e.forwardedEventId),
   );
 
-  // Nur die neueste Antwort gilt. Nach dem ersten Erfolg behält der Reiter bei Fehlern
-  // seinen Stand, außer er war verbunden und leer (D-22).
+  // Nur die neueste Antwort gilt. Bei Fehlern behält der Reiter seinen Stand.
+  // `loadFailed` meint das letzte Laden; ohne sichtbare Zeile steht dann der Fehler da (D-22).
   const loadGenRef = useRef(0);
-  const hasLoadedRef = useRef(false);
-  const loadedEmptyRef = useRef(false);
   const [loadFailed, setLoadFailed] = useState(false);
 
   // `silent` (nach einem Sync): ohne Skelett, damit Ansicht, Monat und Auswahl bleiben.
@@ -84,8 +82,6 @@ export function ImportTab({
       }
 
       if (myGen !== loadGenRef.current) return;
-      hasLoadedRef.current = true;
-      loadedEmptyRef.current = isConnected && icloudEvents.length === 0;
       setLoadFailed(false);
       setConnected(isConnected);
       setCalendarName(settings.caldav_calendar_name || '');
@@ -99,7 +95,7 @@ export function ImportTab({
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
       showApiError(err, 'iCloud-Daten konnten nicht geladen werden', { id: loadErrorId(err) });
-      if (!hasLoadedRef.current || loadedEmptyRef.current) setLoadFailed(true);
+      setLoadFailed(true);
     } finally {
       if (myGen === loadGenRef.current) setLoading(false);
     }
@@ -166,7 +162,8 @@ export function ImportTab({
     );
   }
 
-  if (loadFailed) {
+  // `null` = noch nie geladen. „Nicht verbunden“ bleibt stehen, weil es gelesen wurde.
+  if (loadFailed && connected !== false && visibleEvents.length === 0) {
     return (
       <LoadError
         message="iCloud-Termine konnten nicht geladen werden."

@@ -6,6 +6,7 @@ import { format } from 'date-fns';
 import { ImportTab } from '@/components/icloud/ImportTab';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
 import {
+  flushPendingDeletes,
   resetPendingDeletesForTests,
   scheduleEventDelete,
   undoEventDelete,
@@ -258,7 +259,7 @@ describe('iCloud-Import: Ladefehler', () => {
     expect(screen.queryByText(LOAD_ERROR)).not.toBeInTheDocument();
   });
 
-  it('nur ausgeblendete Quellen sind kein leerer Stand: „Rückgängig“ zeigt sie weiter', async () => {
+  it('einzige Quelle ausgeblendet, Neuladen scheitert: Ladefehler, „Rückgängig“ zeigt sie', async () => {
     mockListIcloud.mockResolvedValue([linked]);
     const page = mount();
     await screen.findByText('Alpha');
@@ -266,9 +267,46 @@ describe('iCloud-Import: Ladefehler', () => {
 
     mockListIcloud.mockRejectedValue('kaputt');
     await page.syncReload();
+    expect(screen.getByText(LOAD_ERROR)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY)).not.toBeInTheDocument();
+
     undo(gig);
+    expect(screen.getByText('Alpha')).toBeInTheDocument();
+    expect(screen.queryByText(LOAD_ERROR)).not.toBeInTheDocument();
+  });
+
+  it('Löschen scheitert, Quelle erscheint wieder', async () => {
+    mockListIcloud.mockResolvedValue([linked]);
+    const page = mount();
+    await screen.findByText('Alpha');
+    await hide(gig);
+    mockListIcloud.mockRejectedValue('kaputt');
+    await page.syncReload();
+    expect(screen.getByText(LOAD_ERROR)).toBeInTheDocument();
+
+    mockDeleteEvent.mockRejectedValue('abgelehnt');
+    await act(async () => {
+      expect(await flushPendingDeletes()).toEqual({ failed: 1 });
+    });
 
     expect(screen.getByText('Alpha')).toBeInTheDocument();
+    expect(screen.queryByText(LOAD_ERROR)).not.toBeInTheDocument();
+  });
+
+  it('nach gelungenem Laden ist das Scheitern vergessen', async () => {
+    mockListIcloud.mockResolvedValue([linked]);
+    const page = mount();
+    await screen.findByText('Alpha');
+    mockListIcloud.mockRejectedValue('kaputt');
+    await page.syncReload();
+    expect(screen.getByText('Alpha')).toBeInTheDocument();
+
+    mockListIcloud.mockResolvedValue([linked]);
+    await page.syncReload();
+    await hide(gig);
+
+    expect(screen.getByText(EMPTY)).toBeInTheDocument();
+    expect(screen.queryByText(LOAD_ERROR)).not.toBeInTheDocument();
   });
 
   it.each([
