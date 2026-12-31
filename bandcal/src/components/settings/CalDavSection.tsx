@@ -900,7 +900,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
               onClick={() => openUrl('https://support.apple.com/de-de/102654')}
               className="text-xs text-primary hover:underline flex items-center gap-1"
             >
-              So erstellen Sie ein App-spezifisches Passwort
+              So erstellst du ein App-spezifisches Passwort
               <ExternalLink size={10} />
             </button>
           </div>
@@ -986,7 +986,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
 
           {calendars && calendars.length === 0 && (
             <p className="text-xs text-amber-400">
-              Keine Kalender mit Termin-Unterstützung gefunden. Bitte prüfen Sie die Zugangsdaten.
+              Keine Kalender mit Termin-Unterstützung gefunden. Bitte prüfe die Zugangsdaten.
             </p>
           )}
         </div>

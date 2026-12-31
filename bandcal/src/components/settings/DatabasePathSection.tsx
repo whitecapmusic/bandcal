@@ -60,7 +60,7 @@ export function DatabasePathSection() {
   useEffect(() => {
     const adoptedFrom = localStorage.getItem(DB_PATH_ADOPTED_FROM_KEY);
     if (adoptedFrom) {
-      toast.success(`Ihre bisherige Datenbank bleibt unter „${adoptedFrom}" erhalten.`);
+      toast.success(`Deine bisherige Datenbank bleibt unter „${adoptedFrom}" erhalten.`);
       localStorage.removeItem(DB_PATH_ADOPTED_FROM_KEY);
     }
   }, []);
@@ -84,7 +84,7 @@ export function DatabasePathSection() {
             'Netzlaufwerk erkannt — SQLite über SMB/NFS ist nicht vollständig zuverlässig.',
             {
               description:
-                'Der Speicherort wird trotzdem übernommen. Greifen Sie nicht gleichzeitig von mehreren Rechnern zu.',
+                'Der Speicherort wird trotzdem übernommen. Greife nicht gleichzeitig von mehreren Rechnern zu.',
               duration: 10000,
             },
           );
@@ -194,8 +194,8 @@ export function DatabasePathSection() {
               <Info size={16} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
               <p className="text-xs text-amber-700 dark:text-amber-300">
                 Netzlaufwerk erkannt — SQLite über SMB/NFS ist nicht vollständig zuverlässig.
-                WAL-Modus ist deshalb deaktiviert. Greifen Sie nicht gleichzeitig von mehreren
-                Rechnern auf die Datenbank zu.
+                WAL-Modus ist deshalb deaktiviert. Greife nicht gleichzeitig von mehreren Rechnern
+                auf die Datenbank zu.
               </p>
             </div>
           )}
@@ -301,7 +301,7 @@ export function DatabasePathSection() {
                     // sie dabei ersetzt -- vorher aber automatisch gesichert
                     // (ueber die Sicherungsliste wiederherstellbar).
                     <>
-                      Die App verwendet wieder den Standard-Speicherort. Ihr aktueller Datenstand
+                      Die App verwendet wieder den Standard-Speicherort. Dein aktueller Datenstand
                       wird dorthin zurückkopiert; die Datenbank am bisherigen Speicherort bleibt
                       zusätzlich erhalten. Liegt am Standard-Speicherort bereits eine Datenbank,
                       wird sie dabei ersetzt — vorher aber automatisch gesichert (über die
