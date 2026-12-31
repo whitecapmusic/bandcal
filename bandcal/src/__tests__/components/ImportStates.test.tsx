@@ -286,7 +286,7 @@ describe('iCloud-Import: Ladefehler', () => {
 
     mockDeleteEvent.mockRejectedValue('abgelehnt');
     await act(async () => {
-      expect(await flushPendingDeletes()).toEqual({ failed: 1 });
+      expect(await flushPendingDeletes()).toEqual({ failed: 1, unreadable: 0 });
     });
 
     expect(screen.getByText('Alpha')).toBeInTheDocument();

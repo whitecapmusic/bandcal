@@ -142,7 +142,7 @@ function undo(target: BandEvent) {
 
 async function execute() {
   await act(async () => {
-    expect(await flushPendingDeletes()).toEqual({ failed: 0 });
+    expect(await flushPendingDeletes()).toEqual({ failed: 0, unreadable: 0 });
   });
 }
 
