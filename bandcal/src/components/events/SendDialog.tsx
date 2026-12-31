@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { Send, TriangleAlert } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
@@ -14,6 +14,7 @@ import {
   type SendProgress,
 } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { sendErrorText } from '@/lib/sendErrors';
 
 interface SendDialogProps {
@@ -21,9 +22,18 @@ interface SendDialogProps {
   onOpenChange: (open: boolean) => void;
   event: BandEvent;
   onSent: () => void;
+  /** Fokusziel, falls der Öffner beim Schließen nicht mehr existiert (D-16). */
+  returnFocusFallback?: () => HTMLElement | null;
 }
 
-export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProps) {
+export function SendDialog({
+  open,
+  onOpenChange,
+  event,
+  onSent,
+  returnFocusFallback,
+}: SendDialogProps) {
+  const returnFocus = useReturnFocus(returnFocusFallback);
   const [conflicts, setConflicts] = useState<ConflictMember[]>([]);
   const [sendStatus, setSendStatus] = useState<EventSendStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -38,6 +48,16 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
   const [liveStatus, setLiveStatus] = useState('');
 
   const unlistenRef = useRef<(() => void) | null>(null);
+
+  // Termin, für den dieser Dialog gerade offen ist. „Erneut senden“ aus einer stehenden
+  // Meldung läuft auch dann noch, wenn er längst zu ist oder ein anderer offen steht.
+  const shownEventIdRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    shownEventIdRef.current = open ? event.id : null;
+    return () => {
+      shownEventIdRef.current = null;
+    };
+  }, [open, event.id]);
 
   // Load conflict data and send status when dialog opens
   useEffect(() => {
@@ -183,8 +203,9 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     // Callbacks AUSSERHALB des try/catch (FE-B02 / LOW-002): eine Exception
     // im Caller-Handler darf nicht als Versand-Fehler gemeldet werden.
     if (apiSucceeded) {
+      const own = shownEventIdRef.current === event.id;
       onSent();
-      onOpenChange(false);
+      if (own) onOpenChange(false);
     }
   }
 
@@ -223,7 +244,10 @@ export function SendDialog({ open, onOpenChange, event, onSent }: SendDialogProp
     >
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
-        <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
+        <AlertDialog.Content
+          {...returnFocus}
+          className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
+        >
           {/* aria-live Region — IMMER im DOM (nicht innerhalb von isSending), damit SR den Mount-stabilen Container sieht */}
           <div role="status" aria-live="polite" className="sr-only">
             {liveStatus}

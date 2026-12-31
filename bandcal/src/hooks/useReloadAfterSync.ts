@@ -30,6 +30,22 @@ export async function reloadKeepingFocus(
 }
 
 /**
+ * Führt `reload` nach dem Speichern aus. Anders als `reloadKeepingFocus` zählt der Fokus davor
+ * nicht: Er lag auf `body`, weil der Speicherknopf gesperrt war. Ist noch ein Dialog offen,
+ * gibt dessen `useReturnFocus` den Fokus zurück.
+ */
+export async function reloadThenRestoreFocus(
+  reload: () => Promise<unknown>,
+  getTarget: () => HTMLElement | null,
+): Promise<void> {
+  await reload();
+  afterCommit(() => {
+    if (document.activeElement !== document.body || document.querySelector(OPEN_LAYERS)) return;
+    getTarget()?.focus();
+  });
+}
+
+/**
  * Lädt nach jedem Sync-Ende neu, auch nach Abbruch oder Fehler. Das erste Laden beim
  * Einhängen bleibt Sache des Aufrufers.
  */

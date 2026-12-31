@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Dialog } from 'radix-ui';
 import { X, Send, Cloud, ChevronDown } from 'lucide-react';
 import { Input } from '@/components/ui/input';
@@ -9,16 +9,24 @@ import { EventModalDialogs } from './EventModalDialogs';
 import { EventConflictDialog } from './EventConflictDialog';
 import { DiscardDialog } from '@/components/DiscardDialog';
 import { keepOpenForToast } from '@/lib/toastOutside';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { cn } from '@/lib/utils';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
 
 export { type EventPrefill } from '@/hooks/useEventForm';
 
-type EventModalProps = UseEventFormParams;
+type EventModalProps = UseEventFormParams & {
+  /** Fokusziel, falls der Öffner beim Schließen nicht mehr existiert (D-16). */
+  returnFocusFallback?: () => HTMLElement | null;
+  /** D-24: `true`: Termin ist weg, der Aufrufer hat gemeldet und neu geladen. */
+  reportIfGone?: (id: number) => Promise<boolean>;
+};
 
 export function EventModal(props: EventModalProps) {
   const { open, onOpenChange } = props;
   const form = useEventForm(props);
+  const returnFocus = useReturnFocus(props.returnFocusFallback);
+  const sendButtonRef = useRef<HTMLButtonElement>(null);
   const [teilnehmerOpen, setTeilnehmerOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
   // Schließt der Elternteil, bleibt keine Rückfrage für das nächste Öffnen stehen.
@@ -32,12 +40,22 @@ export function EventModal(props: EventModalProps) {
     else onOpenChange(next);
   }
 
+  // D-24: Ist der Termin weg, schließen Absagedialog und Termin-Dialog.
+  async function reportEventGone(): Promise<boolean> {
+    const id = form.event?.id;
+    if (id === undefined || !(await props.reportIfGone?.(id))) return false;
+    form.setCancelDialogOpen(false);
+    onOpenChange(false);
+    return true;
+  }
+
   return (
     <>
       <Dialog.Root open={open} onOpenChange={handleOpenChange}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
           <Dialog.Content
+            {...returnFocus}
             aria-describedby={undefined}
             onInteractOutside={keepOpenForToast}
             className={cn(
@@ -345,6 +363,7 @@ export function EventModal(props: EventModalProps) {
                 {/* Send / cancel buttons -- edit mode only */}
                 {form.isEdit && form.event && form.event.status !== 'CANCELLED' && (
                   <button
+                    ref={sendButtonRef}
                     type="button"
                     onClick={() =>
                       void (form.isDirty ? form.handleSaveAndSend() : form.handleOpenSend())
@@ -410,10 +429,12 @@ export function EventModal(props: EventModalProps) {
         sendDialogOpen={form.sendDialogOpen}
         onSendDialogOpenChange={form.setSendDialogOpen}
         onSent={form.handleSent}
+        getSendFocusFallback={() => sendButtonRef.current}
         cancelDialogOpen={form.cancelDialogOpen}
         onCancelDialogOpenChange={form.setCancelDialogOpen}
         sendStatus={form.knownSendStatus}
         eventMemberIds={form.recipientsLoaded ? form.originalRecipientIds : undefined}
+        reportIfGone={reportEventGone}
         onCancelled={() => {
           form.setCancelDialogOpen(false);
           form.onSaved();

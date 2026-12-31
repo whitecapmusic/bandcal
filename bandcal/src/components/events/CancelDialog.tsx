@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { api, type BandEvent, type EventSendStatus, type SendProgress } from '@/lib/api';
 import { useSettings } from '@/hooks/useSettings';
 import { showApiError } from '@/lib/errors';
+import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { sendErrorText } from '@/lib/sendErrors';
 
 interface CancelDialogProps {
@@ -18,6 +19,8 @@ interface CancelDialogProps {
   eventMemberIds?: number[];
   /** D-24: Nach gescheiterter Absage. `true`: Termin ist weg, der Aufrufer hat gemeldet. */
   reportIfGone?: () => Promise<boolean>;
+  /** Fokusziel, falls der Öffner beim Schließen nicht mehr existiert (D-16). */
+  returnFocusFallback?: () => HTMLElement | null;
 }
 
 /**
@@ -36,7 +39,9 @@ export function CancelDialog({
   sendStatus,
   eventMemberIds,
   reportIfGone,
+  returnFocusFallback,
 }: CancelDialogProps) {
+  const returnFocus = useReturnFocus(returnFocusFallback);
   // [EVT-06 / D-05] Ein Dialog, zwei Modi: Der Termin ist noch nicht abgesagt
   // (Badge-Absage) oder bereits CANCELLED (nur die Absage-Mail nachholen).
   const mode: 'cancel' | 'mailOnly' = event.status === 'CANCELLED' ? 'mailOnly' : 'cancel';
@@ -299,7 +304,10 @@ export function CancelDialog({
     >
       <AlertDialog.Portal>
         <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
-        <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl">
+        <AlertDialog.Content
+          {...returnFocus}
+          className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] max-w-[95vw] rounded-lg border border-border bg-card p-6 shadow-xl"
+        >
           {/* aria-live Region — IMMER im DOM (nicht innerhalb von isCancelling), damit SR den Mount-stabilen Container sieht */}
           <div role="status" aria-live="polite" className="sr-only">
             {liveStatus}
