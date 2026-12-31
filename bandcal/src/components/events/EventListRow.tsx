@@ -55,6 +55,7 @@ export function EventListRow({
         isCancelled && 'opacity-50',
       )}
       style={{ borderLeftColor: typeColor }}
+      data-list-event-id={event.id}
       onClick={() => onEdit(event)}
       role="button"
       tabIndex={0}
@@ -63,7 +64,8 @@ export function EventListRow({
         if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          onEdit(event);
+          // D-26: Das Enter aus der Suche kann noch gehalten sein, wenn die Zeile den Fokus bekommt.
+          if (!e.repeat) onEdit(event);
         }
       }}
     >
