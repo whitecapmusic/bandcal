@@ -15,7 +15,7 @@ function termine(n: number): string {
  */
 export function seriesScopeDescription(scope: BlockerSeriesScope | null): string {
   if (scope === null) {
-    return 'Dieser Blocker gehört zu einer Wiederholungsserie. Der Umfang konnte nicht ermittelt werden. Bitte wählen Sie, ob nur dieser Termin, alle Termine dieses Mitglieds oder die Termine aller Mitglieder gelöscht werden sollen.';
+    return 'Dieser Blocker gehört zu einer Wiederholungsserie. Der Umfang konnte nicht ermittelt werden. Bitte wähle, ob nur dieser Termin, alle Termine dieses Mitglieds oder die Termine aller Mitglieder gelöscht werden sollen.';
   }
   if (scope.memberCount <= 1) {
     return `Dieser Blocker gehört zu einer Wiederholungsserie. Löscht ${termine(scope.thisMemberCount)} für dieses Mitglied.`;

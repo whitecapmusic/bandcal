@@ -58,7 +58,7 @@ const liveFeedBlocker: Blocker = {
 };
 
 const FALLBACK_TEXT =
-  'Dieser Blocker gehört zu einer Wiederholungsserie. Der Umfang konnte nicht ermittelt werden. Bitte wählen Sie, ob nur dieser Termin, alle Termine dieses Mitglieds oder die Termine aller Mitglieder gelöscht werden sollen.';
+  'Dieser Blocker gehört zu einer Wiederholungsserie. Der Umfang konnte nicht ermittelt werden. Bitte wähle, ob nur dieser Termin, alle Termine dieses Mitglieds oder die Termine aller Mitglieder gelöscht werden sollen.';
 
 function renderList(blockers: Blocker[]) {
   render(

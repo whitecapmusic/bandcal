@@ -147,6 +147,38 @@ function transcriptionHits(source: string): string[] {
     .filter(isTranscribed);
 }
 
+const FORMAL = ['Sie', 'Ihr', 'Ihre', 'Ihren', 'Ihrem', 'Ihrer', 'Ihres', 'Ihnen'];
+
+interface Allowed {
+  path: string;
+  count: number;
+  reason: string;
+}
+
+/** „Sie“ und „Ihr“ in der dritten Person: Datei, genaue Zahl der Vorkommen, Bezug. */
+const THIRD_PERSON_ALLOWED: Allowed[] = [
+  {
+    path: '/src/components/events/CancelDialog.tsx',
+    count: 2,
+    reason: '„Sie“ meint die Absage-E-Mail',
+  },
+  {
+    path: '/src/components/layout/AppShell.tsx',
+    count: 1,
+    reason: '„Sie“ meint die importierten Passwörter',
+  },
+  {
+    path: '/src/components/settings/BackupSection.tsx',
+    count: 1,
+    reason: '„Sie entstehen automatisch“ meint die Sicherungen',
+  },
+  {
+    path: '/src/components/settings/GeneralTab.tsx',
+    count: 1,
+    reason: '„Sie enthalten“ meint die Einladungen und Absagen',
+  },
+];
+
 describe('UI-Strings: echte Umlaute statt ASCII-Umschreibung', () => {
   it('findet in nicht-kommentiertem Quelltext keine Wörter aus der Sperrliste', () => {
     const treffer: string[] = [];
@@ -239,6 +271,32 @@ describe('UI-Strings: echte Umlaute statt ASCII-Umschreibung', () => {
         .filter(({ word }) => isTranscribed(word))
         .map(({ line, word }) => `${path}:${line}: ${word}`),
     );
+    expect(treffer).toEqual([]);
+  });
+});
+
+describe('UI-Strings: Du-Anrede (D-33)', () => {
+  // Imperative ohne „Sie“ („Greifen“) erkennt diese Suche nicht.
+  it('siezt nirgends, außer „Sie“ und „Ihr“ meinen Sachen', () => {
+    const hits = new Map(
+      parsed.map(([path, texts]) => [
+        path,
+        words(texts).filter(({ word }) => FORMAL.includes(word)),
+      ]),
+    );
+    const paths = new Set([...hits.keys(), ...THIRD_PERSON_ALLOWED.map((a) => a.path)]);
+
+    // Die Zahl muss genau stimmen: auch eine weggefallene Stelle wird gemeldet, sonst könnte eine
+    // neue unbemerkt ihren Platz einnehmen.
+    const treffer = [...paths].flatMap((path) => {
+      const found = hits.get(path) ?? [];
+      const expected = THIRD_PERSON_ALLOWED.find((a) => a.path === path)?.count ?? 0;
+      if (found.length === expected) return [];
+      const note = expected ? ` (${found.length} statt ${expected})` : '';
+      if (found.length === 0) return [`${path}${note}`];
+      return found.map(({ line, word }) => `${path}:${line}: ${word}${note}`);
+    });
+
     expect(treffer).toEqual([]);
   });
 });

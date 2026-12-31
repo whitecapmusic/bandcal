@@ -178,7 +178,7 @@ export function BackupSection() {
                 </p>
                 <p className="text-xs text-muted-foreground mt-0.5">
                   Die Sicherungen liegen bewusst lokal auf diesem Rechner — nicht am Speicherort
-                  Ihrer Datenbank. So sind sie auch dann erreichbar, wenn der Netzwerkpfad das
+                  deiner Datenbank. So sind sie auch dann erreichbar, wenn der Netzwerkpfad das
                   Problem war.
                 </p>
               </>
@@ -222,7 +222,7 @@ export function BackupSection() {
                     Noch keine automatischen Sicherungen vorhanden.
                   </p>
                   <p className="text-xs text-muted-foreground">
-                    Sie entstehen automatisch, sobald Sie eine Datenbank importieren.
+                    Sie entstehen automatisch, sobald du eine Datenbank importierst.
                   </p>
                 </div>
               ) : (
