@@ -3,19 +3,24 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vite
 import { act, render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { BlockerModal } from '@/components/blockers/BlockerModal';
-import { mockBlocker, mockMember } from '@/__tests__/fixtures/fixtures';
-import type { Blocker } from '@/lib/api';
+import { BatchForwardDialog } from '@/components/icloud/BatchForwardDialog';
+import { MemberModal } from '@/components/members/MemberModal';
+import { mockBlocker, mockMember, mockMemberManager } from '@/__tests__/fixtures/fixtures';
+import type { Blocker, ICloudEvent, Member, MemberFeed } from '@/lib/api';
 
 // D-11/G9: Eingaben gehen nur mit Zustimmung verloren, weder durch einen Schließweg noch durch
 // einen Klick auf eine Meldung.
 
 vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
+// Die Feed-Liste bräuchte den SyncProvider und spielt für das Schließen keine Rolle.
+vi.mock('@/components/members/FeedChipList', () => ({ FeedChipList: () => null }));
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
 }));
 
 const mockCreateBlocker = vi.fn();
 const mockUpdateBlocker = vi.fn();
+const mockListMembers = vi.fn();
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
   return {
@@ -24,6 +29,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       ...original.api,
       createBlocker: (...args: unknown[]) => mockCreateBlocker(...args) as Promise<unknown>,
       updateBlocker: (...args: unknown[]) => mockUpdateBlocker(...args) as Promise<unknown>,
+      listMembers: () => mockListMembers() as Promise<Member[]>,
     },
   };
 });
@@ -63,6 +69,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockCreateBlocker.mockResolvedValue({ totalInserted: 1, truncated: false });
   mockUpdateBlocker.mockResolvedValue(undefined);
+  mockListMembers.mockResolvedValue([mockMember, mockMemberManager]);
   toaster = document.createElement('ol');
   toaster.setAttribute('data-sonner-toaster', 'true');
   toaster.innerHTML = '<li><button type="button">Rückgängig</button></li>';
@@ -251,5 +258,160 @@ describe('BlockerModal: Meldungen über dem Dialog (G9)', () => {
 
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+});
+
+// Stabile Referenzen: beide Dialoge setzen bei neuen Listen ihr Formular zurück.
+const feeds: MemberFeed[] = [];
+const icloudEvents: ICloudEvent[] = [
+  {
+    id: 1,
+    uid: 'uid-1',
+    etag: null,
+    href: null,
+    title: 'Auftritt',
+    startAt: '2026-04-10T20:00:00.000Z',
+    endAt: '2026-04-10T23:00:00.000Z',
+    location: null,
+    description: null,
+    allDay: 0,
+    rawIcs: null,
+    lastSyncedAt: '2026-04-01T10:00:00.000Z',
+    createdAt: '2026-04-01T10:00:00.000Z',
+    forwardedEventId: null,
+  },
+];
+
+async function renderMemberModal() {
+  const onOpenChange = vi.fn();
+  render(<MemberModal open onOpenChange={onOpenChange} feeds={feeds} onSaved={vi.fn()} />);
+  await tick();
+  return { onOpenChange };
+}
+
+async function renderForwardDialog() {
+  const onOpenChange = vi.fn();
+  render(
+    <BatchForwardDialog
+      open
+      onOpenChange={onOpenChange}
+      events={icloudEvents}
+      onForwarded={vi.fn()}
+    />,
+  );
+  await tick();
+  return { onOpenChange };
+}
+
+describe.each([
+  ['Mitglied-Dialog', renderMemberModal],
+  ['Weiterleiten-Dialog', renderForwardDialog],
+])('%s: Meldungen über dem Dialog (G9)', (_name, open) => {
+  it('Zeiger auf eine Meldung lässt ihn offen', async () => {
+    const { onOpenChange } = await open();
+
+    fireEvent.pointerDown(toastButton());
+    await tick();
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+
+  it('Fokus auf einer Meldung lässt ihn offen', async () => {
+    const { onOpenChange } = await open();
+
+    act(() => toastButton().focus());
+    fireEvent.focusIn(toastButton());
+    await tick();
+
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  });
+});
+
+describe('Mitglied- und Weiterleiten-Dialog: Klick daneben bleibt wie bisher', () => {
+  const typeName = () =>
+    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Neu' } });
+
+  it('Mitglied geändert, Zeiger auf eine Meldung: keine Rückfrage, Eingabe bleibt', async () => {
+    const { onOpenChange } = await renderMemberModal();
+    typeName();
+
+    fireEvent.pointerDown(toastButton());
+    await tick();
+
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/^Name/)).toHaveValue('Neu');
+  });
+
+  it('Mitglied geändert, Klick auf das Overlay: Rückfrage, „Verwerfen“ schließt', async () => {
+    const { onOpenChange } = await renderMemberModal();
+    typeName();
+
+    fireEvent.pointerDown(overlay());
+    const prompt = await screen.findByRole('alertdialog');
+    expect(prompt).toHaveTextContent(PROMPT);
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    fireEvent.click(within(prompt).getByRole('button', { name: 'Verwerfen' }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('Weiterleiten, Klick auf das Overlay: schließt', async () => {
+    const { onOpenChange } = await renderForwardDialog();
+
+    fireEvent.pointerDown(overlay());
+
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('Weiterleiten-Dialog: Auswahl während des Ladens', () => {
+  /** Der erste `listMembers`-Aufruf (Dialog) bleibt offen, der zweite (Auswahlliste) antwortet. */
+  async function pickWhileLoading() {
+    let resolve: (list: Member[]) => void = () => undefined;
+    let reject: (err: unknown) => void = () => undefined;
+    mockListMembers.mockReturnValueOnce(
+      new Promise<Member[]>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      }),
+    );
+    await renderForwardDialog();
+    const header = screen.getByRole('button', { name: /Teilnehmer/ });
+    fireEvent.click(header);
+    fireEvent.click(await screen.findByRole('button', { name: 'Alle Musiker' }));
+    return { header, resolve, reject };
+  }
+
+  it('die späte Antwort überschreibt sie nicht', async () => {
+    const { header, resolve } = await pickWhileLoading();
+
+    await act(async () => {
+      resolve([mockMember, mockMemberManager]);
+      await Promise.resolve();
+    });
+    fireEvent.click(header);
+
+    expect(header).toHaveTextContent('1 ausgewählt');
+  });
+
+  it('ein später Fehler leert sie nicht', async () => {
+    const { header, reject } = await pickWhileLoading();
+
+    await act(async () => {
+      reject(new Error('kaputt'));
+      await Promise.resolve();
+    });
+    fireEvent.click(header);
+
+    expect(header).toHaveTextContent('1 ausgewählt');
+  });
+
+  it('ohne eigene Auswahl sind weiter alle Aktiven vorgewählt', async () => {
+    await renderForwardDialog();
+
+    expect(screen.getByRole('button', { name: /Teilnehmer/ })).toHaveTextContent('Alle');
   });
 });

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Dialog } from 'radix-ui';
 import { X, TriangleAlert, ChevronDown } from 'lucide-react';
 import { format } from 'date-fns';
@@ -16,6 +16,7 @@ import { RecipientPicker } from '@/components/events/RecipientPicker';
 import { useConflicts } from '@/hooks/useConflicts';
 import { cn } from '@/lib/utils';
 import { sendErrorText } from '@/lib/sendErrors';
+import { keepOpenForToast } from '@/lib/toastOutside';
 import {
   Select,
   SelectContent,
@@ -92,6 +93,8 @@ export function BatchForwardDialog({
   });
   const [teilnehmerOpen, setTeilnehmerOpen] = useState(false);
   const [memberCount, setMemberCount] = useState(0);
+  // Hat der Nutzer schon selbst gewählt, überschreibt die späte Antwort nichts mehr.
+  const recipientsPickedRef = useRef(false);
 
   // Reset state when dialog opens
   useEffect(() => {
@@ -104,6 +107,7 @@ export function BatchForwardDialog({
       // open does not flash in the UI while the async fetch is in flight.
       setRecipientIds([]);
       setMemberCount(0);
+      recipientsPickedRef.current = false;
       // Initialize row states with null event type (user must select)
       const map = new Map<number, EventRowState>();
       for (const ev of events) {
@@ -116,12 +120,12 @@ export function BatchForwardDialog({
         .listMembers()
         .then((list) => {
           const activeIds = list.filter((m) => m.active !== 0).map((m) => m.id);
-          setRecipientIds(activeIds);
+          if (!recipientsPickedRef.current) setRecipientIds(activeIds);
           setMemberCount(activeIds.length);
         })
         .catch(() => {
           // Non-critical -- user can still manually select
-          setRecipientIds([]);
+          if (!recipientsPickedRef.current) setRecipientIds([]);
           setMemberCount(0);
         });
     }
@@ -256,6 +260,7 @@ export function BatchForwardDialog({
         <Dialog.Overlay className="fixed inset-0 z-[70] bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
         <Dialog.Content
           aria-describedby={undefined}
+          onInteractOutside={keepOpenForToast}
           className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[600px] max-w-[95vw] max-h-[85vh] flex flex-col rounded-lg border border-border bg-card shadow-xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95"
         >
           {/* Header */}
@@ -311,7 +316,13 @@ export function BatchForwardDialog({
               {/* Expanded content */}
               {teilnehmerOpen && (
                 <div className="px-3 pb-3 pt-2 border-t border-border">
-                  <RecipientPicker selectedIds={recipientIds} onChange={setRecipientIds} />
+                  <RecipientPicker
+                    selectedIds={recipientIds}
+                    onChange={(ids) => {
+                      recipientsPickedRef.current = true;
+                      setRecipientIds(ids);
+                    }}
+                  />
                 </div>
               )}
             </div>
