@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { addMonths, subMonths } from 'date-fns';
+import { addMonths, isSameMonth, subMonths } from 'date-fns';
+import { toast } from 'sonner';
 import { api, type Blocker, type BandEvent, type Member, getMemberColor } from '@/lib/api';
 import { useSyncState } from '@/hooks/useSyncState';
 import type { BlockerListHandle } from '@/components/blockers/BlockerList';
@@ -9,8 +10,12 @@ import { loadErrorId } from '@/lib/loadErrorId';
 import { useEventHidden } from '@/lib/pendingDeletes';
 import { reloadKeepingFocus } from '@/hooks/useReloadAfterSync';
 import { offerBlockerUndo } from '@/lib/blockerUndo';
+import { clearJumpTarget, useJumpTarget, type JumpTarget } from '@/lib/jumpTarget';
+import { parseLocalISO } from '@/lib/dates';
 
 export type ViewMode = 'calendar' | 'matrix';
+
+const BLOCKER_GONE = 'Der Sperrtermin wurde nicht gefunden.';
 
 export interface UseSperrterminePageReturn {
   // Data
@@ -131,6 +136,13 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const [loadFailed, setLoadFailed] = useState(false);
   // Nur der erste Erfolg macht alle aktiven Mitglieder in der Legende sichtbar.
   const hasLoadedRef = useRef(false);
+  // Mit welchen Listenfiltern `blockers` geladen wurde.
+  const [loadedFilter, setLoadedFilter] = useState<{
+    memberFilter: number | null;
+    includePast: boolean;
+  } | null>(null);
+  /** Offenes Sprungziel dieser Seite, `null`, sobald die Seite weg ist. */
+  const pendingJumpRef = useRef<JumpTarget | null>(null);
 
   // View mode toggle
   const [viewMode, setViewMode] = useState<ViewMode>('calendar');
@@ -216,6 +228,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       hasLoadedRef.current = true;
       setLoadFailed(false);
       setBlockers(blockerList);
+      setLoadedFilter({ memberFilter, includePast });
       setAllBlockers(allBlockerList);
       // Ein offenes Popup folgt den neuen Daten und schließt, wenn seine Sperre weg ist.
       // Der Bearbeitungsdialog bleibt, er hält seine eigene Kopie.
@@ -240,6 +253,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
       setLoadFailed(true);
+      // D-26: Nach einem gescheiterten Laden springt kein späteres mehr.
+      if (pendingJumpRef.current) clearJumpTarget(pendingJumpRef.current);
       showApiError(err, 'Sperrtermine konnten nicht geladen werden', { id: loadErrorId(err) });
     } finally {
       if (myGen === loadGenRef.current) {
@@ -460,6 +475,92 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   function handleToday() {
     setCurrentMonth(new Date());
   }
+
+  // D-26: Sprung von einem Suchtreffer zur Zeile.
+  const jumpTarget = useJumpTarget('blocker');
+  /** Je Ziel wird höchstens einmal nachgeladen. `seen` ist der Bestand von davor. */
+  const jumpReloadRef = useRef<{ target: JumpTarget; seen: Blocker[] } | null>(null);
+
+  useEffect(() => {
+    pendingJumpRef.current = jumpTarget;
+    return () => {
+      pendingJumpRef.current = null;
+      // Verlässt der Nutzer die Seite vor dem Sprung, bleibt das Ziel nicht liegen. Erst danach
+      // prüfen: StrictMode hängt sofort wieder ein und setzt die Ref erneut.
+      if (jumpTarget) {
+        queueMicrotask(() => {
+          if (pendingJumpRef.current !== jumpTarget) clearJumpTarget(jumpTarget);
+        });
+      }
+    };
+  }, [jumpTarget]);
+
+  useEffect(() => {
+    // Das erste Laden läuft noch.
+    if (!jumpTarget || loading) return;
+    const blocker = allBlockers.find((b) => b.id === jumpTarget.id);
+
+    function giveUp() {
+      clearJumpTarget();
+      toast.error(BLOCKER_GONE);
+    }
+
+    // Die Suche lädt frisch, die offene Seite kann älter sein.
+    if (!blocker || loadFailed) {
+      const requested = jumpReloadRef.current;
+      if (requested?.target !== jumpTarget) {
+        jumpReloadRef.current = { target: jumpTarget, seen: allBlockers };
+        void loadData();
+      } else if (!blocker && requested.seen !== allBlockers) {
+        // Ein neuerer Bestand ist da. Ein gescheitertes Laden hat das Ziel schon gelöscht.
+        giveUp();
+      }
+      return;
+    }
+
+    // Nach einem Filterwechsel gehört `blockers` kurz noch zum alten Filter.
+    if (loadedFilter?.memberFilter !== memberFilter || loadedFilter.includePast !== includePast) {
+      return;
+    }
+
+    // Die Liste gibt es nur in der Kalenderansicht.
+    if (viewMode !== 'calendar') {
+      setViewMode('calendar');
+      return;
+    }
+
+    if (!blockers.some((b) => b.id === blocker.id)) {
+      if (memberFilter !== null && memberFilter !== blocker.member_id) {
+        setMemberFilter(null);
+        return;
+      }
+      // Was vergangen ist, entscheidet das Backend, nicht die Uhr hier.
+      if (!includePast) {
+        setIncludePast(true);
+        return;
+      }
+    }
+
+    if (!listRef.current?.revealBlocker(blocker.id)) {
+      giveUp();
+      return;
+    }
+    // Eine Zeile gibt es nur bei lesbarem Datum.
+    const start = parseLocalISO(blocker.start_at);
+    setCurrentMonth((prev) => (isSameMonth(prev, start) ? prev : start));
+    clearJumpTarget();
+  }, [
+    jumpTarget,
+    loading,
+    loadFailed,
+    loadedFilter,
+    allBlockers,
+    blockers,
+    memberFilter,
+    includePast,
+    viewMode,
+    loadData,
+  ]);
 
   // D-07: Zum Löschen vorgemerkte Termine fehlen im Kalender; `bandEvents` selbst bleibt
   // unverändert, damit „Rückgängig“ ohne Neuladen auskommt.

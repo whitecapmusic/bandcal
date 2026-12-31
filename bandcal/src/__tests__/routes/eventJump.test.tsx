@@ -17,6 +17,7 @@ import { clearJumpTarget, setJumpTarget, useJumpTarget, type JumpTarget } from '
 import { resetPendingDeletesForTests, scheduleEventDelete } from '@/lib/pendingDeletes';
 import { resetSyncActivityForTests } from '@/lib/syncActivity';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
+import { settleFrames } from '@/test/settleFrames';
 import type { BandEvent } from '@/lib/api';
 
 // UX-12, D-26: Ein Suchtreffer führt zur Zeile des Termins. Naht: echte AppShell,
@@ -340,5 +341,76 @@ describe('Sprung zum Termin', () => {
     jump(PROBE.id);
     await screen.findByText(PROBE.title);
     await expectJumpedTo(PROBE.title);
+  });
+});
+
+describe('Terminseite verlassen, bevor geladen ist', () => {
+  /** Lässt `listEvents` warten, bis die zurückgegebene Funktion gerufen wird. */
+  function hold(): (fail?: boolean) => Promise<void> {
+    let open = (_fail: boolean) => {};
+    const gate = new Promise<BandEvent[]>((resolve, reject) => {
+      open = (fail) => (fail ? reject(new Error('kaputt')) : resolve([FEST, PROBE, ALT]));
+    });
+    mocks.listEvents.mockReturnValue(gate);
+    return async (fail = false) => {
+      mocks.listEvents.mockResolvedValue([FEST, PROBE, ALT]);
+      open(fail);
+      await settleFrames();
+    };
+  }
+
+  it.each(['/', '/calendar'])('nach „%s“: Das Ziel bleibt nicht liegen', async (away) => {
+    const release = hold();
+    jump(PROBE.id);
+    const router = renderShell('/events', { strict: true });
+    await act(() => router.navigate(away));
+    await release();
+    expect(pendingTarget()).toBeNull();
+
+    await act(() => router.navigate('/events'));
+    await screen.findByText(PROBE.title);
+    await settleFrames();
+    expect(row(PROBE.title)).not.toHaveFocus();
+    expect(scrolled).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])(
+    'die Kalenderseite verbraucht das Ziel nicht (StrictMode: %s)',
+    async (strict) => {
+      jump(PROBE.id);
+      const router = renderShell('/calendar', { strict });
+      await screen.findByRole('button', { name: 'Heute' });
+      await settleFrames();
+      expect(pendingTarget()).toEqual({ kind: 'event', id: PROBE.id });
+
+      await act(() => router.navigate('/events'));
+      await screen.findByText(PROBE.title);
+      await expectJumpedTo(PROBE.title);
+    },
+  );
+
+  it('ein inzwischen gesetztes Ziel für eine andere Seite bleibt', async () => {
+    const release = hold();
+    jump(PROBE.id);
+    const router = renderShell();
+    const blockerProbe = renderHook(() => useJumpTarget('blocker')).result;
+    // In einem Durchgang: Die Seite verschwindet, ohne vorher neu zu rendern.
+    await act(async () => {
+      setJumpTarget({ kind: 'blocker', id: 7 });
+      await router.navigate('/');
+    });
+    await release();
+    expect(blockerProbe.current).toEqual({ kind: 'blocker', id: 7 });
+  });
+
+  it('ein Ladefehler nach dem Verlassen löscht kein neueres Ziel', async () => {
+    const release = hold();
+    jump(PROBE.id);
+    const router = renderShell();
+    await act(() => router.navigate('/'));
+    const blockerProbe = renderHook(() => useJumpTarget('blocker')).result;
+    act(() => setJumpTarget({ kind: 'blocker', id: 7 }));
+    await release(true);
+    expect(blockerProbe.current).toEqual({ kind: 'blocker', id: 7 });
   });
 });
