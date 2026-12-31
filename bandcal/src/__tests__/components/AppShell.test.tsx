@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { render, screen, act, fireEvent, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router';
 import { Dialog } from 'radix-ui';
@@ -62,14 +62,17 @@ function LocationProbe() {
   return <div data-testid="loc">{loc.pathname + loc.search}</div>;
 }
 
-function HomePage({ open }: { open: boolean }) {
+function HomePage({ open: initiallyOpen }: { open: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
   return (
     <div>
       <LocationProbe />
-      <Dialog.Root open={open}>
+      <Dialog.Root open={open} onOpenChange={setOpen}>
         <Dialog.Portal>
+          <Dialog.Overlay data-testid="overlay" />
           <Dialog.Content aria-describedby={undefined}>
             <Dialog.Title>Test-Dialog</Dialog.Title>
+            <input aria-label="Testfeld" />
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
@@ -150,6 +153,121 @@ describe('AppShell Tastenkuerzel (UI-01)', () => {
     await screen.findByText('Test-Dialog');
     pressCtrl('n');
     expect(router.state.location.pathname).toBe('/');
+  });
+});
+
+// D-11: Alt+Links, Alt+Rechts und die Seitentasten der Maus sind in WebView2 "Zurück"
+// und "Vorwärts". Sie dürfen keinen offenen Dialog samt Eingaben abbauen. jsdom
+// navigiert nicht, geprüft wird deshalb `defaultPrevented`.
+describe('AppShell: kein Seitenwechsel aus einem Dialog', () => {
+  beforeEach(() => {
+    mockGetSettings.mockRejectedValue('nicht verfügbar');
+  });
+
+  function dispatch<E extends Event>(target: EventTarget, ev: E): E {
+    act(() => {
+      target.dispatchEvent(ev);
+    });
+    return ev;
+  }
+  const key = (target: EventTarget, init: KeyboardEventInit) =>
+    dispatch(target, new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }));
+  const mouseUp = (target: EventTarget, button: number) =>
+    dispatch(target, new MouseEvent('mouseup', { bubbles: true, cancelable: true, button }));
+
+  async function openDialog() {
+    renderShell(true);
+    return screen.findByRole('textbox', { name: 'Testfeld' });
+  }
+  async function noDialog() {
+    renderShell(false);
+    await screen.findByTestId('loc');
+    return document.body;
+  }
+
+  const historyInputs: [string, (target: EventTarget) => Event][] = [
+    ['Alt+Links', (t) => key(t, { key: 'ArrowLeft', altKey: true })],
+    ['Alt+Rechts', (t) => key(t, { key: 'ArrowRight', altKey: true })],
+    ['Maustaste 3 (zurück)', (t) => mouseUp(t, 3)],
+    ['Maustaste 4 (vorwärts)', (t) => mouseUp(t, 4)],
+  ];
+
+  it.each(historyInputs)('%s wird bei offenem Dialog verhindert', async (_name, send) => {
+    const input = await openDialog();
+    expect(send(input).defaultPrevented).toBe(true);
+  });
+
+  it.each(historyInputs)('%s bleibt ohne Dialog unberührt', async (_name, send) => {
+    const body = await noDialog();
+    expect(send(body).defaultPrevented).toBe(false);
+  });
+
+  it.each(historyInputs)(
+    '%s wird auch verhindert, wenn das Feld die Weitergabe stoppt',
+    async (_name, send) => {
+      const input = await openDialog();
+      for (const type of ['keydown', 'mouseup']) {
+        input.addEventListener(type, (e) => e.stopPropagation());
+      }
+      expect(send(input).defaultPrevented).toBe(true);
+    },
+  );
+
+  // Radix schließt schon beim `pointerdown` neben dem Dialog. Danach wäre beim `mouseup`
+  // kein Dialog mehr offen, und die Seite würde wechseln.
+  async function pressOnOverlay(button: number) {
+    await openDialog();
+    // Radix meldet seinen Beobachter erst einen Takt nach dem Öffnen an.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    const overlay = screen.getByTestId('overlay');
+    const down = dispatch(
+      overlay,
+      new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button }),
+    );
+    const up = mouseUp(overlay.isConnected ? overlay : document.body, button);
+    return { down, up };
+  }
+
+  it.each([3, 4])('Maustaste %i neben dem Dialog lässt ihn offen', async (button) => {
+    const { down, up } = await pressOnOverlay(button);
+    expect(screen.queryByRole('dialog')).toBeInTheDocument();
+    expect(up.defaultPrevented).toBe(true);
+    // `preventDefault` hier würde in WebView2 `mousedown` und `mouseup` unterdrücken.
+    expect(down.defaultPrevented).toBe(false);
+  });
+
+  it('die linke Taste neben dem Dialog schließt ihn weiter', async () => {
+    await pressOnOverlay(0);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it.each([3, 4])('ohne Dialog kommt `pointerdown` der Taste %i an', async (button) => {
+    const body = await noDialog();
+    const seen = vi.fn();
+    document.addEventListener('pointerdown', seen);
+    dispatch(body, new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button }));
+    document.removeEventListener('pointerdown', seen);
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['Linksklick', 0],
+    ['Mittelklick', 1],
+    ['Rechtsklick', 2],
+  ])('%s bleibt bei offenem Dialog unberührt', async (_name, button) => {
+    const input = await openDialog();
+    expect(mouseUp(input, button).defaultPrevented).toBe(false);
+  });
+
+  it.each([
+    ['Alt+Hoch', { key: 'ArrowUp', altKey: true }],
+    ['Alt+T', { key: 't', altKey: true }],
+    ['Alt+F4', { key: 'F4', altKey: true }],
+    ['Pfeil links', { key: 'ArrowLeft' }],
+    ['Pfeil rechts', { key: 'ArrowRight' }],
+  ])('%s bleibt bei offenem Dialog unberührt', async (_name, init) => {
+    const input = await openDialog();
+    expect(key(input, init).defaultPrevented).toBe(false);
   });
 });
 

@@ -111,7 +111,7 @@ function AppShellInner() {
 
       // UI-01 (D-04/D-08): bei offenem Dialog bleibt das Kuerzel stumm inert
       // (kein Toast, UI-SPEC S3). preventDefault verhindert Browser-Defaults
-      // wie Ctrl+S/Ctrl+N. Entscheidung zur Tastenzeit aus dem DOM.
+      // wie Strg+S/Strg+N. Entscheidung zur Tastenzeit aus dem DOM.
       if (isAnyDialogOpen()) {
         e.preventDefault();
         return;
@@ -136,6 +136,40 @@ function AppShellInner() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [navigate, triggerFullSync]);
+
+  // D-11: "Zurück" und "Vorwärts" von WebView2 (Alt+Pfeil, Seitentasten der Maus)
+  // würden den offenen Dialog samt Eingaben abbauen. Eigener Effekt, weil
+  // handleKeyDown ohne Strg sofort aussteigt. Capture-Phase, damit kein Feld das
+  // Ereignis vorher abfängt. Gegen den Seitenwechsel wirkt bei der Maus nur
+  // `preventDefault` auf `mouseup` (Probe in 15-01). Radix schließt neben dem Dialog
+  // aber schon beim `pointerdown`, danach wäre beim `mouseup` keiner mehr offen.
+  // Deshalb dort nur die Weitergabe stoppen: `preventDefault` auf `pointerdown`
+  // würde `mousedown` und `mouseup` unterdrücken.
+  useEffect(() => {
+    function blockHistoryKey(e: KeyboardEvent) {
+      if (!e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+      if (isAnyDialogOpen()) e.preventDefault();
+    }
+
+    const isHistoryButton = (e: MouseEvent) => e.button === 3 || e.button === 4;
+
+    function keepDialogOpen(e: PointerEvent) {
+      if (isHistoryButton(e) && isAnyDialogOpen()) e.stopPropagation();
+    }
+
+    function blockHistoryButton(e: MouseEvent) {
+      if (isHistoryButton(e) && isAnyDialogOpen()) e.preventDefault();
+    }
+
+    window.addEventListener('keydown', blockHistoryKey, true);
+    window.addEventListener('pointerdown', keepDialogOpen, true);
+    window.addEventListener('mouseup', blockHistoryButton, true);
+    return () => {
+      window.removeEventListener('keydown', blockHistoryKey, true);
+      window.removeEventListener('pointerdown', keepDialogOpen, true);
+      window.removeEventListener('mouseup', blockHistoryButton, true);
+    };
+  }, []);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
