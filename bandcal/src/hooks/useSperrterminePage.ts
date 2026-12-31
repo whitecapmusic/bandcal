@@ -22,8 +22,10 @@ export interface UseSperrterminePageReturn {
   members: Member[];
   /** Noch kein Ladevorgang abgeschlossen. */
   loading: boolean;
-  /** Der letzte Versuch ist gescheitert und die Ansicht hätte keinen Sperrtermin zu zeigen. */
+  /** Der letzte Versuch ist gescheitert und es steht gar kein Sperrtermin da. */
   loadFailed: boolean;
+  /** Der letzte Versuch ist gescheitert, auch wenn ein früherer Bestand stehen bleibt. */
+  lastLoadFailed: boolean;
 
   // View mode
   viewMode: ViewMode;
@@ -246,9 +248,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     }
   }, [memberFilter, includePast]);
 
-  // Scheitert ein Filterwechsel, kann der Ladefehler die Auswahl mit dem Fokus ersetzen.
   useEffect(() => {
-    void reloadKeepingFocus(loadData, () => newBlockerButtonRef.current);
+    void loadData();
   }, [loadData]);
 
   useEffect(() => {
@@ -294,10 +295,11 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   }, [isSyncing, loadData]);
 
   // Bei Erfolg verschwindet der Knopf, den der Fokus trug.
-  async function handleRetryLoad() {
-    await loadData();
-    restoreLostFocus();
-  }
+  // Stabil, damit memo(BlockerList) auch mit Ladefehler greift.
+  const handleRetryLoad = useCallback(
+    () => reloadKeepingFocus(loadData, () => newBlockerButtonRef.current),
+    [loadData],
+  );
 
   function handleToggleMember(memberId: number) {
     setVisibleMembers((prev) => {
@@ -385,15 +387,6 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setPopupBlocker(null);
     setPopupAnchor(null);
   }, []);
-
-  // D-22, D-38: Nach einem gescheiterten Laden darf „keine Zeile“ nicht wie „alle sind frei“
-  // aussehen. Vorhandene Zeilen bleiben stehen; die Matrix zeigt den ungefilterten Bestand.
-  const showLoadError = loadFailed && (viewMode === 'matrix' ? allBlockers : blockers).length === 0;
-
-  // Der Fehler ersetzt den Kalender, ein Popup verlöre seinen Balken.
-  useEffect(() => {
-    if (showLoadError) closePopup();
-  }, [showLoadError, closePopup]);
 
   const handlePopupEdit = useCallback(
     (blocker: Blocker) => {
@@ -520,7 +513,9 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     bandEvents: visibleBandEvents,
     members,
     loading,
-    loadFailed: showLoadError,
+    // D-22, D-38: Die ganze Seite nur, wenn weder Kalender noch Liste etwas haben.
+    loadFailed: loadFailed && allBlockers.length === 0,
+    lastLoadFailed: loadFailed,
 
     viewMode,
     setViewMode,

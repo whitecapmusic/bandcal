@@ -17,8 +17,9 @@ import { useSperrterminePage } from '@/hooks/useSperrterminePage';
 export default function Sperrtermine() {
   const page = useSperrterminePage();
   // PERF-04: stabile Identitaet, damit memo(BlockerList) beim Monatswechsel nicht neu rendert.
-  const { loadData } = page;
+  const { loadData, handleRetryLoad } = page;
   const handleListDeleted = useCallback(() => void loadData(), [loadData]);
+  const handleListRetry = useCallback(() => void handleRetryLoad(), [handleRetryLoad]);
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -159,6 +160,7 @@ export default function Sperrtermine() {
               onIncludePastChange={page.setIncludePast}
               onEdit={page.handleListEdit}
               onDeleted={handleListDeleted}
+              onRetryLoad={page.lastLoadFailed ? handleListRetry : undefined}
             />
           </ResizablePanel>
         </ResizablePanelGroup>

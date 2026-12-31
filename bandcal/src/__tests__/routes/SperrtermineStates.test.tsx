@@ -241,23 +241,33 @@ describe('Zustände der Sperrtermine-Seite', () => {
   });
 
   const headerButton = () => screen.getByRole('button', { name: 'Blocker hinzufügen' });
+  const bars = (title: string) => screen.queryAllByTitle(title);
 
-  /** Der Ladefehler steht statt der Liste, ein gelungenes Laden bringt sie zurück. */
-  async function expectErrorThenRecover(user: ReturnType<typeof userEvent.setup>, row: string) {
+  /** Der Fehler steht an der Stelle der leeren Liste, Kalender und Filter bleiben. */
+  async function expectListError(title: string) {
     expect(await screen.findByRole('alert')).toHaveTextContent(errorText);
+    expect(screen.getByRole('grid')).toBeInTheDocument();
+    expect(bars(title)).toHaveLength(1);
+    expect(memberSelect()).toBeInTheDocument();
     expect(filteredText()).toBeNull();
     expect(resetButton()).toBeNull();
-    // Die Mitgliederauswahl mit dem Fokus ist weg.
-    await waitFor(() => expect(document.activeElement).toBe(headerButton()));
+    // „0 Einträge“ wäre dieselbe Behauptung wie „nichts gefunden“.
+    expect(screen.queryByText(/^0 Einträge/)).toBeNull();
+  }
 
+  /** Ein gelungenes Laden räumt den Fehler weg, der Fokus des Knopfs geht an den Kopf. */
+  async function expectRecovery(user: ReturnType<typeof userEvent.setup>, row: string) {
     backend.fail = false;
-    await user.click(screen.getByRole('button', { name: 'Erneut versuchen' }));
+    // Per Tastatur: In jsdom gilt jeder Mausklick im Panel als Griff an den Trenner.
+    act(() => screen.getByRole('button', { name: 'Erneut versuchen' }).focus());
+    await user.keyboard('{Enter}');
 
     expect(await screen.findByText(row)).toBeInTheDocument();
     expect(screen.queryByRole('alert')).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(headerButton()));
   }
 
-  it('Filterwechsel mit Ladefehler bei leerer Liste: Ladefehler statt „nichts gefunden“', async () => {
+  it('Filterwechsel mit Ladefehler bei leerer Liste: Fehler in der Liste, Balken bleiben', async () => {
     backend.blockers = [BEN];
     const { user } = renderPage();
     await screen.findByText('Urlaub');
@@ -267,10 +277,11 @@ describe('Zustände der Sperrtermine-Seite', () => {
     backend.fail = true;
     await user.selectOptions(memberSelect(), '2');
 
-    await expectErrorThenRecover(user, 'Urlaub');
+    await expectListError('Urlaub');
+    await expectRecovery(user, 'Urlaub');
   });
 
-  it('Zurücksetzen mit Ladefehler: Ladefehler, danach gelingt das Laden', async () => {
+  it('Zurücksetzen mit Ladefehler: Fehler in der Liste, danach gelingt das Laden', async () => {
     backend.blockers = [BEN_PAST];
     const { user } = renderPage();
     await waitFor(() => expect(filteredText()).toBeInTheDocument());
@@ -278,7 +289,8 @@ describe('Zustände der Sperrtermine-Seite', () => {
     backend.fail = true;
     await user.click(screen.getByRole('button', { name: 'Filter zurücksetzen' }));
 
-    await expectErrorThenRecover(user, 'Messe');
+    await expectListError('Messe');
+    await expectRecovery(user, 'Messe');
   });
 
   it('gelingt das Laden ohne Treffer, weicht der Ladefehler dem gefilterten Zustand', async () => {
@@ -290,7 +302,7 @@ describe('Zustände der Sperrtermine-Seite', () => {
 
     backend.fail = true;
     await user.click(screen.getByRole('button', { name: 'Vergangene ein' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(errorText);
+    await expectListError('Urlaub');
 
     backend.fail = false;
     await user.click(screen.getByRole('button', { name: 'Erneut versuchen' }));
@@ -299,7 +311,7 @@ describe('Zustände der Sperrtermine-Seite', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('Ladefehler schließt das Popup, dessen Balken mit dem Kalender verschwindet', async () => {
+  it('Neuladen mit offenem Popup scheitert: Popup und Balken bleiben', async () => {
     backend.blockers = [BEN_PAST];
     const { user, sync } = renderPage();
     await user.click(await screen.findByTitle('Messe'));
@@ -309,10 +321,12 @@ describe('Zustände der Sperrtermine-Seite', () => {
     await sync();
 
     expect(await screen.findByRole('alert')).toHaveTextContent(errorText);
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByRole('grid', { hidden: true })).toBeInTheDocument();
+    expect(bars('Messe')).toHaveLength(1);
   });
 
-  it('die Matrix behält ihre Zeilen, der Kalender mit leerer Liste zeigt den Ladefehler', async () => {
+  it('die Matrix behält ihre Zeilen, der Kalender danach seine Balken', async () => {
     backend.blockers = [BEN];
     const { user, sync } = renderPage();
     await screen.findByText('Urlaub');
@@ -324,13 +338,12 @@ describe('Zustände der Sperrtermine-Seite', () => {
     await sync();
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
 
-    expect(screen.getAllByTitle('Urlaub')).toHaveLength(1);
+    expect(bars('Urlaub')).toHaveLength(1);
     expect(screen.queryByRole('alert')).toBeNull();
 
     await user.click(screen.getByRole('button', { name: 'Kalender' }));
 
-    expect(screen.getByRole('alert')).toHaveTextContent(errorText);
-    expect(filteredText()).toBeNull();
+    await expectListError('Urlaub');
   });
 
   it('Neuladen scheitert: nach leerem Stand der Ladefehler, nach gefülltem bleibt der Kalender', async () => {
@@ -343,6 +356,8 @@ describe('Zustände der Sperrtermine-Seite', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(errorText);
     expect(emptyText()).toBeNull();
     expect(skeleton()).toBeNull();
+    // Ohne jeden Bestand füllt der Fehler die Seite.
+    expect(screen.queryByRole('grid')).toBeNull();
 
     backend.fail = false;
     backend.blockers = [ANNA];
