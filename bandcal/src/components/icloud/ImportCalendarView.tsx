@@ -27,6 +27,8 @@ import {
 } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
+import { useEventHidden } from '@/lib/pendingDeletes';
 import { parseLocalISO } from '@/lib/dates';
 import { useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 
@@ -108,6 +110,10 @@ export function ImportCalendarView({
   const [blockers, setBlockers] = useState<Blocker[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
 
+  // D-40: Gerade gelöschte Termine fehlen auch im Überblick.
+  const isEventHidden = useEventHidden();
+  const visibleBandEvents = bandEvents.filter((e) => !isEventHidden(e));
+
   // Mount guard and generation counter: no setState after unmount, and only the
   // newest load writes the overlay.
   const isMountedRef = useRef(true);
@@ -127,7 +133,7 @@ export function ImportCalendarView({
       setMembers(mbrs);
     } catch (err) {
       if (!isMountedRef.current || myGen !== loadGenRef.current) return;
-      showApiError(err, 'Kalender-Overlay konnte nicht geladen werden');
+      showApiError(err, 'Kalender-Overlay konnte nicht geladen werden', { id: loadErrorId(err) });
     }
   }, []);
 
@@ -263,7 +269,7 @@ export function ImportCalendarView({
               const isCurrentMonth = isSameMonth(day, currentDate);
               const isTodayDay = isToday(day);
               const dayICloudEvents = getICloudEventsForDay(events, day);
-              const dayBandEvents = showBandCal ? getBandEventsForDay(bandEvents, day) : [];
+              const dayBandEvents = showBandCal ? getBandEventsForDay(visibleBandEvents, day) : [];
               const dayBlockers = showBlockers ? getBlockersForDay(blockers, day) : [];
 
               // Unique blocker member names for this day
