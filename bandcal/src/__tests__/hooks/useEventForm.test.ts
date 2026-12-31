@@ -1,10 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
-import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
+import { mockEvent, mockMember, mockSettings } from '@/__tests__/fixtures/fixtures';
 import { resetPendingDeletesForTests } from '@/lib/pendingDeletes';
 import { resetSyncActivityForTests } from '@/lib/syncActivity';
-import { EVENT_TYPE_COLORS, type EventSendStatus } from '@/lib/api';
+import { EVENT_TYPE_COLORS, type EventSendStatus, type Member } from '@/lib/api';
 
 // Mock showApiError to prevent unhandled errors in tests
 vi.mock('@/lib/errors', () => ({
@@ -21,6 +21,7 @@ const mockCreateEventFromIcloud = vi.fn();
 const mockGetEventSendStatus = vi.fn();
 const mockCancelAndDeleteEvent = vi.fn();
 const mockDeleteEvent = vi.fn();
+const mockListMembers = vi.fn();
 
 const mockToastWarning = vi.fn();
 const mockToastSuccess = vi.fn();
@@ -47,6 +48,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       cancelAndDeleteEvent: (...args: unknown[]) =>
         mockCancelAndDeleteEvent(...args) as Promise<unknown>,
       deleteEvent: (...args: unknown[]) => mockDeleteEvent(...args) as Promise<unknown>,
+      listMembers: (...args: unknown[]) => mockListMembers(...args) as Promise<unknown>,
     },
   };
 });
@@ -90,6 +92,7 @@ describe('useEventForm', () => {
       errors: [],
     });
     mockDeleteEvent.mockResolvedValue(undefined);
+    mockListMembers.mockResolvedValue([mockMember]);
   });
 
   describe('create mode', () => {
@@ -540,6 +543,369 @@ describe('useEventForm', () => {
       expect(params.onSaved).not.toHaveBeenCalled();
       expect(params.onOpenChange).not.toHaveBeenCalled();
       expect(mockCreateEvent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Vergleichsstand (D-11, D-12)', () => {
+    const THREE: Member[] = [1, 2, 3].map((id) => ({ ...mockMember, id }));
+    const prefill = {
+      title: 'iCloud Gig',
+      startAt: '2026-04-10T20:00:00.000Z',
+      endAt: '2026-04-10T23:00:00.000Z',
+      location: 'Club XYZ',
+      description: 'Support act',
+      icloudEventId: 42,
+    };
+    const PENDING_TEXT = 'Teilnehmer werden noch geladen, bitte gleich noch einmal speichern';
+
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      let reject!: (reason: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    async function open(params: UseEventFormParams) {
+      const rendered = renderHook((p: UseEventFormParams) => useEventForm(p), {
+        initialProps: params,
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      return rendered;
+    }
+
+    const modes = {
+      neu: () => makeParams(),
+      'aus iCloud': () => makeParams({ prefill }),
+      bearbeiten: () => makeParams({ event: mockEvent, eventMemberIds: [1] }),
+    };
+
+    for (const [name, params] of Object.entries(modes)) {
+      it(`nach dem Laden nicht geändert: ${name}`, async () => {
+        const { result } = await open(params());
+
+        expect(result.current.isDirty).toBe(false);
+      });
+    }
+
+    it('bleibt unverändert, wenn die Mitglieder später eintreffen', async () => {
+      const members = deferred<Member[]>();
+      mockListMembers.mockReturnValue(members.promise);
+      const { result } = await open(makeParams());
+      expect(result.current.isDirty).toBe(false);
+
+      await act(async () => {
+        members.resolve(THREE);
+        await members.promise;
+      });
+
+      expect(result.current.recipientIds).toEqual([1, 2, 3]);
+      expect(result.current.isDirty).toBe(false);
+    });
+
+    it('bleibt unverändert, wenn die Teilnehmer später eintreffen', async () => {
+      const members = deferred<number[]>();
+      mockGetEventMembers.mockReturnValue(members.promise);
+      const { result } = await open(makeParams({ event: mockEvent }));
+      expect(result.current.isDirty).toBe(false);
+
+      await act(async () => {
+        members.resolve([2, 1]);
+        await members.promise;
+      });
+
+      expect(result.current.recipientIds).toEqual([2, 1]);
+      expect(result.current.isDirty).toBe(false);
+    });
+
+    for (const [name, p] of [
+      ['neu', undefined],
+      ['aus iCloud', prefill],
+    ] as const) {
+      for (const outcome of ['Erfolg', 'Fehler'] as const) {
+        it(`${name}: legt vor den Mitgliedern nichts an, nach ${outcome} schon`, async () => {
+          const members = deferred<Member[]>();
+          mockListMembers.mockReturnValue(members.promise);
+          const { result } = await open(makeParams({ prefill: p }));
+          act(() => {
+            result.current.setEventType('Gig');
+            result.current.setTitle('Konzert');
+          });
+
+          await act(async () => {
+            await result.current.handleSave();
+          });
+
+          expect(result.current.saveError).toBe(PENDING_TEXT);
+          expect(mockCreateEvent).not.toHaveBeenCalled();
+          expect(mockCreateEventFromIcloud).not.toHaveBeenCalled();
+
+          await act(async () => {
+            if (outcome === 'Erfolg') members.resolve(THREE);
+            else members.reject('kaputt');
+            await members.promise.catch(() => undefined);
+          });
+          await act(async () => {
+            await result.current.handleSave();
+          });
+
+          const create = p ? mockCreateEventFromIcloud : mockCreateEvent;
+          expect(create).toHaveBeenCalledTimes(1);
+          expect(create.mock.calls[0]?.slice(-1)[0]).toEqual(outcome === 'Erfolg' ? [1, 2, 3] : []);
+        });
+      }
+    }
+
+    type Form = ReturnType<typeof useEventForm>;
+    const fields: [string, (f: Form) => void, (f: Form) => void][] = [
+      ['Typ', (f) => f.setEventType('Gig'), (f) => f.setEventType('Probe')],
+      ['Titel', (f) => f.setTitle('Bandprobe '), (f) => f.setTitle('Bandprobe')],
+      [
+        'Startdatum',
+        (f) => f.setStartDate(new Date(2026, 2, 16)),
+        (f) => f.setStartDate(new Date(2026, 2, 15)),
+      ],
+      ['Startzeit', (f) => f.setStartTime('18:00'), (f) => f.setStartTime('19:00')],
+      [
+        'Enddatum',
+        (f) => f.setEndDate(new Date(2026, 2, 16)),
+        (f) => f.setEndDate(new Date(2026, 2, 15)),
+      ],
+      ['Endzeit', (f) => f.setEndTime('22:00'), (f) => f.setEndTime('21:00')],
+      ['Ort', (f) => f.setLocation('Halle'), (f) => f.setLocation('Proberaum')],
+      [
+        'Beschreibung',
+        (f) => f.setDescription('neu'),
+        (f) => f.setDescription('Setlist durchgehen'),
+      ],
+      ['Manager-Notizen', (f) => f.setManagerNotes('Gage'), (f) => f.setManagerNotes('')],
+      ['Ganztägig', (f) => f.setAllDay(true), (f) => f.setAllDay(false)],
+      ['Teilnehmer', (f) => f.setRecipientIds([1, 3]), (f) => f.setRecipientIds([1, 3, 2])],
+    ];
+
+    for (const [name, change, revert] of fields) {
+      it(`${name}: ändern macht geändert, zurückändern nicht`, async () => {
+        const { result } = await open(makeParams({ event: mockEvent, eventMemberIds: [1, 2, 3] }));
+
+        act(() => change(result.current));
+        expect(result.current.isDirty).toBe(true);
+
+        act(() => revert(result.current));
+        expect(result.current.isDirty).toBe(false);
+      });
+    }
+
+    it('Teilnehmer nicht ladbar, Titel geändert: geändert', async () => {
+      mockGetEventMembers.mockRejectedValue(new Error('offline'));
+      const { result } = await open(makeParams({ event: mockEvent }));
+      expect(result.current.isDirty).toBe(false);
+
+      act(() => result.current.setTitle('Anders'));
+
+      expect(result.current.isDirty).toBe(true);
+    });
+
+    it('Mitglieder nicht ladbar: eine Auswahl von Hand zählt als Änderung', async () => {
+      mockListMembers.mockRejectedValue(new Error('offline'));
+      const { result } = await open(makeParams());
+      expect(result.current.isDirty).toBe(false);
+
+      act(() => result.current.setRecipientIds([1]));
+
+      expect(result.current.isDirty).toBe(true);
+    });
+
+    for (const [name, p] of [
+      ['neu', undefined],
+      ['aus iCloud', prefill],
+    ] as const) {
+      it(`${name}: während des Ladens getippt ist geändert und bleibt stehen`, async () => {
+        const members = deferred<Member[]>();
+        mockListMembers.mockReturnValue(members.promise);
+        const { result } = await open(makeParams({ prefill: p }));
+
+        act(() => result.current.setTitle('Getippt'));
+        expect(result.current.isDirty).toBe(true);
+
+        await act(async () => {
+          members.resolve(THREE);
+          await members.promise;
+        });
+
+        expect(result.current.title).toBe('Getippt');
+        expect(result.current.isDirty).toBe(true);
+      });
+    }
+
+    it('bearbeiten: während des Ladens getippt ist geändert und bleibt stehen', async () => {
+      const members = deferred<number[]>();
+      mockGetEventMembers.mockReturnValue(members.promise);
+      const { result } = await open(makeParams({ event: mockEvent }));
+
+      act(() => result.current.setTitle('Getippt'));
+      expect(result.current.isDirty).toBe(true);
+
+      await act(async () => {
+        members.resolve([1]);
+        await members.promise;
+      });
+
+      expect(result.current.title).toBe('Getippt');
+      expect(result.current.isDirty).toBe(true);
+    });
+
+    it('während des Ladens gewählte Teilnehmer werden nicht überschrieben', async () => {
+      const members = deferred<Member[]>();
+      mockListMembers.mockReturnValue(members.promise);
+      const { result } = await open(makeParams());
+
+      act(() => result.current.setRecipientIds([2]));
+      await act(async () => {
+        members.resolve(THREE);
+        await members.promise;
+      });
+
+      expect(result.current.recipientIds).toEqual([2]);
+      expect(result.current.isDirty).toBe(true);
+    });
+
+    it('späte Teilnehmer des vorigen Termins löschen die iCloud-Verknüpfung nicht', async () => {
+      const members = deferred<number[]>();
+      mockGetEventMembers.mockReturnValue(members.promise);
+      const { result, rerender } = await open(makeParams({ event: mockEvent }));
+      rerender(makeParams({ open: false }));
+      rerender(makeParams({ prefill }));
+      await waitFor(() => {
+        expect(result.current.title).toBe('iCloud Gig');
+      });
+
+      await act(async () => {
+        members.resolve([1]);
+        await members.promise;
+      });
+      act(() => result.current.setEventType('Gig'));
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      expect(mockCreateEventFromIcloud).toHaveBeenCalledTimes(1);
+      expect(mockCreateEvent).not.toHaveBeenCalled();
+    });
+
+    it('markPristine übernimmt den aktuellen oder den übergebenen Stand', async () => {
+      const { result } = await open(makeParams({ event: mockEvent, eventMemberIds: [1] }));
+      act(() => result.current.setTitle('Eins'));
+      const snapshot = result.current.currentSnapshot();
+
+      act(() => result.current.markPristine());
+      expect(result.current.isDirty).toBe(false);
+
+      act(() => result.current.setTitle('Zwei'));
+      act(() => result.current.markPristine(snapshot));
+      expect(result.current.isDirty).toBe(true);
+      act(() => result.current.setTitle('Eins'));
+      expect(result.current.isDirty).toBe(false);
+    });
+  });
+
+  describe('Termin ohne Dauer bearbeiten (D-15, D-37)', () => {
+    const stored = { ...mockEvent, end_at: mockEvent.start_at };
+
+    async function edit(event: typeof mockEvent) {
+      const rendered = renderHook(() => useEventForm(makeParams({ event, eventMemberIds: [1] })));
+      await waitFor(() => {
+        expect(rendered.result.current.title).toBe('Bandprobe');
+      });
+      return rendered;
+    }
+
+    async function save(result: { current: ReturnType<typeof useEventForm> }) {
+      await act(async () => {
+        await result.current.handleSave();
+      });
+    }
+
+    it('unverändert speichern geht', async () => {
+      const { result } = await edit(stored);
+
+      await save(result);
+
+      expect(result.current.saveError).toBeNull();
+      expect(mockUpdateEvent).toHaveBeenCalledTimes(1);
+    });
+
+    it('um einen Tag verschoben speichern geht', async () => {
+      const { result } = await edit(stored);
+      act(() => {
+        result.current.setStartDate(new Date(2026, 2, 16));
+        result.current.setEndDate(new Date(2026, 2, 16));
+      });
+
+      await save(result);
+
+      expect(result.current.saveError).toBeNull();
+      const [, , startAt, endAt] = mockUpdateEvent.mock.calls[0] as [
+        number,
+        string,
+        string,
+        string,
+      ];
+      expect(startAt).toBe('2026-03-16T19:00:00.000Z');
+      expect(endAt).toBe(startAt);
+    });
+
+    it('Ende vor Beginn wird abgelehnt', async () => {
+      const { result } = await edit(stored);
+      act(() => result.current.setEndTime('18:00'));
+
+      await save(result);
+
+      expect(result.current.saveError).toBe('Ende darf nicht vor dem Beginn liegen');
+      expect(mockUpdateEvent).not.toHaveBeenCalled();
+    });
+
+    it('Termin mit Dauer auf Ende gleich Beginn wird abgelehnt', async () => {
+      const { result } = await edit(mockEvent);
+      act(() => result.current.setEndTime('19:00'));
+
+      await save(result);
+
+      expect(result.current.saveError).toBe('Enddatum muss nach dem Startdatum liegen');
+      expect(mockUpdateEvent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Erfolgsmeldung (D-18)', () => {
+    async function saveEdit() {
+      const rendered = renderHook(() =>
+        useEventForm(makeParams({ event: mockEvent, eventMemberIds: [1] })),
+      );
+      await waitFor(() => {
+        expect(rendered.result.current.title).toBe('Bandprobe');
+      });
+      await act(async () => {
+        await rendered.result.current.handleSave();
+      });
+    }
+
+    it('erfolgreiches Speichern meldet einmal „Termin gespeichert“', async () => {
+      await saveEdit();
+
+      expect(mockToastSuccess).toHaveBeenCalledTimes(1);
+      expect(mockToastSuccess).toHaveBeenCalledWith('Termin gespeichert');
+    });
+
+    it('ein Fehler meldet keinen Erfolg', async () => {
+      mockUpdateEvent.mockRejectedValue('kaputt');
+
+      await saveEdit();
+
+      expect(mockUpdateEvent).toHaveBeenCalledTimes(1);
+      expect(mockToastSuccess).not.toHaveBeenCalled();
     });
   });
 

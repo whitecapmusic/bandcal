@@ -67,6 +67,13 @@ export interface UseEventFormReturn {
   /** false = Teilnehmerkreis unbekannt (Laden fehlgeschlagen/ausstehend), nicht „leer“. */
   recipientsLoaded: boolean;
 
+  // Ungespeicherte Änderungen (D-11, D-12)
+  isDirty: boolean;
+  /** Alle speicherbaren Felder als Zeichenkette, Gegenstück zu `markPristine`. */
+  currentSnapshot: () => string;
+  /** Macht den übergebenen (ohne Argument: den aktuellen) Stand zum Vergleichsstand. */
+  markPristine: (snapshot?: string) => void;
+
   // All-day toggle
   allDay: boolean;
   setAllDay: (v: boolean) => void;
@@ -116,6 +123,56 @@ export interface UseEventFormReturn {
 
 function getDefaultDate(): Date {
   return addDays(new Date(), 1);
+}
+
+/** Die speicherbaren Felder ohne Teilnehmer. */
+interface FormFields {
+  eventType: EventType | null;
+  title: string;
+  startDate: Date | null;
+  startTime: string;
+  endDate: Date | null;
+  endTime: string;
+  location: string;
+  description: string;
+  managerNotes: string;
+  allDay: boolean;
+}
+
+/** `recipients === null`: Teilnehmer noch unbekannt, sie werden nicht verglichen. */
+interface Baseline {
+  fields: string;
+  recipients: string | null;
+}
+
+function fieldsKey(f: FormFields): string {
+  const day = (d: Date | null) => (d ? format(d, 'yyyy-MM-dd') : null);
+  return JSON.stringify([
+    f.eventType,
+    f.title,
+    day(f.startDate),
+    f.startTime,
+    day(f.endDate),
+    f.endTime,
+    f.location,
+    f.description,
+    f.managerNotes,
+    f.allDay,
+  ]);
+}
+
+function recipientsKey(ids: number[]): string {
+  return JSON.stringify([...ids].sort((a, b) => a - b));
+}
+
+/** [FE-BUG-04 / W2] parseTimeFromISO wirft bei korruptem Wert — Form-Init darf daran nicht crashen. */
+function timeOrDefault(iso: string, fallback: string, source: string): string {
+  try {
+    return parseTimeFromISO(iso);
+  } catch (err) {
+    console.warn(`[useEventForm] parseTimeFromISO(${source}) failed, using default`, err);
+    return fallback;
+  }
 }
 
 /**
@@ -183,9 +240,44 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // Enabled event types from settings
   const [enabledTypes, setEnabledTypes] = useState<string[]>(['gig']);
 
+  const [baseline, setBaseline] = useState<Baseline | null>(null);
+  // Neu/Weiterleiten: true, solange listMembers offen ist. Speichern legte sonst einen
+  // Termin ohne Teilnehmer an.
+  const membersPendingRef = useRef(false);
+
+  const currentFields = fieldsKey({
+    eventType,
+    title,
+    startDate,
+    startTime,
+    endDate,
+    endTime,
+    location,
+    description,
+    managerNotes,
+    allDay,
+  });
+  const currentRecipients = recipientsKey(recipientIds);
+  const isDirty =
+    open &&
+    baseline !== null &&
+    (currentFields !== baseline.fields ||
+      (baseline.recipients !== null && currentRecipients !== baseline.recipients));
+
+  function currentSnapshot(): string {
+    return JSON.stringify({ fields: currentFields, recipients: currentRecipients });
+  }
+
+  function markPristine(snapshot: string = currentSnapshot()) {
+    setBaseline(JSON.parse(snapshot) as Baseline);
+  }
+
   // Save flow via useModalForm
   const { saving, saveError, setSaveError, handleSubmit } = useModalForm({
     onSubmit: async () => {
+      if (!isEdit && membersPendingRef.current) {
+        throw new Error('Teilnehmer werden noch geladen, bitte gleich noch einmal speichern');
+      }
       // Validation
       if (!eventType) {
         throw new Error('Bitte einen Termin-Typ auswählen');
@@ -215,7 +307,12 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         throw new Error('Enddatum muss nach dem Startdatum liegen');
       }
       if (!allDay) {
-        if (icloudEventId !== null) {
+        // [D-15/D-37] Beim Bearbeiten zählt der gespeicherte Termin: hat er keine Dauer,
+        // darf er ohne Dauer bleiben, auch verschoben.
+        const zeroDurationAllowed = event
+          ? event.start_at === event.end_at
+          : icloudEventId !== null;
+        if (zeroDurationAllowed) {
           // [D-13] iCloud-Forward: Termine ohne Dauer sind erlaubt, abgelehnt wird nur
           // end < start (Parität zu Batch-Forward und Backend validate_event_input).
           if (endAt < startAt) {
@@ -289,6 +386,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       }
     },
     onSuccess: () => {
+      toast.success('Termin gespeichert');
       onSaved();
       onOpenChange(false);
     },
@@ -324,6 +422,29 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         /* non-critical — show all types as fallback */
       });
 
+    // Setzt die Felder und baut daraus den Vergleichsstand, nicht aus dem State: sonst
+    // zählte während des Ladens Getipptes als Ausgangsstand (D-12).
+    function applyFields(f: FormFields, knownRecipients: number[] | null) {
+      setEventType(f.eventType);
+      setTitle(f.title);
+      setStartDate(f.startDate);
+      setStartTime(f.startTime);
+      setEndDate(f.endDate);
+      setEndTime(f.endTime);
+      setLocation(f.location);
+      setDescription(f.description);
+      setManagerNotes(f.managerNotes);
+      setAllDay(f.allDay);
+      setBaseline({
+        fields: fieldsKey(f),
+        recipients: knownRecipients && recipientsKey(knownRecipients),
+      });
+    }
+
+    function applyRecipientsBaseline(ids: number[]) {
+      setBaseline((b) => b && { ...b, recipients: recipientsKey(ids) });
+    }
+
     async function initForm() {
       if (event) {
         // [D-06c] Zuruecksetzen VOR dem Aufloesen -- ein stales true von einem
@@ -331,32 +452,23 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         // bleiben (sonst koennte ein neues Event mit unbekanntem Teilnehmerkreis
         // faelschlich als "geladen" gelten).
         setRecipientsLoaded(false);
+        setIcloudEventId(null);
         // Edit mode: populate from event (unchanged — preserves original selection)
-        setEventType(event.event_type);
-        setTitle(event.title);
-        setStartDate(parseLocalISO(event.start_at));
-        // [FE-BUG-04 / W2] parseTimeFromISO kann jetzt werfen (D-09 → parseLocalISO-Throw kaskadiert).
-        // Form-Init crasht sonst Edit-Open bei korruptem DB-Wert.
-        try {
-          setStartTime(parseTimeFromISO(event.start_at));
-        } catch (err) {
-          console.warn(
-            '[useEventForm] parseTimeFromISO(event.start_at) failed, using default',
-            err,
-          );
-          setStartTime('19:00');
-        }
-        setEndDate(parseLocalISO(event.end_at));
-        try {
-          setEndTime(parseTimeFromISO(event.end_at));
-        } catch (err) {
-          console.warn('[useEventForm] parseTimeFromISO(event.end_at) failed, using default', err);
-          setEndTime('22:00');
-        }
-        setLocation(event.location ?? '');
-        setDescription(event.description ?? '');
-        setManagerNotes(event.manager_notes ?? '');
-        setAllDay(event.all_day === 1);
+        applyFields(
+          {
+            eventType: event.event_type,
+            title: event.title,
+            startDate: parseLocalISO(event.start_at),
+            startTime: timeOrDefault(event.start_at, '19:00', 'event.start_at'),
+            endDate: parseLocalISO(event.end_at),
+            endTime: timeOrDefault(event.end_at, '22:00', 'event.end_at'),
+            location: event.location ?? '',
+            description: event.description ?? '',
+            managerNotes: event.manager_notes ?? '',
+            allDay: event.all_day === 1,
+          },
+          currentEventMemberIds ?? null,
+        );
         // [D-06c / AUD-008] "Unbekannt" (eventMemberIds === undefined, z.B.
         // nach einem Batch-Load-Fehler in useEventsPage) darf niemals mit
         // "leer" verwechselt werden. Ist der Teilnehmerkreis direkt bekannt,
@@ -374,20 +486,68 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
               setRecipientIds(fetched);
               setOriginalRecipientIds(fetched);
               setRecipientsLoaded(true);
+              applyRecipientsBaseline(fetched);
             }
           } catch (err) {
             if (!ignore) {
               console.warn('[useEventForm] getEventMembers failed', err);
               setRecipientIds([]);
               setOriginalRecipientIds([]);
+              applyRecipientsBaseline([]);
               // Intentionally do NOT set recipientsLoaded(true): unknown must
               // remain fail-safe and block handleSubmit (D-06c).
             }
           }
         }
-        setIcloudEventId(null);
       } else {
-        // Create or prefill mode: fetch all active members for default selection
+        // Create or prefill mode: erst die Felder, danach nur die Teilnehmer nachtragen,
+        // damit währenddessen Getipptes stehen bleibt.
+        if (prefill) {
+          // iCloud forward mode: pre-fill from iCloud event data
+          applyFields(
+            {
+              eventType: null,
+              title: prefill.title,
+              startDate: parseLocalISO(prefill.startAt),
+              startTime: timeOrDefault(prefill.startAt, '19:00', 'prefill.startAt'),
+              endDate: parseLocalISO(prefill.endAt),
+              endTime: timeOrDefault(prefill.endAt, '22:00', 'prefill.endAt'),
+              location: prefill.location,
+              description: prefill.description,
+              managerNotes: '',
+              allDay: false,
+            },
+            null,
+          );
+        } else {
+          // Create mode: use initialDate (from calendar click) or tomorrow default
+          const baseDate = initialDate ?? getDefaultDate();
+          const defaultTime = initialDate ? format(initialDate, 'HH:mm') : '19:00';
+          const endBaseDate = new Date(baseDate);
+          endBaseDate.setHours(endBaseDate.getHours() + 2);
+          const defaultEndTime = initialDate ? format(endBaseDate, 'HH:mm') : '21:00';
+          applyFields(
+            {
+              eventType: 'Gig',
+              title: '',
+              startDate: baseDate,
+              startTime: defaultTime,
+              endDate: baseDate,
+              endTime: defaultEndTime,
+              location: '',
+              description: '',
+              managerNotes: '',
+              allDay: true,
+            },
+            null,
+          );
+        }
+        setIcloudEventId(prefill?.icloudEventId ?? null);
+        setRecipientIds([]);
+        setOriginalRecipientIds([]);
+
+        // Fetch all active members for default selection
+        membersPendingRef.current = true;
         let allActiveIds: number[] = [];
         try {
           const members = await api.listMembers();
@@ -397,61 +557,14 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         }
 
         if (ignore) return;
-
-        if (prefill) {
-          // iCloud forward mode: pre-fill from iCloud event data
-          setEventType(null);
-          setTitle(prefill.title);
-          setStartDate(parseLocalISO(prefill.startAt));
-          // [FE-BUG-04 / W2] parseTimeFromISO kann jetzt werfen — Fallback auf default Zeit.
-          try {
-            setStartTime(parseTimeFromISO(prefill.startAt));
-          } catch (err) {
-            console.warn(
-              '[useEventForm] parseTimeFromISO(prefill.startAt) failed, using default',
-              err,
-            );
-            setStartTime('19:00');
-          }
-          setEndDate(parseLocalISO(prefill.endAt));
-          try {
-            setEndTime(parseTimeFromISO(prefill.endAt));
-          } catch (err) {
-            console.warn(
-              '[useEventForm] parseTimeFromISO(prefill.endAt) failed, using default',
-              err,
-            );
-            setEndTime('22:00');
-          }
-          setLocation(prefill.location);
-          setDescription(prefill.description);
-          setManagerNotes('');
-          setAllDay(false);
-          setRecipientIds(allActiveIds);
-          setOriginalRecipientIds([]);
-          setIcloudEventId(prefill.icloudEventId);
-        } else {
-          // Create mode: use initialDate (from calendar click) or tomorrow default
-          const baseDate = initialDate ?? getDefaultDate();
-          const defaultTime = initialDate ? format(initialDate, 'HH:mm') : '19:00';
-          const endBaseDate = new Date(baseDate);
-          endBaseDate.setHours(endBaseDate.getHours() + 2);
-          const defaultEndTime = initialDate ? format(endBaseDate, 'HH:mm') : '21:00';
-          setEventType('Gig');
-          setTitle('');
-          setStartDate(baseDate);
-          setStartTime(defaultTime);
-          setEndDate(baseDate);
-          setEndTime(defaultEndTime);
-          setLocation('');
-          setDescription('');
-          setManagerNotes('');
-          setAllDay(true);
-          setRecipientIds(allActiveIds);
-          setOriginalRecipientIds([]);
-          setIcloudEventId(null);
-        }
+        membersPendingRef.current = false;
+        // Eine während des Ladens getroffene Auswahl bleibt und zählt als Änderung.
+        setRecipientIds((ids) => (ids.length > 0 ? ids : allActiveIds));
+        applyRecipientsBaseline(allActiveIds);
       }
+
+      // Eine überholte Antwort darf den inzwischen geöffneten Termin nicht anfassen.
+      if (ignore) return;
 
       setTitleError(null);
       setSaveError(null);
@@ -631,6 +744,10 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     setRecipientIds,
     originalRecipientIds,
     recipientsLoaded,
+
+    isDirty,
+    currentSnapshot,
+    markPristine,
 
     allDay,
     setAllDay,
