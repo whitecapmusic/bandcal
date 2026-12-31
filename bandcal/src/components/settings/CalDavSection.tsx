@@ -773,6 +773,7 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
                   </Button>
                   <Button
                     variant="outline"
+                    disabled={isConnectingBlocker}
                     onClick={() => {
                       setShowBlockerPicker(false);
                       setCalendars(null);

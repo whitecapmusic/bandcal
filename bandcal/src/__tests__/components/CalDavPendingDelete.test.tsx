@@ -284,6 +284,19 @@ describe('CalDavSection wartet auf ausstehende Löschungen', () => {
     },
   );
 
+  it('Sperrtermin-Kalender verbinden: „Abbrechen“ ist gesperrt, solange die Aktion läuft', async () => {
+    const release = holdDelete();
+    await pickCalendar('Kalender auswählen');
+    expect(button('Abbrechen')).toBeEnabled();
+    await hideEvent();
+
+    fireEvent.click(button('Sperrtermin-Kalender verbinden'));
+    expect(button('Abbrechen')).toBeDisabled();
+
+    await release();
+    await waitFor(() => expect(count('select_caldav_blocker_calendar')).toBe(1));
+  });
+
   it.each(ABORT_BUTTONS)(
     '$name: scheitert die Löschung, läuft der Befehl nicht und der Grund steht da',
     async (path) => {
