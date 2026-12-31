@@ -18590,6 +18590,7 @@ mod tests {
             row.get("event_type"),
             row.get("status"),
             vec![7],
+            None,
         )
         .await
         .expect("update event");
