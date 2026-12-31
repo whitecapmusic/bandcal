@@ -117,9 +117,11 @@ describe('Members: leer und gefiltert (D-21)', () => {
     await page.user.type(dialog.getByPlaceholderText('name@beispiel.de'), 'max@testband.de');
     await page.user.click(dialog.getByRole('button', { name: 'Speichern' }));
 
-    // Langsames Neuladen: Der Dialog gibt den Fokus zuerst an den Leer-Knopf zurück,
-    // erst danach verschwindet der mit dem neuen Mitglied.
-    await waitFor(() => expect(button('Erstes Mitglied anlegen')).toHaveFocus());
+    // Langsames Neuladen: Der Leer-Knopf steht noch, wenn der Dialog schließt. Der Fokus
+    // darf trotzdem nicht auf ihm landen, denn er verschwindet mit dem neuen Mitglied.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(button('Mitglied hinzufügen')).toHaveFocus());
+    expect(button('Erstes Mitglied anlegen')).toBeInTheDocument();
     await act(async () => {
       reload([mockMember]);
       await Promise.resolve();

@@ -143,6 +143,13 @@ export default function Members() {
     setModalOpen(true);
   }
 
+  // „Erstes Mitglied anlegen“ verschwindet mit dem ersten Mitglied. Darum ist schon beim
+  // Öffnen „Mitglied hinzufügen“ das Ziel, an das der Dialog den Fokus zurückgibt.
+  function handleAddFirst() {
+    addButtonRef.current?.focus();
+    handleAddNew();
+  }
+
   async function handleToggleActive(member: Member) {
     try {
       await api.toggleMemberActive(member.id, member.active === 0);
@@ -197,8 +204,7 @@ export default function Members() {
       setEditingMember(undefined);
       // Reload members+feeds whenever the modal closes so the detail panel
       // always reflects feed changes made inside the modal (add/delete/toggle).
-      // Nach dem ersten Mitglied verschwindet „Erstes Mitglied anlegen“ samt Fokus.
-      void reloadKeepingFocus(loadMembers, () => addButtonRef.current);
+      void loadMembers();
     }
   }
 
@@ -273,7 +279,7 @@ export default function Members() {
         <EmptyState
           title="Noch keine Mitglieder"
           actionLabel="Erstes Mitglied anlegen"
-          onAction={handleAddNew}
+          onAction={handleAddFirst}
         />
       ) : (
         <MembersTable
