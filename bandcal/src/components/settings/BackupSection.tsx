@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import type { BackupEntry, BackupList } from '@/lib/api';
 import { showApiError } from '@/lib/errors';
+import { runAfterPendingDeletes } from '@/lib/pendingDeletes';
 
 function formatBackupDate(createdAt: string): string | null {
   const d = new Date(createdAt);
@@ -31,6 +32,10 @@ export function BackupSection() {
   const [restoreTarget, setRestoreTarget] = useState<BackupEntry | null>(null);
   const [isRestoring, setIsRestoring] = useState(false);
 
+  // Ein zweiter Klick während des Wartens auf ausstehende Löschungen gälte bei
+  // nicht prüfbarem Merker als zweiter Versuch und liefe durch.
+  const isBusy = isExporting || isImporting || isRestoring;
+
   async function loadBackups() {
     setIsLoadingBackups(true);
     try {
@@ -51,7 +56,7 @@ export function BackupSection() {
   async function handleExport() {
     setIsExporting(true);
     try {
-      const path = await api.exportDatabase();
+      const path = await runAfterPendingDeletes('abort', () => api.exportDatabase());
       // D-13: exported backups do not travel with credentials -- the toast
       // says so explicitly so the user does not assume a fully portable copy.
       toast.success(`Sicherung gespeichert unter ${path}`, {
@@ -75,7 +80,7 @@ export function BackupSection() {
     setIsImporting(true);
     try {
       // This call will never resolve on success -- the app restarts
-      await api.importDatabase();
+      await runAfterPendingDeletes('abort', () => api.importDatabase());
     } catch (err) {
       const msg = typeof err === 'string' ? err : String(err);
       // Don't show toast if user cancelled the file picker
@@ -100,7 +105,7 @@ export function BackupSection() {
       // This call will never resolve on success -- the app restarts.
       // Always the path of the clicked row, never one reconstructed from
       // date or index (T-04-36).
-      await api.restoreBackup(restoreTarget.path);
+      await runAfterPendingDeletes('abort', () => api.restoreBackup(restoreTarget.path));
     } catch (err) {
       showApiError(err, 'Wiederherstellen fehlgeschlagen');
       setIsRestoring(false);
@@ -134,7 +139,7 @@ export function BackupSection() {
             <button
               type="button"
               onClick={() => void handleExport()}
-              disabled={isExporting || isImporting || isRestoring}
+              disabled={isBusy}
               className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-card hover:bg-secondary transition-colors text-sm font-medium text-foreground disabled:opacity-50"
             >
               {isExporting ? (
@@ -157,7 +162,7 @@ export function BackupSection() {
             <button
               type="button"
               onClick={() => setOpen(true)}
-              disabled={isImporting || isRestoring}
+              disabled={isBusy}
               className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-card hover:bg-secondary transition-colors text-sm font-medium text-foreground disabled:opacity-50"
             >
               <Upload size={15} />
@@ -245,7 +250,7 @@ export function BackupSection() {
                       <button
                         type="button"
                         onClick={() => setRestoreTarget(entry)}
-                        disabled={isImporting || isRestoring}
+                        disabled={isBusy}
                         aria-label={
                           datum
                             ? `Sicherung vom ${datum} wiederherstellen`

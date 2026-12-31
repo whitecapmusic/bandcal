@@ -3,6 +3,7 @@ import { AlertDialog } from 'radix-ui';
 import { AlertTriangle, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, isFactoryResetError, type ResetCounts, type ResetFiles } from '@/lib/api';
+import { PENDING_DELETE_ABORTED, runAfterPendingDeletes } from '@/lib/pendingDeletes';
 
 export function FactoryResetSection() {
   const [open, setOpen] = useState(false);
@@ -69,7 +70,9 @@ export function FactoryResetSection() {
       // D-17/PERS-11 (AUD-067-Korrektur): der Backend-Call laeuft ZUERST --
       // localStorage.clear() darf nicht mehr vorher laufen, sonst ueberlebt
       // ein fehlgeschlagener Reset nicht mehr in der Oberflaeche erkennbar.
-      const { notDeleted } = await api.factoryReset(deleteCustomDb);
+      const { notDeleted } = await runAfterPendingDeletes('abort', () =>
+        api.factoryReset(deleteCustomDb),
+      );
       // Erfolgsfall: erst jetzt Theme-Cache und alle anderen localStorage-Keys
       // leeren, danach der separate Neustart-Call (D-17).
       localStorage.clear();
@@ -85,9 +88,14 @@ export function FactoryResetSection() {
       // (weder FactoryResetError noch String) gilt bewusst als poolClosed --
       // lieber ein ueberfluessiger Neustart als ein Weiterlaufen auf einem
       // moeglicherweise toten Pool.
+      // Ausnahme D-36: Beim Abbruch wegen einer ausstehenden Löschung lief
+      // factory_reset gar nicht, der Pool lebt.
       const normalized = isFactoryResetError(err)
         ? err
-        : { message: typeof err === 'string' ? err : String(err), poolClosed: true };
+        : {
+            message: typeof err === 'string' ? err : String(err),
+            poolClosed: err !== PENDING_DELETE_ABORTED,
+          };
 
       toast.error(`Reset fehlgeschlagen: ${normalized.message}`, {
         duration: Infinity,

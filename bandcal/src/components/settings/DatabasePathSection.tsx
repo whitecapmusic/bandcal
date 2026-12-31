@@ -3,6 +3,7 @@ import { AlertDialog } from 'radix-ui';
 import { HardDrive, FolderOpen, RotateCcw, Loader2, Info } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
+import { runAfterPendingDeletes } from '@/lib/pendingDeletes';
 
 const DB_PATH_ADOPTED_FROM_KEY = 'bandcal:dbPathAdoptedFrom';
 const DB_PATH_CHANGED_KEY = 'bandcal:dbPathChanged';
@@ -33,6 +34,11 @@ export function DatabasePathSection() {
   // Sichtbarkeits-Guard des Reset-Links unten.
   const [fallbackActive, setFallbackActive] = useState(false);
   const [fallbackRequestedPath, setFallbackRequestedPath] = useState<string | null>(null);
+
+  // Die Bestätigungsdialoge schließen beim Klick, deshalb sperren auch die Knöpfe
+  // der Seite bis zum Ende der Aktion: Ein zweiter Klick gälte bei nicht prüfbarem
+  // Merker als zweiter Versuch und liefe durch.
+  const isBusy = isChanging || isApplyingConflict || isResetting;
 
   useEffect(() => {
     api
@@ -101,7 +107,7 @@ export function DatabasePathSection() {
       // never actually resolves in that case) or a self-copy no-op (D-05,
       // nothing changed -- no visible action needed). A conflict result opens
       // the confirm dialog below instead of re-calling changeDbPath.
-      const result = await api.changeDbPath();
+      const result = await runAfterPendingDeletes('abort', () => api.changeDbPath());
       if (result) {
         setConflictFolder(result.folder);
       } else {
@@ -129,7 +135,7 @@ export function DatabasePathSection() {
     localStorage.setItem(DB_PATH_CHANGED_KEY, '1');
     try {
       // This call will not resolve on success -- app restarts
-      await api.applyDbPathChange('adopt');
+      await runAfterPendingDeletes('abort', () => api.applyDbPathChange('adopt'));
     } catch (err) {
       localStorage.removeItem(DB_PATH_ADOPTED_FROM_KEY);
       localStorage.removeItem(DB_PATH_CHANGED_KEY);
@@ -146,7 +152,7 @@ export function DatabasePathSection() {
     localStorage.setItem(DB_PATH_CHANGED_KEY, '1');
     try {
       // This call will not resolve on success -- app restarts
-      await api.applyDbPathChange('overwrite');
+      await runAfterPendingDeletes('abort', () => api.applyDbPathChange('overwrite'));
     } catch (err) {
       localStorage.removeItem(DB_PATH_CHANGED_KEY);
       const msg = typeof err === 'string' ? err : String(err);
@@ -160,7 +166,7 @@ export function DatabasePathSection() {
     setIsResetting(true);
     try {
       // This call will not resolve on success -- app restarts
-      await api.resetDbPath();
+      await runAfterPendingDeletes('abort', () => api.resetDbPath());
     } catch (err) {
       const msg = typeof err === 'string' ? err : String(err);
       toast.error(`Zurücksetzen fehlgeschlagen: ${msg}`);
@@ -211,7 +217,7 @@ export function DatabasePathSection() {
             <button
               type="button"
               onClick={() => void handleChange()}
-              disabled={isChanging}
+              disabled={isBusy}
               className="shrink-0 flex items-center gap-2 px-3 py-2 rounded-md border border-border bg-card hover:bg-secondary transition-colors text-sm font-medium text-foreground disabled:opacity-50"
             >
               {isChanging ? (
@@ -234,7 +240,8 @@ export function DatabasePathSection() {
                 <button
                   type="button"
                   onClick={() => setResetOpen(true)}
-                  className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors underline underline-offset-2"
+                  disabled={isBusy}
+                  className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors underline underline-offset-2 disabled:opacity-50"
                 >
                   <RotateCcw size={13} />
                   Auf Standard zurücksetzen
