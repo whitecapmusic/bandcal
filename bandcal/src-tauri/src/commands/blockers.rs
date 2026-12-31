@@ -36,6 +36,28 @@ pub struct Blocker {
     pub deletable: i64,
 }
 
+/// Eine Zeile der Tabelle `blockers` mit allen 14 Spalten (D-09): das, was
+/// `delete_blocker` zurückgibt und `restore_blockers` wieder anlegt. Anders als
+/// `Blocker` trägt der Typ auch `feed_id` und `last_seen_sync`, sonst wäre das
+/// Wiederherstellen nicht verlustfrei. Serialisiert mit den Spaltennamen.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, sqlx::FromRow)]
+pub struct BlockerRow {
+    pub id: i64,
+    pub member_id: i64,
+    pub start_at: String,
+    pub end_at: String,
+    pub title: String,
+    pub note: Option<String>,
+    pub all_day: i64,
+    pub feed_uid: Option<String>,
+    pub source: String,
+    pub created_at: String,
+    pub recurrence_group_id: Option<String>,
+    pub manager_notes: Option<String>,
+    pub feed_id: Option<i64>,
+    pub last_seen_sync: Option<String>,
+}
+
 /// Progress event emitted during feed sync.
 #[derive(Debug, serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -2781,12 +2803,21 @@ pub async fn delete_blocker(
     id: i64,
     delete_series: bool,
     all_members: Option<bool>,
-) -> Result<()> {
+) -> Result<Vec<BlockerRow>> {
     delete_blocker_inner(&state.db, id, delete_series, all_members).await
 }
 
-/// Tx-freier Kern von `delete_blocker`, extrahiert fuer Testbarkeit ohne
-/// Tauri-`State`-Wrapper (etabliertes `_inner`-Muster).
+/// Schreibsperre als erste Anweisung (Muster aus `events.rs`): eine
+/// Transaktion, die erst liest und dann schreibt, scheitert sonst, wenn
+/// dazwischen ein anderer Schreiber committet.
+const TAKE_WRITE_LOCK_SQL: &str = "UPDATE settings SET id = id WHERE id = 1";
+
+/// Kern von `delete_blocker`, extrahiert fuer Testbarkeit ohne Tauri-
+/// `State`-Wrapper (etabliertes `_inner`-Muster).
+///
+/// Liefert die geloeschten Zeilen vollstaendig zurueck (D-09), sortiert nach
+/// `start_at`, dann `id`. Gruppenabfrage und Loeschung laufen in einer
+/// Transaktion.
 ///
 /// D-03: `all_members` steuert das Serien-Scoping -- `None`/`Some(false)`
 /// (Default) loescht NUR die Serie DIESES Mitglieds (`AND member_id = ?`),
@@ -2800,7 +2831,7 @@ pub(crate) async fn delete_blocker_inner(
     id: i64,
     delete_series: bool,
     all_members: Option<bool>,
-) -> Result<()> {
+) -> Result<Vec<BlockerRow>> {
     log::info!(
         "Blocker geloescht: {} (Serie: {}, alle Mitglieder: {:?})",
         id,
@@ -2808,71 +2839,181 @@ pub(crate) async fn delete_blocker_inner(
         all_members
     );
 
-    if delete_series {
-        // Serien-Lookup bleibt AND source = 'manual' -- Serien existieren nur
-        // fuer manuelle Blocker (weder der Feed- noch der caldav-Upsert
-        // schreiben je recurrence_group_id); Legacy-Feed-Zeilen liefern hier
-        // korrekt None und fallen in den Einzel-Delete-Zweig unten durch.
-        let group_id: Option<String> = sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
+
+    // Serien-Lookup bleibt AND source = 'manual' -- Serien existieren nur
+    // fuer manuelle Blocker (weder der Feed- noch der caldav-Upsert
+    // schreiben je recurrence_group_id); Legacy-Feed-Zeilen liefern hier
+    // korrekt None und fallen in den Einzel-Delete-Zweig unten durch.
+    let group_id: Option<String> = if delete_series {
+        sqlx::query_scalar(
             "SELECT recurrence_group_id FROM blockers WHERE id = ? AND source = 'manual'",
         )
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
-        .flatten();
+        .flatten()
+    } else {
+        None
+    };
 
-        if let Some(gid) = group_id {
-            if all_members == Some(true) {
-                // Explizites Opt-in: gruppenweit wie zuvor.
-                sqlx::query(
-                    "DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual'",
-                )
-                .bind(&gid)
-                .execute(pool)
-                .await?;
-            } else {
-                // D-03-Default: nur die Serie DIESES Mitglieds.
-                sqlx::query(
-                    "DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual' \
-                     AND member_id = (SELECT member_id FROM blockers WHERE id = ?)",
-                )
-                .bind(&gid)
-                .bind(id)
-                .execute(pool)
-                .await?;
-            }
-            return Ok(());
+    let mut deleted: Vec<BlockerRow> = if let Some(gid) = group_id {
+        if all_members == Some(true) {
+            // Explizites Opt-in: gruppenweit wie zuvor.
+            sqlx::query_as(
+                "DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual' \
+                 RETURNING id, member_id, start_at, end_at, title, note, all_day, feed_uid, \
+                 source, created_at, recurrence_group_id, manager_notes, feed_id, last_seen_sync",
+            )
+            .bind(&gid)
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            // D-03-Default: nur die Serie DIESES Mitglieds.
+            sqlx::query_as(
+                "DELETE FROM blockers WHERE recurrence_group_id = ? AND source = 'manual' \
+                 AND member_id = (SELECT member_id FROM blockers WHERE id = ?) \
+                 RETURNING id, member_id, start_at, end_at, title, note, all_day, feed_uid, \
+                 source, created_at, recurrence_group_id, manager_notes, feed_id, last_seen_sync",
+            )
+            .bind(&gid)
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?
         }
-    }
+    } else {
+        // Einzel-Delete-Praedikat (Runde 5 -- Legacy-Oeffnung, Phantom-Fix
+        // Teil 2). Trifft ZWEI Teilmengen: (1) manuelle Blocker; (2)
+        // herkunftslose Legacy-Feed-Zeilen (source='feed' AND feed_id IS
+        // NULL) -- sowohl TERMINALE Zeilen (UID taucht nie wieder auf) als
+        // auch VORUEBERGEHENDE Zeilen eines Multi-Feed-Mitglieds vor dessen
+        // erstem Post-Migrations-Sync (Migrations-Backfill greift nur bei
+        // genau EINEM Feed). Beide Klassen sind gefahrlos loeschbar: taucht
+        // die UID doch wieder auf, legt der naechste Sync eine korrekte Zeile
+        // MIT feed_id an. `source='caldav'`-Zeilen tragen EBENFALLS feed_id
+        // IS NULL (der caldav.rs-Upsert setzt die Spalte nie), werden vom
+        // Praedikat aber NICHT getroffen -- beide Disjunkte verlangen ihren
+        // jeweiligen source-Wert explizit. WICHTIG: dieses Praedikat muss zur
+        // `deletable`-Spalte in `list_blockers_inner` passen (Test
+        // `delete_blocker_agrees_with_list_blockers_deletable`) und zur Regel
+        // in `restore_blockers_inner`.
+        let rows: Vec<BlockerRow> = sqlx::query_as(
+            "DELETE FROM blockers WHERE id = ? \
+             AND (source = 'manual' OR (source = 'feed' AND feed_id IS NULL)) \
+             RETURNING id, member_id, start_at, end_at, title, note, all_day, feed_uid, \
+             source, created_at, recurrence_group_id, manager_notes, feed_id, last_seen_sync",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
 
-    // Einzel-Delete-Praedikat (Runde 5 -- Legacy-Oeffnung, Phantom-Fix Teil
-    // 2). Trifft ZWEI Teilmengen: (1) manuelle Blocker; (2) herkunftslose
-    // Legacy-Feed-Zeilen (source='feed' AND feed_id IS NULL) -- sowohl
-    // TERMINALE Zeilen (UID taucht nie wieder auf) als auch VORUEBERGEHENDE
-    // Zeilen eines Multi-Feed-Mitglieds vor dessen erstem Post-Migrations-
-    // Sync (Migrations-Backfill greift nur bei genau EINEM Feed). Beide
-    // Klassen sind gefahrlos loeschbar: taucht die UID doch wieder auf, legt
-    // der naechste Sync eine korrekte Zeile MIT feed_id an.
-    // `source='caldav'`-Zeilen tragen EBENFALLS feed_id IS NULL (der
-    // caldav.rs-Upsert setzt die Spalte nie), werden vom Praedikat aber NICHT
-    // getroffen -- beide Disjunkte verlangen ihren jeweiligen source-Wert
-    // explizit. WICHTIG: dieses Praedikat MUSS wortgleich mit der
-    // `deletable`-Spalte in `list_blockers_inner` bleiben (Source-Assertion).
-    let rows_affected = sqlx::query(
-        "DELETE FROM blockers WHERE id = ? \
-         AND (source = 'manual' OR (source = 'feed' AND feed_id IS NULL))",
-    )
-    .bind(id)
-    .execute(pool)
-    .await?
-    .rows_affected();
+        if rows.is_empty() {
+            return Err(AppError::Other(
+                "Blocker nicht gefunden oder wird von einem Feed-/iCloud-Sync verwaltet (nicht löschbar)".to_string(),
+            ));
+        }
+        rows
+    };
 
-    if rows_affected == 0 {
+    tx.commit().await?;
+
+    deleted.sort_by(|a, b| (&a.start_at, a.id).cmp(&(&b.start_at, b.id)));
+    Ok(deleted)
+}
+
+/// D-09: legt von `delete_blocker` gelieferte Zeilen wieder an ("Rückgängig").
+#[tauri::command]
+pub async fn restore_blockers(state: State<'_, AppState>, rows: Vec<BlockerRow>) -> Result<()> {
+    restore_blockers_inner(&state.db, rows).await
+}
+
+/// Kern von `restore_blockers`. Die Zeilen kommen vom Aufrufer und werden
+/// einzeln geprüft: dieselbe Herkunftsregel wie beim Löschen, lesbares Datum,
+/// Mitglied vorhanden, id frei. Eine Transaktion: jeder Fehler verwirft alles.
+///
+/// Die Werte gehen unverändert in die Tabelle. Anders als beim Anlegen ist
+/// `end_at == start_at` erlaubt, sonst ließe sich eine ältere Zeile ohne Dauer
+/// löschen, aber nicht wiederherstellen.
+///
+/// Kein iCloud-Aufruf: ids und Inhalte sind gleich, der nächste Sync gleicht ab.
+pub(crate) async fn restore_blockers_inner(
+    pool: &sqlx::SqlitePool,
+    rows: Vec<BlockerRow>,
+) -> Result<()> {
+    if rows.is_empty() {
         return Err(AppError::Other(
-            "Blocker nicht gefunden oder wird von einem Feed-/iCloud-Sync verwaltet (nicht löschbar)".to_string(),
+            "Es gibt nichts wiederherzustellen.".to_string(),
         ));
     }
 
+    let mut tx = pool.begin().await?;
+    sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
+
+    for row in &rows {
+        let deletable = row.feed_id.is_none() && matches!(row.source.as_str(), "manual" | "feed");
+        if !deletable {
+            return Err(AppError::Other(
+                "Diesen Sperrtermin verwaltet ein Sync. Er lässt sich nicht wiederherstellen."
+                    .to_string(),
+            ));
+        }
+
+        let start = chrono::DateTime::parse_from_rfc3339(&row.start_at);
+        let end = chrono::DateTime::parse_from_rfc3339(&row.end_at);
+        if !matches!((start, end), (Ok(start), Ok(end)) if start <= end) {
+            return Err(AppError::Other(
+                "Beginn und Ende des Sperrtermins sind ungültig. Er lässt sich nicht wiederherstellen."
+                    .to_string(),
+            ));
+        }
+
+        let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = ?")
+            .bind(row.member_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if members == 0 {
+            return Err(AppError::Other(
+                "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen."
+                    .to_string(),
+            ));
+        }
+
+        let taken: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE id = ?")
+            .bind(row.id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if taken != 0 {
+            return Err(AppError::Other(
+                "Der Sperrtermin ist schon wieder da.".to_string(),
+            ));
+        }
+
+        sqlx::query(
+            "INSERT INTO blockers (id, member_id, start_at, end_at, title, note, all_day, \
+             feed_uid, source, created_at, recurrence_group_id, manager_notes, feed_id, \
+             last_seen_sync) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(row.id)
+        .bind(row.member_id)
+        .bind(&row.start_at)
+        .bind(&row.end_at)
+        .bind(&row.title)
+        .bind(&row.note)
+        .bind(row.all_day)
+        .bind(&row.feed_uid)
+        .bind(&row.source)
+        .bind(&row.created_at)
+        .bind(&row.recurrence_group_id)
+        .bind(&row.manager_notes)
+        .bind(row.feed_id)
+        .bind(&row.last_seen_sync)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    log::info!("Sperrtermine wiederhergestellt: {}", rows.len());
     Ok(())
 }
 
@@ -9040,5 +9181,488 @@ END:VCALENDAR
             body[loop_start..fetch].contains(r#"log::info!("Sync Feed {}", feed.id);"#),
             "vor dem Abruf fehlt die Zeile mit der Feed-ID"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // D-09 (Phase 15): Löschen gibt die Zeilen zurück
+    // -------------------------------------------------------------------
+
+    const SELECT_ALL_ROWS_SQL: &str = "SELECT id, member_id, start_at, end_at, title, note, \
+         all_day, feed_uid, source, created_at, recurrence_group_id, manager_notes, feed_id, \
+         last_seen_sync FROM blockers ORDER BY id";
+
+    async fn all_rows(pool: &sqlx::SqlitePool) -> Vec<BlockerRow> {
+        sqlx::query_as(SELECT_ALL_ROWS_SQL)
+            .fetch_all(pool)
+            .await
+            .expect("rows")
+    }
+
+    async fn seed_members_and_feed(pool: &sqlx::SqlitePool) {
+        sqlx::query(
+            "INSERT INTO members (id, name, email, active) VALUES \
+             (1, 'A', 'a@test.local', 1), (2, 'B', 'b@test.local', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("members");
+        sqlx::query(
+            "INSERT INTO member_feeds (id, member_id, url, enabled) \
+             VALUES (10, 1, 'https://feed.test/a.ics', 1)",
+        )
+        .execute(pool)
+        .await
+        .expect("feed");
+    }
+
+    /// Jede Spalte trägt einen Wert, den kein Default trifft: eine vergessene
+    /// Spalte fällt so beim Vergleich auf.
+    fn probe_row(id: i64, member_id: i64, day: u32) -> BlockerRow {
+        BlockerRow {
+            id,
+            member_id,
+            start_at: format!("2099-06-{day:02}T00:00:00.000Z"),
+            end_at: format!("2099-06-{day:02}T23:59:59.000Z"),
+            title: format!("Urlaub {id}"),
+            note: Some(format!("Notiz {id}")),
+            all_day: 1,
+            feed_uid: None,
+            source: "manual".to_string(),
+            created_at: "2020-01-02 03:04:05".to_string(),
+            recurrence_group_id: None,
+            manager_notes: Some(format!("Intern {id}")),
+            feed_id: None,
+            last_seen_sync: None,
+        }
+    }
+
+    fn series_row(id: i64, member_id: i64, day: u32) -> BlockerRow {
+        BlockerRow {
+            recurrence_group_id: Some("grp-1".to_string()),
+            ..probe_row(id, member_id, day)
+        }
+    }
+
+    fn legacy_row(id: i64, member_id: i64, day: u32) -> BlockerRow {
+        BlockerRow {
+            source: "feed".to_string(),
+            feed_uid: Some(format!("legacy-{id}")),
+            last_seen_sync: Some("2021-02-03T04:05:06.000Z".to_string()),
+            ..probe_row(id, member_id, day)
+        }
+    }
+
+    async fn insert_row(pool: &sqlx::SqlitePool, row: &BlockerRow) {
+        sqlx::query(
+            "INSERT INTO blockers (id, member_id, start_at, end_at, title, note, all_day, \
+             feed_uid, source, created_at, recurrence_group_id, manager_notes, feed_id, \
+             last_seen_sync) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(row.id)
+        .bind(row.member_id)
+        .bind(&row.start_at)
+        .bind(&row.end_at)
+        .bind(&row.title)
+        .bind(&row.note)
+        .bind(row.all_day)
+        .bind(&row.feed_uid)
+        .bind(&row.source)
+        .bind(&row.created_at)
+        .bind(&row.recurrence_group_id)
+        .bind(&row.manager_notes)
+        .bind(row.feed_id)
+        .bind(&row.last_seen_sync)
+        .execute(pool)
+        .await
+        .expect("insert row");
+    }
+
+    /// Serie mit je zwei Terminen für A und B. Die ids laufen absichtlich
+    /// gegen `start_at`, damit die Sortierung der Rückgabe geprüft wird.
+    async fn seed_series(pool: &sqlx::SqlitePool) {
+        for row in [
+            series_row(101, 1, 20),
+            series_row(102, 1, 10),
+            series_row(201, 2, 15),
+            series_row(202, 2, 5),
+        ] {
+            insert_row(pool, &row).await;
+        }
+    }
+
+    /// Hält die 14 Spalten fest: kommt eine Spalte dazu, muss `BlockerRow`
+    /// mitwachsen, sonst verliert das Wiederherstellen sie still.
+    #[test]
+    fn delete_blocker_row_type_covers_every_column() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let mut columns: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pragma_table_info('blockers')")
+                    .fetch_all(&pool)
+                    .await
+                    .expect("columns");
+            let json = serde_json::to_value(probe_row(1, 1, 1)).expect("json");
+            let mut keys: Vec<String> = json.as_object().expect("object").keys().cloned().collect();
+            columns.sort();
+            keys.sort();
+            assert_eq!(keys.len(), 14);
+            assert_eq!(keys, columns);
+        });
+    }
+
+    #[test]
+    fn delete_blocker_returns_single_row_with_all_columns() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            insert_row(&pool, &probe_row(7, 1, 1)).await;
+
+            let deleted = delete_blocker_inner(&pool, 7, false, None)
+                .await
+                .expect("delete");
+
+            assert_eq!(deleted, vec![probe_row(7, 1, 1)]);
+            assert!(all_rows(&pool).await.is_empty());
+        });
+    }
+
+    #[test]
+    fn delete_blocker_returns_member_series_sorted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            seed_series(&pool).await;
+
+            let deleted = delete_blocker_inner(&pool, 101, true, None)
+                .await
+                .expect("delete");
+
+            assert_eq!(
+                deleted,
+                vec![series_row(102, 1, 10), series_row(101, 1, 20)]
+            );
+            assert_eq!(all_rows(&pool).await.len(), 2);
+        });
+    }
+
+    #[test]
+    fn delete_blocker_returns_whole_group_sorted() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            seed_series(&pool).await;
+
+            let deleted = delete_blocker_inner(&pool, 101, true, Some(true))
+                .await
+                .expect("delete");
+
+            assert_eq!(
+                deleted,
+                vec![
+                    series_row(202, 2, 5),
+                    series_row(102, 1, 10),
+                    series_row(201, 2, 15),
+                    series_row(101, 1, 20),
+                ]
+            );
+            assert!(all_rows(&pool).await.is_empty());
+        });
+    }
+
+    #[test]
+    fn delete_blocker_returns_legacy_feed_row_with_sync_columns() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            insert_row(&pool, &legacy_row(3, 1, 1)).await;
+
+            // Auch mit delete_series: eine Feed-Zeile ist nie Teil einer Serie.
+            let deleted = delete_blocker_inner(&pool, 3, true, Some(true))
+                .await
+                .expect("delete");
+
+            assert_eq!(deleted, vec![legacy_row(3, 1, 1)]);
+        });
+    }
+
+    #[test]
+    fn delete_blocker_rejection_leaves_table_unchanged() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            insert_row(&pool, &probe_row(1, 1, 1)).await;
+            insert_row(
+                &pool,
+                &BlockerRow {
+                    source: "caldav".to_string(),
+                    feed_uid: Some("caldav-uid".to_string()),
+                    ..probe_row(2, 1, 2)
+                },
+            )
+            .await;
+            insert_row(
+                &pool,
+                &BlockerRow {
+                    source: "feed".to_string(),
+                    feed_uid: Some("live-uid".to_string()),
+                    feed_id: Some(10),
+                    ..probe_row(3, 1, 3)
+                },
+            )
+            .await;
+            let before = all_rows(&pool).await;
+
+            for id in [2, 3, 999] {
+                for delete_series in [false, true] {
+                    let err = delete_blocker_inner(&pool, id, delete_series, Some(true))
+                        .await
+                        .expect_err("not deletable");
+                    assert!(err.to_string().contains("nicht löschbar"));
+                }
+            }
+
+            assert_eq!(all_rows(&pool).await, before);
+        });
+    }
+
+    /// G5: Was die Liste als löschbar zeigt, nimmt `delete_blocker` an, und
+    /// umgekehrt. Jede der vier Abfragen von `list_blockers` trägt ihre eigene
+    /// Kopie der Bedingung, deshalb laufen alle vier.
+    #[test]
+    fn delete_blocker_agrees_with_list_blockers_deletable() {
+        block_on(async {
+            for member_id in [None, Some(1)] {
+                for include_past in [true, false] {
+                    let pool = setup_pool().await;
+                    seed_members_and_feed(&pool).await;
+                    let origins = [
+                        probe_row(1, 1, 1),
+                        legacy_row(2, 1, 2),
+                        BlockerRow {
+                            source: "feed".to_string(),
+                            feed_uid: Some("live-uid".to_string()),
+                            feed_id: Some(10),
+                            ..probe_row(3, 1, 3)
+                        },
+                        BlockerRow {
+                            source: "caldav".to_string(),
+                            feed_uid: Some("caldav-uid".to_string()),
+                            ..probe_row(4, 1, 4)
+                        },
+                    ];
+                    for row in &origins {
+                        insert_row(&pool, row).await;
+                    }
+
+                    let listed = list_blockers_inner(&pool, member_id, Some(include_past))
+                        .await
+                        .expect("list");
+                    assert_eq!(listed.len(), 4);
+
+                    for blocker in listed {
+                        let deleted = delete_blocker_inner(&pool, blocker.id, false, None).await;
+                        assert_eq!(
+                            deleted.is_ok(),
+                            blocker.deletable == 1,
+                            "id {} (member_id {member_id:?}, include_past {include_past})",
+                            blocker.id
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------
+    // D-09 (Phase 15): restore_blockers
+    // -------------------------------------------------------------------
+
+    /// Löscht und gibt die Zeilen so weiter wie die Oberfläche: als JSON.
+    async fn delete_for_restore(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        delete_series: bool,
+        all_members: Option<bool>,
+    ) -> Vec<BlockerRow> {
+        let deleted = delete_blocker_inner(pool, id, delete_series, all_members)
+            .await
+            .expect("delete");
+        let json = serde_json::to_string(&deleted).expect("to json");
+        serde_json::from_str(&json).expect("from json")
+    }
+
+    async fn assert_restore_round_trip(rows: &[BlockerRow], delete_series: bool) {
+        let pool = setup_pool().await;
+        seed_members_and_feed(&pool).await;
+        for row in rows {
+            insert_row(&pool, row).await;
+        }
+        let before = all_rows(&pool).await;
+
+        let deleted = delete_for_restore(&pool, rows[0].id, delete_series, Some(true)).await;
+        assert!(all_rows(&pool).await.is_empty());
+        restore_blockers_inner(&pool, deleted)
+            .await
+            .expect("restore");
+
+        assert_eq!(all_rows(&pool).await, before);
+    }
+
+    #[test]
+    fn restore_blockers_round_trip_single() {
+        block_on(assert_restore_round_trip(&[probe_row(7, 1, 1)], false));
+    }
+
+    #[test]
+    fn restore_blockers_round_trip_series() {
+        block_on(assert_restore_round_trip(
+            &[
+                series_row(101, 1, 20),
+                series_row(102, 1, 10),
+                series_row(201, 2, 15),
+            ],
+            true,
+        ));
+    }
+
+    #[test]
+    fn restore_blockers_round_trip_legacy_feed_row() {
+        block_on(assert_restore_round_trip(&[legacy_row(3, 1, 1)], false));
+    }
+
+    /// Ältere Zeilen ohne Dauer lassen sich löschen, also auch wiederherstellen.
+    #[test]
+    fn restore_blockers_round_trip_row_without_duration() {
+        let row = BlockerRow {
+            end_at: "2099-06-01T00:00:00.000Z".to_string(),
+            ..legacy_row(3, 1, 1)
+        };
+        block_on(assert_restore_round_trip(&[row], false));
+    }
+
+    #[test]
+    fn restore_blockers_missing_member_creates_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            for row in [
+                series_row(1, 1, 1),
+                series_row(2, 2, 2),
+                series_row(3, 1, 3),
+            ] {
+                insert_row(&pool, &row).await;
+            }
+            let deleted = delete_for_restore(&pool, 1, true, Some(true)).await;
+            assert_eq!(deleted[1].member_id, 2, "Fehler in der Mitte");
+            sqlx::query("DELETE FROM members WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("delete member");
+
+            let err = restore_blockers_inner(&pool, deleted)
+                .await
+                .expect_err("member is gone");
+
+            assert_eq!(
+                err.to_string(),
+                "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen."
+            );
+            assert!(all_rows(&pool).await.is_empty());
+        });
+    }
+
+    /// `rows` wird abgelehnt, und die Tabelle bleibt, wie sie war.
+    async fn assert_restore_rejected(
+        pool: &sqlx::SqlitePool,
+        rows: Vec<BlockerRow>,
+        message: &str,
+    ) {
+        let before = all_rows(pool).await;
+        let case = format!("{:?}", rows.last());
+        let err = restore_blockers_inner(pool, rows).await.expect_err(&case);
+        assert_eq!(err.to_string(), message, "{case}");
+        assert_eq!(all_rows(pool).await, before, "{case}");
+    }
+
+    #[test]
+    fn restore_blockers_taken_id_changes_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            insert_row(&pool, &probe_row(2, 2, 2)).await;
+            let message = "Der Sperrtermin ist schon wieder da.";
+
+            // Die erste Zeile wäre frei, die zweite ist vergeben.
+            assert_restore_rejected(&pool, vec![probe_row(1, 1, 1), probe_row(2, 1, 3)], message)
+                .await;
+            // Dieselbe id zweimal in einem Aufruf.
+            assert_restore_rejected(&pool, vec![probe_row(1, 1, 1), probe_row(1, 1, 1)], message)
+                .await;
+        });
+    }
+
+    #[test]
+    fn restore_blockers_rejects_rows_delete_would_not_delete() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            let with = |source: &str, feed_id: Option<i64>| BlockerRow {
+                source: source.to_string(),
+                feed_id,
+                feed_uid: Some("fremd".to_string()),
+                ..probe_row(2, 1, 2)
+            };
+
+            for row in [
+                with("caldav", None),
+                with("feed", Some(10)),
+                with("manual", Some(10)),
+                with("sonstwas", None),
+            ] {
+                assert_restore_rejected(
+                    &pool,
+                    vec![probe_row(1, 1, 1), row],
+                    "Diesen Sperrtermin verwaltet ein Sync. Er lässt sich nicht wiederherstellen.",
+                )
+                .await;
+            }
+        });
+    }
+
+    #[test]
+    fn restore_blockers_rejects_empty_list() {
+        block_on(async {
+            let pool = setup_pool().await;
+            assert_restore_rejected(&pool, Vec::new(), "Es gibt nichts wiederherzustellen.").await;
+        });
+    }
+
+    #[test]
+    fn restore_blockers_rejects_bad_dates() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            let with = |start: &str, end: &str| BlockerRow {
+                start_at: start.to_string(),
+                end_at: end.to_string(),
+                ..probe_row(2, 1, 2)
+            };
+            let start = "2099-06-02T10:00:00.000Z";
+            let end = "2099-06-02T11:00:00.000Z";
+
+            for row in [
+                with(end, start),
+                with("kein-datum", end),
+                with(start, "2099-13-45T99:99:99.000Z"),
+                with("", end),
+            ] {
+                assert_restore_rejected(
+                    &pool,
+                    vec![probe_row(1, 1, 1), row],
+                    "Beginn und Ende des Sperrtermins sind ungültig. Er lässt sich nicht wiederherstellen.",
+                )
+                .await;
+            }
+        });
     }
 }
