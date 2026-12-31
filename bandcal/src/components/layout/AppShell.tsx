@@ -140,22 +140,33 @@ function AppShellInner() {
   // D-11: "Zurück" und "Vorwärts" von WebView2 (Alt+Pfeil, Seitentasten der Maus)
   // würden den offenen Dialog samt Eingaben abbauen. Eigener Effekt, weil
   // handleKeyDown ohne Strg sofort aussteigt. Capture-Phase, damit kein Feld das
-  // Ereignis vorher abfängt. Bei der Maus wirkt nur `mouseup` (Probe in 15-01).
+  // Ereignis vorher abfängt. Gegen den Seitenwechsel wirkt bei der Maus nur
+  // `preventDefault` auf `mouseup` (Probe in 15-01). Radix schließt neben dem Dialog
+  // aber schon beim `pointerdown`, danach wäre beim `mouseup` keiner mehr offen.
+  // Deshalb dort nur die Weitergabe stoppen: `preventDefault` auf `pointerdown`
+  // würde `mousedown` und `mouseup` unterdrücken.
   useEffect(() => {
     function blockHistoryKey(e: KeyboardEvent) {
       if (!e.altKey || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
       if (isAnyDialogOpen()) e.preventDefault();
     }
 
+    const isHistoryButton = (e: MouseEvent) => e.button === 3 || e.button === 4;
+
+    function keepDialogOpen(e: PointerEvent) {
+      if (isHistoryButton(e) && isAnyDialogOpen()) e.stopPropagation();
+    }
+
     function blockHistoryButton(e: MouseEvent) {
-      if (e.button !== 3 && e.button !== 4) return;
-      if (isAnyDialogOpen()) e.preventDefault();
+      if (isHistoryButton(e) && isAnyDialogOpen()) e.preventDefault();
     }
 
     window.addEventListener('keydown', blockHistoryKey, true);
+    window.addEventListener('pointerdown', keepDialogOpen, true);
     window.addEventListener('mouseup', blockHistoryButton, true);
     return () => {
       window.removeEventListener('keydown', blockHistoryKey, true);
+      window.removeEventListener('pointerdown', keepDialogOpen, true);
       window.removeEventListener('mouseup', blockHistoryButton, true);
     };
   }, []);

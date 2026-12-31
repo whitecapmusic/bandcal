@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { render, screen, act, fireEvent, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router';
 import { Dialog } from 'radix-ui';
@@ -62,12 +62,14 @@ function LocationProbe() {
   return <div data-testid="loc">{loc.pathname + loc.search}</div>;
 }
 
-function HomePage({ open }: { open: boolean }) {
+function HomePage({ open: initiallyOpen }: { open: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
   return (
     <div>
       <LocationProbe />
-      <Dialog.Root open={open}>
+      <Dialog.Root open={open} onOpenChange={setOpen}>
         <Dialog.Portal>
+          <Dialog.Overlay data-testid="overlay" />
           <Dialog.Content aria-describedby={undefined}>
             <Dialog.Title>Test-Dialog</Dialog.Title>
             <input aria-label="Testfeld" />
@@ -210,6 +212,43 @@ describe('AppShell: kein Seitenwechsel aus einem Dialog', () => {
       expect(send(input).defaultPrevented).toBe(true);
     },
   );
+
+  // Radix schließt schon beim `pointerdown` neben dem Dialog. Danach wäre beim `mouseup`
+  // kein Dialog mehr offen, und die Seite würde wechseln.
+  async function pressOnOverlay(button: number) {
+    await openDialog();
+    // Radix meldet seinen Beobachter erst einen Takt nach dem Öffnen an.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    const overlay = screen.getByTestId('overlay');
+    const down = dispatch(
+      overlay,
+      new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button }),
+    );
+    const up = mouseUp(overlay.isConnected ? overlay : document.body, button);
+    return { down, up };
+  }
+
+  it.each([3, 4])('Maustaste %i neben dem Dialog lässt ihn offen', async (button) => {
+    const { down, up } = await pressOnOverlay(button);
+    expect(screen.queryByRole('dialog')).toBeInTheDocument();
+    expect(up.defaultPrevented).toBe(true);
+    // `preventDefault` hier würde in WebView2 `mousedown` und `mouseup` unterdrücken.
+    expect(down.defaultPrevented).toBe(false);
+  });
+
+  it('die linke Taste neben dem Dialog schließt ihn weiter', async () => {
+    await pressOnOverlay(0);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it.each([3, 4])('ohne Dialog kommt `pointerdown` der Taste %i an', async (button) => {
+    const body = await noDialog();
+    const seen = vi.fn();
+    document.addEventListener('pointerdown', seen);
+    dispatch(body, new MouseEvent('pointerdown', { bubbles: true, cancelable: true, button }));
+    document.removeEventListener('pointerdown', seen);
+    expect(seen).toHaveBeenCalledTimes(1);
+  });
 
   it.each([
     ['Linksklick', 0],

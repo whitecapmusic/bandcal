@@ -1,4 +1,4 @@
-// UI-01 (D-04/D-08): globale Tastenkuerzel (Ctrl+N, Ctrl+S, Ctrl+1..6) duerfen
+// UI-01 (D-04/D-08): globale Tastenkuerzel (Strg+N, Strg+S, Strg+1..6) duerfen
 // nie an einem offenen Dialog vorbei navigieren oder synchronisieren.
 //
 // "Dialog offen" wird zur Tastenzeit aus dem DOM entschieden, nicht aus
