@@ -7,6 +7,7 @@ import { BlockerRecurrenceSection } from './BlockerRecurrenceSection';
 import { DiscardDialog } from '@/components/DiscardDialog';
 import { cn } from '@/lib/utils';
 import { useBlockerForm, type UseBlockerFormParams } from '@/hooks/useBlockerForm';
+import { useKeepFocusWhileBusy } from '@/hooks/useKeepFocusWhileBusy';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { keepOpenForToast } from '@/lib/toastOutside';
 
@@ -19,6 +20,7 @@ export function BlockerModal(props: BlockerModalProps) {
   const { open, onOpenChange } = props;
   const form = useBlockerForm(props);
   const returnFocus = useReturnFocus(props.returnFocusFallback);
+  useKeepFocusWhileBusy(form.saving, open);
   const [discardOpen, setDiscardOpen] = useState(false);
   // Schließt der Elternteil, bleibt keine Rückfrage für das nächste Öffnen stehen.
   if (!open && discardOpen) setDiscardOpen(false);

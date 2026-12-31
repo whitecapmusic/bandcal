@@ -9,6 +9,7 @@ import { EventModalDialogs } from './EventModalDialogs';
 import { EventConflictDialog } from './EventConflictDialog';
 import { DiscardDialog } from '@/components/DiscardDialog';
 import { keepOpenForToast } from '@/lib/toastOutside';
+import { useKeepFocusWhileBusy } from '@/hooks/useKeepFocusWhileBusy';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { cn } from '@/lib/utils';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
@@ -26,6 +27,7 @@ export function EventModal(props: EventModalProps) {
   const { open, onOpenChange } = props;
   const form = useEventForm(props);
   const returnFocus = useReturnFocus(props.returnFocusFallback);
+  useKeepFocusWhileBusy(form.saving, open);
   const sendButtonRef = useRef<HTMLButtonElement>(null);
   const [teilnehmerOpen, setTeilnehmerOpen] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);

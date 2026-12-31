@@ -152,7 +152,9 @@ async function expectJumpedTo(target: Blocker) {
   await waitFor(() => expect(rowButton(target.title)).toHaveFocus());
   await waitFor(() => expect(rowButton(target.title)).toHaveAttribute('aria-expanded', 'true'));
   const row = rowButton(target.title)!.parentElement;
-  expect(scrolled).toHaveBeenLastCalledWith(row, { block: 'center' });
+  expect(scrolled).toHaveBeenCalledWith(row, { block: 'center' }, expect.any(String));
+  // Zuletzt mit aufgeklappten Details, sonst lägen sie bei der letzten Zeile unter dem Rand.
+  expect(scrolled).toHaveBeenLastCalledWith(row, { block: 'nearest' }, 'true');
   expect(shownMonth()).toBe(monthName(new Date(target.start_at.slice(0, -1))));
   expect(pendingTarget()).toBeNull();
 }
@@ -208,7 +210,8 @@ beforeEach(() => {
   targetProbe = renderHook(() => useJumpTarget('blocker')).result;
   // jsdom kennt scrollIntoView nicht.
   Element.prototype.scrollIntoView = function (this: Element, arg?: unknown) {
-    if (this.getAttribute('role') !== 'option') scrolled(this, arg);
+    if (this.getAttribute('role') === 'option') return;
+    scrolled(this, arg, this.querySelector('button')?.getAttribute('aria-expanded'));
   };
   resetPendingDeletesForTests();
   resetSyncActivityForTests({ idle: true });

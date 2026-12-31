@@ -9,6 +9,7 @@ import { RoleBadge } from './RoleBadge';
 import { DiscardDialog } from '@/components/DiscardDialog';
 import { cn } from '@/lib/utils';
 import { showApiError } from '@/lib/errors';
+import { useKeepFocusWhileBusy } from '@/hooks/useKeepFocusWhileBusy';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { keepOpenForToast } from '@/lib/toastOutside';
 
@@ -55,6 +56,7 @@ export function MemberModal({
   const [errors, setErrors] = useState<FormErrors>({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  useKeepFocusWhileBusy(saving, open);
   const [saveError, setSaveError] = useState<string | null>(null);
 
   // Unsaved changes confirmation dialog

@@ -2,6 +2,7 @@ import {
   forwardRef,
   memo,
   useCallback,
+  useEffect,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -130,6 +131,14 @@ export const BlockerList = memo(
         return true;
       },
     }));
+
+    // Erst nach dem Aufklappen: Bei den letzten Zeilen lägen die Details sonst unter dem Rand.
+    useEffect(() => {
+      if (!revealed) return;
+      scrollContainerRef.current
+        ?.querySelector(`[data-list-blocker-id="${revealed.id}"]`)
+        ?.scrollIntoView({ block: 'nearest' });
+    }, [revealed]);
 
     const groups = useMemo(() => groupBlockersByDate(blockers), [blockers]);
 
