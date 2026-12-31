@@ -9,19 +9,21 @@ import {
   ChevronRight,
   CalendarOff,
   CalendarDays,
+  Keyboard,
 } from 'lucide-react';
 import { useSidebar } from '../../hooks/useSidebar';
 import { api } from '../../lib/api';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../ui/tooltip';
 import { cn } from '../../lib/utils';
+import { ShortcutsDialog } from './ShortcutsDialog';
 
 const navItems = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true, shortcut: 'Ctrl+1' },
-  { to: '/members', label: 'Mitglieder', icon: Users, end: false, shortcut: 'Ctrl+2' },
-  { to: '/blockers', label: 'Sperrtermine', icon: CalendarOff, end: false, shortcut: 'Ctrl+3' },
-  { to: '/events', label: 'Termine', icon: Calendar, end: false, shortcut: 'Ctrl+4' },
-  { to: '/calendar', label: 'Kalender', icon: CalendarDays, end: false, shortcut: 'Ctrl+5' },
-  { to: '/settings', label: 'Einstellungen', icon: Settings, end: false, shortcut: 'Ctrl+6' },
+  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true, shortcut: 'Strg+1' },
+  { to: '/members', label: 'Mitglieder', icon: Users, end: false, shortcut: 'Strg+2' },
+  { to: '/blockers', label: 'Sperrtermine', icon: CalendarOff, end: false, shortcut: 'Strg+3' },
+  { to: '/events', label: 'Termine', icon: Calendar, end: false, shortcut: 'Strg+4' },
+  { to: '/calendar', label: 'Kalender', icon: CalendarDays, end: false, shortcut: 'Strg+5' },
+  { to: '/settings', label: 'Einstellungen', icon: Settings, end: false, shortcut: 'Strg+6' },
 ];
 
 // `TooltipTrigger asChild` verbindet `className` als Zeichenkette. Die Klassen-Funktion
@@ -48,6 +50,7 @@ function SidebarLink({
 export default function Sidebar() {
   const { collapsed, toggle } = useSidebar();
   const [logoData, setLogoData] = useState<string | null>(null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   useEffect(() => {
     function loadLogo() {
@@ -126,8 +129,29 @@ export default function Sidebar() {
           ))}
         </nav>
 
-        {/* Collapse toggle button */}
-        <div className="shrink-0 py-3 border-t border-sidebar-border">
+        <div className="shrink-0 py-3 space-y-1 border-t border-sidebar-border">
+          {/* D-28: Übersicht der Tastenkürzel */}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={() => setShortcutsOpen(true)}
+                className={cn(
+                  'flex items-center justify-center h-8 w-8 mx-auto rounded-md',
+                  'text-sidebar-foreground/50 hover:text-sidebar-foreground',
+                  'hover:bg-sidebar-accent/10 transition-colors',
+                )}
+                aria-label="Tastenkürzel"
+              >
+                <Keyboard size={16} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="right" sideOffset={8}>
+              Tastenkürzel
+            </TooltipContent>
+          </Tooltip>
+
+          {/* Collapse toggle button */}
           <button
             onClick={toggle}
             className={cn(
@@ -142,6 +166,7 @@ export default function Sidebar() {
           </button>
         </div>
       </aside>
+      <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
     </TooltipProvider>
   );
 }

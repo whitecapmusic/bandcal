@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
 import Sidebar from '@/components/layout/Sidebar';
@@ -91,8 +91,8 @@ describe('Sidebar: Navigationseinträge', () => {
   });
 
   it.each([
-    [false, 'Ctrl+1'],
-    [true, 'Dashboard (Ctrl+1)'],
+    [false, 'Strg+1'],
+    [true, 'Dashboard (Strg+1)'],
   ])(
     'Tastaturfokus öffnet den Tooltip und verknüpft ihn (eingeklappt: %s)',
     async (collapsed, text) => {
@@ -113,6 +113,95 @@ describe('Sidebar: Navigationseinträge', () => {
     renderSidebar('/members');
 
     await user.hover(link('Termine'));
-    expect(await screen.findByRole('tooltip')).toHaveTextContent('Ctrl+4');
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Strg+4');
+  });
+});
+
+// D-28: die Übersicht aller Tastenkürzel ist über einen sichtbaren Knopf abrufbar.
+describe('Sidebar: Tastenkürzel', () => {
+  const button = () => screen.getByRole('button', { name: 'Tastenkürzel' });
+  const dialog = () => screen.getByRole('dialog', { name: 'Tastenkürzel' });
+  /** Zeilen der Übersicht als [Taste, Beschriftung]. */
+  const rows = () =>
+    Array.from(dialog().querySelectorAll('dt'), (term) => [
+      term.querySelector('kbd')?.textContent,
+      term.nextElementSibling?.textContent,
+    ]);
+
+  beforeEach(() => {
+    sidebar.collapsed = false;
+  });
+
+  it.each([false, true])(
+    'der Knopf ist per Tab erreichbar (eingeklappt: %s)',
+    async (collapsed) => {
+      sidebar.collapsed = collapsed;
+      const user = userEvent.setup();
+      renderSidebar('/members');
+
+      for (let i = 0; i <= labels.length; i += 1) await user.tab();
+      expect(button()).toHaveFocus();
+    },
+  );
+
+  it('eingeklappt zeigt der Knopf einen Tooltip', async () => {
+    sidebar.collapsed = true;
+    const user = userEvent.setup();
+    renderSidebar('/members');
+
+    await user.hover(button());
+    expect(await screen.findByRole('tooltip')).toHaveTextContent('Tastenkürzel');
+  });
+
+  it('der Klick öffnet die Übersicht mit je einer Zeile pro Kürzel', async () => {
+    const user = userEvent.setup();
+    renderSidebar('/members');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(button());
+    expect(within(dialog()).getByRole('heading', { name: 'Tastenkürzel' })).toBeInTheDocument();
+    expect(rows()).toEqual([
+      ['Strg+1', 'Dashboard'],
+      ['Strg+2', 'Mitglieder'],
+      ['Strg+3', 'Sperrtermine'],
+      ['Strg+4', 'Termine'],
+      ['Strg+5', 'Kalender'],
+      ['Strg+6', 'Einstellungen'],
+      ['Strg+N', 'Neuer Termin'],
+      ['Strg+S', 'Synchronisieren, ohne E-Mails'],
+      ['Alt+T', 'Zur Meldung springen'],
+      ['Esc', 'Dialog schließen'],
+    ]);
+  });
+
+  it('Esc schließt, der Fokus liegt wieder auf dem Knopf', async () => {
+    const user = userEvent.setup();
+    renderSidebar('/members');
+
+    await user.click(button());
+    expect(dialog()).toContainElement(document.activeElement as HTMLElement);
+    await user.keyboard('{Escape}');
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(button()).toHaveFocus());
+  });
+
+  it('jede Seite hat in der Übersicht dieselbe Nummer wie in der Seitenleiste', async () => {
+    sidebar.collapsed = true;
+    const user = userEvent.setup();
+    renderSidebar('/members');
+
+    // Erst die Tooltips lesen: hinter dem offenen Dialog sind die Links verborgen.
+    const fromSidebar: string[][] = [];
+    for (const label of labels) {
+      await user.tab();
+      expect(link(label)).toHaveFocus();
+      const tooltip = await screen.findByRole('tooltip');
+      const match = /^(.+) \((.+)\)$/.exec(tooltip.textContent ?? '');
+      fromSidebar.push([match?.[2] ?? '', match?.[1] ?? '']);
+    }
+
+    await user.click(button());
+    expect(rows().slice(0, labels.length)).toEqual(fromSidebar);
   });
 });
