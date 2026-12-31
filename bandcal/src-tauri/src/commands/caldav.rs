@@ -18366,6 +18366,8 @@ mod tests {
                     "pub async fn update_blocker(",
                     "pub async fn delete_blocker(",
                     "async fn delete_blocker_inner(",
+                    "pub async fn restore_blockers(",
+                    "async fn restore_blockers_inner(",
                 ],
             ),
         ];
