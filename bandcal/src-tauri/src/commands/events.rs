@@ -240,12 +240,27 @@ pub(crate) async fn create_event_inner(
     Ok(event_id)
 }
 
+/// Ergebnis von `update_event` (D-14).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UpdateEventOutcome {
+    /// Gespeichert; `sequence` ist der Stand nach dem Speichern.
+    Saved { sequence: i64 },
+    /// Der Termin hat sich seit dem Laden geändert, nichts wurde geschrieben.
+    Conflict { sequence: i64, status: String },
+    /// Die Zeile wurde inzwischen gelöscht.
+    Gone,
+}
+
 /// Update an existing event. Increments SEQUENCE only if at least one ICS-relevant field
 /// (title, start_at, end_at, location, description, status, all_day, recipient_ids) changed.
 /// Per RFC 5545 §3.8.7.4: SEQUENCE bumps signal "significant change" to attendees.
 /// Non-ICS field updates (manager_notes, event_type) do not bump SEQUENCE so the
 /// "Pending update since last send" badge does not falsely trigger after non-meeting edits.
 /// Never modifies uid.
+/// D-14: mit `expected_sequence` wird nur gespeichert, wenn die Zeile noch
+/// diesen Stand hat; sonst kommt `Conflict` bzw. `Gone` und nichts wird
+/// geschrieben.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn update_event(
@@ -261,7 +276,8 @@ pub async fn update_event(
     event_type: String,
     status: String,
     recipient_ids: Vec<i64>,
-) -> Result<()> {
+    expected_sequence: Option<i64>,
+) -> Result<UpdateEventOutcome> {
     update_event_inner(
         &state.db,
         id,
@@ -275,6 +291,7 @@ pub async fn update_event(
         event_type,
         status,
         recipient_ids,
+        expected_sequence,
     )
     .await
 }
@@ -294,9 +311,8 @@ pub(crate) async fn update_event_inner(
     event_type: String,
     status: String,
     recipient_ids: Vec<i64>,
-) -> Result<()> {
-    log::info!("Event aktualisiert: {}", id);
-
+    expected_sequence: Option<i64>,
+) -> Result<UpdateEventOutcome> {
     // EVT-05: Eingabepruefung VOR db.begin() -- eine abgelehnte Anfrage
     // laesst events und event_members unveraendert.
     // INT-09 / D-17: Darum ist hier kein Absage-Preflight noetig -- ein Wechsel
@@ -318,15 +334,24 @@ pub(crate) async fn update_event_inner(
     // that the UPDATE writes. Reading on &state.db before begin() left a TOCTOU
     // window where a concurrent writer (e.g. a CalDAV sync) could change the row
     // between read and write, yielding a stale diff / wrong sequence increment.
+    // D-14: die Sperre haelt einen parallelen Sync auch zwischen Vergleich und
+    // UPDATE fern.
     let mut tx = db.begin().await?;
+    sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
 
     let existing = sqlx::query(
-        "SELECT title, start_at, end_at, location, description, all_day, status \
+        "SELECT title, start_at, end_at, location, description, all_day, status, sequence \
          FROM events WHERE id = ?",
     )
     .bind(id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let Some(existing) = existing else {
+        return match expected_sequence {
+            Some(_) => Ok(UpdateEventOutcome::Gone),
+            None => Err(sqlx::Error::RowNotFound.into()),
+        };
+    };
     let old_title: String = existing.get("title");
     let old_start_at: String = existing.get("start_at");
     let old_end_at: String = existing.get("end_at");
@@ -334,6 +359,16 @@ pub(crate) async fn update_event_inner(
     let old_description: Option<String> = existing.get("description");
     let old_all_day: i64 = existing.get("all_day");
     let old_status: String = existing.get("status");
+    let old_sequence: i64 = existing.get("sequence");
+    // Vor der Statuspruefung: eine fremde Absage ist ein Konflikt, kein Fehler.
+    // `tx` faellt beim Return und wird damit verworfen.
+    if expected_sequence.is_some_and(|expected| expected != old_sequence) {
+        log::info!("Event nicht gespeichert, zwischenzeitlich geändert: {}", id);
+        return Ok(UpdateEventOutcome::Conflict {
+            sequence: old_sequence,
+            status: old_status,
+        });
+    }
     validate_event_status(&status, &event_type, Some(&old_status))?;
 
     let mut old_recipients: Vec<i64> =
@@ -394,8 +429,11 @@ pub(crate) async fn update_event_inner(
     }
 
     tx.commit().await?;
+    log::info!("Event aktualisiert: {}", id);
 
-    Ok(())
+    Ok(UpdateEventOutcome::Saved {
+        sequence: old_sequence + i64::from(ics_changed),
+    })
 }
 
 /// Update only the status of an event. Increments SEQUENCE.
@@ -1572,6 +1610,7 @@ mod tests {
                     "Gig".to_string(),
                     "CANCELLED".to_string(),
                     vec![],
+                    None,
                 )
                 .await;
                 let err = r.expect_err("corrupt dates must be rejected before any write");
@@ -1616,6 +1655,7 @@ mod tests {
                 "Gig".to_string(),
                 "CANCELLED".to_string(),
                 vec![],
+                None,
             )
             .await
             .expect("valid values must overwrite the corrupt ones");
@@ -1942,6 +1982,7 @@ mod tests {
                 "Gig".to_string(),
                 "TENTATIVE".to_string(),
                 vec![5, 5, 3, 3],
+                None,
             )
             .await
             .expect("update with duplicate recipients");
@@ -2007,6 +2048,7 @@ mod tests {
                     "Gig".to_string(),
                     "TENTATIVE".to_string(),
                     vec![],
+                    None,
                 )
                 .await;
                 assert!(r.is_err(), "{title:?}/{start}/{end} must be rejected");
@@ -2480,6 +2522,360 @@ mod tests {
             assert!(error.contains("URL-Auflösung fehlgeschlagen"), "{error}");
             assert!(!error.contains("privatpfad"), "{error}");
             assert!(!error.contains("geheimer-gig"), "{error}");
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // D-14: update_event prueft die erwartete Sequenz
+    // ---------------------------------------------------------------------
+
+    /// Stand eines Termins, wie ihn das Frontend speichert.
+    #[derive(Clone)]
+    struct D14Form {
+        title: String,
+        start_at: &'static str,
+        end_at: &'static str,
+        location: Option<&'static str>,
+        description: Option<&'static str>,
+        manager_notes: Option<&'static str>,
+        all_day: bool,
+        event_type: &'static str,
+        status: &'static str,
+        recipient_ids: Vec<i64>,
+    }
+
+    fn d14_form() -> D14Form {
+        D14Form {
+            title: "Gig".to_string(),
+            start_at: "2026-11-26T18:00:00.000Z",
+            end_at: "2026-11-26T20:00:00.000Z",
+            location: Some("Club"),
+            description: Some("Beschreibung"),
+            manager_notes: Some("Notiz"),
+            all_day: false,
+            event_type: "Gig",
+            status: "TENTATIVE",
+            recipient_ids: vec![3],
+        }
+    }
+
+    /// Termin im Stand von `d14_form()` mit Sequenz 4 und altem `updated_at`
+    /// (die Spalte hat nur Sekundenaufloesung).
+    async fn d14_seed(pool: &sqlx::SqlitePool) -> i64 {
+        evt05_seed_member(pool, 3).await;
+        evt05_seed_member(pool, 5).await;
+        let form = d14_form();
+        let id = create_event_inner(
+            pool,
+            form.title,
+            form.start_at.to_string(),
+            form.end_at.to_string(),
+            form.location.map(str::to_string),
+            form.description.map(str::to_string),
+            form.manager_notes.map(str::to_string),
+            form.all_day,
+            form.event_type.to_string(),
+            form.status.to_string(),
+            form.recipient_ids,
+        )
+        .await
+        .expect("create");
+        sqlx::query(
+            "UPDATE events SET sequence = 4, updated_at = '2000-01-01 00:00:00' WHERE id = ?",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("seed sequence");
+        id
+    }
+
+    async fn d14_update(
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        form: D14Form,
+        expected_sequence: Option<i64>,
+    ) -> Result<UpdateEventOutcome> {
+        update_event_inner(
+            pool,
+            id,
+            form.title,
+            form.start_at.to_string(),
+            form.end_at.to_string(),
+            form.location.map(str::to_string),
+            form.description.map(str::to_string),
+            form.manager_notes.map(str::to_string),
+            form.all_day,
+            form.event_type.to_string(),
+            form.status.to_string(),
+            form.recipient_ids,
+            expected_sequence,
+        )
+        .await
+    }
+
+    /// Alle Spalten der Zeile plus Teilnehmer, als vergleichbarer Text.
+    async fn d14_snapshot(pool: &sqlx::SqlitePool, id: i64) -> (String, Vec<i64>) {
+        let row: Event = sqlx::query_as("SELECT * FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("row");
+        let members: Vec<i64> = sqlx::query_scalar(
+            "SELECT member_id FROM event_members WHERE event_id = ? ORDER BY member_id",
+        )
+        .bind(id)
+        .fetch_all(pool)
+        .await
+        .expect("members");
+        (format!("{row:?}"), members)
+    }
+
+    async fn d14_sequence(pool: &sqlx::SqlitePool, id: i64) -> i64 {
+        sqlx::query_scalar("SELECT sequence FROM events WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("sequence")
+    }
+
+    #[test]
+    fn d14_matching_sequence_saves_and_bumps() {
+        let changes: [(&str, fn(&mut D14Form)); 7] = [
+            ("Titel", |f| f.title = "Neu".to_string()),
+            ("Beginn", |f| f.start_at = "2026-11-26T17:00:00.000Z"),
+            ("Ende", |f| f.end_at = "2026-11-26T21:00:00.000Z"),
+            ("Ort", |f| f.location = Some("Halle")),
+            ("Beschreibung", |f| f.description = None),
+            ("Status", |f| f.status = "CONFIRMED"),
+            ("Teilnehmer", |f| f.recipient_ids = vec![3, 5]),
+        ];
+        block_on(async {
+            for (what, change) in changes {
+                let pool = setup_pool().await;
+                let id = d14_seed(&pool).await;
+                let mut form = d14_form();
+                change(&mut form);
+
+                let outcome = d14_update(&pool, id, form, Some(4)).await.expect(what);
+
+                assert_eq!(outcome, UpdateEventOutcome::Saved { sequence: 5 }, "{what}");
+                assert_eq!(d14_sequence(&pool, id).await, 5, "{what}");
+            }
+        });
+    }
+
+    #[test]
+    fn d14_manager_notes_only_keeps_sequence() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let id = d14_seed(&pool).await;
+            let mut form = d14_form();
+            form.manager_notes = Some("Neue Notiz");
+
+            let outcome = d14_update(&pool, id, form, Some(4)).await.expect("save");
+
+            assert_eq!(outcome, UpdateEventOutcome::Saved { sequence: 4 });
+            let notes: String = sqlx::query_scalar("SELECT manager_notes FROM events WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("notes");
+            assert_eq!(notes, "Neue Notiz");
+        });
+    }
+
+    #[test]
+    fn d14_stale_sequence_conflicts_without_writing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let id = d14_seed(&pool).await;
+            let before = d14_snapshot(&pool, id).await;
+            // Weicht in jeder schreibbaren Spalte und bei den Teilnehmern ab.
+            let form = D14Form {
+                title: "Neu".to_string(),
+                start_at: "2026-12-01T00:00:00.000Z",
+                end_at: "2026-12-02T00:00:00.000Z",
+                location: Some("Halle"),
+                description: Some("Anders"),
+                manager_notes: Some("Andere Notiz"),
+                all_day: true,
+                event_type: "Sonstiges",
+                status: "CONFIRMED",
+                recipient_ids: vec![5],
+            };
+
+            let outcome = d14_update(&pool, id, form, Some(3))
+                .await
+                .expect("conflict is not an error");
+
+            assert_eq!(
+                outcome,
+                UpdateEventOutcome::Conflict {
+                    sequence: 4,
+                    status: "TENTATIVE".to_string()
+                }
+            );
+            assert_eq!(d14_snapshot(&pool, id).await, before);
+        });
+    }
+
+    /// Der Konflikt gewinnt gegen die Statuspruefung: der Nutzer erfaehrt die
+    /// Absage, statt eine Fehlermeldung zu seinem veralteten Stand zu sehen.
+    #[test]
+    fn d14_stale_and_cancelled_reports_conflict() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let id = d14_seed(&pool).await;
+            sqlx::query("UPDATE events SET status = 'CANCELLED', sequence = 5 WHERE id = ?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("foreign cancel");
+            let before = d14_snapshot(&pool, id).await;
+            let mut form = d14_form();
+            form.status = "CONFIRMED";
+
+            let outcome = d14_update(&pool, id, form, Some(4))
+                .await
+                .expect("conflict is not an error");
+
+            assert_eq!(
+                outcome,
+                UpdateEventOutcome::Conflict {
+                    sequence: 5,
+                    status: "CANCELLED".to_string()
+                }
+            );
+            assert_eq!(d14_snapshot(&pool, id).await, before);
+        });
+    }
+
+    #[test]
+    fn d14_missing_row_is_gone_only_with_expected_sequence() {
+        block_on(async {
+            let pool = setup_pool().await;
+            evt05_seed_member(&pool, 3).await;
+
+            let gone = d14_update(&pool, 999, d14_form(), Some(0))
+                .await
+                .expect("gone is not an error");
+            assert_eq!(gone, UpdateEventOutcome::Gone);
+
+            d14_update(&pool, 999, d14_form(), None)
+                .await
+                .expect_err("without a sequence a missing row stays an error");
+
+            let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_members")
+                .fetch_one(&pool)
+                .await
+                .expect("count");
+            assert_eq!(links, 0);
+        });
+    }
+
+    #[test]
+    fn d14_without_expected_sequence_saves_over_foreign_change() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let id = d14_seed(&pool).await;
+            sqlx::query("UPDATE events SET title = 'Fremd', sequence = 9 WHERE id = ?")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("foreign change");
+
+            let outcome = d14_update(&pool, id, d14_form(), None).await.expect("save");
+
+            assert_eq!(outcome, UpdateEventOutcome::Saved { sequence: 10 });
+            let title: String = sqlx::query_scalar("SELECT title FROM events WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("title");
+            assert_eq!(title, "Gig");
+        });
+    }
+
+    #[test]
+    fn d14_outcome_serializes_as_contract() {
+        let json = |o: UpdateEventOutcome| serde_json::to_value(o).expect("serialize");
+        assert_eq!(
+            json(UpdateEventOutcome::Saved { sequence: 2 }),
+            serde_json::json!({ "kind": "saved", "sequence": 2 })
+        );
+        assert_eq!(
+            json(UpdateEventOutcome::Conflict {
+                sequence: 3,
+                status: "CANCELLED".to_string()
+            }),
+            serde_json::json!({ "kind": "conflict", "sequence": 3, "status": "CANCELLED" })
+        );
+        assert_eq!(
+            json(UpdateEventOutcome::Gone),
+            serde_json::json!({ "kind": "gone" })
+        );
+    }
+
+    /// Zwei Verbindungen auf einer Datei-Datenbank: ohne die Schreibsperre vor
+    /// dem Lesen scheitert der zweite Aufruf mit "database is locked".
+    #[test]
+    fn d14_concurrent_saves_yield_one_saved_and_one_conflict() {
+        block_on(async {
+            let path = std::env::temp_dir().join(format!("bandcal-d14-{}.sqlite", Uuid::new_v4()));
+            let pool = SqlitePoolOptions::new()
+                .max_connections(2)
+                .connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new()
+                        .filename(&path)
+                        .create_if_missing(true)
+                        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal),
+                )
+                .await
+                .expect("file sqlite");
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("migrations");
+            let id = d14_seed(&pool).await;
+            // Beide Verbindungen vorab oeffnen, sonst laeuft der erste Aufruf
+            // durch, waehrend der zweite noch verbindet.
+            {
+                let _first = pool.acquire().await.expect("first connection");
+                let _second = pool.acquire().await.expect("second connection");
+            }
+
+            for round in 0..20 {
+                let seq = d14_sequence(&pool, id).await;
+                let mut first = d14_form();
+                first.title = format!("A{round}");
+                let mut second = d14_form();
+                second.title = format!("B{round}");
+
+                let (a, b) = futures::future::join(
+                    d14_update(&pool, id, first, Some(seq)),
+                    d14_update(&pool, id, second, Some(seq)),
+                )
+                .await;
+
+                let outcomes = [a.expect("first call"), b.expect("second call")];
+                let saved = UpdateEventOutcome::Saved { sequence: seq + 1 };
+                let conflict = UpdateEventOutcome::Conflict {
+                    sequence: seq + 1,
+                    status: "TENTATIVE".to_string(),
+                };
+                assert!(
+                    outcomes.contains(&saved) && outcomes.contains(&conflict),
+                    "round {round}: {outcomes:?}"
+                );
+            }
+
+            pool.close().await;
+            for suffix in ["", "-wal", "-shm"] {
+                let mut file = path.clone().into_os_string();
+                file.push(suffix);
+                let _ = std::fs::remove_file(file);
+            }
         });
     }
 }

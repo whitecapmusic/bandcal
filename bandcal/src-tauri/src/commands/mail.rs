@@ -4435,23 +4435,23 @@ mod tests {
                 let change = self.change.lock().unwrap().take();
                 let saved = match change {
                     None => Ok(()),
-                    Some(MidSend::NewLocation) => {
-                        crate::commands::events::update_event_inner(
-                            &self.pool,
-                            1,
-                            "Testevent".to_string(),
-                            "2026-08-01T18:00:00.000Z".to_string(),
-                            "2026-08-01T20:00:00.000Z".to_string(),
-                            Some("Halle 7".to_string()),
-                            None,
-                            None,
-                            false,
-                            "Gig".to_string(),
-                            "CONFIRMED".to_string(),
-                            vec![1, 2, 3, 4],
-                        )
-                        .await
-                    }
+                    Some(MidSend::NewLocation) => crate::commands::events::update_event_inner(
+                        &self.pool,
+                        1,
+                        "Testevent".to_string(),
+                        "2026-08-01T18:00:00.000Z".to_string(),
+                        "2026-08-01T20:00:00.000Z".to_string(),
+                        Some("Halle 7".to_string()),
+                        None,
+                        None,
+                        false,
+                        "Gig".to_string(),
+                        "CONFIRMED".to_string(),
+                        vec![1, 2, 3, 4],
+                        None,
+                    )
+                    .await
+                    .map(|_| ()),
                     Some(MidSend::RenameBert) => {
                         crate::commands::members::update_member_inner(
                             &self.pool,
