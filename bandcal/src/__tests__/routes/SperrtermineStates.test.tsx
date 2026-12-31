@@ -240,17 +240,97 @@ describe('Zustände der Sperrtermine-Seite', () => {
     expect(filteredText()).toBeNull();
   });
 
-  it('Laden nach dem Zurücksetzen scheitert: kein Knopf ohne Wirkung', async () => {
+  const headerButton = () => screen.getByRole('button', { name: 'Blocker hinzufügen' });
+
+  /** Der Ladefehler steht statt der Liste, ein gelungenes Laden bringt sie zurück. */
+  async function expectErrorThenRecover(user: ReturnType<typeof userEvent.setup>, row: string) {
+    expect(await screen.findByRole('alert')).toHaveTextContent(errorText);
+    expect(filteredText()).toBeNull();
+    expect(resetButton()).toBeNull();
+    // Die Mitgliederauswahl mit dem Fokus ist weg.
+    await waitFor(() => expect(document.activeElement).toBe(headerButton()));
+
+    backend.fail = false;
+    await user.click(screen.getByRole('button', { name: 'Erneut versuchen' }));
+
+    expect(await screen.findByText(row)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).toBeNull();
+  }
+
+  it('Filterwechsel mit Ladefehler bei leerer Liste: Ladefehler statt „nichts gefunden“', async () => {
+    backend.blockers = [BEN];
+    const { user } = renderPage();
+    await screen.findByText('Urlaub');
+    await user.selectOptions(memberSelect(), '1');
+    await waitFor(() => expect(filteredText()).toBeInTheDocument());
+
+    backend.fail = true;
+    await user.selectOptions(memberSelect(), '2');
+
+    await expectErrorThenRecover(user, 'Urlaub');
+  });
+
+  it('Zurücksetzen mit Ladefehler: Ladefehler, danach gelingt das Laden', async () => {
     backend.blockers = [BEN_PAST];
     const { user } = renderPage();
     await waitFor(() => expect(filteredText()).toBeInTheDocument());
 
     backend.fail = true;
     await user.click(screen.getByRole('button', { name: 'Filter zurücksetzen' }));
+
+    await expectErrorThenRecover(user, 'Messe');
+  });
+
+  it('gelingt das Laden ohne Treffer, weicht der Ladefehler dem gefilterten Zustand', async () => {
+    backend.blockers = [BEN];
+    const { user } = renderPage();
+    await screen.findByText('Urlaub');
+    await user.selectOptions(memberSelect(), '1');
+    await waitFor(() => expect(filteredText()).toBeInTheDocument());
+
+    backend.fail = true;
+    await user.click(screen.getByRole('button', { name: 'Vergangene ein' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(errorText);
+
+    backend.fail = false;
+    await user.click(screen.getByRole('button', { name: 'Erneut versuchen' }));
+
+    await waitFor(() => expect(filteredText()).toBeInTheDocument());
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('Ladefehler schließt das Popup, dessen Balken mit dem Kalender verschwindet', async () => {
+    backend.blockers = [BEN_PAST];
+    const { user, sync } = renderPage();
+    await user.click(await screen.findByTitle('Messe'));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+
+    backend.fail = true;
+    await sync();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(errorText);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('die Matrix behält ihre Zeilen, der Kalender mit leerer Liste zeigt den Ladefehler', async () => {
+    backend.blockers = [BEN];
+    const { user, sync } = renderPage();
+    await screen.findByText('Urlaub');
+    await user.selectOptions(memberSelect(), '1');
+    await waitFor(() => expect(filteredText()).toBeInTheDocument());
+    await user.click(screen.getByRole('button', { name: 'Matrix' }));
+
+    backend.fail = true;
+    await sync();
     await waitFor(() => expect(toast.error).toHaveBeenCalled());
 
-    expect(filteredText()).toBeInTheDocument();
-    expect(resetButton()).toBeNull();
+    expect(screen.getAllByTitle('Urlaub')).toHaveLength(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: 'Kalender' }));
+
+    expect(screen.getByRole('alert')).toHaveTextContent(errorText);
+    expect(filteredText()).toBeNull();
   });
 
   it('Neuladen scheitert: nach leerem Stand der Ladefehler, nach gefülltem bleibt der Kalender', async () => {

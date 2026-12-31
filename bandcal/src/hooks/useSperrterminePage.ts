@@ -7,6 +7,7 @@ import type { BlockerClickOptions } from '@/components/blockers/AvailabilityMatr
 import { showApiError } from '@/lib/errors';
 import { loadErrorId } from '@/lib/loadErrorId';
 import { useEventHidden } from '@/lib/pendingDeletes';
+import { reloadKeepingFocus } from '@/hooks/useReloadAfterSync';
 import { offerBlockerUndo } from '@/lib/blockerUndo';
 
 export type ViewMode = 'calendar' | 'matrix';
@@ -21,7 +22,7 @@ export interface UseSperrterminePageReturn {
   members: Member[];
   /** Noch kein Ladevorgang abgeschlossen. */
   loading: boolean;
-  /** Der letzte Versuch ist gescheitert und es steht kein Sperrtermin da. */
+  /** Der letzte Versuch ist gescheitert und die Ansicht hätte keinen Sperrtermin zu zeigen. */
   loadFailed: boolean;
 
   // View mode
@@ -128,9 +129,6 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const [loadFailed, setLoadFailed] = useState(false);
   // Nur der erste Erfolg macht alle aktiven Mitglieder in der Legende sichtbar.
   const hasLoadedRef = useRef(false);
-  // D-22, D-38: War der gezeigte Bestand leer, darf ein gescheitertes Neuladen nicht
-  // wie „alle sind frei“ aussehen.
-  const loadedCountRef = useRef(0);
 
   // View mode toggle
   const [viewMode, setViewMode] = useState<ViewMode>('calendar');
@@ -214,7 +212,6 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
       const firstLoad = !hasLoadedRef.current;
       hasLoadedRef.current = true;
-      loadedCountRef.current = allBlockerList.length;
       setLoadFailed(false);
       setBlockers(blockerList);
       setAllBlockers(allBlockerList);
@@ -240,7 +237,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       });
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
-      if (loadedCountRef.current === 0) setLoadFailed(true);
+      setLoadFailed(true);
       showApiError(err, 'Sperrtermine konnten nicht geladen werden', { id: loadErrorId(err) });
     } finally {
       if (myGen === loadGenRef.current) {
@@ -249,8 +246,9 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     }
   }, [memberFilter, includePast]);
 
+  // Scheitert ein Filterwechsel, kann der Ladefehler die Auswahl mit dem Fokus ersetzen.
   useEffect(() => {
-    void loadData();
+    void reloadKeepingFocus(loadData, () => newBlockerButtonRef.current);
   }, [loadData]);
 
   useEffect(() => {
@@ -388,6 +386,15 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setPopupAnchor(null);
   }, []);
 
+  // D-22, D-38: Nach einem gescheiterten Laden darf „keine Zeile“ nicht wie „alle sind frei“
+  // aussehen. Vorhandene Zeilen bleiben stehen; die Matrix zeigt den ungefilterten Bestand.
+  const showLoadError = loadFailed && (viewMode === 'matrix' ? allBlockers : blockers).length === 0;
+
+  // Der Fehler ersetzt den Kalender, ein Popup verlöre seinen Balken.
+  useEffect(() => {
+    if (showLoadError) closePopup();
+  }, [showLoadError, closePopup]);
+
   const handlePopupEdit = useCallback(
     (blocker: Blocker) => {
       closePopup();
@@ -513,7 +520,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     bandEvents: visibleBandEvents,
     members,
     loading,
-    loadFailed,
+    loadFailed: showLoadError,
 
     viewMode,
     setViewMode,

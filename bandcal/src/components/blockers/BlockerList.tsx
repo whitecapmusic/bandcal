@@ -153,9 +153,6 @@ export const BlockerList = memo(
 
     const activeMembers = members.filter((m) => m.active === 1);
 
-    // Ohne wirksamen Filter hätte „Filter zurücksetzen“ nichts zu tun.
-    const isFiltered = memberFilter !== null || !includePast;
-
     function resetFilters() {
       // Vor dem Umschalten: Der Knopf verschwindet und nähme den Fokus mit.
       memberSelectRef.current?.focus();
@@ -232,19 +229,13 @@ export const BlockerList = memo(
         {/* Scrollable list */}
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
           {groups.length === 0 ? (
-            isFiltered ? (
-              <div className="flex h-full px-4">
-                <EmptyState
-                  title="Keine Sperrtermine gefunden."
-                  actionLabel="Filter zurücksetzen"
-                  onAction={resetFilters}
-                />
-              </div>
-            ) : (
-              <div className="flex items-center justify-center h-full text-sm text-muted-foreground p-4 text-center">
-                Keine Sperrtermine gefunden.
-              </div>
-            )
+            <div className="flex h-full px-4">
+              <EmptyState
+                title="Keine Sperrtermine gefunden."
+                actionLabel="Filter zurücksetzen"
+                onAction={resetFilters}
+              />
+            </div>
           ) : (
             groups.map(({ dateKey, dateLabel, blockers: dayBlockers }) => (
               <div key={dateKey}>
