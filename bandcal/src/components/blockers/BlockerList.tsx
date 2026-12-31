@@ -18,6 +18,8 @@ import { seriesScopeDescription } from './seriesScopeDescription';
 import { cn } from '@/lib/utils';
 import { offerBlockerUndo } from '@/lib/blockerUndo';
 import { UNDO_MS } from '@/lib/pendingDeletes';
+import { EmptyState } from '@/components/EmptyState';
+import { LoadError } from '@/components/LoadError';
 
 export interface BlockerListHandle {
   scrollToDate: (date: Date) => void;
@@ -33,6 +35,8 @@ interface BlockerListProps {
   onIncludePastChange: (value: boolean) => void;
   onEdit: (blocker: Blocker) => void;
   onDeleted?: () => void;
+  /** Gesetzt, wenn das letzte Laden gescheitert ist. */
+  onRetryLoad?: () => void;
 }
 
 type GroupedBlockers = Array<{ dateKey: string; dateLabel: string; blockers: Blocker[] }>;
@@ -85,10 +89,12 @@ export const BlockerList = memo(
       onIncludePastChange,
       onEdit,
       onDeleted,
+      onRetryLoad,
     },
     ref,
   ) {
     const scrollContainerRef = useRef<HTMLDivElement>(null);
+    const memberSelectRef = useRef<HTMLSelectElement>(null);
 
     // Delete confirmation state
     const [deleteTarget, setDeleteTarget] = useState<Blocker | null>(null);
@@ -150,6 +156,15 @@ export const BlockerList = memo(
     }
 
     const activeMembers = members.filter((m) => m.active === 1);
+    // D-22: Nach einem gescheiterten Laden ist „keine Zeile“ nicht bekannt, auch nicht als Zahl.
+    const retryEmptyList = blockers.length === 0 ? onRetryLoad : undefined;
+
+    function resetFilters() {
+      // Vor dem Umschalten: Der Knopf verschwindet und nähme den Fokus mit.
+      memberSelectRef.current?.focus();
+      onMemberFilterChange(null);
+      onIncludePastChange(true);
+    }
 
     // D-02: bei zwei oder mehr Lösch-Optionen (Serie) stehen die Buttons untereinander,
     // Reihenfolge nach wachsendem Umfang, Abbrechen zuletzt (Radix fokussiert Cancel trotzdem).
@@ -181,6 +196,7 @@ export const BlockerList = memo(
         <div className="flex items-center gap-2 px-3 py-2 border-b border-border shrink-0 flex-wrap">
           {/* Member filter dropdown */}
           <select
+            ref={memberSelectRef}
             value={memberFilter ?? ''}
             onChange={(e) => {
               const v = e.target.value;
@@ -211,16 +227,29 @@ export const BlockerList = memo(
           </button>
 
           {/* Count badge */}
-          <span className="ml-auto text-xs text-muted-foreground">
-            {blockers.length} {blockers.length === 1 ? 'Eintrag' : 'Einträge'}
-          </span>
+          {!retryEmptyList && (
+            <span className="ml-auto text-xs text-muted-foreground">
+              {blockers.length} {blockers.length === 1 ? 'Eintrag' : 'Einträge'}
+            </span>
+          )}
         </div>
 
         {/* Scrollable list */}
         <div ref={scrollContainerRef} className="flex-1 overflow-y-auto">
-          {groups.length === 0 ? (
-            <div className="flex items-center justify-center h-full text-sm text-muted-foreground p-4 text-center">
-              Keine Sperrtermine gefunden.
+          {retryEmptyList ? (
+            <div className="flex h-full px-4 text-center">
+              <LoadError
+                message="Sperrtermine konnten nicht geladen werden."
+                onRetry={retryEmptyList}
+              />
+            </div>
+          ) : groups.length === 0 ? (
+            <div className="flex h-full px-4">
+              <EmptyState
+                title="Keine Sperrtermine gefunden."
+                actionLabel="Filter zurücksetzen"
+                onAction={resetFilters}
+              />
             </div>
           ) : (
             groups.map(({ dateKey, dateLabel, blockers: dayBlockers }) => (

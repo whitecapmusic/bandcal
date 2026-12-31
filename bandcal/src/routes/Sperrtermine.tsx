@@ -10,14 +10,16 @@ import { BlockerList } from '@/components/blockers/BlockerList';
 import { BlockerModal } from '@/components/blockers/BlockerModal';
 import { BlockerDetailPopup } from '@/components/blockers/BlockerDetailPopup';
 import { AvailabilityMatrix } from '@/components/blockers/AvailabilityMatrix';
+import { ListSkeleton } from '@/components/ListSkeleton';
 import { cn } from '@/lib/utils';
 import { useSperrterminePage } from '@/hooks/useSperrterminePage';
 
 export default function Sperrtermine() {
   const page = useSperrterminePage();
   // PERF-04: stabile Identitaet, damit memo(BlockerList) beim Monatswechsel nicht neu rendert.
-  const { loadData } = page;
+  const { loadData, handleRetryLoad } = page;
   const handleListDeleted = useCallback(() => void loadData(), [loadData]);
+  const handleListRetry = useCallback(() => void handleRetryLoad(), [handleRetryLoad]);
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -68,7 +70,7 @@ export default function Sperrtermine() {
         </button>
       </div>
 
-      {/* Load error and empty state */}
+      {/* Load error, first load and empty state */}
       {page.loadFailed ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground">
           <p role="alert" className="text-base">
@@ -83,6 +85,10 @@ export default function Sperrtermine() {
             Erneut versuchen
           </button>
         </div>
+      ) : page.loading ? (
+        <div className="flex-1 overflow-hidden p-6">
+          <ListSkeleton label="Sperrtermine werden geladen" />
+        </div>
       ) : page.isEmpty ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-4 text-muted-foreground">
           <p className="text-base">
@@ -95,6 +101,14 @@ export default function Sperrtermine() {
           >
             <RefreshCw size={16} />
             Feeds synchen
+          </button>
+          <button
+            type="button"
+            onClick={page.handleNewBlocker}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md border border-border text-foreground text-sm font-medium hover:bg-muted transition-colors"
+          >
+            <Plus size={16} />
+            Sperrtermin anlegen
           </button>
         </div>
       ) : page.viewMode === 'calendar' ? (
@@ -146,6 +160,7 @@ export default function Sperrtermine() {
               onIncludePastChange={page.setIncludePast}
               onEdit={page.handleListEdit}
               onDeleted={handleListDeleted}
+              onRetryLoad={page.lastLoadFailed ? handleListRetry : undefined}
             />
           </ResizablePanel>
         </ResizablePanelGroup>

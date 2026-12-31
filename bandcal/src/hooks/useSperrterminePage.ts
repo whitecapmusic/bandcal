@@ -5,6 +5,9 @@ import { useSyncState } from '@/hooks/useSyncState';
 import type { BlockerListHandle } from '@/components/blockers/BlockerList';
 import type { BlockerClickOptions } from '@/components/blockers/AvailabilityMatrix';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
+import { useEventHidden } from '@/lib/pendingDeletes';
+import { reloadKeepingFocus } from '@/hooks/useReloadAfterSync';
 import { offerBlockerUndo } from '@/lib/blockerUndo';
 
 export type ViewMode = 'calendar' | 'matrix';
@@ -17,9 +20,12 @@ export interface UseSperrterminePageReturn {
   allBlockers: Blocker[];
   bandEvents: BandEvent[];
   members: Member[];
+  /** Noch kein Ladevorgang abgeschlossen. */
   loading: boolean;
-  /** Noch nie geladen und der letzte Versuch ist gescheitert. */
+  /** Der letzte Versuch ist gescheitert und es steht gar kein Sperrtermin da. */
   loadFailed: boolean;
+  /** Der letzte Versuch ist gescheitert, auch wenn ein früherer Bestand stehen bleibt. */
+  lastLoadFailed: boolean;
 
   // View mode
   viewMode: ViewMode;
@@ -123,7 +129,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
-  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
+  // Nur der erste Erfolg macht alle aktiven Mitglieder in der Legende sichtbar.
   const hasLoadedRef = useRef(false);
 
   // View mode toggle
@@ -233,8 +239,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
       });
     } catch (err) {
       if (myGen !== loadGenRef.current) return;
-      if (!hasLoadedRef.current) setLoadFailed(true);
-      showApiError(err, 'Sperrtermine konnten nicht geladen werden');
+      setLoadFailed(true);
+      showApiError(err, 'Sperrtermine konnten nicht geladen werden', { id: loadErrorId(err) });
     } finally {
       if (myGen === loadGenRef.current) {
         setLoading(false);
@@ -289,10 +295,11 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   }, [isSyncing, loadData]);
 
   // Bei Erfolg verschwindet der Knopf, den der Fokus trug.
-  async function handleRetryLoad() {
-    await loadData();
-    restoreLostFocus();
-  }
+  // Stabil, damit memo(BlockerList) auch mit Ladefehler greift.
+  const handleRetryLoad = useCallback(
+    () => reloadKeepingFocus(loadData, () => newBlockerButtonRef.current),
+    [loadData],
+  );
 
   function handleToggleMember(memberId: number) {
     setVisibleMembers((prev) => {
@@ -454,6 +461,14 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     setCurrentMonth(new Date());
   }
 
+  // D-07: Zum Löschen vorgemerkte Termine fehlen im Kalender; `bandEvents` selbst bleibt
+  // unverändert, damit „Rückgängig“ ohne Neuladen auskommt.
+  const isEventHidden = useEventHidden();
+  const visibleBandEvents = useMemo(
+    () => bandEvents.filter((e) => !isEventHidden(e)),
+    [bandEvents, isEventHidden],
+  );
+
   // Derived values
   const activeMembers = useMemo(() => members.filter((m) => m.active === 1), [members]);
 
@@ -495,10 +510,12 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   return {
     blockers,
     allBlockers,
-    bandEvents,
+    bandEvents: visibleBandEvents,
     members,
     loading,
-    loadFailed,
+    // D-22, D-38: Die ganze Seite nur, wenn weder Kalender noch Liste etwas haben.
+    loadFailed: loadFailed && allBlockers.length === 0,
+    lastLoadFailed: loadFailed,
 
     viewMode,
     setViewMode,
