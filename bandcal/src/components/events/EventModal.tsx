@@ -6,6 +6,7 @@ import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
 import { RecipientPicker } from './RecipientPicker';
 import { EventModalDialogs } from './EventModalDialogs';
+import { EventConflictDialog } from './EventConflictDialog';
 import { DiscardDialog } from '@/components/DiscardDialog';
 import { keepOpenForToast } from '@/lib/toastOutside';
 import { cn } from '@/lib/utils';
@@ -387,6 +388,17 @@ export function EventModal(props: EventModalProps) {
         />
       )}
 
+      {open && (
+        <EventConflictDialog
+          open={form.conflict !== null}
+          cancelled={form.conflict?.status === 'CANCELLED'}
+          loading={form.loadingFresh}
+          onDismiss={form.dismissConflict}
+          onLoad={() => void form.handleLoadFresh()}
+          onKeep={() => void form.handleKeepMine()}
+        />
+      )}
+
       <EventModalDialogs
         isEdit={form.isEdit}
         event={form.event}
@@ -397,13 +409,10 @@ export function EventModal(props: EventModalProps) {
         hasBeenSent={form.deleteIsCancelAndDelete}
         sendDialogOpen={form.sendDialogOpen}
         onSendDialogOpenChange={form.setSendDialogOpen}
-        onSent={() => {
-          form.setSendDialogOpen(false);
-          form.onSaved();
-        }}
+        onSent={form.handleSent}
         cancelDialogOpen={form.cancelDialogOpen}
         onCancelDialogOpenChange={form.setCancelDialogOpen}
-        sendStatus={form.sendStatus}
+        sendStatus={form.knownSendStatus}
         eventMemberIds={form.recipientsLoaded ? form.originalRecipientIds : undefined}
         onCancelled={() => {
           form.setCancelDialogOpen(false);

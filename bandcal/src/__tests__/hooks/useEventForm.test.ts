@@ -81,7 +81,7 @@ describe('useEventForm', () => {
     vi.clearAllMocks();
     resetPendingDeletesForTests();
     resetSyncActivityForTests();
-    mockUpdateEvent.mockResolvedValue(undefined);
+    mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1 });
     mockCreateEvent.mockResolvedValue(99);
     mockCreateEventFromIcloud.mockResolvedValue(99);
     mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
@@ -1116,5 +1116,131 @@ describe('useEventForm', () => {
       });
       expect(result.current.accentColor).toBe(EVENT_TYPE_COLORS['Gig']);
     });
+  });
+
+  describe('erwartete Sequenz (D-14)', () => {
+    const EVENT = { ...mockEvent, sequence: 3 };
+
+    async function renderEdit() {
+      const params = makeParams({ event: EVENT, eventMemberIds: [1] });
+      const view = renderHook(() => useEventForm(params));
+      await waitFor(() => expect(view.result.current.title).toBe('Bandprobe'));
+      act(() => view.result.current.setTitle('Neuer Titel'));
+      return { ...view, params };
+    }
+
+    const save = (form: { current: ReturnType<typeof useEventForm> }) =>
+      act(() => form.current.handleSave());
+
+    it('das erste Speichern schickt die Sequenz und den Status der Prop', async () => {
+      const { result } = await renderEdit();
+
+      await save(result);
+
+      expect(mockUpdateEvent.mock.lastCall?.[9]).toBe(EVENT.status);
+      expect(mockUpdateEvent.mock.lastCall?.[11]).toBe(3);
+    });
+
+    it('conflict: nichts gilt als gespeichert, der Hook hält den Konflikt', async () => {
+      mockUpdateEvent.mockResolvedValue({ kind: 'conflict', sequence: 7, status: 'CONFIRMED' });
+      const { result, params } = await renderEdit();
+
+      await save(result);
+
+      expect(result.current.conflict).toMatchObject({ sequence: 7, status: 'CONFIRMED' });
+      expect(result.current.saveError).toBeNull();
+      expect(params.onSaved).not.toHaveBeenCalled();
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockToastSuccess).not.toHaveBeenCalled();
+    });
+
+    it('gone: Hinweis im Dialog, Eingaben bleiben, die Liste lädt neu', async () => {
+      mockUpdateEvent.mockResolvedValue({ kind: 'gone' });
+      const { result, params } = await renderEdit();
+
+      await save(result);
+
+      expect(result.current.saveError).toBe(
+        'Der Termin wurde inzwischen gelöscht. Deine Eingaben sind noch da, sie lassen sich hier aber nicht mehr speichern.',
+      );
+      expect(result.current.title).toBe('Neuer Titel');
+      expect(params.onSaved).toHaveBeenCalledOnce();
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockToastSuccess).not.toHaveBeenCalled();
+    });
+  });
+});
+
+// Die Meldung „Erneut senden“ hält das `onSent` des Termins fest, aus dem gesendet wurde.
+describe('useEventForm: Versandstand nach einem Terminwechsel', () => {
+  const OTHER = { ...mockEvent, id: 2, uid: 'anderer', title: 'Anderer Termin' };
+  const SENT: EventSendStatus = {
+    ...NEVER_INVITED,
+    last_sent_at: '2026-01-01T10:00:00.000Z',
+    has_sent_request: true,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetEventSendStatus.mockReset();
+    mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
+  });
+
+  async function renderA() {
+    const params = makeParams({ event: mockEvent, eventMemberIds: [1] });
+    const view = renderHook((p: UseEventFormParams) => useEventForm(p), { initialProps: params });
+    await waitFor(() => expect(view.result.current.sendStatus).toEqual(NEVER_INVITED));
+    return { ...view, params };
+  }
+
+  it('ein später Aufruf für A fragt nicht ab und lässt B unberührt', async () => {
+    const { result, rerender, params } = await renderA();
+    const sentForA = result.current.handleSent;
+    rerender({ ...params, open: false });
+    rerender({ ...params, event: OTHER });
+    await waitFor(() => expect(result.current.title).toBe('Anderer Termin'));
+    await waitFor(() => expect(result.current.sendStatus).toEqual(NEVER_INVITED));
+    act(() => result.current.setSendDialogOpen(true));
+    mockGetEventSendStatus.mockClear();
+    mockGetEventSendStatus.mockResolvedValue(SENT);
+
+    await act(async () => {
+      sentForA();
+      await Promise.resolve();
+    });
+
+    expect(mockGetEventSendStatus).not.toHaveBeenCalled();
+    expect(result.current.sendStatus).toEqual(NEVER_INVITED);
+    expect(result.current.sendDialogOpen).toBe(true);
+  });
+
+  it('eine Antwort für A, die erst bei B eintrifft, wird verworfen', async () => {
+    const { result, rerender, params } = await renderA();
+    let answer!: (s: EventSendStatus) => void;
+    mockGetEventSendStatus.mockReturnValueOnce(new Promise((r) => (answer = r)));
+    act(() => result.current.handleSent());
+    // B liest seine Teilnehmer noch: Bis dahin hat sein Öffnen nichts Neues abgefragt.
+    mockGetEventMembers.mockReturnValueOnce(new Promise(() => undefined));
+    rerender({ ...params, event: OTHER, eventMemberIds: undefined });
+    await waitFor(() => expect(result.current.title).toBe('Anderer Termin'));
+
+    await act(async () => {
+      answer(SENT);
+      await Promise.resolve();
+    });
+
+    expect(result.current.sendStatus).not.toEqual(SENT);
+  });
+
+  it('beim offenen Termin wird der Stand übernommen', async () => {
+    const { result } = await renderA();
+    mockGetEventSendStatus.mockResolvedValue(SENT);
+
+    await act(async () => {
+      result.current.handleSent();
+      await Promise.resolve();
+    });
+
+    expect(result.current.sendStatus).toEqual(SENT);
   });
 });
