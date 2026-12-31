@@ -47,6 +47,8 @@ export interface FlushResult {
 interface FlushOutcome {
   failed: number;
   unreadable: Marker[];
+  /** Bewertung für 'abort', einmal je Durchgang: erste Ablehnung wegen `unreadable`. */
+  firstRefusal?: boolean;
 }
 
 interface PendingDelete {
@@ -358,12 +360,23 @@ export async function flushPendingDeletes(): Promise<FlushResult> {
   return { failed, unreadable: unreadable.length };
 }
 
+/** Alle 'abort'-Aufrufe an demselben Durchgang bekommen dieselbe Antwort. */
+function isFirstRefusal(outcome: FlushOutcome): boolean {
+  if (outcome.firstRefusal === undefined) {
+    outcome.firstRefusal = outcome.unreadable.some((m) => !refused.has(m));
+    outcome.unreadable.forEach((m) => refused.add(m));
+  }
+  return outcome.firstRefusal;
+}
+
 /**
  * Führt eine Datenbank-Aktion erst nach den ausstehenden Löschungen aus (D-36).
  * Mit 'abort' unterbleibt sie, wenn eine davon scheitert. Ließ sich ein Merker
  * nicht prüfen, verwirft ihn der nächste Versuch und läuft: Sonst ließe sich eine
  * beschädigte Datenbank nie durch eine Sicherung ersetzen, und ein behaltener
- * Merker könnte danach einen Termin aus der Sicherung löschen.
+ * Merker könnte danach einen Termin aus der Sicherung löschen. Als nächster
+ * Versuch zählt nur ein Aufruf, der nach der Ablehnung beginnt, nicht einer, der
+ * denselben Durchgang teilt.
  */
 export async function runAfterPendingDeletes<T>(
   onFailure: 'abort' | 'proceed',
@@ -371,10 +384,10 @@ export async function runAfterPendingDeletes<T>(
 ): Promise<T> {
   const release = beginBackendWork();
   try {
-    const { failed, unreadable } = await sharedFlush();
+    const outcome = await sharedFlush();
     if (onFailure === 'abort') {
-      const firstTime = unreadable.some((m) => !refused.has(m));
-      unreadable.forEach((m) => refused.add(m));
+      const { failed, unreadable } = outcome;
+      const firstTime = isFirstRefusal(outcome);
       // Abgelehnt wird mit dem reinen Text, so wie es auch Tauri-Befehle tun.
       // eslint-disable-next-line @typescript-eslint/only-throw-error
       if (failed > 0 || firstTime) throw PENDING_DELETE_ABORTED;
