@@ -21,6 +21,7 @@ vi.mock('sonner', () => ({
 // Spy on api.createBlocker so recurrence-validation tests can assert it is NOT called
 // when the pre-save guard aborts the save (FE-H04 / FE-H05).
 const mockCreateBlocker = vi.fn();
+const mockUpdateBlocker = vi.fn();
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
   return {
@@ -28,6 +29,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     api: {
       ...original.api,
       createBlocker: (...args: unknown[]) => mockCreateBlocker(...args) as Promise<unknown>,
+      updateBlocker: (...args: unknown[]) => mockUpdateBlocker(...args) as Promise<unknown>,
     },
   };
 });
@@ -47,13 +49,15 @@ function makeParams(overrides: Partial<UseBlockerFormParams> = {}): UseBlockerFo
   };
 }
 
-describe('useBlockerForm', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockCreateBlocker.mockReset();
-    mockCreateBlocker.mockResolvedValue({ totalInserted: 1, truncated: false });
-  });
+beforeEach(() => {
+  vi.clearAllMocks();
+  mockCreateBlocker.mockReset();
+  mockCreateBlocker.mockResolvedValue({ totalInserted: 1, truncated: false });
+  mockUpdateBlocker.mockReset();
+  mockUpdateBlocker.mockResolvedValue(undefined);
+});
 
+describe('useBlockerForm', () => {
   describe('create mode', () => {
     it('should initialize with default values when open=true', async () => {
       // Arrange & Act
@@ -321,6 +325,7 @@ describe('useBlockerForm', () => {
 
       expect(mockCreateBlocker).toHaveBeenCalledTimes(1);
       expect(mockToast.warning).toHaveBeenCalledWith('Serie auf 365 Termine begrenzt');
+      expect(mockToast.success).not.toHaveBeenCalled();
     });
   });
 
@@ -406,5 +411,204 @@ describe('useBlockerForm', () => {
       // Assert
       expect(result.current.selectedMemberIds).toEqual([]);
     });
+  });
+});
+
+describe('useBlockerForm: Vergleichsstand (D-11, D-12)', () => {
+  const initialDate = new Date(2026, 5, 10);
+  const otherDay = new Date(2026, 5, 12);
+  const timed = {
+    ...mockBlocker,
+    all_day: 0,
+    start_at: '2026-04-01T10:00:00.000Z',
+    end_at: '2026-04-01T12:00:00.000Z',
+  };
+
+  const variants: [string, () => UseBlockerFormParams][] = [
+    ['neu', () => makeParams({ initialDate })],
+    ['neu ohne Datum', () => makeParams()],
+    ['neu mit Mitglied', () => makeParams({ initialDate, prefilledMemberId: 1 })],
+    ['bearbeiten', () => makeParams({ editBlocker: timed })],
+  ];
+
+  function renderForm(params: UseBlockerFormParams) {
+    return renderHook((p: UseBlockerFormParams) => useBlockerForm(p), { initialProps: params });
+  }
+
+  type Form = ReturnType<typeof useBlockerForm>;
+
+  const fields: [string, (f: Form) => () => void, (f: Form) => void][] = [
+    ['Titel', (f) => () => f.setTitle(f.title), (f) => f.setTitle('Anders')],
+    ['Notiz', (f) => () => f.setNote(f.note), (f) => f.setNote('Anders')],
+    [
+      'Manager-Notizen',
+      (f) => () => f.setManagerNotes(f.managerNotes),
+      (f) => f.setManagerNotes('Anders'),
+    ],
+    ['Ganztägig', (f) => () => f.setAllDay(f.allDay), (f) => f.setAllDay(!f.allDay)],
+    ['Startdatum', (f) => () => f.setStartDate(f.startDate), (f) => f.setStartDate(otherDay)],
+    ['Enddatum', (f) => () => f.setEndDate(f.endDate), (f) => f.setEndDate(otherDay)],
+    ['Startzeit', (f) => () => f.setStartTime(f.startTime), (f) => f.setStartTime('07:15')],
+    ['Endzeit', (f) => () => f.setEndTime(f.endTime), (f) => f.setEndTime('22:45')],
+    [
+      'Mitglieder',
+      (f) => () => f.setSelectedMemberIds(f.selectedMemberIds),
+      (f) => f.toggleMember(2),
+    ],
+  ];
+
+  describe.each(variants)('%s', (_name, params) => {
+    it('nach dem Öffnen unverändert', () => {
+      const { result } = renderForm(params());
+
+      expect(result.current.isDirty).toBe(false);
+    });
+
+    it.each(fields)('%s: geändert und zurück', (_field, remember, change) => {
+      const { result } = renderForm(params());
+      const restore = remember(result.current);
+
+      act(() => change(result.current));
+      expect(result.current.isDirty).toBe(true);
+
+      act(() => restore());
+      expect(result.current.isDirty).toBe(false);
+    });
+  });
+
+  it('Wiederholung: Muster, Ende, Anzahl und Datum zählen, „Keine“ stellt den Stand wieder her', () => {
+    const { result } = renderForm(makeParams({ initialDate }));
+    const dirty = () => result.current.isDirty;
+
+    act(() => result.current.setRecurrencePattern('Weekly'));
+    expect(dirty()).toBe(true);
+    act(() => result.current.setRecurrenceCount(7));
+    act(() => result.current.setRecurrenceEndType('date'));
+    act(() => result.current.setRecurrenceEndDate(otherDay));
+    expect(dirty()).toBe(true);
+
+    // Ohne Muster sind die Endfelder unsichtbar und werden nicht gespeichert.
+    act(() => result.current.setRecurrencePattern(''));
+    expect(dirty()).toBe(false);
+  });
+
+  it('bearbeiten: liegengebliebene Wiederholungsfelder zählen nicht', () => {
+    const { result, rerender } = renderForm(makeParams({ initialDate }));
+    act(() => {
+      result.current.setRecurrencePattern('Weekly');
+      result.current.setRecurrenceEndType('date');
+      result.current.setRecurrenceEndDate(otherDay);
+      result.current.setRecurrenceCount(9);
+    });
+
+    rerender(makeParams({ open: false }));
+    rerender(makeParams({ editBlocker: timed }));
+
+    expect(result.current.isDirty).toBe(false);
+  });
+
+  // Der Ausgangsstand hat höchstens ein Mitglied, deshalb zählt am Ende nur die Menge.
+  it('Mitglieder ab- und wieder angewählt: unverändert', () => {
+    const { result } = renderForm(makeParams({ initialDate, prefilledMemberId: 1 }));
+    act(() => result.current.toggleMember(2));
+    act(() => result.current.toggleMember(1));
+    act(() => result.current.toggleMember(1));
+    expect(result.current.selectedMemberIds).toEqual([2, 1]);
+    expect(result.current.isDirty).toBe(true);
+
+    act(() => result.current.toggleMember(2));
+
+    expect(result.current.isDirty).toBe(false);
+  });
+
+  it('spät eintreffende Mitglieder überschreiben keine Eingabe', () => {
+    const { result, rerender } = renderForm(makeParams({ initialDate, members: [] }));
+    act(() => {
+      result.current.setTitle('Getippt');
+      result.current.toggleMember(2);
+    });
+
+    rerender(makeParams({ initialDate, members }));
+
+    expect(result.current.title).toBe('Getippt');
+    expect(result.current.selectedMemberIds).toEqual([2]);
+    expect(result.current.isDirty).toBe(true);
+  });
+
+  it('geschlossen nie geändert', () => {
+    const { result, rerender } = renderForm(makeParams({ initialDate }));
+    act(() => result.current.setTitle('Getippt'));
+
+    rerender(makeParams({ open: false }));
+
+    expect(result.current.isDirty).toBe(false);
+  });
+});
+
+describe('useBlockerForm: Erfolgsmeldung (D-18)', () => {
+  const initialDate = new Date(2026, 5, 10);
+
+  function saveNew() {
+    const params = makeParams({ initialDate, prefilledMemberId: 1 });
+    const { result } = renderHook(() => useBlockerForm(params));
+    act(() => result.current.setTitle('Probe'));
+    return { result, save: () => act(() => result.current.handleSave()) };
+  }
+
+  it('neu: genau eine Erfolgsmeldung', async () => {
+    const { save } = saveNew();
+
+    await save();
+
+    expect(mockToast.success.mock.calls).toEqual([['Sperrtermin gespeichert']]);
+    expect(mockToast.warning).not.toHaveBeenCalled();
+  });
+
+  it('bearbeiten: genau eine Erfolgsmeldung', async () => {
+    const params = makeParams({ editBlocker: mockBlocker });
+    const { result } = renderHook(() => useBlockerForm(params));
+
+    await act(() => result.current.handleSave());
+
+    expect(mockUpdateBlocker).toHaveBeenCalledTimes(1);
+    expect(mockToast.success.mock.calls).toEqual([['Sperrtermin gespeichert']]);
+  });
+
+  it('gekürzte Serie meldet nur die Kürzung, das nächste Speichern wieder den Erfolg', async () => {
+    mockCreateBlocker.mockResolvedValueOnce({ totalInserted: 365, truncated: true });
+    const { save } = saveNew();
+
+    await save();
+    expect(mockToast.warning.mock.calls).toEqual([['Serie auf 365 Termine begrenzt']]);
+    expect(mockToast.success).not.toHaveBeenCalled();
+
+    await save();
+    expect(mockToast.warning).toHaveBeenCalledTimes(1);
+    expect(mockToast.success.mock.calls).toEqual([['Sperrtermin gespeichert']]);
+  });
+
+  it('Bearbeiten nach einer gekürzten Serie meldet den Erfolg', async () => {
+    mockCreateBlocker.mockResolvedValueOnce({ totalInserted: 365, truncated: true });
+    const create = makeParams({ initialDate, prefilledMemberId: 1 });
+    const { result, rerender } = renderHook((p: UseBlockerFormParams) => useBlockerForm(p), {
+      initialProps: create,
+    });
+    act(() => result.current.setTitle('Probe'));
+    await act(() => result.current.handleSave());
+
+    rerender(makeParams({ editBlocker: mockBlocker }));
+    await act(() => result.current.handleSave());
+
+    expect(mockToast.warning).toHaveBeenCalledTimes(1);
+    expect(mockToast.success.mock.calls).toEqual([['Sperrtermin gespeichert']]);
+  });
+
+  it('Fehler beim Speichern: keine Erfolgsmeldung', async () => {
+    mockCreateBlocker.mockRejectedValueOnce(new Error('kaputt'));
+    const { save } = saveNew();
+
+    await save();
+
+    expect(mockToast.success).not.toHaveBeenCalled();
   });
 });
