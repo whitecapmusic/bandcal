@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   getSendStatusesBatch: vi.fn(),
   deleteEvent: vi.fn(),
   updateEventStatus: vi.fn(),
+  sendEventCancel: vi.fn(),
 }));
 
 vi.mock('@/hooks/useSyncState', () => ({
@@ -97,6 +98,12 @@ function mount(node: () => React.ReactElement = () => <Events />) {
 }
 
 beforeEach(() => {
+  // Radix positioniert Menü und Tooltip mit ResizeObserver, den jsdom nicht liefert.
+  globalThis.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
   vi.clearAllMocks();
   sync.on = false;
   resetPendingDeletesForTests();
@@ -263,12 +270,40 @@ describe('Eine Meldung je Fehler', () => {
     }
   };
 
-  it('Hauptabfrage und beide Teilabfragen mit demselben Text: eine id', async () => {
-    failFollowUps('kaputt');
-    mocks.listEvents.mockRejectedValue('kaputt');
+  /** Je Toast-id bleibt in sonner der zuletzt gemeldete Kontext stehen. */
+  const visible = () =>
+    new Map(vi.mocked(showApiError).mock.calls.map((call) => [call[2]?.id, call[1]]));
+
+  function deferredRejection(mock: ReturnType<typeof vi.fn>) {
+    let reject!: (reason: string) => void;
+    mock.mockReturnValue(new Promise((_, rej) => (reject = rej)));
+    return (reason: string) =>
+      act(() => {
+        reject(reason);
+        return new Promise<void>((done) => setTimeout(done, 0));
+      });
+  }
+
+  it.each([
+    ['Hauptabfrage zuerst', 'kaputt'],
+    ['Teilabfragen zuerst', 'kaputt'],
+    ['Hauptabfrage zuerst', 'anders'],
+    ['Teilabfragen zuerst', 'anders'],
+  ])('%s, Teiltext „%s“: die Hauptmeldung bleibt stehen', async (order, partText) => {
+    const mainFirst = order === 'Hauptabfrage zuerst';
+    const main = deferredRejection(mocks.listEvents);
+    const blockers = deferredRejection(mocks.listBlockers);
+    const members = deferredRejection(mocks.listMembers);
     mount();
-    await waitFor(() => expect(showApiError).toHaveBeenCalledTimes(3));
-    expect(new Set(ids())).toEqual(new Set([loadErrorId('kaputt')]));
+
+    if (mainFirst) await main('kaputt');
+    await blockers(partText);
+    await members(partText);
+    if (!mainFirst) await main('kaputt');
+
+    expect(visible().get(loadErrorId('kaputt'))).toBe('Termine konnten nicht geladen werden');
+    // Ein anderer Text wird nicht verschluckt.
+    expect(visible().size).toBe(partText === 'kaputt' ? 1 : 2);
   });
 
   it('alle fünf Folgeabfragen mit demselben Text: eine id', async () => {
@@ -312,6 +347,34 @@ describe('Statuswechsel', () => {
       expect(mocks.listEvents).toHaveBeenCalledTimes(1);
     },
   );
+
+  it('fehlender Termin, Neuladen scheitert: nichts von „neu geladen“', async () => {
+    const result = await loadedPage();
+    mocks.listEvents.mockRejectedValue('kaputt');
+
+    await act(() => result.current.handleStatusChange(999, 'CONFIRMED'));
+
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith('Der Termin wurde nicht gefunden.');
+  });
+
+  it('fehlender Termin: die Meldung kommt erst nach dem Laden', async () => {
+    const result = await loadedPage();
+    let resolve!: (list: BandEvent[]) => void;
+    mocks.listEvents.mockReturnValue(new Promise<BandEvent[]>((res) => (resolve = res)));
+
+    let done!: Promise<void>;
+    act(() => {
+      done = result.current.handleStatusChange(999, 'CONFIRMED');
+    });
+    expect(toast.error).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolve([FEST]);
+      await done;
+    });
+    expect(toast.error).toHaveBeenCalledWith(missing);
+  });
 
   it('vorhandener Termin: „Abgesagt“ öffnet nur den Dialog', async () => {
     const result = await loadedPage();
@@ -364,5 +427,88 @@ describe('Filter sagen ihren Zustand', () => {
     expect(toggle).toHaveAttribute('aria-pressed', 'false');
     await page.user.click(toggle);
     expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  });
+});
+
+describe('Termin fehlt in der Datenbank, steht aber noch in der Liste', () => {
+  const GONE = 'Der Termin wurde nicht gefunden. Die Liste wurde neu geladen.';
+  const DB_ERROR = 'Database error: no rows returned by a query';
+  const dialogTitle = () => screen.queryByText('Termin absagen?');
+
+  /**
+   * Wählt den Status am Badge der Terminzeile (die Filterchips tragen dieselben Namen).
+   * `elsewhere` ändert die Datenbank, nachdem die Liste geladen ist.
+   */
+  async function chooseStatus(next: string, elsewhere?: () => void) {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    elsewhere?.();
+    const badge = screen
+      .getAllByRole('button', { name: 'Option' })
+      .find((b) => b.querySelector('svg'));
+    await page.user.click(badge!);
+    await page.user.click(await screen.findByRole('menuitem', { name: next }));
+    return page;
+  }
+  const deleted = () => mocks.listEvents.mockResolvedValue([]);
+
+  it('Statuswechsel: D-24-Meldung statt Datenbankfehler, Zeile verschwindet', async () => {
+    mocks.updateEventStatus.mockRejectedValue(DB_ERROR);
+    await chooseStatus('Bestätigt', deleted);
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(GONE));
+    expect(screen.queryByText('Sommerfest')).not.toBeInTheDocument();
+    expect(showApiError).not.toHaveBeenCalled();
+  });
+
+  it('Statuswechsel scheitert, Termin noch da: der echte Fehler', async () => {
+    mocks.updateEventStatus.mockRejectedValue(DB_ERROR);
+    await chooseStatus('Bestätigt');
+
+    await waitFor(() =>
+      expect(showApiError).toHaveBeenCalledWith(DB_ERROR, 'Status konnte nicht geändert werden'),
+    );
+    expect(mocks.listEvents).toHaveBeenCalledTimes(2);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('Statuswechsel und Neuladen scheitern: der echte Fehler, keine D-24-Meldung', async () => {
+    mocks.updateEventStatus.mockRejectedValue(DB_ERROR);
+    await chooseStatus('Bestätigt', () => mocks.listEvents.mockRejectedValue('offline'));
+
+    await waitFor(() =>
+      expect(showApiError).toHaveBeenCalledWith(DB_ERROR, 'Status konnte nicht geändert werden'),
+    );
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(screen.getByText('Sommerfest')).toBeInTheDocument();
+  });
+
+  it.each([
+    ['Absagen, E-Mail jetzt nicht', mocks.updateEventStatus],
+    ['Absagen und E-Mail senden', mocks.sendEventCancel],
+  ])('„%s“: D-24-Meldung, der Dialog schließt', async (name, call) => {
+    call.mockRejectedValue(DB_ERROR);
+    const page = await chooseStatus('Abgesagt');
+    deleted();
+    await page.user.click(await screen.findByRole('button', { name }));
+
+    await waitFor(() => expect(dialogTitle()).not.toBeInTheDocument());
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(toast.error).toHaveBeenCalledWith(GONE);
+    expect(showApiError).not.toHaveBeenCalled();
+  });
+
+  it('Absage scheitert, Termin noch da: der Dialog bleibt mit dem echten Fehler', async () => {
+    mocks.updateEventStatus.mockRejectedValue(DB_ERROR);
+    const page = await chooseStatus('Abgesagt');
+    await page.user.click(
+      await screen.findByRole('button', { name: 'Absagen, E-Mail jetzt nicht' }),
+    );
+
+    await waitFor(() =>
+      expect(showApiError).toHaveBeenCalledWith(DB_ERROR, 'Termin konnte nicht abgesagt werden'),
+    );
+    expect(dialogTitle()).toBeInTheDocument();
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

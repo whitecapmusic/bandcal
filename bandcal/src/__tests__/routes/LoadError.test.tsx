@@ -104,7 +104,7 @@ describe('Terminliste', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'Termine konnten nicht geladen werden.',
     );
-    expect(screen.queryByText('Keine Termine gefunden')).not.toBeInTheDocument();
+    expect(screen.queryByText('Noch keine Termine')).not.toBeInTheDocument();
 
     await page.user.click(retry());
     expect(retry()).toHaveFocus();

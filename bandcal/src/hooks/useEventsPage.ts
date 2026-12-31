@@ -26,6 +26,10 @@ export type ViewMode = 'list' | 'calendar' | 'icloud';
 export const ALL_STATUSES: EventStatus[] = ['TENTATIVE', 'NEGOTIATING', 'CONFIRMED', 'CANCELLED'];
 export const ALL_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
 
+const EVENT_GONE = 'Der Termin wurde nicht gefunden.';
+/** Nur nach gelungenem Laden. */
+const EVENT_GONE_RELOADED = `${EVENT_GONE} Die Liste wurde neu geladen.`;
+
 export interface UseEventsPageParams {
   defaultView?: 'list' | 'calendar';
 }
@@ -90,7 +94,8 @@ export interface UseEventsPageReturn {
   newEventButtonRef: React.RefObject<HTMLButtonElement | null>;
 
   // Handlers
-  loadEvents: () => Promise<BandEvent[]>;
+  /** `null`: Die Terminliste ließ sich nicht laden. */
+  loadEvents: () => Promise<BandEvent[] | null>;
   handleNewEvent: () => void;
   handleEdit: (event: BandEvent) => void;
   handleModalOpenChange: (open: boolean) => void;
@@ -103,6 +108,8 @@ export interface UseEventsPageReturn {
   handleSendDialogClose: () => void;
   handleRequestCancel: (event: BandEvent) => void;
   handleStatusChange: (id: number, status: EventStatus) => Promise<void>;
+  /** Nach gescheiterter Absage. `true`: Termin ist weg, gemeldet und Dialog geschlossen. */
+  reportIfGone: (id: number) => Promise<boolean>;
   toggleStatus: (status: EventStatus) => void;
   toggleType: (type: EventType) => void;
 
@@ -218,7 +225,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   const [loadFailed, setLoadFailed] = useState(false);
   const [hasLoaded, setHasLoaded] = useState(false);
 
-  const loadEvents = useCallback(async (): Promise<BandEvent[]> => {
+  const loadEvents = useCallback(async (): Promise<BandEvent[] | null> => {
     // [FE-BUG-05 / D-12] Sequence-Counter: jeder Call kriegt eine eindeutige ID.
     // Wenn nach einem await ein NEUERER Call gestartet wurde, return früh ohne Setter.
     const myId = ++loadSeqRef.current;
@@ -226,23 +233,28 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       // [PERF-01] Blocker + Mitglieder brauchen keine Event-IDs -> sofort starten,
       // parallel zu listEvents. Eigene Fehlerisolation pro Call (kein Abbruch der
       // uebrigen Loads); der Toast kommt nur, wenn dieser Load noch der aktuelle ist.
-      const blockersP = api.listBlockers(undefined, false).catch((err) => {
-        if (myId === loadSeqRef.current) {
-          showApiError(err, 'Sperrtermine konnten nicht geladen werden', {
-            id: loadErrorId(err),
-          });
+      const listP = api.listEvents();
+      // D-23: Gleicher Text heißt gleiche id, eine späte Teilabfrage überschriebe die
+      // Hauptmeldung. Sie meldet deshalb erst, wenn die Hauptabfrage entschieden ist,
+      // und bei gleichem Text gar nicht.
+      const mainErrorId = listP.then(() => null, loadErrorId);
+      const reportPart = (context: string) => async (err: unknown) => {
+        const id = loadErrorId(err);
+        if (id !== (await mainErrorId) && myId === loadSeqRef.current) {
+          showApiError(err, context, { id });
         }
         return null;
-      });
-      const membersP = api.listMembers().catch((err) => {
-        if (myId === loadSeqRef.current) {
-          showApiError(err, 'Mitglieder konnten nicht geladen werden', { id: loadErrorId(err) });
-        }
-        return null;
-      });
+      };
+      const blockersP = api
+        .listBlockers(undefined, false)
+        .catch(reportPart('Sperrtermine konnten nicht geladen werden'));
+      const membersP = api
+        .listMembers()
+        .catch(reportPart('Mitglieder konnten nicht geladen werden'));
 
-      const list = await api.listEvents();
-      if (myId !== loadSeqRef.current) return [];
+      const list = await listP;
+      // Überholt: kein Setter, die geholte Liste gilt trotzdem als Antwort.
+      if (myId !== loadSeqRef.current) return list;
       setHasLoaded(true);
       setLoadFailed(false);
       setEvents(list);
@@ -313,7 +325,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       const [blkrs, mbrs] = await Promise.all([blockersP, membersP]);
       // [PERF-01 / T-05-12] Ein einziger loadSeqRef-Check nach dem gemeinsamen Await:
       // ueberlappende loadEvents-Calls -> nur der neueste setzt State und toastet.
-      if (myId !== loadSeqRef.current) return [];
+      if (myId !== loadSeqRef.current) return list;
 
       if (batchError) {
         showApiError(batchError.reason, 'Teilnehmer konnten nicht geladen werden', {
@@ -352,10 +364,10 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
 
       return list;
     } catch (err) {
-      if (myId !== loadSeqRef.current) return [];
+      if (myId !== loadSeqRef.current) return null;
       setLoadFailed(true);
       showApiError(err, 'Termine konnten nicht geladen werden', { id: loadErrorId(err) });
-      return [];
+      return null;
     }
   }, []);
 
@@ -403,12 +415,22 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     setModalOpen(true);
   }
 
+  // D-24: Ob der Termin noch da ist, entscheidet der frisch geladene Bestand, nicht der
+  // Fehlertext des Backends.
+  async function reportIfGone(id: number): Promise<boolean> {
+    const list = await loadEvents();
+    if (!list || list.some((e) => e.id === id)) return false;
+    setCancelDialogEvent(null);
+    toast.error(EVENT_GONE_RELOADED);
+    return true;
+  }
+
   async function handleStatusChange(id: number, status: EventStatus) {
     // D-24: Gilt für jeden Status, auch für „Abgesagt“.
     const event = visibleEvents.find((e) => e.id === id);
     if (!event) {
-      toast.error('Der Termin wurde nicht gefunden. Die Liste wurde neu geladen.');
-      await loadEvents();
+      const list = await loadEvents();
+      toast.error(list ? EVENT_GONE_RELOADED : EVENT_GONE);
       return;
     }
     // [EVT-06 / D-05] „Abgesagt“ ist final und kann Mails auslösen: der Status
@@ -420,10 +442,11 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     }
     try {
       await api.updateEventStatus(id, status);
-      await loadEvents();
     } catch (err) {
-      showApiError(err, 'Status konnte nicht geändert werden');
+      if (!(await reportIfGone(id))) showApiError(err, 'Status konnte nicht geändert werden');
+      return;
     }
+    await loadEvents();
   }
 
   async function handleSaved() {
@@ -575,6 +598,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     handleSendDialogClose,
     handleRequestCancel,
     handleStatusChange,
+    reportIfGone,
     toggleStatus,
     toggleType,
 

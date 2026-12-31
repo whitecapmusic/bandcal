@@ -283,6 +283,7 @@ export default function Events({ defaultView }: EventsProps) {
           event={page.cancelDialogEvent}
           sendStatus={page.sendStatusMap.get(page.cancelDialogEvent.id)}
           eventMemberIds={page.memberMap[page.cancelDialogEvent.id]}
+          reportIfGone={() => page.reportIfGone(page.cancelDialogEvent!.id)}
           onCancelled={() => {
             page.setCancelDialogEvent(null);
             void page.loadEvents();
