@@ -2,6 +2,8 @@ import { AlertDialog } from 'radix-ui';
 import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
 import type { BandEvent, EventSendStatus } from '@/lib/api';
+import { UNDO_MS } from '@/lib/pendingDeletes';
+import { useBackendBusy } from '@/lib/syncActivity';
 
 interface EventModalDialogsProps {
   isEdit: boolean;
@@ -52,10 +54,15 @@ export function EventModalDialogs({
   // already been sent. The cancel-and-delete path also flips the event to
   // CANCELLED and emits METHOD:CANCEL mails -- the user must understand that
   // before clicking the destructive button.
+  // Ohne laufenden Sync lässt sich das Löschen eines nie eingeladenen Termins
+  // zurücknehmen (UX-13), dann darf der Text nicht „endgültig“ sagen.
+  const backendBusy = useBackendBusy();
   const dialogTitle = hasBeenSent ? 'Termin absagen und löschen?' : 'Termin löschen?';
   const dialogDescription = hasBeenSent
     ? 'Allen Teilnehmern wird eine Absage-E-Mail (ICS METHOD:CANCEL) gesendet, die iCloud-Kopie wird entfernt und der Termin wird als „Abgesagt" markiert. Diese Aktion kann nicht rückgängig gemacht werden.'
-    : 'Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.';
+    : backendBusy
+      ? 'Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'
+      : `Der Termin wird gelöscht. Du kannst das ${UNDO_MS / 1000} Sekunden lang rückgängig machen.`;
   const confirmLabel = hasBeenSent ? 'Absagen und löschen' : 'Löschen';
 
   return (

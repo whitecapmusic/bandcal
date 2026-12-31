@@ -14,6 +14,7 @@ import { useModalForm } from '@/hooks/useModalForm';
 import { toast } from 'sonner';
 import { showApiError } from '@/lib/errors';
 import { sendErrorText } from '@/lib/sendErrors';
+import { scheduleEventDelete } from '@/lib/pendingDeletes';
 import { parseLocalISO, parseTimeFromISO, buildLocalISO } from '@/lib/dates';
 
 /** Pre-fill data from an iCloud event for the forward flow */
@@ -535,8 +536,10 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
             duration: Infinity,
           });
         }
-      } else {
+      } else if (!(await scheduleEventDelete(event))) {
+        // D-03: Kein „Rückgängig“ möglich (Backend beschäftigt), sofort löschen.
         await api.deleteEvent(event.id);
+        toast.success('Termin gelöscht');
       }
       onSaved();
       onOpenChange(false);
