@@ -8,6 +8,7 @@ import { useTheme } from '../../hooks/useTheme';
 import { useSyncState } from '../../hooks/useSyncState';
 import { useSettings } from '@/hooks/useSettings';
 import { Button } from '../ui/button';
+import { cn } from '@/lib/utils';
 
 const routeTitles: Record<string, string> = {
   '/': 'Dashboard',
@@ -17,6 +18,11 @@ const routeTitles: Record<string, string> = {
   '/blockers': 'Sperrtermine',
   '/settings': 'Einstellungen',
 };
+
+/** Eines von zwei übereinanderliegenden Symbolen ist zu sehen. */
+function iconState(visible: boolean) {
+  return visible ? 'opacity-100 scale-100' : 'opacity-0 scale-75';
+}
 
 export default function Header() {
   const { theme, toggle } = useTheme();
@@ -78,28 +84,26 @@ export default function Header() {
           </span>
         )}
 
-        {/* Sync button OR Cancel button */}
-        {isSyncing ? (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={cancel}
-            aria-label="Laufende Synchronisation abbrechen"
-          >
-            <X size={14} className="mr-1" />
-            Abbrechen
-          </Button>
-        ) : (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={handleSyncClick}
-            aria-label="Alle Feeds synchronisieren"
-          >
-            <RefreshCw size={14} className="mr-1" />
-            Alle Feeds synchen
-          </Button>
-        )}
+        {/* Ein Knopf für beide Zustände, damit die Symbole überblenden können (D-20).
+            px-2.5, weil has-[>svg] durch die Symbolhülle nicht mehr greift. */}
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={isSyncing ? cancel : handleSyncClick}
+          aria-label={
+            isSyncing ? 'Laufende Synchronisation abbrechen' : 'Alle Feeds synchronisieren'
+          }
+          className="px-2.5"
+        >
+          <span aria-hidden="true" className="relative size-4 mr-1">
+            <RefreshCw
+              size={14}
+              className={cn('icon-crossfade absolute inset-0', iconState(!isSyncing))}
+            />
+            <X size={14} className={cn('icon-crossfade absolute inset-0', iconState(isSyncing))} />
+          </span>
+          {isSyncing ? 'Abbrechen' : 'Alle Feeds synchen'}
+        </Button>
 
         {/* Theme toggle */}
         <Button
@@ -110,7 +114,16 @@ export default function Header() {
           aria-label={theme === 'dark' ? 'Zu Hellmodus wechseln' : 'Zu Dunkelmodus wechseln'}
           className="text-muted-foreground hover:text-foreground"
         >
-          {theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}
+          <span aria-hidden="true" className="relative size-4">
+            <Sun
+              size={18}
+              className={cn('icon-crossfade absolute inset-0', iconState(theme === 'dark'))}
+            />
+            <Moon
+              size={18}
+              className={cn('icon-crossfade absolute inset-0', iconState(theme !== 'dark'))}
+            />
+          </span>
         </Button>
       </div>
 
