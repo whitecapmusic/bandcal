@@ -15,6 +15,7 @@ import {
 import { useTheme } from '@/hooks/useTheme';
 import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { showApiError } from '@/lib/errors';
+import { useEventHidden } from '@/lib/pendingDeletes';
 import { parseLocalISO } from '@/lib/dates';
 import type { EventPrefill } from '@/hooks/useEventForm';
 
@@ -153,9 +154,17 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     });
   }
 
+  // D-07: Zum Löschen vorgemerkte Termine fehlen überall; `events` selbst bleibt
+  // unverändert, damit „Rückgängig“ ohne Neuladen auskommt.
+  const isEventHidden = useEventHidden();
+  const visibleEvents = useMemo(
+    () => events.filter((e) => !isEventHidden(e)),
+    [events, isEventHidden],
+  );
+
   // Apply shared status + type filters; past filter only applies to list view
   const filteredEvents = useMemo(() => {
-    return events
+    return visibleEvents
       .filter((e) => activeStatuses.has(e.status))
       .filter((e) => activeTypes.has(e.event_type))
       .filter((e) => {
@@ -169,7 +178,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
         }
       })
       .sort((a, b) => a.start_at.localeCompare(b.start_at));
-  }, [events, activeStatuses, activeTypes, showPast, view]);
+  }, [visibleEvents, activeStatuses, activeTypes, showPast, view]);
 
   // Counter incremented on every loadEvents() so SendStatusBadge re-fetches even
   // when event.updated_at hasn't changed (e.g. after sending invitation emails)
@@ -378,7 +387,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     // wird NICHT hier gesetzt, sondern erst durch eine Schaltfläche im einen
     // Absage-Dialog (CancelDialog). Hier wird nur der Dialog geöffnet.
     if (status === 'CANCELLED') {
-      const event = events.find((e) => e.id === id) ?? null;
+      const event = visibleEvents.find((e) => e.id === id) ?? null;
       if (event) setCancelDialogEvent(event);
       return;
     }
@@ -508,7 +517,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     setShowPast,
     isDark,
 
-    popupEvent,
+    popupEvent: popupEvent && !isEventHidden(popupEvent) ? popupEvent : null,
     popupAnchor,
 
     cancelDialogEvent,

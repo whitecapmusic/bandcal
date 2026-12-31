@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
 import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
+import { resetPendingDeletesForTests } from '@/lib/pendingDeletes';
+import { resetSyncActivityForTests } from '@/lib/syncActivity';
 import { EVENT_TYPE_COLORS, type EventSendStatus } from '@/lib/api';
 
 // Mock showApiError to prevent unhandled errors in tests
@@ -21,8 +23,12 @@ const mockCancelAndDeleteEvent = vi.fn();
 const mockDeleteEvent = vi.fn();
 
 const mockToastWarning = vi.fn();
+const mockToastSuccess = vi.fn();
 vi.mock('sonner', () => ({
-  toast: { warning: (...args: unknown[]) => mockToastWarning(...args) as unknown },
+  toast: {
+    warning: (...args: unknown[]) => mockToastWarning(...args) as unknown,
+    success: (...args: unknown[]) => mockToastSuccess(...args) as unknown,
+  },
 }));
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -71,6 +77,8 @@ const NEVER_INVITED: EventSendStatus = {
 describe('useEventForm', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetPendingDeletesForTests();
+    resetSyncActivityForTests();
     mockUpdateEvent.mockResolvedValue(undefined);
     mockCreateEvent.mockResolvedValue(99);
     mockCreateEventFromIcloud.mockResolvedValue(99);
@@ -550,10 +558,13 @@ describe('useEventForm', () => {
   });
 
   describe('delete routing', () => {
-    async function deleteWith(status: EventSendStatus) {
+    async function deleteWith(
+      status: EventSendStatus,
+      overrides: Partial<UseEventFormParams> = {},
+    ) {
       mockGetEventSendStatus.mockResolvedValue(status);
       mockGetEventMembers.mockResolvedValue([]);
-      const params = makeParams({ event: mockEvent });
+      const params = makeParams({ event: mockEvent, ...overrides });
       const rendered = renderHook(() => useEventForm(params));
       await waitFor(() => {
         expect(rendered.result.current.sendStatus).toEqual(status);
@@ -610,7 +621,8 @@ describe('useEventForm', () => {
     });
 
     it('nie eingeladen -> hartes Löschen', async () => {
-      const { result } = await deleteWith(NEVER_INVITED);
+      const onSaved = vi.fn();
+      const { result } = await deleteWith(NEVER_INVITED, { onSaved });
       expect(result.current.deleteIsCancelAndDelete).toBe(false);
 
       await act(async () => {
@@ -619,6 +631,9 @@ describe('useEventForm', () => {
 
       expect(mockDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
       expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
+      // Sofort-Weg (Backend ohne zurückgekehrten Sync): Erfolgsmeldung und onSaved.
+      expect(mockToastSuccess).toHaveBeenCalledWith('Termin gelöscht');
+      expect(onSaved).toHaveBeenCalledTimes(1);
     });
   });
 

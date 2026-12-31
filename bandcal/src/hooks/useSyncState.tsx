@@ -17,6 +17,8 @@ import {
   type FullSyncProgress,
 } from '../lib/api';
 import { showApiError } from '@/lib/errors';
+import { flushPendingDeletes } from '@/lib/pendingDeletes';
+import { beginBackendWork, markFullSyncReturned } from '@/lib/syncActivity';
 
 interface SyncState {
   isSyncing: boolean;
@@ -209,6 +211,9 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   // so a rapid double-click can let two calls both observe isSyncing === false.
   // The ref is read+written synchronously, so the second call returns early.
   const isSyncingRef = useRef(false);
+  // D-04: „Abbrechen“ vor dem Sync-Aufruf. `cancel_sync` allein genügt nicht,
+  // weil `full_sync` das Flag beim Start zurücksetzt (`try_begin_cancellable`).
+  const cancelRequestedRef = useRef(false);
   const [lastSyncAt, setLastSyncAt] = useState<string | null>(() => {
     try {
       return localStorage.getItem(LS_KEY);
@@ -232,6 +237,13 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  /** true: Der Nutzer hat in diesem Lauf abgebrochen, der Sync-Aufruf unterbleibt. */
+  function stopIfCancelled(): boolean {
+    if (!cancelRequestedRef.current) return false;
+    toast.info('Sync abgebrochen', { id: 'sync', duration: 6000 });
+    return true;
+  }
+
   // SYNC-01/D-13: alleiniger Voll-Sync-Kern. `silent` unterdrueckt NUR den
   // fatalError-Toast (D-08: CalDAV-Startfehler beim App-Start erzeugen keinen
   // Toast, nur das Badge) -- der Cancel-Toast und der Teilfehler-Warn-Toast
@@ -240,12 +252,19 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const runFullSync = useCallback(async (notify: boolean, silent: boolean): Promise<void> => {
     if (isSyncingRef.current) return;
     isSyncingRef.current = true;
+    cancelRequestedRef.current = false;
     setIsSyncing(true);
+    const releaseBackendWork = beginBackendWork();
     toast.loading(
       notify ? 'Synchronisierung und E-Mail-Versand...' : 'Feeds werden synchronisiert...',
       { id: 'sync' },
     );
     try {
+      // D-04: Ausstehende Löschungen zuerst, sonst sieht der Sync (und der
+      // Mailversand) einen Termin, den der Nutzer schon gelöscht hat.
+      await flushPendingDeletes();
+      if (stopIfCancelled()) return;
+
       // D-06/UI-SPEC S5: einmaliger Hinweis, solange der Re-Push nach dem Update
       // aussteht (Backend-Flag `repush_pending`, erst von einem vollstaendigen
       // full_sync-Push geloescht). Auch am stillen Auto-Start sichtbar (`silent`
@@ -263,7 +282,16 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
-      const result: FullSyncResult = await api.fullSync(notify);
+      // Zwischen dieser Prüfung und api.fullSync darf kein await stehen.
+      if (stopIfCancelled()) return;
+      let result: FullSyncResult;
+      try {
+        result = await api.fullSync(notify);
+      } catch (err) {
+        markFullSyncReturned(false);
+        throw err;
+      }
+      markFullSyncReturned(true);
 
       // B3: caldavSyncError-Ableitung aus Result-Daten -- laeuft in JEDEM Pfad
       // (Setzen bei Fehlern, Leeren bei Erfolg), bevor die vier Ergebnispfade
@@ -359,6 +387,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       const msg = typeof err === 'string' ? err : 'Sync fehlgeschlagen';
       toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
+      releaseBackendWork();
       setIsSyncing(false);
       isSyncingRef.current = false;
     }
@@ -372,9 +401,14 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
   const triggerMemberSync = useCallback(async (memberId: number): Promise<void> => {
     if (isSyncingRef.current) return;
     isSyncingRef.current = true;
+    cancelRequestedRef.current = false;
     setIsSyncing(true);
+    const releaseBackendWork = beginBackendWork();
     toast.loading('Feeds werden synchronisiert...', { id: 'sync' });
     try {
+      await flushPendingDeletes();
+      // Zugleich die Prüfung unmittelbar vor dem Aufruf: kein await dazwischen.
+      if (stopIfCancelled()) return;
       const result: SyncResult = await api.syncSingleMemberFeed(memberId);
       const { message, description } = formatSyncResult(result);
       const hasErrors = result.failed.length > 0;
@@ -404,12 +438,14 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
       toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
+      releaseBackendWork();
       setIsSyncing(false);
       isSyncingRef.current = false;
     }
   }, []);
 
   const cancel = useCallback((): void => {
+    cancelRequestedRef.current = true;
     api.cancelSync().catch((err) => showApiError(err, 'Sync konnte nicht abgebrochen werden'));
     toast.info('Sync wird abgebrochen...', { id: 'sync', duration: 3000 });
   }, []);
