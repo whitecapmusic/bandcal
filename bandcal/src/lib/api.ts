@@ -152,6 +152,25 @@ export interface Blocker {
   deletable: number; // 0 | 1 — Backend-berechnet (03-06): manuell ODER Legacy-Feed ohne Herkunft; Lösch-Gate der UI
 }
 
+/** D-09: vollständige Zeile der Tabelle `blockers`, wie `delete_blocker` sie liefert und
+ *  `restore_blockers` sie wieder anlegt (snake_case wie die Spalten). */
+export interface BlockerRow {
+  id: number;
+  member_id: number;
+  start_at: string;
+  end_at: string;
+  title: string;
+  note: string | null;
+  all_day: number; // 0 | 1
+  feed_uid: string | null;
+  source: string;
+  created_at: string;
+  recurrence_group_id: string | null;
+  manager_notes: string | null;
+  feed_id: number | null;
+  last_seen_sync: string | null;
+}
+
 /** BLOCK-08: Rückgabe von `create_blocker` -- signalisiert die 365-Instanz-Kappung
  *  statt sie still zu verwerfen (Plan 03-06). */
 export interface CreateBlockerResult {
@@ -750,8 +769,9 @@ export const api = {
   // C1: allMembers ist PFLICHT (kein Default) -- erzwingt an jeder Call-Site
   // die explizite Scope-Wahl aus dem D-03-Dialog; das Rust-Command nimmt
   // Option<bool>, ein vergessenes drittes Argument kompiliert hier nicht.
-  deleteBlocker: (id: number, deleteSeries: boolean, allMembers: boolean): Promise<void> =>
+  deleteBlocker: (id: number, deleteSeries: boolean, allMembers: boolean): Promise<BlockerRow[]> =>
     invoke('delete_blocker', { id, deleteSeries, allMembers }),
+  restoreBlockers: (rows: BlockerRow[]): Promise<void> => invoke('restore_blockers', { rows }),
   // D-03/BLOCK-05: Umfangs-Vorschau vor der Serien-Löschbestätigung (Plan 03-06).
   getBlockerSeriesScope: (id: number): Promise<BlockerSeriesScope> =>
     invoke('get_blocker_series_scope', { id }),
