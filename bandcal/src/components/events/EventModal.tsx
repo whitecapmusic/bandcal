@@ -6,6 +6,8 @@ import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
 import { RecipientPicker } from './RecipientPicker';
 import { EventModalDialogs } from './EventModalDialogs';
+import { DiscardDialog } from '@/components/DiscardDialog';
+import { keepOpenForToast } from '@/lib/toastOutside';
 import { cn } from '@/lib/utils';
 import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
 
@@ -17,14 +19,26 @@ export function EventModal(props: EventModalProps) {
   const { open, onOpenChange } = props;
   const form = useEventForm(props);
   const [teilnehmerOpen, setTeilnehmerOpen] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
+  // Schließt der Elternteil, bleibt keine Rückfrage für das nächste Öffnen stehen.
+  if (!open && discardOpen) setDiscardOpen(false);
+
+  // Alle Schließwege (Esc, X, Overlay, „Abbrechen“) laufen hier durch (D-11). Speichern und
+  // Löschen rufen im Hook direkt `onOpenChange` und fragen deshalb nicht.
+  function handleOpenChange(next: boolean) {
+    if (!next && (form.saving || form.isDeleting)) return;
+    if (!next && form.isDirty) setDiscardOpen(true);
+    else onOpenChange(next);
+  }
 
   return (
     <>
-      <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Root open={open} onOpenChange={handleOpenChange}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
           <Dialog.Content
             aria-describedby={undefined}
+            onInteractOutside={keepOpenForToast}
             className={cn(
               'fixed left-1/2 top-1/2 z-50 -translate-x-1/2 -translate-y-1/2',
               'w-[780px] max-w-[95vw] max-h-[90vh] overflow-y-auto',
@@ -355,6 +369,17 @@ export function EventModal(props: EventModalProps) {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
+      {open && (
+        <DiscardDialog
+          open={discardOpen}
+          onOpenChange={setDiscardOpen}
+          onDiscard={() => {
+            setDiscardOpen(false);
+            onOpenChange(false);
+          }}
+        />
+      )}
 
       <EventModalDialogs
         isEdit={form.isEdit}
