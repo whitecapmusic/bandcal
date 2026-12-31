@@ -17,7 +17,8 @@ import { useTheme } from '@/hooks/useTheme';
 import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { showApiError } from '@/lib/errors';
 import { loadErrorId } from '@/lib/loadErrorId';
-import { useEventHidden } from '@/lib/pendingDeletes';
+import { clearJumpTarget, useJumpTarget, type JumpTarget } from '@/lib/jumpTarget';
+import { isEventHidden as isHiddenNow, useEventHidden } from '@/lib/pendingDeletes';
 import { parseLocalISO } from '@/lib/dates';
 import type { EventPrefill } from '@/hooks/useEventForm';
 
@@ -29,6 +30,16 @@ export const ALL_TYPES: EventType[] = ['Gig', 'Probe', 'Meeting', 'Sonstiges'];
 const EVENT_GONE = 'Der Termin wurde nicht gefunden.';
 /** Nur nach gelungenem Laden. */
 const EVENT_GONE_RELOADED = `${EVENT_GONE} Die Liste wurde neu geladen.`;
+
+/** Nur für die Liste: Ein kaputtes `end_at` gilt nicht als vergangen. */
+function hasEnded(event: BandEvent): boolean {
+  // [FE-BUG-04 / D-10] Render-Pfad: kaputtes end_at → Event nicht filtern (zeige es).
+  try {
+    return isPast(parseLocalISO(event.end_at));
+  } catch {
+    return false;
+  }
+}
 
 export interface UseEventsPageParams {
   defaultView?: 'list' | 'calendar';
@@ -177,11 +188,11 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     [events, isEventHidden],
   );
 
-  function resetFilters() {
+  const resetFilters = useCallback(() => {
     setActiveStatuses(new Set(ALL_STATUSES));
     setActiveTypes(new Set(ALL_TYPES));
     setShowPast(true);
-  }
+  }, []);
 
   // Apply shared status + type filters; past filter only applies to list view
   const filteredEvents = useMemo(() => {
@@ -191,12 +202,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       .filter((e) => {
         // Calendar/iCloud always shows events for visible period; list hides past by default
         if (view === 'calendar' || view === 'icloud' || showPast) return true;
-        // [FE-BUG-04 / D-10] Render-Pfad: kaputtes end_at → Event nicht filtern (zeige es).
-        try {
-          return !isPast(parseLocalISO(e.end_at));
-        } catch {
-          return true;
-        }
+        return !hasEnded(e);
       })
       .sort((a, b) => a.start_at.localeCompare(b.start_at));
   }, [visibleEvents, activeStatuses, activeTypes, showPast, view]);
@@ -222,6 +228,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   // ältere Calls die UI-State-Setter NACH einem schnelleren neueren Call aufrufen.
   // Separat von refreshCounterRef (Z.157), das eine andere Semantik hat (D-14).
   const loadSeqRef = useRef(0);
+  /** Offenes Sprungziel dieser Seite: `null`, sobald ein anderes gilt oder die Seite weg ist. */
+  const pendingJumpRef = useRef<JumpTarget | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [hasLoaded, setHasLoaded] = useState(false);
 
@@ -366,6 +374,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     } catch (err) {
       if (myId !== loadSeqRef.current) return null;
       setLoadFailed(true);
+      // D-26: Nach einem gescheiterten Laden springt kein späteres mehr.
+      if (pendingJumpRef.current) clearJumpTarget();
       showApiError(err, 'Termine konnten nicht geladen werden', { id: loadErrorId(err) });
       return null;
     }
@@ -376,6 +386,66 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   }, [loadEvents]);
 
   useReloadAfterSync(loadEvents, () => newEventButtonRef.current);
+
+  // D-26: Treffer führen nach `/events`. Die Kalenderseite ist beim Sprung noch
+  // eingehängt und würde das Ziel verbrauchen, bevor sie verschwindet.
+  const requestedJump = useJumpTarget('event');
+  const jumpTarget = defaultView === 'calendar' ? null : requestedJump;
+  const reloadedForRef = useRef<JumpTarget | null>(null);
+
+  useEffect(() => {
+    pendingJumpRef.current = jumpTarget;
+    return () => {
+      pendingJumpRef.current = null;
+    };
+  }, [jumpTarget]);
+
+  useEffect(() => {
+    // Das erste Laden läuft noch.
+    if (!jumpTarget || (!hasLoaded && !loadFailed)) return;
+    const event = visibleEvents.find((e) => e.id === jumpTarget.id);
+
+    if (!event) {
+      // Die Suche lädt frisch, die offene Seite kann älter sein: genau einmal nachladen.
+      if (reloadedForRef.current === jumpTarget) return;
+      reloadedForRef.current = jumpTarget;
+      void loadEvents().then((list) => {
+        if (pendingJumpRef.current !== jumpTarget) return;
+        // Steht er jetzt da, springt dieser Effekt mit den neuen Daten.
+        if (list?.some((e) => e.id === jumpTarget.id && !isHiddenNow(e))) return;
+        clearJumpTarget();
+        // Ohne Liste hat `loadEvents` den Fehler schon gemeldet.
+        if (list) toast.error(EVENT_GONE);
+      });
+      return;
+    }
+
+    // Erst Ansicht und nur die nötigen Filter, gesprungen wird im nächsten Durchlauf.
+    if (view !== 'list' || !filteredEvents.includes(event)) {
+      setView('list');
+      if (!activeStatuses.has(event.status) || !activeTypes.has(event.event_type)) resetFilters();
+      else if (hasEnded(event)) setShowPast(true);
+      return;
+    }
+
+    const row = document.querySelector<HTMLElement>(`[data-list-event-id="${event.id}"]`);
+    if (!row) return;
+    // Ohne Animation, damit reduzierte Bewegung keine Sonderregel braucht.
+    row.scrollIntoView({ block: 'center' });
+    row.focus({ preventScroll: true });
+    clearJumpTarget();
+  }, [
+    jumpTarget,
+    hasLoaded,
+    loadFailed,
+    visibleEvents,
+    filteredEvents,
+    view,
+    activeStatuses,
+    activeTypes,
+    loadEvents,
+    resetFilters,
+  ]);
 
   // Das Neuladen kann den Balken neu einhängen (anderer Tag): das offene Popup am neuen
   // verankern. Ohne neuen Balken bleibt es an der letzten Stelle.
