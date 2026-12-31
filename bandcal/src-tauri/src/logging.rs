@@ -662,36 +662,14 @@ pub(crate) mod log_scan {
         blank_test_modules(&mut code, &mut plain);
 
         let mut calls = Vec::new();
-        for start in 0..code.len() {
-            if start > 0 && is_ident(code[start - 1]) {
-                continue;
-            }
-            // Mit Präfix `log::` oder nackt (nach `use log::…`). Hinter einem
-            // anderen Pfad (`tracing::info!`) ist es ein anderes Makro.
-            let name_at = if starts_at(&code, start, "log::") {
-                start + 5
-            } else if start > 0 && code[start - 1] == ':' {
-                continue;
-            } else {
-                start
-            };
-            let Some((level, after)) = ["error", "warn", "info", "debug", "trace", "log"]
-                .into_iter()
-                .find_map(|level| {
-                    let bang = name_at + level.len();
-                    (starts_at(&code, name_at, level) && starts_at(&code, bang, "!"))
-                        .then_some((level, bang + 1))
-                })
-            else {
-                continue;
-            };
-            let open = skip_space(&code, after);
-            if !matches!(code.get(open), Some('(' | '[' | '{')) {
-                continue;
-            }
-
+        for LogMacro {
+            start,
+            level,
+            open,
+            close,
+        } in log_macros(&code)
+        {
             // Argumente an den Kommas der obersten Ebene trennen.
-            let close = closing(&code, open);
             let mut parts = Vec::new();
             let mut depth = 0usize;
             let mut from = open + 1;
@@ -739,6 +717,165 @@ pub(crate) mod log_scan {
             });
         }
         calls
+    }
+
+    /// Fundstelle eines Log-Makros: Beginn samt `log::` und das Klammerpaar.
+    struct LogMacro {
+        start: usize,
+        level: &'static str,
+        open: usize,
+        close: usize,
+    }
+
+    /// Alle Log-Makros in maskiertem Quelltext (siehe [`mask`]).
+    fn log_macros(code: &[char]) -> Vec<LogMacro> {
+        let mut found = Vec::new();
+        for start in 0..code.len() {
+            if start > 0 && is_ident(code[start - 1]) {
+                continue;
+            }
+            // Mit Präfix `log::` oder nackt (nach `use log::…`). Hinter einem
+            // anderen Pfad (`tracing::info!`) ist es ein anderes Makro.
+            let name_at = if starts_at(code, start, "log::") {
+                start + 5
+            } else if start > 0 && code[start - 1] == ':' {
+                continue;
+            } else {
+                start
+            };
+            let Some((level, after)) = ["error", "warn", "info", "debug", "trace", "log"]
+                .into_iter()
+                .find_map(|level| {
+                    let bang = name_at + level.len();
+                    (starts_at(code, name_at, level) && starts_at(code, bang, "!"))
+                        .then_some((level, bang + 1))
+                })
+            else {
+                continue;
+            };
+            let open = skip_space(code, after);
+            if !matches!(code.get(open), Some('(' | '[' | '{')) {
+                continue;
+            }
+            found.push(LogMacro {
+                start,
+                level,
+                open,
+                close: closing(code, open),
+            });
+        }
+        found
+    }
+
+    /// Ein Zeichenkettenliteral im Produktionsteil, nicht in Log-Aufrufen.
+    #[derive(Debug)]
+    pub(crate) struct Literal {
+        /// Zeile, in der das Literal beginnt.
+        pub line: usize,
+        /// Quelltext zwischen den Anführungszeichen, ohne `\`-Fortsetzungen.
+        pub text: String,
+    }
+
+    /// Alle Literale außerhalb von Kommentaren, Testmodulen und Log-Aufrufen.
+    pub(crate) fn literals(source: &str) -> Vec<Literal> {
+        let source: Vec<char> = source.replace("\r\n", "\n").chars().collect();
+        let (mut code, mut plain) = mask(&source);
+        blank_test_modules(&mut code, &mut plain);
+        let logs = log_macros(&code);
+
+        // In `code` sind Kommentare und Literalinhalte leer: jedes übrige
+        // Anführungszeichen öffnet oder schließt ein Literal.
+        let mut quotes = (0..code.len()).filter(|&i| code[i] == '"');
+        let mut found = Vec::new();
+        let (mut line, mut counted) = (1, 0);
+        while let (Some(open), Some(close)) = (quotes.next(), quotes.next()) {
+            line += code[counted..open].iter().filter(|c| **c == '\n').count();
+            counted = open;
+            if logs.iter().any(|log| log.start < open && open < log.close) {
+                continue;
+            }
+            let body = &plain[open + 1..close];
+            let raw = code[..open].iter().rev().find(|c| **c != '#') == Some(&'r');
+            let text = if raw {
+                body.iter().collect()
+            } else {
+                join_continuations(body)
+            };
+            found.push(Literal { line, text });
+        }
+        found
+    }
+
+    /// `\` am Zeilenende schluckt wie in Rust den Umbruch und die Einrückung.
+    fn join_continuations(body: &[char]) -> String {
+        let mut text = String::new();
+        let mut chars = body.iter().copied().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                text.push(c);
+            } else if chars.next_if_eq(&'\n').is_some() {
+                while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            } else {
+                text.push(c);
+                text.extend(chars.next());
+            }
+        }
+        text
+    }
+
+    /// Umschreibungen und Wörter aus `umlaut-guard.json` je Literal (D-32).
+    pub(crate) fn umlaut_hits(source: &str) -> Vec<(usize, String)> {
+        let guard: serde_json::Value =
+            serde_json::from_str(include_str!("../../umlaut-guard.json"))
+                .expect("umlaut-guard.json");
+        let list = |pointer: &str| -> Vec<&str> {
+            guard
+                .pointer(pointer)
+                .and_then(|value| value.as_array())
+                .expect("Liste in umlaut-guard.json")
+                .iter()
+                .map(|value| value.as_str().expect("Zeichenkette"))
+                .collect()
+        };
+        let words = list("/words");
+        let exact = list("/allow/exact");
+        let prefix = list("/allow/prefix");
+
+        let mut hits = Vec::new();
+        for literal in literals(source) {
+            // Escapes trennen Wörter: in `\nfur` steht „fur“, nicht „nfur“.
+            let mut text = String::new();
+            let mut chars = literal.text.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    chars.next();
+                    text.push(' ');
+                } else {
+                    text.push(c);
+                }
+            }
+            for word in text.split(|c: char| !(c.is_ascii_alphabetic() || "ÄÖÜäöüß".contains(c)))
+            {
+                let lower = word.to_lowercase();
+                let allowed =
+                    exact.contains(&lower.as_str()) || prefix.iter().any(|p| lower.starts_with(p));
+                if words.contains(&word) || (!allowed && is_transcribed(&lower)) {
+                    hits.push((literal.line, word.to_string()));
+                }
+            }
+        }
+        hits
+    }
+
+    /// `ae`, `oe` oder `ue`; `ue` nach Vokal oder q ist gewöhnliches Deutsch
+    /// („neue“, „Quelle“).
+    fn is_transcribed(lower: &str) -> bool {
+        let chars: Vec<char> = lower.chars().collect();
+        chars.windows(2).enumerate().any(|(at, pair)| match pair {
+            ['a' | 'o', 'e'] => true,
+            ['u', 'e'] => at == 0 || !"aeiouäöüq".contains(chars[at - 1]),
+            _ => false,
+        })
     }
 
     fn is_ident(c: char) -> bool {
@@ -1930,6 +2067,183 @@ fn a() {
         for (exception, used) in EXCEPTIONS.iter().zip(used) {
             assert!(used > 0, "Ausnahme ohne Treffer: {exception:?}");
         }
+    }
+
+    fn words_of(source: &str) -> Vec<String> {
+        log_scan::umlaut_hits(source)
+            .into_iter()
+            .map(|(_, word)| word)
+            .collect()
+    }
+
+    /// Keines dieser Wörter steht in der Liste (D-32).
+    #[test]
+    fn umlaut_hits_unlisted_words() {
+        let list = include_str!("../../umlaut-guard.json");
+        for word in ["Zubehoer", "Tuer", "Raeume", "waehlbar"] {
+            assert!(
+                !list.contains(&format!("\"{word}\"")),
+                "{word} ist gelistet"
+            );
+        }
+        assert_eq!(words_of(r#"fn a() { x("Zubehoer fehlt"); }"#), ["Zubehoer"]);
+        assert_eq!(words_of(r#"fn a() { x("Die Tuer ist zu"); }"#), ["Tuer"]);
+        assert_eq!(
+            words_of(r#"fn a() { x("Raeume waehlbar"); }"#),
+            ["Raeume", "waehlbar"]
+        );
+        // Ein Escape vor dem Wort verklebt nicht mit ihm.
+        assert_eq!(words_of(r#"fn a() { x("Fehler:\nfur"); }"#), ["fur"]);
+    }
+
+    #[test]
+    fn umlaut_hits_listed_words() {
+        assert_eq!(
+            words_of(r#"fn a() { x("Ungultiges, gross und ausserhalb"); }"#),
+            ["Ungultiges", "gross", "ausserhalb"]
+        );
+    }
+
+    #[test]
+    fn umlaut_ignores_valid_words() {
+        let source =
+            r#"fn a() { x("neue Quelle, Dauer, Treue, aktuell, Manuell, VALUES, value"); }"#;
+        assert_eq!(log_scan::literals(source).len(), 1);
+        assert_eq!(words_of(source), Vec::<String>::new());
+    }
+
+    #[test]
+    fn umlaut_ignores_logs_comments_and_test_modules() {
+        let source = r##"
+fn a() {
+    log::info!("Zubehoer fehlt");
+    warn!("Die Tuer ist zu: {}", "Raeume waehlbar");
+    log::error!("{}", format!("Zubehoer {}", "Tuer"));
+    log::log!(level, "Raeume");
+    // "Zubehoer fehlt"
+    /* "Die Tuer ist zu" */
+}
+#[cfg(test)]
+mod tests {
+    const TEXT: &str = "Raeume waehlbar";
+}
+"##;
+        assert_eq!(words_of(source), Vec::<String>::new());
+    }
+
+    #[test]
+    fn umlaut_literals_keep_text_and_start_line() {
+        let source = concat!(
+            "fn a() {\r\n",
+            "    x(\"erste \\\r\n",
+            "        zweite\");\r\n",
+            "    y(r#\"roh \"mit\" Zeichen\"#);\r\n",
+            "    z(concat!(\"eins\", '\"', \"zwei\\\\\"));\r\n",
+            "}\r\n",
+        );
+        let found: Vec<(usize, String)> = log_scan::literals(source)
+            .into_iter()
+            .map(|literal| (literal.line, literal.text))
+            .collect();
+        let expected = [
+            (2, "erste zweite"),
+            (4, "roh \"mit\" Zeichen"),
+            (5, "eins"),
+            (5, "zwei\\\\"),
+        ]
+        .map(|(line, text)| (line, text.to_string()));
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    #[ignore = "wird in 15-10 zum scharfen Test"]
+    fn umlaut_report() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        files.sort();
+
+        for path in &files {
+            if path.file_name().is_some_and(|name| name == "smtp_fake.rs") {
+                continue;
+            }
+            let file = path
+                .strip_prefix(&root)
+                .expect("unter src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = fs::read_to_string(path).expect("Quelltext");
+            for (line, word) in log_scan::umlaut_hits(&source) {
+                println!("UMLAUT {file}:{line}: {word}");
+            }
+        }
+    }
+
+    /// Zahl der SQL-Literale und die Zeilen derer, die zwischen zwei Zeichen
+    /// mehr als ein Leerzeichen enthalten (D-34).
+    fn sql_space_runs(source: &str) -> (usize, Vec<usize>) {
+        const VERBS: [&str; 6] = ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "PRAGMA"];
+        let sql: Vec<_> = log_scan::literals(source)
+            .into_iter()
+            .filter(|literal| {
+                let first = literal.text.split_whitespace().next();
+                first.is_some_and(|word| VERBS.contains(&word))
+            })
+            .collect();
+        let runs = sql
+            .iter()
+            .filter(|literal| {
+                let text = &literal.text;
+                text.match_indices("  ").any(|(at, _)| {
+                    let before = text[..at].chars().next_back();
+                    let after = text[at..].trim_start_matches(' ').chars().next();
+                    [before, after]
+                        .iter()
+                        .all(|c| c.is_some_and(|c| !c.is_whitespace()))
+                })
+            })
+            .map(|literal| literal.line)
+            .collect();
+        (sql.len(), runs)
+    }
+
+    #[test]
+    fn sql_literals_flags_artificial_source() {
+        let run = "fn a() { q(\"SELECT a  FROM b\"); }";
+        assert_eq!(sql_space_runs(run), (1, vec![1]));
+        let continued = "fn a() {\n    q(\"SELECT a \\\n           FROM b\");\n}";
+        assert_eq!(sql_space_runs(continued), (1, vec![]));
+        let indented = "fn a() {\n    q(r#\"\n        SELECT a\n        FROM b\n    \"#);\n}";
+        assert_eq!(sql_space_runs(indented), (1, vec![]));
+        let xml = "fn a() { q(\"<d:prop>    <d:getetag/></d:prop>\"); }";
+        assert_eq!(sql_space_runs(xml), (0, vec![]));
+    }
+
+    #[test]
+    fn sql_literals_without_space_runs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        files.sort();
+
+        let mut checked = 0;
+        let mut found = Vec::new();
+        for path in &files {
+            let file = path
+                .strip_prefix(&root)
+                .expect("unter src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = fs::read_to_string(path).expect("Quelltext");
+            let (count, runs) = sql_space_runs(&source);
+            checked += count;
+            found.extend(runs.into_iter().map(|line| format!("{file}:{line}")));
+        }
+
+        // Fällt der Scanner aus, soll das auffallen.
+        assert!(files.len() >= 30, "nur {} Dateien gelesen", files.len());
+        assert!(checked >= 250, "nur {checked} SQL-Literale gefunden");
+        assert!(found.is_empty(), "Leerzeichenläufe in SQL: {found:?}");
     }
 
     #[test]
