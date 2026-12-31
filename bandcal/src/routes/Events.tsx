@@ -111,6 +111,7 @@ export default function Events({ defaultView }: EventsProps) {
                       <button
                         type="button"
                         onClick={() => page.toggleStatus(status)}
+                        aria-pressed={isActive}
                         className={cn(
                           'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
                           isActive
@@ -150,6 +151,7 @@ export default function Events({ defaultView }: EventsProps) {
                   key={type}
                   type="button"
                   onClick={() => page.toggleType(type)}
+                  aria-pressed={isActive}
                   className={cn(
                     'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
                     isActive
@@ -177,6 +179,7 @@ export default function Events({ defaultView }: EventsProps) {
           <button
             type="button"
             onClick={() => page.setShowPast((prev) => !prev)}
+            aria-pressed={page.showPast}
             className={cn(
               'px-2.5 py-1 rounded-full text-xs font-medium border transition-colors',
               page.showPast

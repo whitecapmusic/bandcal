@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router';
 import { isPast } from 'date-fns';
+import { toast } from 'sonner';
 import {
   api,
   type BandEvent,
@@ -403,12 +404,18 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   }
 
   async function handleStatusChange(id: number, status: EventStatus) {
+    // D-24: Gilt für jeden Status, auch für „Abgesagt“.
+    const event = visibleEvents.find((e) => e.id === id);
+    if (!event) {
+      toast.error('Der Termin wurde nicht gefunden. Die Liste wurde neu geladen.');
+      await loadEvents();
+      return;
+    }
     // [EVT-06 / D-05] „Abgesagt“ ist final und kann Mails auslösen: der Status
     // wird NICHT hier gesetzt, sondern erst durch eine Schaltfläche im einen
     // Absage-Dialog (CancelDialog). Hier wird nur der Dialog geöffnet.
     if (status === 'CANCELLED') {
-      const event = visibleEvents.find((e) => e.id === id) ?? null;
-      if (event) setCancelDialogEvent(event);
+      setCancelDialogEvent(event);
       return;
     }
     try {

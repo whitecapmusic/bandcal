@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
+import { toast } from 'sonner';
 import Events from '@/routes/Events';
+import { useEventsPage } from '@/hooks/useEventsPage';
 import { showApiError } from '@/lib/errors';
 import { loadErrorId } from '@/lib/loadErrorId';
 import {
@@ -25,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   getConflictsForEvents: vi.fn(),
   getSendStatusesBatch: vi.fn(),
   deleteEvent: vi.fn(),
+  updateEventStatus: vi.fn(),
 }));
 
 vi.mock('@/hooks/useSyncState', () => ({
@@ -105,6 +108,7 @@ beforeEach(() => {
   mocks.getConflictsForEvents.mockResolvedValue([]);
   mocks.getSendStatusesBatch.mockResolvedValue({});
   mocks.deleteEvent.mockResolvedValue(undefined);
+  mocks.updateEventStatus.mockResolvedValue(undefined);
 });
 
 describe('Zustände der Terminliste', () => {
@@ -282,5 +286,83 @@ describe('Eine Meldung je Fehler', () => {
     expect(new Set(ids())).toEqual(
       new Set([loadErrorId('Sperren weg'), loadErrorId('Mitglieder weg')]),
     );
+  });
+});
+
+describe('Statuswechsel', () => {
+  const missing = 'Der Termin wurde nicht gefunden. Die Liste wurde neu geladen.';
+
+  async function loadedPage() {
+    const { result } = renderHook(() => useEventsPage(), { wrapper: MemoryRouter });
+    await waitFor(() => expect(result.current.events).toHaveLength(1));
+    mocks.listEvents.mockClear();
+    return result;
+  }
+
+  it.each(['CANCELLED', 'CONFIRMED'] as const)(
+    'fehlender Termin, „%s“: Meldung, kein Dialog, Liste lädt neu',
+    async (status) => {
+      const result = await loadedPage();
+
+      await act(() => result.current.handleStatusChange(999, status));
+
+      expect(toast.error).toHaveBeenCalledWith(missing);
+      expect(result.current.cancelDialogEvent).toBeNull();
+      expect(mocks.updateEventStatus).not.toHaveBeenCalled();
+      expect(mocks.listEvents).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('vorhandener Termin: „Abgesagt“ öffnet nur den Dialog', async () => {
+    const result = await loadedPage();
+
+    await act(() => result.current.handleStatusChange(FEST.id, 'CANCELLED'));
+
+    expect(result.current.cancelDialogEvent).toEqual(FEST);
+    expect(mocks.updateEventStatus).not.toHaveBeenCalled();
+    expect(mocks.listEvents).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('vorhandener Termin: anderer Status wird gesetzt und neu geladen', async () => {
+    const result = await loadedPage();
+
+    await act(() => result.current.handleStatusChange(FEST.id, 'CONFIRMED'));
+
+    expect(mocks.updateEventStatus).toHaveBeenCalledWith(FEST.id, 'CONFIRMED');
+    expect(mocks.listEvents).toHaveBeenCalledTimes(1);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+});
+
+describe('Filter sagen ihren Zustand', () => {
+  it.each([
+    ['Status-Filter', 'Option'],
+    ['Status-Filter', 'Vertrag'],
+    ['Status-Filter', 'Bestätigt'],
+    ['Status-Filter', 'Abgesagt'],
+    ['Typ-Filter', 'Gig'],
+    ['Typ-Filter', 'Probe'],
+    ['Typ-Filter', 'Meeting'],
+    ['Typ-Filter', 'Sonstiges'],
+  ])('%s „%s“: aria-pressed folgt dem Zustand', async (groupName, label) => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    const group = screen.getByRole('group', { name: groupName });
+    const chip = within(group).getByRole('button', { name: label });
+
+    expect(chip).toHaveAttribute('aria-pressed', 'true');
+    await page.user.click(chip);
+    expect(chip).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('„Vergangene anzeigen“: aria-pressed folgt dem Zustand', async () => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    const toggle = button('Vergangene anzeigen');
+
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    await page.user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
   });
 });
