@@ -397,6 +397,13 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     pendingJumpRef.current = jumpTarget;
     return () => {
       pendingJumpRef.current = null;
+      // Verlässt der Nutzer die Terminseite vor dem Sprung, bleibt das Ziel nicht liegen. Erst
+      // danach prüfen: StrictMode hängt sofort wieder ein und setzt die Ref erneut.
+      if (jumpTarget) {
+        queueMicrotask(() => {
+          if (pendingJumpRef.current !== jumpTarget) clearJumpTarget(jumpTarget);
+        });
+      }
     };
   }, [jumpTarget]);
 
