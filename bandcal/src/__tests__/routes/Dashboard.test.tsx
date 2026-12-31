@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router';
 import Dashboard from '@/routes/Dashboard';
 import { mockEvent } from '@/__tests__/fixtures/fixtures';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
 import { getStatusColor, STATUS_LABELS, type BandEvent, type DashboardStats } from '@/lib/api';
 
 vi.mock('@/lib/errors', () => ({
@@ -108,6 +109,7 @@ describe('Dashboard', () => {
     expect(showApiError).toHaveBeenCalledWith(
       expect.any(Error),
       'Dashboard-Statistiken konnten nicht geladen werden',
+      { id: loadErrorId(new Error('stats down')) },
     );
   });
 
@@ -121,6 +123,7 @@ describe('Dashboard', () => {
     expect(showApiError).toHaveBeenCalledWith(
       expect.any(Error),
       'Termine konnten nicht geladen werden',
+      { id: loadErrorId(new Error('events down')) },
     );
     expect(mockGetConflictsForEvents).not.toHaveBeenCalled();
   });
