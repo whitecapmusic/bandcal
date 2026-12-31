@@ -813,7 +813,7 @@ pub(crate) async fn remove_push_log_entry(
         .bind(item_id)
         .execute(db)
         .await
-        .map_err(|e| format!("DB-Fehler beim Loeschen des Push-Logs: {}", e))?;
+        .map_err(|e| format!("DB-Fehler beim Löschen des Push-Logs: {}", e))?;
     Ok(())
 }
 

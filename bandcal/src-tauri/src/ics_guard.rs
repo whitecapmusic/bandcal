@@ -37,7 +37,7 @@ pub(crate) const MAX_ICS_ENTRY_BYTES: usize = 1024 * 1024;
 pub(crate) fn check_ics_limits(ics: &str, max_bytes: usize) -> Result<(), String> {
     if ics.len() > max_bytes {
         return Err(format!(
-            "ICS zu gross: {} Bytes (Limit {})",
+            "ICS zu groß: {} Bytes (Limit {})",
             ics.len(),
             max_bytes
         ));

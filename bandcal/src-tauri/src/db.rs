@@ -173,14 +173,14 @@ pub(crate) async fn encrypt_plaintext_credentials(db: &SqlitePool) -> Result<boo
         if needs_smtp || needs_caldav {
             let new_smtp = if needs_smtp {
                 crate::crypto::encrypt_secret(&smtp).map_err(|_e| {
-                    sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
+                    sqlx::Error::Protocol("DPAPI-Verschlüsselung fehlgeschlagen".into())
                 })?
             } else {
                 smtp.clone()
             };
             let new_caldav = if needs_caldav {
                 crate::crypto::encrypt_secret(&caldav).map_err(|_e| {
-                    sqlx::Error::Protocol("DPAPI-Verschluesselung fehlgeschlagen".into())
+                    sqlx::Error::Protocol("DPAPI-Verschlüsselung fehlgeschlagen".into())
                 })?
             } else {
                 caldav.clone()
@@ -679,7 +679,7 @@ pub(crate) async fn open_and_migrate(
     let db_existed = db_path.exists();
 
     let db_path_str = db_path.to_str().ok_or_else(|| StartupError::Database {
-        message: "Datenbankpfad enthaelt ungueltige UTF-8-Zeichen".to_string(),
+        message: "Datenbankpfad enthält ungültige UTF-8-Zeichen".to_string(),
         db_path: db_path.to_path_buf(),
     })?;
 
@@ -854,7 +854,7 @@ pub async fn setup_db(app: &App, force_default: bool) -> Result<SetupOutcome, St
         .path()
         .app_data_dir()
         .map_err(|e| StartupError::Database {
-            message: format!("App-Datenverzeichnis konnte nicht aufgeloest werden: {}", e),
+            message: format!("App-Datenverzeichnis konnte nicht aufgelöst werden: {}", e),
             db_path: PathBuf::new(),
         })?;
 

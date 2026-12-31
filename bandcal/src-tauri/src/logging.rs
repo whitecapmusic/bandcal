@@ -443,7 +443,7 @@ pub(crate) fn error_text_for_log(text: &str) -> String {
             "ICS-Parse-Task fehlgeschlagen",
             "ICS-Parse-Task fehlgeschlagen",
         ),
-        ("App-Passwort ungueltig", "App-Passwort ungültig (401)"),
+        ("App-Passwort ungültig", "App-Passwort ungültig (401)"),
         (
             "Passwort ist auf diesem Rechner nicht lesbar",
             "gespeichertes Passwort nicht lesbar",
@@ -463,7 +463,7 @@ pub(crate) fn error_text_for_log(text: &str) -> String {
             "Unsicheres Discovery-Ziel",
             "unsichere Adresse (kein HTTPS)",
         ),
-        ("Ungueltige CalDAV-URL", "ungültige CalDAV-Adresse"),
+        ("Ungültige CalDAV-URL", "ungültige CalDAV-Adresse"),
         ("Ungültige CalDAV-Adresse", "ungültige CalDAV-Adresse"),
         ("Address parse error", "Adressfehler"),
         ("Email build error", "Fehler beim E-Mail-Aufbau"),
@@ -2332,5 +2332,29 @@ mod tests {
         );
         let address = "x".parse::<lettre::Address>().expect_err("kaputt");
         assert_eq!(error_for_log(&AppError::Address(address)), "Adressfehler");
+    }
+
+    /// Naht D-31: der 401-Text kommt aus dem CalDAV-Client, nicht aus dem Test.
+    #[test]
+    fn caldav_unauthorized_text_is_recognized_for_log() {
+        use crate::caldav::client::CaldavError;
+        use crate::error::AppError;
+        let message: String = CaldavError::Unauthorized.into();
+        assert_eq!(
+            error_for_log(&AppError::Other(message)),
+            "App-Passwort ungültig (401)"
+        );
+    }
+
+    /// Naht D-31: der Text zur unlesbaren Basisadresse kommt aus `resolve_url`.
+    #[test]
+    fn caldav_invalid_base_text_is_recognized_for_log() {
+        use crate::caldav::client::resolve_url;
+        use crate::error::AppError;
+        let message = resolve_url("kein-url", "/dav/").expect_err("Basis ohne Schema");
+        assert_eq!(
+            error_for_log(&AppError::Other(message)),
+            "ungültige CalDAV-Adresse"
+        );
     }
 }
