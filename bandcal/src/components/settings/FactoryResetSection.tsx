@@ -304,7 +304,7 @@ export function FactoryResetSection() {
                       <li>{counts.icloudEventForwards} Weiterleitungen</li>
                       <li>{counts.eventSendLog} E-Mail-Protokoll</li>
                       <li className="text-muted-foreground text-xs mt-1">
-                        Alle Einstellungen (SMTP, Zeitzone, Absender)
+                        Alle Einstellungen (SMTP, Absender)
                       </li>
                     </ul>
                   )}

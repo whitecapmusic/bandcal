@@ -12,7 +12,6 @@ import { invoke } from '@tauri-apps/api/core';
  */
 export type SettingKey =
   | 'theme'
-  | 'timezone'
   | 'organizer_name'
   | 'organizer_email'
   | 'band_name'

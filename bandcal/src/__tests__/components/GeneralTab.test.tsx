@@ -91,6 +91,17 @@ describe('GeneralTab', () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  // UX-09/D-29: Die Zeitzone wird nirgends ausgewertet und hat kein Feld mehr.
+  it('zeigt keine Zeitzone, aber den Abschnitt Absender', () => {
+    const { container } = render(<GeneralTab settings={mockSettings} refresh={vi.fn()} />);
+    const view = within(container);
+
+    expect(view.queryByRole('heading', { name: /Zeitzone/ })).not.toBeInTheDocument();
+    expect(view.queryByText(/Zeitzone/)).not.toBeInTheDocument();
+    expect(view.queryByDisplayValue(mockSettings.timezone)).not.toBeInTheDocument();
+    expect(view.getByRole('heading', { name: 'Absender' })).toBeInTheDocument();
+  });
+
   it('zeigt den Abschnitt Datenschutz wortgleich vor der Datenbank-Sicherung', () => {
     const { container } = render(<GeneralTab settings={mockSettings} refresh={vi.fn()} />);
     const view = within(container);
