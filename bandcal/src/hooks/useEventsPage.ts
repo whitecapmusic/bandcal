@@ -15,6 +15,7 @@ import {
 import { useTheme } from '@/hooks/useTheme';
 import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
 import { useEventHidden } from '@/lib/pendingDeletes';
 import { parseLocalISO } from '@/lib/dates';
 import type { EventPrefill } from '@/hooks/useEventForm';
@@ -37,8 +38,14 @@ export interface UseEventsPageReturn {
   sendStatusMap: Map<number, EventSendStatus>;
   blockers: Blocker[];
   members: Member[];
-  /** Noch nie geladen und der letzte Versuch ist gescheitert. */
+  /** Der letzte Ladeversuch ist gescheitert und es gibt nichts anzuzeigen. */
   loadFailed: boolean;
+  /** Erst nach dem ersten erfolgreichen Laden ist „leer“ bekannt. */
+  hasLoaded: boolean;
+  /** Es gibt anzeigbare Termine, auch wenn die Filter alle verbergen. */
+  hasEvents: boolean;
+  /** Schaltet alle Status, alle Typen und „Vergangene anzeigen“ an. */
+  resetFilters: () => void;
   handleRetryLoad: () => Promise<void>;
 
   // Modal state
@@ -162,6 +169,12 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     [events, isEventHidden],
   );
 
+  function resetFilters() {
+    setActiveStatuses(new Set(ALL_STATUSES));
+    setActiveTypes(new Set(ALL_TYPES));
+    setShowPast(true);
+  }
+
   // Apply shared status + type filters; past filter only applies to list view
   const filteredEvents = useMemo(() => {
     return visibleEvents
@@ -202,8 +215,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
   // Separat von refreshCounterRef (Z.157), das eine andere Semantik hat (D-14).
   const loadSeqRef = useRef(0);
   const [loadFailed, setLoadFailed] = useState(false);
-  // Nach dem ersten Erfolg behält die Seite bei Fehlern ihren Stand, dann genügt der Toast.
-  const hasLoadedRef = useRef(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
 
   const loadEvents = useCallback(async (): Promise<BandEvent[]> => {
     // [FE-BUG-05 / D-12] Sequence-Counter: jeder Call kriegt eine eindeutige ID.
@@ -215,20 +227,22 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       // uebrigen Loads); der Toast kommt nur, wenn dieser Load noch der aktuelle ist.
       const blockersP = api.listBlockers(undefined, false).catch((err) => {
         if (myId === loadSeqRef.current) {
-          showApiError(err, 'Sperrtermine konnten nicht geladen werden');
+          showApiError(err, 'Sperrtermine konnten nicht geladen werden', {
+            id: loadErrorId(err),
+          });
         }
         return null;
       });
       const membersP = api.listMembers().catch((err) => {
         if (myId === loadSeqRef.current) {
-          showApiError(err, 'Mitglieder konnten nicht geladen werden');
+          showApiError(err, 'Mitglieder konnten nicht geladen werden', { id: loadErrorId(err) });
         }
         return null;
       });
 
       const list = await api.listEvents();
       if (myId !== loadSeqRef.current) return [];
-      hasLoadedRef.current = true;
+      setHasLoaded(true);
       setLoadFailed(false);
       setEvents(list);
       // Ein offenes Popup folgt den neuen Daten und schließt, wenn sein Termin weg ist.
@@ -301,13 +315,19 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       if (myId !== loadSeqRef.current) return [];
 
       if (batchError) {
-        showApiError(batchError.reason, 'Teilnehmer konnten nicht geladen werden');
+        showApiError(batchError.reason, 'Teilnehmer konnten nicht geladen werden', {
+          id: loadErrorId(batchError.reason),
+        });
       }
       if (conflictsError) {
-        showApiError(conflictsError.reason, 'Konflikte konnten nicht geladen werden');
+        showApiError(conflictsError.reason, 'Konflikte konnten nicht geladen werden', {
+          id: loadErrorId(conflictsError.reason),
+        });
       }
       if (statusError) {
-        showApiError(statusError.reason, 'Sendestatus konnte nicht geladen werden');
+        showApiError(statusError.reason, 'Sendestatus konnte nicht geladen werden', {
+          id: loadErrorId(statusError.reason),
+        });
       }
 
       // [D-06a] Kein unbedingtes setMemberMap mehr — bei Batch-Fehlschlag bleibt
@@ -332,8 +352,8 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       return list;
     } catch (err) {
       if (myId !== loadSeqRef.current) return [];
-      if (!hasLoadedRef.current) setLoadFailed(true);
-      showApiError(err, 'Termine konnten nicht geladen werden');
+      setLoadFailed(true);
+      showApiError(err, 'Termine konnten nicht geladen werden', { id: loadErrorId(err) });
       return [];
     }
   }, []);
@@ -352,7 +372,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     if (bar) setPopupAnchor(bar);
   }, [popupEvent, popupAnchor]);
 
-  // Handle Ctrl+N shortcut from AppShell: ?new=true opens new event modal
+  // Handle Strg+N shortcut from AppShell: ?new=true opens new event modal
   useEffect(() => {
     if (searchParams.get('new') === 'true') {
       setEditEvent(null);
@@ -496,7 +516,12 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     sendStatusMap,
     blockers,
     members,
-    loadFailed,
+    // D-22: Ein gezeigter Bestand bleibt bei Fehlern stehen, dann genügt der Toast. Ein
+    // leerer zeigt den Ladefehler, bis „Rückgängig“ wieder etwas zum Zeigen bringt.
+    loadFailed: loadFailed && visibleEvents.length === 0,
+    hasLoaded,
+    hasEvents: visibleEvents.length > 0,
+    resetFilters,
     handleRetryLoad,
 
     editEvent,

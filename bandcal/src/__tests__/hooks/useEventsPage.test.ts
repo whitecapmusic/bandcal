@@ -4,6 +4,7 @@ import { renderHook, act, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { useEventsPage } from '@/hooks/useEventsPage';
 import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
 import { SettingsProvider } from '@/hooks/useSettings';
 import { mockEvent, mockMember, mockBlocker } from '@/__tests__/fixtures/fixtures';
 
@@ -188,6 +189,7 @@ describe('useEventsPage', () => {
       expect(showApiError).toHaveBeenCalledWith(
         expect.any(Error),
         'Konflikte konnten nicht geladen werden',
+        { id: loadErrorId(new Error('conflicts down')) },
       );
     });
     await waitFor(() => {

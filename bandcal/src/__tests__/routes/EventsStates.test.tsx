@@ -1,0 +1,286 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter } from 'react-router';
+import Events from '@/routes/Events';
+import { showApiError } from '@/lib/errors';
+import { loadErrorId } from '@/lib/loadErrorId';
+import {
+  resetPendingDeletesForTests,
+  scheduleEventDelete,
+  undoEventDelete,
+} from '@/lib/pendingDeletes';
+import { resetSyncActivityForTests } from '@/lib/syncActivity';
+import { mockEvent, mockSettings } from '@/__tests__/fixtures/fixtures';
+import type { BandEvent } from '@/lib/api';
+
+// UX-10, UX-11, UX-16: Die Terminseite unterscheidet laden, leer, gefiltert und Fehler.
+
+const sync = vi.hoisted(() => ({ on: false }));
+const mocks = vi.hoisted(() => ({
+  listEvents: vi.fn(),
+  listBlockers: vi.fn(),
+  listMembers: vi.fn(),
+  getEventMembersBatch: vi.fn(),
+  getConflictsForEvents: vi.fn(),
+  getSendStatusesBatch: vi.fn(),
+  deleteEvent: vi.fn(),
+}));
+
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ isSyncing: sync.on, caldavSyncError: null }),
+}));
+vi.mock('@tauri-apps/api/event', () => ({ listen: () => Promise.resolve(() => undefined) }));
+vi.mock('sonner', () => ({
+  toast: Object.assign(vi.fn(), {
+    dismiss: vi.fn(),
+    success: vi.fn(),
+    warning: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+  }),
+}));
+vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
+vi.mock('@/hooks/useTheme', () => ({
+  useTheme: () => ({ theme: 'light', toggle: vi.fn() }),
+}));
+vi.mock('@/hooks/useSettings', () => ({
+  useSettings: () => ({
+    settings: mockSettings,
+    loading: false,
+    refreshSettings: vi.fn(),
+    applyLocalSettingsPatch: vi.fn(),
+  }),
+}));
+vi.mock('@/lib/api', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...original,
+    api: {
+      ...original.api,
+      ...mocks,
+      getDbPath: () =>
+        Promise.resolve({ path: 'C:/test/bandcal.sqlite', isNetwork: false, isCustom: false }),
+    },
+  };
+});
+
+const FEST: BandEvent = {
+  ...mockEvent,
+  title: 'Sommerfest',
+  start_at: '2099-06-01T18:00:00.000Z',
+  end_at: '2099-06-01T22:00:00.000Z',
+};
+
+const button = (name: string) => screen.getByRole('button', { name });
+const skeleton = () => screen.queryByRole('status', { name: 'Termine werden geladen' });
+
+function mount(node: () => React.ReactElement = () => <Events />) {
+  const user = userEvent.setup();
+  const tree = () => <MemoryRouter>{node()}</MemoryRouter>;
+  const { rerender } = render(tree());
+  return {
+    user,
+    /** Ein Sync beginnt und endet, die Seite lädt neu. */
+    async reload() {
+      sync.on = true;
+      rerender(tree());
+      sync.on = false;
+      rerender(tree());
+      const since = Date.now();
+      await waitFor(() => expect(Date.now() - since).toBeGreaterThan(150));
+    },
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  sync.on = false;
+  resetPendingDeletesForTests();
+  resetSyncActivityForTests({ idle: true });
+  mocks.listEvents.mockResolvedValue([FEST]);
+  mocks.listBlockers.mockResolvedValue([]);
+  mocks.listMembers.mockResolvedValue([]);
+  mocks.getEventMembersBatch.mockResolvedValue({});
+  mocks.getConflictsForEvents.mockResolvedValue([]);
+  mocks.getSendStatusesBatch.mockResolvedValue({});
+  mocks.deleteEvent.mockResolvedValue(undefined);
+});
+
+describe('Zustände der Terminliste', () => {
+  it.each(['list', 'calendar'] as const)(
+    'erstes Laden offen (%s): Skelett, kein Leertext',
+    async (view) => {
+      let resolve!: (list: BandEvent[]) => void;
+      mocks.listEvents.mockReturnValue(new Promise<BandEvent[]>((res) => (resolve = res)));
+      mount(() => <Events defaultView={view} />);
+
+      expect(skeleton()).toBeInTheDocument();
+      expect(screen.queryByText('Noch keine Termine')).not.toBeInTheDocument();
+      expect(screen.queryByText('Keine Termine gefunden')).not.toBeInTheDocument();
+      // Das Kalenderraster erscheint erst mit den Daten.
+      expect(screen.queryByRole('button', { name: 'Heute' })).not.toBeInTheDocument();
+
+      await act(() => {
+        resolve([]);
+        return Promise.resolve();
+      });
+      expect(skeleton()).not.toBeInTheDocument();
+      if (view === 'calendar') expect(button('Heute')).toBeInTheDocument();
+    },
+  );
+
+  it('erstes Laden scheitert: Ladefehler statt Skelett und Leertext', async () => {
+    mocks.listEvents.mockRejectedValue('kaputt');
+    mount();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Termine konnten nicht geladen werden.',
+    );
+    expect(skeleton()).not.toBeInTheDocument();
+    expect(screen.queryByText('Noch keine Termine')).not.toBeInTheDocument();
+  });
+
+  it('keine Termine: „Ersten Termin anlegen“ öffnet den Dialog', async () => {
+    mocks.listEvents.mockResolvedValue([]);
+    const page = mount();
+    expect(await screen.findByText('Noch keine Termine')).toBeInTheDocument();
+
+    await page.user.click(button('Ersten Termin anlegen'));
+    expect(await screen.findByRole('dialog')).toBeInTheDocument();
+  });
+
+  it('Filter ohne Treffer: „Filter zurücksetzen“ schaltet alles an, Fokus auf „Neuer Termin“', async () => {
+    const statuses = ['TENTATIVE', 'NEGOTIATING', 'CONFIRMED', 'CANCELLED'] as const;
+    const types = ['Gig', 'Probe', 'Meeting', 'Sonstiges'] as const;
+    const titles = ['Eins', 'Zwei', 'Drei', 'Vier'];
+    mocks.listEvents.mockResolvedValue([
+      ...titles.map((title, i) => ({
+        ...FEST,
+        id: i + 1,
+        title,
+        status: statuses[i],
+        event_type: types[i],
+      })),
+      { ...mockEvent, id: 5, title: 'Gestern' },
+    ]);
+    const page = mount();
+    await screen.findByText('Eins');
+
+    const typeGroup = screen.getByRole('group', { name: 'Typ-Filter' });
+    for (const chip of typeGroup.querySelectorAll('button')) await page.user.click(chip);
+    const statusGroup = screen.getByRole('group', { name: 'Status-Filter' });
+    for (const chip of statusGroup.querySelectorAll('button')) await page.user.click(chip);
+    expect(screen.getByText('Keine Termine für diese Filter')).toBeInTheDocument();
+    expect(screen.queryByText('Noch keine Termine')).not.toBeInTheDocument();
+
+    await page.user.click(button('Filter zurücksetzen'));
+    for (const title of [...titles, 'Gestern']) {
+      expect(screen.getByText(title)).toBeInTheDocument();
+    }
+    expect(button('Neuer Termin')).toHaveFocus();
+  });
+
+  it('nur vergangene Termine: gefiltert, Zurücksetzen zeigt sie', async () => {
+    mocks.listEvents.mockResolvedValue([mockEvent]);
+    const page = mount();
+    expect(await screen.findByText('Keine Termine für diese Filter')).toBeInTheDocument();
+    expect(screen.queryByText('Noch keine Termine')).not.toBeInTheDocument();
+
+    await page.user.click(button('Filter zurücksetzen'));
+    expect(screen.getByText('Bandprobe')).toBeInTheDocument();
+  });
+
+  it('alle Termine ausgeblendet: leer, nach „Rückgängig“ wieder die Liste', async () => {
+    mount();
+    await screen.findByText('Sommerfest');
+
+    await act(async () => {
+      expect(await scheduleEventDelete(FEST)).toBe(true);
+    });
+    expect(screen.getByText('Noch keine Termine')).toBeInTheDocument();
+
+    act(() => {
+      expect(undoEventDelete(FEST.id)).toBe(true);
+    });
+    expect(screen.getByText('Sommerfest')).toBeInTheDocument();
+  });
+
+  it('Neuladen nach leerem Stand scheitert: Ladefehler', async () => {
+    mocks.listEvents.mockResolvedValue([]);
+    const page = mount();
+    await screen.findByText('Noch keine Termine');
+
+    mocks.listEvents.mockRejectedValue('kaputt');
+    await page.reload();
+    expect(screen.getByRole('alert')).toHaveTextContent('Termine konnten nicht geladen werden.');
+    expect(screen.queryByText('Noch keine Termine')).not.toBeInTheDocument();
+  });
+
+  it('Neuladen nach gefülltem Stand scheitert: die Liste bleibt', async () => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+
+    mocks.listEvents.mockRejectedValue('kaputt');
+    await page.reload();
+    expect(screen.getByText('Sommerfest')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('Neuladen scheitert, während alles ausgeblendet ist: Ladefehler, „Rückgängig“ zeigt die Liste', async () => {
+    const page = mount();
+    await screen.findByText('Sommerfest');
+    await act(async () => {
+      expect(await scheduleEventDelete(FEST)).toBe(true);
+    });
+
+    mocks.listEvents.mockRejectedValue('kaputt');
+    await page.reload();
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+
+    act(() => {
+      expect(undoEventDelete(FEST.id)).toBe(true);
+    });
+    expect(screen.getByText('Sommerfest')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
+describe('Eine Meldung je Fehler', () => {
+  const ids = () => vi.mocked(showApiError).mock.calls.map((call) => call[2]?.id);
+  const failFollowUps = (text: string) => {
+    for (const mock of [
+      mocks.listBlockers,
+      mocks.listMembers,
+      mocks.getEventMembersBatch,
+      mocks.getConflictsForEvents,
+      mocks.getSendStatusesBatch,
+    ]) {
+      mock.mockRejectedValue(text);
+    }
+  };
+
+  it('Hauptabfrage und beide Teilabfragen mit demselben Text: eine id', async () => {
+    failFollowUps('kaputt');
+    mocks.listEvents.mockRejectedValue('kaputt');
+    mount();
+    await waitFor(() => expect(showApiError).toHaveBeenCalledTimes(3));
+    expect(new Set(ids())).toEqual(new Set([loadErrorId('kaputt')]));
+  });
+
+  it('alle fünf Folgeabfragen mit demselben Text: eine id', async () => {
+    failFollowUps('kaputt');
+    mount();
+    await waitFor(() => expect(showApiError).toHaveBeenCalledTimes(5));
+    expect(new Set(ids())).toEqual(new Set([loadErrorId('kaputt')]));
+  });
+
+  it('zwei verschiedene Texte: zwei ids', async () => {
+    mocks.listBlockers.mockRejectedValue('Sperren weg');
+    mocks.listMembers.mockRejectedValue('Mitglieder weg');
+    mount();
+    await waitFor(() => expect(showApiError).toHaveBeenCalledTimes(2));
+    expect(new Set(ids())).toEqual(
+      new Set([loadErrorId('Sperren weg'), loadErrorId('Mitglieder weg')]),
+    );
+  });
+});

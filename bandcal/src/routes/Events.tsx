@@ -7,6 +7,7 @@ import {
   EVENT_TYPE_COLORS,
   EVENT_TYPE_LABELS,
 } from '@/lib/api';
+import { ListSkeleton } from '@/components/ListSkeleton';
 import { LoadError } from '@/components/LoadError';
 import { EventList } from '@/components/events/EventList';
 import { EventModal } from '@/components/events/EventModal';
@@ -27,6 +28,12 @@ interface EventsProps {
 
 export default function Events({ defaultView }: EventsProps) {
   const page = useEventsPage({ defaultView });
+
+  function handleResetFilters() {
+    page.resetFilters();
+    // Der Knopf verschwindet mit dem gefilterten Zustand.
+    page.newEventButtonRef.current?.focus();
+  }
 
   return (
     <div className="flex flex-col h-full p-6 gap-4">
@@ -188,9 +195,14 @@ export default function Events({ defaultView }: EventsProps) {
           message="Termine konnten nicht geladen werden."
           onRetry={() => void page.handleRetryLoad()}
         />
+      ) : !page.hasLoaded && page.view !== 'icloud' ? (
+        <ListSkeleton label="Termine werden geladen" />
       ) : page.view === 'list' ? (
         <EventList
           events={page.filteredEvents}
+          hasEvents={page.hasEvents}
+          onCreate={page.handleNewEvent}
+          onResetFilters={handleResetFilters}
           onEdit={page.handleEdit}
           onStatusChange={page.handleStatusChange}
           refreshCounter={page.refreshCounter}
