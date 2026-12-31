@@ -6,6 +6,7 @@ import { TypeSegmentedControl } from './TypeSegmentedControl';
 import { DatePickerPopover } from './DatePickerPopover';
 import { RecipientPicker } from './RecipientPicker';
 import { EventModalDialogs } from './EventModalDialogs';
+import { EventConflictDialog } from './EventConflictDialog';
 import { DiscardDialog } from '@/components/DiscardDialog';
 import { keepOpenForToast } from '@/lib/toastOutside';
 import { cn } from '@/lib/utils';
@@ -384,6 +385,17 @@ export function EventModal(props: EventModalProps) {
             setDiscardOpen(false);
             onOpenChange(false);
           }}
+        />
+      )}
+
+      {open && (
+        <EventConflictDialog
+          open={form.conflict !== null}
+          cancelled={form.conflict?.status === 'CANCELLED'}
+          loading={form.loadingFresh}
+          onDismiss={form.dismissConflict}
+          onLoad={() => void form.handleLoadFresh()}
+          onKeep={() => void form.handleKeepMine()}
         />
       )}
 

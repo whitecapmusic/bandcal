@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
 import { format, addDays } from 'date-fns';
 import {
   api,
@@ -119,6 +119,13 @@ export interface UseEventFormReturn {
 
   /** Offene Wahl nach einem Speichern, das nichts geschrieben hat. */
   conflict: SaveConflict | null;
+  /** Der neue Stand wird gerade gelesen. */
+  loadingFresh: boolean;
+  dismissConflict: () => void;
+  /** Ersetzt Formular und Ausgangsstand durch die frische Zeile. */
+  handleLoadFresh: () => Promise<void>;
+  /** Speichert die Eingaben über den Stand aus dem Konflikt, wie zuvor gewählt. */
+  handleKeepMine: () => Promise<void>;
 
   // Actions
   handleSave: () => Promise<void>;
@@ -198,6 +205,21 @@ function timeOrDefault(iso: string, fallback: string, source: string): string {
     console.warn(`[useEventForm] parseTimeFromISO(${source}) failed, using default`, err);
     return fallback;
   }
+}
+
+function eventFields(event: BandEvent): FormFields {
+  return {
+    eventType: event.event_type,
+    title: event.title,
+    startDate: parseLocalISO(event.start_at),
+    startTime: timeOrDefault(event.start_at, '19:00', 'event.start_at'),
+    endDate: parseLocalISO(event.end_at),
+    endTime: timeOrDefault(event.end_at, '22:00', 'event.end_at'),
+    location: event.location ?? '',
+    description: event.description ?? '',
+    managerNotes: event.manager_notes ?? '',
+    allDay: event.all_day === 1,
+  };
 }
 
 /** Liest den Termin neu; null, wenn das scheitert oder er fehlt. */
@@ -296,6 +318,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // „Einladung senden“ liest nach gescheitertem Neuladen erst nach; solange ist gesperrt.
   const [openingSend, setOpeningSend] = useState(false);
   const openingSendRef = useRef(false);
+  const [loadingFresh, setLoadingFresh] = useState(false);
+  const loadingFreshRef = useRef(false);
 
   const [baseline, setBaseline] = useState<Baseline | null>(null);
   // Neu/Weiterleiten: true, solange listMembers offen ist. Speichern legte sonst einen
@@ -487,6 +511,42 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     eventMemberIdsRef.current = eventMemberIds;
   });
 
+  // Setzt die Felder und baut daraus den Vergleichsstand, nicht aus dem State: sonst
+  // zählte während des Ladens Getipptes als Ausgangsstand (D-12).
+  const applyFields = useCallback((f: FormFields, knownRecipients: number[] | null) => {
+    setEventType(f.eventType);
+    setTitle(f.title);
+    setStartDate(f.startDate);
+    setStartTime(f.startTime);
+    setEndDate(f.endDate);
+    setEndTime(f.endTime);
+    setLocation(f.location);
+    setDescription(f.description);
+    setManagerNotes(f.managerNotes);
+    setAllDay(f.allDay);
+    setBaseline({
+      fields: fieldsKey(f),
+      recipients: knownRecipients && recipientsKey(knownRecipients),
+    });
+  }, []);
+
+  const applyRecipients = useCallback((ids: number[]) => {
+    setRecipientIds(ids);
+    setOriginalRecipientIds(ids);
+    setRecipientsLoaded(true);
+  }, []);
+
+  // Ein gespeicherter Termin ins Formular, beim Öffnen und bei „Neuen Stand laden“.
+  // `knownIds === undefined`: Teilnehmer noch unbekannt, sie bleiben unberührt.
+  const applyEvent = useCallback(
+    (row: BandEvent, knownIds: number[] | undefined) => {
+      baseRef.current = { sequence: row.sequence, status: row.status };
+      applyFields(eventFields(row), knownIds ?? null);
+      if (knownIds !== undefined) applyRecipients(knownIds);
+    },
+    [applyFields, applyRecipients],
+  );
+
   // Reset form on open/close
   useEffect(() => {
     formRunRef.current = {};
@@ -507,25 +567,6 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         /* non-critical — show all types as fallback */
       });
 
-    // Setzt die Felder und baut daraus den Vergleichsstand, nicht aus dem State: sonst
-    // zählte während des Ladens Getipptes als Ausgangsstand (D-12).
-    function applyFields(f: FormFields, knownRecipients: number[] | null) {
-      setEventType(f.eventType);
-      setTitle(f.title);
-      setStartDate(f.startDate);
-      setStartTime(f.startTime);
-      setEndDate(f.endDate);
-      setEndTime(f.endTime);
-      setLocation(f.location);
-      setDescription(f.description);
-      setManagerNotes(f.managerNotes);
-      setAllDay(f.allDay);
-      setBaseline({
-        fields: fieldsKey(f),
-        recipients: knownRecipients && recipientsKey(knownRecipients),
-      });
-    }
-
     function applyRecipientsBaseline(ids: number[]) {
       setBaseline((b) => b && { ...b, recipients: recipientsKey(ids) });
     }
@@ -533,7 +574,6 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     async function initForm() {
       setReloaded(null);
       setConflict(null);
-      baseRef.current = event ? { sequence: event.sequence, status: event.status } : null;
       if (event) {
         // [D-06c] Zuruecksetzen VOR dem Aufloesen -- ein stales true von einem
         // vorherigen Event darf nicht ueber ein Wieder-Oeffnen hinweg bestehen
@@ -542,38 +582,18 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         setRecipientsLoaded(false);
         setIcloudEventId(null);
         // Edit mode: populate from event (unchanged — preserves original selection)
-        applyFields(
-          {
-            eventType: event.event_type,
-            title: event.title,
-            startDate: parseLocalISO(event.start_at),
-            startTime: timeOrDefault(event.start_at, '19:00', 'event.start_at'),
-            endDate: parseLocalISO(event.end_at),
-            endTime: timeOrDefault(event.end_at, '22:00', 'event.end_at'),
-            location: event.location ?? '',
-            description: event.description ?? '',
-            managerNotes: event.manager_notes ?? '',
-            allDay: event.all_day === 1,
-          },
-          currentEventMemberIds ?? null,
-        );
+        applyEvent(event, currentEventMemberIds);
         // [D-06c / AUD-008] "Unbekannt" (eventMemberIds === undefined, z.B.
         // nach einem Batch-Load-Fehler in useEventsPage) darf niemals mit
         // "leer" verwechselt werden. Ist der Teilnehmerkreis direkt bekannt,
         // wird er uebernommen; ist er unbekannt, wird er HIER autoritativ
         // per Einzel-Call nachgeladen. Schlaegt auch das fehl, bleibt
         // recipientsLoaded=false — handleSubmit blockiert dann das Speichern.
-        if (currentEventMemberIds !== undefined) {
-          setRecipientIds(currentEventMemberIds);
-          setOriginalRecipientIds(currentEventMemberIds);
-          setRecipientsLoaded(true);
-        } else {
+        if (currentEventMemberIds === undefined) {
           try {
             const fetched = await api.getEventMembers(event.id);
             if (!ignore) {
-              setRecipientIds(fetched);
-              setOriginalRecipientIds(fetched);
-              setRecipientsLoaded(true);
+              applyRecipients(fetched);
               applyRecipientsBaseline(fetched);
             }
           } catch (err) {
@@ -688,7 +708,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     return () => {
       ignore = true;
     };
-  }, [open, event, initialDate, prefill, setSaveError]);
+  }, [open, event, initialDate, prefill, setSaveError, applyFields, applyRecipients, applyEvent]);
 
   async function handleSave(): Promise<void> {
     if (openingSendRef.current) return;
@@ -786,6 +806,47 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     setSendDialogOpen(false);
     if (event) refreshSendStatus(event.id);
     onSaved();
+  }
+
+  async function handleLoadFresh(): Promise<void> {
+    if (!event || loadingFreshRef.current) return;
+    const run = formRunRef.current;
+    loadingFreshRef.current = true;
+    setLoadingFresh(true);
+    try {
+      const rows = await api.listEvents();
+      if (run !== formRunRef.current) return;
+      const row = rows.find((r) => r.id === event.id && r.uid === event.uid);
+      if (!row) {
+        setConflict(null);
+        setSaveError(GONE_TEXT);
+        onSaved();
+        return;
+      }
+      // Erst nach der Zeile gelesen: Kommt ein Sync dazwischen, ist die Sequenz eher zu alt
+      // und das Speichern fragt erneut, statt alte Teilnehmer still durchzusetzen.
+      const ids = await api.getEventMembers(row.id);
+      if (run !== formRunRef.current) return;
+      setReloaded({ source: event, row });
+      applyEvent(row, ids);
+      setTitleError(null);
+      setSaveError(null);
+      setConflict(null);
+      refreshSendStatus(row.id);
+      onSaved();
+    } catch (err) {
+      showApiError(err, 'Neuer Stand konnte nicht geladen werden');
+    } finally {
+      loadingFreshRef.current = false;
+      setLoadingFresh(false);
+    }
+  }
+
+  async function handleKeepMine(): Promise<void> {
+    if (!conflict || conflict.status === 'CANCELLED' || loadingFreshRef.current) return;
+    baseRef.current = { sequence: conflict.sequence, status: conflict.status };
+    setConflict(null);
+    await (conflict.intent === 'send' ? handleSaveAndSend() : handleSave());
   }
 
   async function handleDelete(): Promise<void> {
@@ -947,6 +1008,10 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     enabledTypes,
 
     conflict,
+    loadingFresh,
+    dismissConflict: () => setConflict(null),
+    handleLoadFresh,
+    handleKeepMine,
 
     handleSave,
     handleSaveAndSend,
