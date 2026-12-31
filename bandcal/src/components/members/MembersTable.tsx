@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, type KeyboardEvent } from 'react';
 import { ArrowUp, ArrowDown } from 'lucide-react';
 import { MemberRow } from './MemberRow';
+import { EmptyState } from '@/components/EmptyState';
 import { type Member, type MemberFeed } from '@/lib/api';
 
 type SortCol = 'name' | 'role' | 'instrument' | 'email';
@@ -19,6 +20,8 @@ interface MembersTableProps {
   onNoRowLeft?: () => void;
   onRowClick: (member: Member) => void;
   onRoleFilter: (role: string) => void;
+  /** Die Tabelle ist nur leer, wenn Suche oder Rolle alles ausblenden (D-21). */
+  onResetFilters: () => void;
 }
 
 const COLUMNS: { key: SortCol; label: string }[] = [
@@ -40,6 +43,7 @@ export function MembersTable({
   onNoRowLeft,
   onRowClick,
   onRoleFilter,
+  onResetFilters,
 }: MembersTableProps) {
   const [focusedRowIdx, setFocusedRowIdx] = useState(0);
   // Name-Knöpfe nach Mitglieds-ID, weil sich die Reihenfolge durch Filtern ändert.
@@ -129,11 +133,12 @@ export function MembersTable({
         <tbody>
           {members.length === 0 ? (
             <tr>
-              <td colSpan={5} className="px-4 py-12 text-center text-muted-foreground">
-                <p>Keine Mitglieder gefunden</p>
-                <p className="text-xs mt-1">
-                  Klicke &ldquo;Mitglied hinzufügen&rdquo; um das erste Mitglied anzulegen.
-                </p>
+              <td colSpan={5} className="px-4">
+                <EmptyState
+                  title="Keine Mitglieder für diese Filter"
+                  actionLabel="Filter zurücksetzen"
+                  onAction={onResetFilters}
+                />
               </td>
             </tr>
           ) : (
