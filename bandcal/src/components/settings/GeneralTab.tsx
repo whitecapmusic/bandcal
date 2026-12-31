@@ -169,22 +169,6 @@ export function GeneralTab({ settings, refresh }: GeneralTabProps) {
         </div>
       </section>
 
-      {/* Section: Zeitzone */}
-      <section>
-        <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">
-          Zeitzone
-        </h3>
-        <div className="max-w-sm">
-          <SettingsField
-            label="Standard-Zeitzone"
-            settingsKey="timezone"
-            value={settings.timezone}
-            placeholder="Europe/Berlin"
-            description="Wird für die Darstellung von Terminen und iCalendar-Einladungen verwendet."
-          />
-        </div>
-      </section>
-
       {/* Section: Absender */}
       <section>
         <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-4">

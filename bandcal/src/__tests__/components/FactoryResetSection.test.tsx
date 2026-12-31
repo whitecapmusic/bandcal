@@ -524,4 +524,14 @@ describe('FactoryResetSection', () => {
     fireEvent.click(screen.getByRole('button', { name: 'App zurücksetzen' }));
     expect(screen.getByText(/Daten werden gelöscht/)).not.toHaveTextContent('erhalten');
   });
+
+  // UX-09/D-29: Die Zeitzone ist aus der Oberfläche verschwunden.
+  it('zählt die Einstellungen ohne Zeitzone auf', async () => {
+    render(<FactoryResetSection />);
+    await openDialogAndConfirm();
+    expect(await screen.findByText(`${mockCounts.members} Mitglieder`)).toBeVisible();
+
+    expect(screen.getByText('Alle Einstellungen (SMTP, Absender)')).toBeVisible();
+    expect(screen.queryByText(/Zeitzone/)).not.toBeInTheDocument();
+  });
 });

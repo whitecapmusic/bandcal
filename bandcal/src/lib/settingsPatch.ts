@@ -30,7 +30,6 @@ export function settingsPatchFor(key: SettingKey, value: string): Partial<Settin
     case 'caldav_password':
       return { caldav_password_state: value === '' ? 'unset' : 'set' };
     case 'theme':
-    case 'timezone':
     case 'organizer_name':
     case 'organizer_email':
     case 'band_name':
