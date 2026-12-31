@@ -5,6 +5,7 @@ import { useSyncState } from '@/hooks/useSyncState';
 import type { BlockerListHandle } from '@/components/blockers/BlockerList';
 import type { BlockerClickOptions } from '@/components/blockers/AvailabilityMatrix';
 import { showApiError } from '@/lib/errors';
+import { offerBlockerUndo } from '@/lib/blockerUndo';
 
 export type ViewMode = 'calendar' | 'matrix';
 
@@ -105,6 +106,14 @@ function afterCommit(run: () => void) {
   requestAnimationFrame(() => {
     requestAnimationFrame(run);
   });
+}
+
+// „Rückgängig“ überlebt Filterwechsel und Seitenwechsel. Es muss mit dem Filter von jetzt
+// und auf der Seite von jetzt laden, nicht mit dem Stand beim Löschen.
+let mountedLoad: (() => Promise<void>) | null = null;
+
+function reloadMountedPage(): Promise<void> {
+  return mountedLoad?.() ?? Promise.resolve();
 }
 
 export function useSperrterminePage(): UseSperrterminePageReturn {
@@ -235,6 +244,13 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   useEffect(() => {
     void loadData();
+  }, [loadData]);
+
+  useEffect(() => {
+    mountedLoad = loadData;
+    return () => {
+      if (mountedLoad === loadData) mountedLoad = null;
+    };
   }, [loadData]);
 
   // Ein Sync kann Sperren importiert haben, auch ein abgebrochener oder gescheiterter:
@@ -383,7 +399,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
 
   async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean, allMembers: boolean) {
     try {
-      await api.deleteBlocker(blocker.id, deleteSeries, allMembers);
+      const rows = await api.deleteBlocker(blocker.id, deleteSeries, allMembers);
+      offerBlockerUndo(rows, () => void reloadMountedPage());
       setPopupBlocker(null);
       setPopupAnchor(null);
       await loadData();
@@ -525,7 +542,7 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
     isEmpty,
     memberName,
 
-    loadData,
+    loadData: reloadMountedPage,
     handleRetryLoad,
     handleNewBlocker,
     handleCalendarDayClick,

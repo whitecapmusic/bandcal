@@ -55,6 +55,10 @@ beforeEach(() => {
         return null;
       case 'update_blocker':
         return null;
+      case 'delete_blocker':
+        return [];
+      case 'restore_blockers':
+        return null;
       case 'forward_icloud_event':
         return null;
       default:

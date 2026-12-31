@@ -221,7 +221,7 @@ describe('BlockerList — Serien-Lösch-Dialog (D-03/C2, Runde 4/5)', () => {
     const dialog = await screen.findByRole('alertdialog');
     expect(
       within(dialog).getByText(
-        'Der Blocker wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.',
+        'Der Blocker wird gelöscht. Du kannst das 10 Sekunden lang rückgängig machen.',
       ),
     ).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Löschen' }));
@@ -284,5 +284,13 @@ describe('BlockerList — Serien-Lösch-Dialog (D-03/C2, Runde 4/5)', () => {
     }
     // UI-SPEC: Dialog-Buttons einheitlich 400, auch die einzelne Option
     expect(buttons[1].className).not.toContain('font-medium');
+  });
+
+  it.each([
+    [[legacyFeedBlocker], '1 Eintrag'],
+    [[legacyFeedBlocker, liveFeedBlocker], '2 Einträge'],
+  ])('Zähler (Fall %#)', (blockers, text) => {
+    renderList(blockers);
+    expect(screen.getByText(text)).toBeInTheDocument();
   });
 });

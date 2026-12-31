@@ -16,6 +16,8 @@ import { BlockerListRow } from './BlockerListRow';
 import { showApiError } from '@/lib/errors';
 import { seriesScopeDescription } from './seriesScopeDescription';
 import { cn } from '@/lib/utils';
+import { offerBlockerUndo } from '@/lib/blockerUndo';
+import { UNDO_MS } from '@/lib/pendingDeletes';
 
 export interface BlockerListHandle {
   scrollToDate: (date: Date) => void;
@@ -137,7 +139,8 @@ export const BlockerList = memo(
     async function handleDeleteConfirm(deleteSeries: boolean, allMembers: boolean) {
       if (!deleteTarget) return;
       try {
-        await api.deleteBlocker(deleteTarget.id, deleteSeries, allMembers);
+        const rows = await api.deleteBlocker(deleteTarget.id, deleteSeries, allMembers);
+        offerBlockerUndo(rows, () => onDeleted?.());
         setDeleteConfirmOpen(false);
         setDeleteTarget(null);
         onDeleted?.();
@@ -209,7 +212,7 @@ export const BlockerList = memo(
 
           {/* Count badge */}
           <span className="ml-auto text-xs text-muted-foreground">
-            {blockers.length} Eintr{blockers.length === 1 ? 'ag' : 'age'}
+            {blockers.length} {blockers.length === 1 ? 'Eintrag' : 'Einträge'}
           </span>
         </div>
 
@@ -257,7 +260,7 @@ export const BlockerList = memo(
               <AlertDialog.Description className="text-sm text-muted-foreground mb-6">
                 {deleteTarget?.recurrence_group_id
                   ? seriesScopeDescription(seriesScope)
-                  : 'Der Blocker wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'}
+                  : `Der Blocker wird gelöscht. Du kannst das ${UNDO_MS / 1000} Sekunden lang rückgängig machen.`}
               </AlertDialog.Description>
               <div
                 className={stackedDeleteOptions ? 'flex flex-col gap-2' : 'flex justify-end gap-2'}
