@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { format, addDays } from 'date-fns';
 import { toast } from 'sonner';
 import { api, type Blocker, type Member } from '@/lib/api';
@@ -21,6 +21,8 @@ export interface UseBlockerFormParams {
 export interface UseBlockerFormReturn {
   // Derived
   isEdit: boolean;
+  /** Weicht eine speicherbare Eingabe vom Stand beim Öffnen ab? (D-11, D-12) */
+  isDirty: boolean;
 
   // Form state
   title: string;
@@ -82,6 +84,61 @@ function getDefaultStartDate(): Date {
   return addDays(new Date(), 1);
 }
 
+interface FormFields {
+  title: string;
+  note: string;
+  managerNotes: string;
+  allDay: boolean;
+  startDate: Date | null;
+  startTime: string;
+  endDate: Date | null;
+  endTime: string;
+  memberIds: number[];
+  /** `null` beim Bearbeiten: dort sind die Felder unsichtbar und werden nicht zurückgesetzt. */
+  recurrence: {
+    pattern: RecurrencePattern | '';
+    endType: RecurrenceEndType;
+    endDate: Date | null;
+    count: number;
+  } | null;
+}
+
+/** Vergleichsschlüssel. Ohne Muster zählen die Endfelder der Serie nicht (nicht gespeichert). */
+function fieldsKey(f: FormFields): string {
+  const day = (d: Date | null) => (d ? format(d, 'yyyy-MM-dd') : null);
+  const r = f.recurrence;
+  return JSON.stringify([
+    f.title,
+    f.note,
+    f.managerNotes,
+    f.allDay,
+    day(f.startDate),
+    f.startTime,
+    day(f.endDate),
+    f.endTime,
+    [...f.memberIds].sort((a, b) => a - b),
+    r?.pattern ? [r.pattern, r.endType, day(r.endDate), r.count] : null,
+  ]);
+}
+
+function dateOrDefault(iso: string): Date {
+  try {
+    return parseLocalISO(iso);
+  } catch {
+    return getDefaultStartDate();
+  }
+}
+
+/** [FE-BUG-04 / W2] parseTimeFromISO wirft bei korruptem Wert — Form-Init darf daran nicht crashen. */
+function timeOrDefault(iso: string, fallback: string, source: string): string {
+  try {
+    return parseTimeFromISO(iso);
+  } catch (err) {
+    console.warn(`[useBlockerForm] parseTimeFromISO(${source}) failed, using default`, err);
+    return fallback;
+  }
+}
+
 // BLOCK-04: HH:MM, 24h -- fail-closed statt einer leeren/unparsebaren Uhrzeit
 // stillschweigend ins ISO-Ergebnis durchrutschen zu lassen.
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -130,9 +187,38 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
   const [memberError, setMemberError] = useState<string | null>(null);
   const [recurrenceError, setRecurrenceError] = useState<string | null>(null);
 
+  const [baseline, setBaseline] = useState<string | null>(null);
+  // D-18: eine gekürzte Serie meldet nur die Kürzung, nicht zusätzlich den Erfolg.
+  const truncatedRef = useRef(false);
+
+  const isDirty =
+    open &&
+    baseline !== null &&
+    baseline !==
+      fieldsKey({
+        title,
+        note,
+        managerNotes,
+        allDay,
+        startDate,
+        startTime,
+        endDate,
+        endTime,
+        memberIds: selectedMemberIds,
+        recurrence: isEdit
+          ? null
+          : {
+              pattern: recurrencePattern,
+              endType: recurrenceEndType,
+              endDate: recurrenceEndDate,
+              count: recurrenceCount,
+            },
+      });
+
   // Save flow via useModalForm
   const { saving, saveError, setSaveError, handleSubmit } = useModalForm({
     onSubmit: async () => {
+      truncatedRef.current = false;
       // Validate
       if (!title.trim()) {
         setTitleError('Pflichtfeld');
@@ -202,13 +288,13 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
           recPattern,
           recEnd,
         );
-        // BLOCK-08: 365-Instanz-Kappung wird gemeldet statt still verworfen.
-        if (result.truncated) {
-          toast.warning('Serie auf 365 Termine begrenzt');
-        }
+        truncatedRef.current = result.truncated;
       }
     },
     onSuccess: () => {
+      // BLOCK-08: 365-Instanz-Kappung wird gemeldet statt still verworfen.
+      if (truncatedRef.current) toast.warning('Serie auf 365 Termine begrenzt');
+      else toast.success('Sperrtermin gespeichert');
       onSaved();
       onOpenChange(false);
     },
@@ -218,56 +304,58 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
   // Reset form on open/close
   useEffect(() => {
     if (open) {
+      // Setter und Vergleichsstand (D-12) bekommen dieselben Werte.
+      let values: Omit<FormFields, 'recurrence'>;
       if (editBlocker) {
         // Edit mode
-        setTitle(editBlocker.title);
-        setNote(editBlocker.note ?? '');
-        setManagerNotes(editBlocker.manager_notes ?? '');
-        setAllDay(editBlocker.all_day === 1);
-        // [FE-BUG-04 / W2] parseTimeFromISO kann jetzt werfen (D-09 → parseLocalISO-Throw kaskadiert).
-        // Form-Init crasht sonst Edit-Open bei korruptem DB-Wert.
-        try {
-          setStartDate(parseLocalISO(editBlocker.start_at));
-        } catch {
-          setStartDate(getDefaultStartDate());
-        }
-        try {
-          setStartTime(parseTimeFromISO(editBlocker.start_at));
-        } catch (err) {
-          console.warn('[useBlockerForm] parseTimeFromISO(start_at) failed, using default', err);
-          setStartTime('00:00');
-        }
-        try {
-          setEndDate(parseLocalISO(editBlocker.end_at));
-        } catch {
-          setEndDate(getDefaultStartDate());
-        }
-        try {
-          setEndTime(parseTimeFromISO(editBlocker.end_at));
-        } catch (err) {
-          console.warn('[useBlockerForm] parseTimeFromISO(end_at) failed, using default', err);
-          setEndTime('23:59');
-        }
-        setSelectedMemberIds([editBlocker.member_id]);
-        setRecurrencePattern('');
+        values = {
+          title: editBlocker.title,
+          note: editBlocker.note ?? '',
+          managerNotes: editBlocker.manager_notes ?? '',
+          allDay: editBlocker.all_day === 1,
+          startDate: dateOrDefault(editBlocker.start_at),
+          startTime: timeOrDefault(editBlocker.start_at, '00:00', 'start_at'),
+          endDate: dateOrDefault(editBlocker.end_at),
+          endTime: timeOrDefault(editBlocker.end_at, '23:59', 'end_at'),
+          memberIds: [editBlocker.member_id],
+        };
       } else {
         // Create mode
         const baseDate = initialDate ?? getDefaultStartDate();
-        setTitle('');
-        setNote('');
-        setManagerNotes('');
-        setAllDay(true);
-        setStartDate(baseDate);
-        setStartTime('09:00');
-        setEndDate(baseDate);
-        setEndTime('18:00');
-        // Pre-select member if coming from matrix day-click
-        setSelectedMemberIds(prefilledMemberId != null ? [prefilledMemberId] : []);
-        setRecurrencePattern('');
-        setRecurrenceEndType('count');
-        setRecurrenceEndDate(null);
-        setRecurrenceCount(4);
+        values = {
+          title: '',
+          note: '',
+          managerNotes: '',
+          allDay: true,
+          startDate: baseDate,
+          startTime: '09:00',
+          endDate: baseDate,
+          endTime: '18:00',
+          // Pre-select member if coming from matrix day-click
+          memberIds: prefilledMemberId != null ? [prefilledMemberId] : [],
+        };
       }
+      setTitle(values.title);
+      setNote(values.note);
+      setManagerNotes(values.managerNotes);
+      setAllDay(values.allDay);
+      setStartDate(values.startDate);
+      setStartTime(values.startTime);
+      setEndDate(values.endDate);
+      setEndTime(values.endTime);
+      setSelectedMemberIds(values.memberIds);
+
+      const recurrence: FormFields['recurrence'] = editBlocker
+        ? null
+        : { pattern: '', endType: 'count', endDate: null, count: 4 };
+      setRecurrencePattern('');
+      if (recurrence) {
+        setRecurrenceEndType(recurrence.endType);
+        setRecurrenceEndDate(recurrence.endDate);
+        setRecurrenceCount(recurrence.count);
+      }
+      setBaseline(fieldsKey({ ...values, recurrence }));
+
       setTitleError(null);
       setMemberError(null);
       setRecurrenceError(null);
@@ -296,6 +384,7 @@ export function useBlockerForm(params: UseBlockerFormParams): UseBlockerFormRetu
 
   return {
     isEdit,
+    isDirty,
 
     title,
     setTitle,
