@@ -1001,6 +1001,32 @@ describe('useEventForm', () => {
       expect(mockToastSuccess).toHaveBeenCalledWith('Termin gelöscht');
       expect(onSaved).toHaveBeenCalledTimes(1);
     });
+
+    // D-19: Ein komplett abgelehnter Versand setzt last_sent_at, hat aber niemanden erreicht.
+    it('D-19: nur gescheiterte Einladungen (last_sent_at) -> hartes Löschen', async () => {
+      const { result } = await deleteWith({
+        ...NEVER_INVITED,
+        last_sent_at: '2026-01-01T10:00:00.000Z',
+        method: 'REQUEST',
+        recipients: [
+          {
+            member_id: 1,
+            member_name: 'Anna',
+            status: 'failed',
+            sent_at: '2026-01-01T10:00:00.000Z',
+            error: '550 abgelehnt',
+          },
+        ],
+      });
+      expect(result.current.deleteIsCancelAndDelete).toBe(false);
+
+      await act(async () => {
+        await result.current.handleDelete();
+      });
+
+      expect(mockDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
+      expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
+    });
   });
 
   describe('während des Löschens', () => {

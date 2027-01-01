@@ -56,7 +56,7 @@ describe('EventModal während des Löschens', () => {
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
 
     const save = screen.getByRole('button', { name: 'Speichern' });
-    const send = screen.getByRole('button', { name: 'Einladung senden' });
+    const send = screen.getByRole('button', { name: 'Update senden' });
     expect(save).toBeDisabled();
     expect(send).toBeDisabled();
 

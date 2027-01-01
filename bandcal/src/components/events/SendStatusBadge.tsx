@@ -70,7 +70,9 @@ export function SendStatusBadge({
     );
   }
 
-  if (resolvedStatus.has_pending_update) {
+  // D-20: Ohne has_sent_request hat niemand eine Einladung, auch wenn last_sent_at gesetzt ist
+  // (nur gescheiterte Versuche, etwa am abgesagten Termin ohne offene Mail).
+  if (!resolvedStatus.has_sent_request || resolvedStatus.has_pending_update) {
     return (
       <span
         className={cn(
@@ -87,7 +89,7 @@ export function SendStatusBadge({
     );
   }
 
-  // Last method is REQUEST and no pending update => sent
+  // Last method is REQUEST, the invitation reached someone and no pending update => sent
   return (
     <span
       className={cn(
