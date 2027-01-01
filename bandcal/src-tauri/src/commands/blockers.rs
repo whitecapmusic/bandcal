@@ -58,6 +58,16 @@ pub struct BlockerRow {
     pub last_seen_sync: Option<String>,
 }
 
+/// Ergebnis von `restore_blockers` (D-37): wie viele Zeilen wieder da sind und
+/// für welche Mitglieder nichts angelegt wurde, weil es sie nicht mehr gibt.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreBlockersOutcome {
+    pub restored: usize,
+    /// Jede id einmal, aufsteigend.
+    pub skipped_member_ids: Vec<i64>,
+}
+
 /// Progress event emitted during feed sync.
 #[derive(Debug, serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -2924,13 +2934,20 @@ pub(crate) async fn delete_blocker_inner(
 
 /// D-09: legt von `delete_blocker` gelieferte Zeilen wieder an ("Rückgängig").
 #[tauri::command]
-pub async fn restore_blockers(state: State<'_, AppState>, rows: Vec<BlockerRow>) -> Result<()> {
+pub async fn restore_blockers(
+    state: State<'_, AppState>,
+    rows: Vec<BlockerRow>,
+) -> Result<RestoreBlockersOutcome> {
     restore_blockers_inner(&state.db, rows).await
 }
 
 /// Kern von `restore_blockers`. Die Zeilen kommen vom Aufrufer und werden
 /// einzeln geprüft: dieselbe Herkunftsregel wie beim Löschen, lesbares Datum,
-/// Mitglied vorhanden, id frei. Eine Transaktion: jeder Fehler verwirft alles.
+/// id frei. Eine Transaktion: jeder dieser Fehler verwirft alles.
+///
+/// D-37: Nur ein inzwischen gelöschtes Mitglied bricht nicht ab. Seine Zeilen
+/// werden übersprungen und im Ergebnis genannt. Fehlen alle Mitglieder, wird
+/// nichts angelegt und der Aufruf schlägt fehl.
 ///
 /// Die Werte gehen unverändert in die Tabelle. Anders als beim Anlegen ist
 /// `end_at == start_at` erlaubt, sonst ließe sich eine ältere Zeile ohne Dauer
@@ -2940,7 +2957,7 @@ pub async fn restore_blockers(state: State<'_, AppState>, rows: Vec<BlockerRow>)
 pub(crate) async fn restore_blockers_inner(
     pool: &sqlx::SqlitePool,
     rows: Vec<BlockerRow>,
-) -> Result<()> {
+) -> Result<RestoreBlockersOutcome> {
     if rows.is_empty() {
         return Err(AppError::Other(
             "Es gibt nichts wiederherzustellen.".to_string(),
@@ -2950,6 +2967,8 @@ pub(crate) async fn restore_blockers_inner(
     let mut tx = pool.begin().await?;
     sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
 
+    let mut restored = 0;
+    let mut skipped_member_ids = std::collections::BTreeSet::new();
     for row in &rows {
         let deletable = row.feed_id.is_none() && matches!(row.source.as_str(), "manual" | "feed");
         if !deletable {
@@ -2968,17 +2987,6 @@ pub(crate) async fn restore_blockers_inner(
             ));
         }
 
-        let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = ?")
-            .bind(row.member_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        if members == 0 {
-            return Err(AppError::Other(
-                "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen."
-                    .to_string(),
-            ));
-        }
-
         let taken: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blockers WHERE id = ?")
             .bind(row.id)
             .fetch_one(&mut *tx)
@@ -2987,6 +2995,16 @@ pub(crate) async fn restore_blockers_inner(
             return Err(AppError::Other(
                 "Der Sperrtermin ist schon wieder da.".to_string(),
             ));
+        }
+
+        // Erst nach den Abbruchgründen: Das Überspringen darf keinen davon verdecken.
+        let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members WHERE id = ?")
+            .bind(row.member_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if members == 0 {
+            skipped_member_ids.insert(row.member_id);
+            continue;
         }
 
         sqlx::query(
@@ -3010,11 +3028,25 @@ pub(crate) async fn restore_blockers_inner(
         .bind(&row.last_seen_sync)
         .execute(&mut *tx)
         .await?;
+        restored += 1;
+    }
+
+    if restored == 0 {
+        return Err(AppError::Other(
+            "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen."
+                .to_string(),
+        ));
     }
 
     tx.commit().await?;
-    log::info!("Sperrtermine wiederhergestellt: {}", rows.len());
-    Ok(())
+    log::info!(
+        "Sperrtermine wiederhergestellt: {restored}, Mitglieder übersprungen: {}",
+        skipped_member_ids.len()
+    );
+    Ok(RestoreBlockersOutcome {
+        restored,
+        skipped_member_ids: skipped_member_ids.into_iter().collect(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -9540,35 +9572,125 @@ END:VCALENDAR
         block_on(assert_restore_round_trip(&[row], false));
     }
 
+    const MEMBER_GONE: &str =
+        "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen.";
+
+    async fn delete_member(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query("DELETE FROM members WHERE id = ?")
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("delete member");
+    }
+
+    /// Löscht eine Serie, deren mittlere Zeile Mitglied 2 gehört, und danach
+    /// dieses Mitglied. Gibt die Zeilen von vorher und die gelöschten zurück.
+    async fn series_with_member_2_gone(
+        pool: &sqlx::SqlitePool,
+    ) -> (Vec<BlockerRow>, Vec<BlockerRow>) {
+        seed_members_and_feed(pool).await;
+        for row in [
+            series_row(1, 1, 1),
+            series_row(2, 2, 2),
+            series_row(3, 1, 3),
+        ] {
+            insert_row(pool, &row).await;
+        }
+        let before = all_rows(pool).await;
+        let deleted = delete_for_restore(pool, 1, true, Some(true)).await;
+        assert_eq!(deleted[1].member_id, 2, "Fehlendes Mitglied in der Mitte");
+        delete_member(pool, 2).await;
+        (before, deleted)
+    }
+
+    /// D-37: Die übrigen Zeilen kommen unverändert zurück.
     #[test]
-    fn restore_blockers_missing_member_creates_nothing() {
+    fn restore_blockers_skips_missing_members() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (before, deleted) = series_with_member_2_gone(&pool).await;
+
+            let outcome = restore_blockers_inner(&pool, deleted)
+                .await
+                .expect("restore");
+
+            assert_eq!(
+                outcome,
+                RestoreBlockersOutcome {
+                    restored: 2,
+                    skipped_member_ids: vec![2],
+                }
+            );
+            let expected: Vec<BlockerRow> =
+                before.into_iter().filter(|r| r.member_id == 1).collect();
+            assert_eq!(all_rows(&pool).await, expected);
+        });
+    }
+
+    #[test]
+    fn restore_blockers_lists_each_missing_member_once() {
         block_on(async {
             let pool = setup_pool().await;
             seed_members_and_feed(&pool).await;
-            for row in [
-                series_row(1, 1, 1),
-                series_row(2, 2, 2),
-                series_row(3, 1, 3),
-            ] {
-                insert_row(&pool, &row).await;
-            }
-            let deleted = delete_for_restore(&pool, 1, true, Some(true)).await;
-            assert_eq!(deleted[1].member_id, 2, "Fehler in der Mitte");
-            sqlx::query("DELETE FROM members WHERE id = 2")
-                .execute(&pool)
-                .await
-                .expect("delete member");
+            delete_member(&pool, 2).await;
+            let rows = vec![
+                probe_row(1, 3, 1),
+                probe_row(2, 1, 2),
+                probe_row(3, 2, 3),
+                probe_row(4, 3, 4),
+            ];
 
-            let err = restore_blockers_inner(&pool, deleted)
-                .await
-                .expect_err("member is gone");
+            let outcome = restore_blockers_inner(&pool, rows).await.expect("restore");
 
-            assert_eq!(
-                err.to_string(),
-                "Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen."
-            );
+            assert_eq!(outcome.restored, 1);
+            assert_eq!(outcome.skipped_member_ids, vec![2, 3]);
+        });
+    }
+
+    #[test]
+    fn restore_blockers_all_members_missing_creates_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            delete_member(&pool, 2).await;
+            let rows = vec![series_row(1, 2, 1), series_row(2, 2, 2)];
+
+            assert_restore_rejected(&pool, rows, MEMBER_GONE).await;
             assert!(all_rows(&pool).await.is_empty());
         });
+    }
+
+    /// Nur das fehlende Mitglied wird übersprungen, eine vergebene id bricht
+    /// weiter alles ab, auch in derselben Zeile.
+    #[test]
+    fn restore_blockers_missing_member_does_not_hide_a_taken_id() {
+        block_on(async {
+            let pool = setup_pool().await;
+            seed_members_and_feed(&pool).await;
+            insert_row(&pool, &probe_row(5, 1, 5)).await;
+            delete_member(&pool, 2).await;
+            let message = "Der Sperrtermin ist schon wieder da.";
+
+            // Fehlendes Mitglied in der ersten, vergebene id in der zweiten Zeile.
+            assert_restore_rejected(&pool, vec![probe_row(1, 2, 1), probe_row(5, 1, 2)], message)
+                .await;
+            // Beides in derselben Zeile, davor eine freie.
+            assert_restore_rejected(&pool, vec![probe_row(1, 1, 1), probe_row(5, 2, 2)], message)
+                .await;
+        });
+    }
+
+    #[test]
+    fn restore_blockers_outcome_serializes_camel_case() {
+        let outcome = RestoreBlockersOutcome {
+            restored: 2,
+            skipped_member_ids: vec![2],
+        };
+
+        assert_eq!(
+            serde_json::to_value(&outcome).expect("to json"),
+            serde_json::json!({ "restored": 2, "skippedMemberIds": [2] })
+        );
     }
 
     /// `rows` wird abgelehnt, und die Tabelle bleibt, wie sie war.

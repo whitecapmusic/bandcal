@@ -422,7 +422,8 @@ export function useSperrterminePage(): UseSperrterminePageReturn {
   async function handlePopupDelete(blocker: Blocker, deleteSeries: boolean, allMembers: boolean) {
     try {
       const rows = await api.deleteBlocker(blocker.id, deleteSeries, allMembers);
-      offerBlockerUndo(rows, () => void reloadMountedPage());
+      const memberNames = new Map(members.map((m) => [m.id, m.name]));
+      offerBlockerUndo(rows, memberNames, () => void reloadMountedPage());
       setPopupBlocker(null);
       setPopupAnchor(null);
       await loadData();

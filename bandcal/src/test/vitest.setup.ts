@@ -58,7 +58,7 @@ beforeEach(() => {
       case 'delete_blocker':
         return [];
       case 'restore_blockers':
-        return null;
+        return { restored: 0, skippedMemberIds: [] };
       case 'forward_icloud_event':
         return null;
       default:
