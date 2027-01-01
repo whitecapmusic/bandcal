@@ -2968,6 +2968,138 @@ pub(crate) async fn delete_own_blocker_segments<R: caldav::push::PushRemote>(
     })
 }
 
+/// Zählt gescheiterte Löschanfragen in Folge. Ohne Höchstwert bricht nichts ab.
+#[derive(Debug, Default)]
+struct DeleteErrorLimit {
+    in_a_row: usize,
+    max: Option<usize>,
+}
+
+impl DeleteErrorLimit {
+    fn capped() -> Self {
+        Self {
+            in_a_row: 0,
+            max: Some(MAX_DELETE_ERRORS_IN_A_ROW),
+        }
+    }
+
+    fn reached(&self) -> bool {
+        self.max.is_some_and(|max| self.in_a_row >= max)
+    }
+
+    fn record(&mut self, succeeded: bool) {
+        self.in_a_row = if succeeded { 0 } else { self.in_a_row + 1 };
+    }
+}
+
+/// D-32: Push-Log-Zeilen des Event-Push, deren Termin gelöscht oder abgesagt
+/// ist. Sync und Trennen/Kalenderwechsel fragen dieselbe Bedingung.
+const ORPHANED_EVENT_PUSH_FILTER: &str =
+    "item_type = 'event' AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED')";
+
+/// Löscht die verwaisten Termin-Kopien ([`ORPHANED_EVENT_PUSH_FILTER`]) und
+/// liefert, wie viele übrig bleiben. Zugangsdaten gehen nur an Adressen
+/// unterhalb von `base`; eine fremde Adresse zählt als übrig, ohne auf die
+/// Fehlerfolge zu wirken. Ohne Adresse gab es nie eine Kopie.
+async fn delete_orphaned_event_copies<R: caldav::push::PushRemote>(
+    db: &sqlx::SqlitePool,
+    remote: &R,
+    base: &str,
+    limit: &mut DeleteErrorLimit,
+) -> Result<usize> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT item_id, caldav_href FROM caldav_push_log \
+         WHERE {ORPHANED_EVENT_PUSH_FILTER} AND caldav_href <> '' ORDER BY id"
+    )))
+    .fetch_all(db)
+    .await?;
+    let base = caldav::push::normalize_calendar_base(base);
+
+    let mut removed = 0usize;
+    for row in &rows {
+        if limit.reached() {
+            break;
+        }
+        let item_id: i64 = row.get("item_id");
+        let href: String = row.get("caldav_href");
+        if !href_is_below(&href, &base) {
+            log::warn!(
+                "Termin-Kopie {} liegt nicht im Terminkalender und bleibt: {}",
+                item_id,
+                crate::logging::url_for_log(&href)
+            );
+            continue;
+        }
+        match remote.delete_item(db, "event", item_id).await {
+            Ok(()) => {
+                removed += 1;
+                limit.record(true);
+            }
+            Err(e) => {
+                limit.record(false);
+                log::warn!("Termin-Kopie {} nicht entfernt: {}", item_id, e);
+            }
+        }
+    }
+    Ok(rows.len() - removed)
+}
+
+/// D-31/D-35: ein letzter Löschversuch für offene Löschungen, bevor Trennen oder
+/// Kalenderwechsel Adressen und Tombstones verwerfen. Offen sind die verwaisten
+/// Termin-Kopien und die unbestätigten Tombstones (D-32). Liefert, wie viele
+/// übrig bleiben. Lässt sich der Versuch nicht starten, zählt alles als übrig.
+/// `Err` nur bei einem Fehler der lokalen Datenbank.
+// Die Aufrufer (Trennen, Kalenderwechsel) folgen im nächsten Schritt.
+#[allow(dead_code)]
+async fn delete_open_event_copies(db: &sqlx::SqlitePool) -> Result<usize> {
+    let orphans: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM caldav_push_log \
+         WHERE {ORPHANED_EVENT_PUSH_FILTER} AND caldav_href <> ''"
+    )))
+    .fetch_one(db)
+    .await?;
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM caldav_source_tombstones WHERE confirmed_at IS NULL",
+    )
+    .fetch_one(db)
+    .await?;
+    let open = (orphans + tombstones) as usize;
+    // Nichts offen -> Zugangsdaten gar nicht erst lesen.
+    if open == 0 {
+        return Ok(0);
+    }
+
+    let (calendar_url, username, password) = match read_caldav_push_settings(db, "event").await {
+        Ok(Some(settings)) => settings,
+        Ok(None) => {
+            log::warn!("Offene Löschungen nicht versucht, {} bleiben", open);
+            return Ok(open);
+        }
+        Err(e) => {
+            log::warn!("Offene Löschungen nicht versucht, {} bleiben: {}", open, e);
+            return Ok(open);
+        }
+    };
+    let client = match caldav_home_client(db).await {
+        Ok(client) => client,
+        Err(e) => {
+            log::warn!("Offene Löschungen nicht versucht, {} bleiben: {}", open, e);
+            return Ok(open);
+        }
+    };
+    let remote = caldav::push::HttpPushRemote {
+        client: &client,
+        calendar_url: &calendar_url,
+        username: &username,
+        password: &password,
+    };
+
+    let mut limit = DeleteErrorLimit::capped();
+    let copies = delete_orphaned_event_copies(db, &remote, &calendar_url, &mut limit).await?;
+    let sources = retry_source_tombstones_limited(db, &mut limit).await?;
+    Ok(copies + sources)
+}
+
 /// Ist `href` eine einzelne `.ics`-Datei direkt unterhalb von `base`? Die
 /// Kalenderadresse selbst zaehlt nicht: ein DELETE darauf loescht den ganzen
 /// Kalender. Erlaubt sind nur die Zeichen, aus denen BandCal seine Dateinamen
@@ -4691,6 +4823,16 @@ pub(crate) fn tombstone_host_matches(server_url: &str, target_url: &str) -> bool
 ///
 /// Remote-Fehler sind nie ein `Err`; `Err` gibt es nur fuer DB-Fehler beim Lesen.
 pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usize> {
+    retry_source_tombstones_limited(db, &mut DeleteErrorLimit::default()).await
+}
+
+/// Rumpf von [`retry_source_tombstones`] mit Fehlergrenze. Nur gescheiterte
+/// Anfragen zählen auf die Folge; nicht auflösbare und fremde Adressen sind nur
+/// Rest. Nach Erreichen der Grenze zählt alles Weitere als Rest.
+async fn retry_source_tombstones_limited(
+    db: &sqlx::SqlitePool,
+    limit: &mut DeleteErrorLimit,
+) -> Result<usize> {
     let rows = sqlx::query(
         "SELECT icloud_uid, href, etag FROM caldav_source_tombstones \
          WHERE confirmed_at IS NULL \
@@ -4738,6 +4880,10 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
 
     let mut remaining = 0usize;
     for row in &rows {
+        if limit.reached() {
+            remaining += 1;
+            continue;
+        }
         let uid: String = row.get("icloud_uid");
         let href: String = row.get("href");
         let etag: Option<String> = row.get("etag");
@@ -4773,6 +4919,7 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
         .await
         {
             Ok(()) => {
+                limit.record(true);
                 // WR-01: nicht loeschen, sondern als bestaetigt markieren. Die Zeile
                 // sperrt weiter den Pull-Import, bis ein vollstaendiger REPORT die
                 // UID nicht mehr listet (siehe `pull_and_reconcile_events`).
@@ -4795,6 +4942,7 @@ pub(crate) async fn retry_source_tombstones(db: &sqlx::SqlitePool) -> Result<usi
                 }
             }
             Err(e) => {
+                limit.record(false);
                 log::warn!(
                     "Tombstone-Retry: DELETE von {} fehlgeschlagen, Tombstone bleibt: {}",
                     uid,
@@ -5264,11 +5412,9 @@ pub(crate) async fn run_event_push<R: caldav::push::PushRemote>(
     // Cleanup: orphaned push entries (event deleted or cancelled). CAL-11: forwarded
     // events are NOT excluded here -- a cancelled forward's pushed copy must go too.
     // Only non-cancelled events are protected; the delete uses the push_log href.
-    let orphans = sqlx::query(
-        "SELECT item_id FROM caldav_push_log \
-         WHERE item_type = 'event' \
-         AND item_id NOT IN (SELECT id FROM events WHERE status != 'CANCELLED')",
-    )
+    let orphans = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT item_id FROM caldav_push_log WHERE {ORPHANED_EVENT_PUSH_FILTER}"
+    )))
     .fetch_all(db)
     .await?;
 
@@ -16300,6 +16446,199 @@ mod tests {
 
             assert_eq!(int11_delete_requests(&fake), 1);
             assert_eq!((result.removed, result.remaining), (1, 0));
+        });
+    }
+
+    // ----- SC-7 / D-31, D-32, D-35: letzter Löschversuch für offene Löschungen -----
+
+    /// Push-Log-Zeilen der Termine `ids` mit Adressen unter `CAL13_BASE`.
+    async fn open_seed_event_rows(pool: &sqlx::SqlitePool, ids: &[i64]) {
+        for &id in ids {
+            int11_seed_log_row(pool, "event", id, &format!("{CAL13_BASE}{id}.ics")).await;
+        }
+    }
+
+    async fn open_orphan_loop(pool: &sqlx::SqlitePool, remote: &FakeRemote) -> usize {
+        delete_orphaned_event_copies(pool, remote, CAL13_BASE, &mut DeleteErrorLimit::capped())
+            .await
+            .expect("orphans")
+    }
+
+    /// D-32, D-36: Die Kopie eines bestehenden Termins bekommt nie ein DELETE.
+    #[test]
+    fn open_copies_delete_only_orphans() {
+        block_on(async {
+            let pool = setup_pool().await;
+            insert_event(&pool, 1, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
+            insert_event(&pool, 2, "CANCELLED", "Gig", CAL13_START, CAL13_END, 0).await;
+            open_seed_event_rows(&pool, &[1, 2, 3]).await;
+            let remote = FakeRemote::new();
+
+            let left = open_orphan_loop(&pool, &remote).await;
+
+            assert_eq!(
+                remote.calls(),
+                vec![
+                    FakeCall::Delete("event".to_string(), 2),
+                    FakeCall::Delete("event".to_string(), 3),
+                ]
+            );
+            assert_eq!(left, 0);
+            assert_eq!(int11_log_rows(&pool).await, vec!["event:1"]);
+        });
+    }
+
+    #[test]
+    fn open_copies_stop_after_three_errors() {
+        block_on(async {
+            // (scheiternde ids, erwartete Aufrufe, Rest)
+            let cases: [(&[i64], usize, usize); 2] =
+                [(&[1, 2, 3, 4, 5], 3, 5), (&[1, 2, 4, 5], 5, 4)];
+            for (failing, calls, remaining) in cases {
+                let pool = setup_pool().await;
+                open_seed_event_rows(&pool, &[1, 2, 3, 4, 5]).await;
+                let mut remote = FakeRemote::new();
+                remote.fail_deletes = failing.iter().copied().collect();
+
+                let left = open_orphan_loop(&pool, &remote).await;
+
+                assert_eq!(remote.delete_count(), calls, "{failing:?}");
+                assert_eq!(left, remaining, "{failing:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn open_copies_foreign_href_counts_without_request() {
+        block_on(async {
+            let pool = setup_pool().await;
+            int11_seed_log_row(&pool, "event", 1, "https://fremd/cal/1.ics").await;
+            let remote = FakeRemote::new();
+            assert_eq!(open_orphan_loop(&pool, &remote).await, 1);
+            assert_eq!(remote.delete_count(), 0);
+
+            // Ohne Adresse gab es nie eine Kopie.
+            let pool = setup_pool().await;
+            int11_seed_log_row(&pool, "event", 1, "").await;
+            sqlx::query(
+                "INSERT INTO caldav_push_log (item_type, item_id, caldav_uid, caldav_href) \
+                 VALUES ('event', 2, 'uid-2@bandcal.app', NULL)",
+            )
+            .execute(&pool)
+            .await
+            .expect("row without href");
+            let remote = FakeRemote::new();
+            assert_eq!(open_orphan_loop(&pool, &remote).await, 0);
+            assert_eq!(remote.delete_count(), 0);
+        });
+    }
+
+    #[test]
+    fn open_copies_include_open_tombstones() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            int03_seed_tombstone(&pool, "src-open", "/cal/src-open.ics").await;
+            int03_seed_tombstone(&pool, "src-done", "/cal/src-done.ics").await;
+            sqlx::query(
+                "UPDATE caldav_source_tombstones SET confirmed_at = datetime('now') \
+                 WHERE icloud_uid = 'src-done'",
+            )
+            .execute(&pool)
+            .await
+            .expect("confirm");
+
+            let left = delete_open_event_copies(&pool).await.expect("cleanup");
+
+            assert_eq!(left, 0);
+            assert_eq!(fake_delete_count(&fake), 1, "nur der offene Tombstone");
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+            assert_eq!(
+                int03_tombstones(&pool).await,
+                2,
+                "Zeilen bleiben als Sperre"
+            );
+        });
+    }
+
+    /// D-35: Waisen und Tombstones teilen sich eine Fehlergrenze.
+    #[test]
+    fn open_copies_share_error_limit() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(500);
+            seed_caldav_settings(&pool, &fake).await;
+            let base = fake.base_url();
+            for id in 1..=2 {
+                int11_seed_log_row(&pool, "event", id, &format!("{base}/cal/{id}.ics")).await;
+            }
+            for uid in ["src-1", "src-2", "src-3"] {
+                int03_seed_tombstone(&pool, uid, &format!("/cal/{uid}.ics")).await;
+            }
+
+            let left = delete_open_event_copies(&pool).await.expect("cleanup");
+
+            assert_eq!(fake_delete_count(&fake), 3);
+            assert_eq!(left, 5);
+        });
+    }
+
+    /// D-35: Lässt sich der Versuch nicht starten, zählt alles Offene als übrig.
+    #[test]
+    fn open_copies_unstartable_counts_all() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            let base = fake.base_url();
+            for id in 1..=2 {
+                int11_seed_log_row(&pool, "event", id, &format!("{base}/cal/{id}.ics")).await;
+            }
+            int11_seed_log_row(&pool, "event", 3, "").await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+
+            sqlx::query("UPDATE settings SET caldav_password = 'enc:v1:kaputt!' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("break password");
+            assert_eq!(delete_open_event_copies(&pool).await.expect("password"), 3);
+            assert_eq!(trust_requests_seen(&fake), 0);
+
+            sqlx::query("UPDATE settings SET caldav_password = 'secret' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("restore password");
+            let store = trust_empty_store().await;
+            trust::scoped(store, async {
+                server_trust::confirm_caldav(trust_pair(TRUST_OTHER, TRUST_OTHER));
+                assert_eq!(delete_open_event_copies(&pool).await.expect("trust"), 3);
+            })
+            .await;
+            assert_eq!(trust_requests_seen(&fake), 0);
+        });
+    }
+
+    #[test]
+    fn open_copies_nothing_open_sends_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let base = fake.base_url();
+            seed_pushed_event(&pool, 1, &format!("{base}/cal/uid-1.ics")).await;
+            int11_seed_log_row(&pool, "event", 2, "").await;
+            int03_seed_tombstone(&pool, "src-1", "/cal/src-1.ics").await;
+            sqlx::query("UPDATE caldav_source_tombstones SET confirmed_at = datetime('now')")
+                .execute(&pool)
+                .await
+                .expect("confirm");
+
+            assert_eq!(delete_open_event_copies(&pool).await.expect("cleanup"), 0);
+            assert_eq!(trust_requests_seen(&fake), 0);
         });
     }
 
