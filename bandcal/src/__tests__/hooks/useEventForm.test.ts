@@ -4,7 +4,8 @@ import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
 import { mockEvent, mockMember, mockSettings } from '@/__tests__/fixtures/fixtures';
 import { resetPendingDeletesForTests } from '@/lib/pendingDeletes';
 import { resetSyncActivityForTests } from '@/lib/syncActivity';
-import { EVENT_TYPE_COLORS, type EventSendStatus, type Member } from '@/lib/api';
+import { api, EVENT_TYPE_COLORS, type EventSendStatus, type Member } from '@/lib/api';
+import { showApiError } from '@/lib/errors';
 
 // Mock showApiError to prevent unhandled errors in tests
 vi.mock('@/lib/errors', () => ({
@@ -1026,6 +1027,146 @@ describe('useEventForm', () => {
 
       expect(mockDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
       expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Löschen abgesagter Termine (D-21, D-22)', () => {
+    const NACHWEIS =
+      'Abgesagte Termine bleiben als Nachweis erhalten und können nicht gelöscht werden';
+    const REJECTED =
+      "Termin wurde bereits versendet. Bitte 'Termin absagen und löschen' nutzen, damit die Teilnehmer eine Absage-E-Mail erhalten.";
+    const REACHED: EventSendStatus = { ...NEVER_INVITED, has_sent_request: true };
+
+    async function openForm(
+      status: EventSendStatus = NEVER_INVITED,
+      eventStatus: 'CANCELLED' | 'CONFIRMED' = 'CANCELLED',
+    ) {
+      mockGetEventSendStatus.mockResolvedValue(status);
+      const params = makeParams({
+        event: { ...mockEvent, status: eventStatus },
+        eventMemberIds: [1],
+      });
+      const view = renderHook(() => useEventForm(params));
+      await waitFor(() => expect(view.result.current.sendStatus).toEqual(status));
+      return { ...view, params };
+    }
+
+    it('nie erreicht -> hartes Löschen statt Absage', async () => {
+      const { result, params } = await openForm();
+      expect(result.current.deleteIsCancelAndDelete).toBe(false);
+      expect(result.current.cancelledDeleteBlock).toBeNull();
+
+      await act(() => result.current.handleDelete());
+
+      expect(mockDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
+      expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
+      expect(mockToastSuccess).toHaveBeenCalledWith('Termin gelöscht');
+      expect(params.onOpenChange).toHaveBeenCalledWith(false);
+    });
+
+    it('Statusabfrage scheitert beim Löschen -> sofort deleteEvent, nie Absage', async () => {
+      // Backend frei: Der Weg mit „Rückgängig“ wäre möglich und finge mit getDbPath an.
+      resetSyncActivityForTests({ idle: true });
+      const getDbPath = vi.spyOn(api, 'getDbPath');
+      const { result, params } = await openForm();
+      mockGetEventSendStatus.mockRejectedValue('Datenbank gesperrt');
+
+      await act(() => result.current.handleDelete());
+
+      expect(mockDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
+      expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
+      expect(getDbPath).not.toHaveBeenCalled();
+      expect(params.onOpenChange).toHaveBeenCalledWith(false);
+      getDbPath.mockRestore();
+    });
+
+    it.each([
+      ['Statusabfrage gescheitert', true],
+      ['Rückgängig nicht möglich', false],
+    ])('Backend lehnt ab (%s) -> Nachweis-Text, Fenster bleibt', async (_name, queryFails) => {
+      const { result, params } = await openForm();
+      if (queryFails) mockGetEventSendStatus.mockRejectedValue('Datenbank gesperrt');
+      mockDeleteEvent.mockRejectedValue(REJECTED);
+      act(() => result.current.setDeleteConfirmOpen(true));
+
+      await act(() => result.current.handleDelete());
+
+      expect(result.current.saveError).toBe(NACHWEIS);
+      expect(vi.mocked(showApiError)).toHaveBeenCalledWith(NACHWEIS, expect.any(String));
+      expect(result.current.deleteConfirmOpen).toBe(false);
+      expect(result.current.isDeleting).toBe(false);
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
+    });
+
+    it('andere Ablehnung bleibt unverändert', async () => {
+      const { result } = await openForm();
+      mockGetEventSendStatus.mockRejectedValue('Datenbank gesperrt');
+      mockDeleteEvent.mockRejectedValue('Database error: disk I/O error');
+
+      await act(() => result.current.handleDelete());
+
+      expect(result.current.saveError).toBe('Database error: disk I/O error');
+    });
+
+    it('inzwischen erreicht -> kein Backend-Aufruf, Nachweis-Text, Knopf danach gesperrt', async () => {
+      const { result, params } = await openForm();
+      mockGetEventSendStatus.mockResolvedValue(REACHED);
+      act(() => result.current.setDeleteConfirmOpen(true));
+
+      await act(() => result.current.handleDelete());
+
+      expect(mockDeleteEvent).not.toHaveBeenCalled();
+      expect(mockCancelAndDeleteEvent).not.toHaveBeenCalled();
+      expect(result.current.saveError).toBe(NACHWEIS);
+      expect(result.current.cancelledDeleteBlock).toBe('invited');
+      expect(result.current.deleteConfirmOpen).toBe(false);
+      expect(result.current.isDeleting).toBe(false);
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+
+      // Die Sperre gegen Doppelklick ist wieder frei.
+      const before = mockGetEventSendStatus.mock.calls.length;
+      await act(() => result.current.handleDelete());
+      expect(mockGetEventSendStatus).toHaveBeenCalledTimes(before + 1);
+    });
+
+    it('erreicht -> cancelledDeleteBlock „invited“', async () => {
+      const { result } = await openForm(REACHED);
+      expect(result.current.cancelledDeleteBlock).toBe('invited');
+      expect(result.current.deleteIsCancelAndDelete).toBe(false);
+    });
+
+    it('Status fehlt -> „unknown“, ohne Absage anzukündigen', async () => {
+      mockGetEventSendStatus.mockReturnValue(new Promise(() => undefined));
+      const params = makeParams({
+        event: { ...mockEvent, status: 'CANCELLED' },
+        eventMemberIds: [1],
+      });
+      const { result } = renderHook(() => useEventForm(params));
+      await waitFor(() => expect(result.current.title).toBe(mockEvent.title));
+
+      expect(result.current.deleteIsCancelAndDelete).toBe(false);
+      expect(result.current.cancelledDeleteBlock).toBe('unknown');
+    });
+
+    it('Öffnen der Rückfrage sperrt den Knopf nicht, auch nicht nach dem Abbrechen', async () => {
+      const { result } = await openForm();
+      mockGetEventSendStatus.mockReturnValue(new Promise(() => undefined));
+
+      act(() => result.current.setDeleteConfirmOpen(true));
+      expect(result.current.cancelledDeleteBlock).toBeNull();
+      act(() => result.current.setDeleteConfirmOpen(false));
+      expect(result.current.cancelledDeleteBlock).toBeNull();
+    });
+
+    it('Gegenprobe: nicht abgesagt und Statusabfrage gescheitert -> weiter Absagen', async () => {
+      const { result } = await openForm(NEVER_INVITED, 'CONFIRMED');
+      mockGetEventSendStatus.mockRejectedValue('Datenbank gesperrt');
+
+      await act(() => result.current.handleDelete());
+
+      expect(mockCancelAndDeleteEvent).toHaveBeenCalledWith(mockEvent.id);
+      expect(mockDeleteEvent).not.toHaveBeenCalled();
     });
   });
 
