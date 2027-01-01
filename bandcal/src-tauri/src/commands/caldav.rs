@@ -18128,7 +18128,8 @@ mod tests {
                     "TENTATIVE".to_string(),
                     vec![],
                 )
-                .await;
+                .await
+                .map(|outcome| outcome.id);
                 let linked = create_event_from_icloud_inner(&pool, source, fields).await;
 
                 match (manual, linked) {
@@ -21412,7 +21413,8 @@ mod tests {
             Vec::new(),
         )
         .await
-        .expect("Termin anlegen");
+        .expect("Termin anlegen")
+        .id;
         fake.set_put(201, "");
         push_events_to_caldav_inner(&pool, &cancel, None)
             .await

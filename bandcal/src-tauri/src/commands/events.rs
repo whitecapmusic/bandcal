@@ -4,7 +4,7 @@ use crate::commands::settings::Settings;
 use crate::dateutil::normalize_datetime_to_canonical;
 use crate::{db::AppState, error::Result};
 use sqlx::Row;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use tauri::State;
 use uuid::Uuid;
 
@@ -138,7 +138,43 @@ pub async fn list_events(state: State<'_, AppState>) -> Result<Vec<Event>> {
     Ok(events)
 }
 
-/// Create a new event. Generates a UUID v4 as uid. Returns the new row's id.
+/// D-38: trennt `ids` in vorhandene und inzwischen geloeschte Mitglieder, beide
+/// aufsteigend und ohne Doppelte (doppelte ids, z.B. [3,3,5], wuerden sonst am
+/// UNIQUE-Index von `event_members` scheitern). Aktiv oder nicht spielt keine
+/// Rolle. Auf der Verbindung der Schreibtransaktion aufrufen, sonst kann
+/// zwischen Pruefung und INSERT noch geloescht werden.
+pub(crate) async fn split_existing_members_conn(
+    conn: &mut sqlx::SqliteConnection,
+    ids: &[i64],
+) -> Result<(Vec<i64>, Vec<i64>)> {
+    let unique: BTreeSet<i64> = ids.iter().copied().collect();
+    let mut existing = Vec::new();
+    let mut missing = Vec::new();
+    for id in unique {
+        let found: Option<i64> = sqlx::query_scalar("SELECT id FROM members WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        match found {
+            Some(_) => existing.push(id),
+            None => missing.push(id),
+        }
+    }
+    Ok((existing, missing))
+}
+
+/// Nur die Anzahl, keine Namen im Log (SEC-08).
+fn log_skipped_members(event_id: i64, skipped: &[i64]) {
+    if !skipped.is_empty() {
+        log::info!(
+            "Event {}: {} gelöschte Teilnehmer übersprungen",
+            event_id,
+            skipped.len()
+        );
+    }
+}
+
+/// Create a new event. Generates a UUID v4 as uid.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_event(
@@ -153,7 +189,7 @@ pub async fn create_event(
     event_type: String,
     status: String,
     recipient_ids: Vec<i64>,
-) -> Result<i64> {
+) -> Result<CreateEventOutcome> {
     create_event_inner(
         &state.db,
         title,
@@ -184,7 +220,7 @@ pub(crate) async fn create_event_inner(
     event_type: String,
     status: String,
     recipient_ids: Vec<i64>,
-) -> Result<i64> {
+) -> Result<CreateEventOutcome> {
     validate_event_status(&status, &event_type, None)?;
     // EVT-05: VOR db.begin(), damit eine abgelehnte Anfrage nichts schreibt.
     let end_at = validate_event_input(&title, &start_at, &end_at, all_day)?;
@@ -193,17 +229,14 @@ pub(crate) async fn create_event_inner(
     let start_at = normalize_datetime_to_canonical(&start_at);
     let end_at = normalize_datetime_to_canonical(&end_at);
 
-    // Doppelte Empfaenger-IDs ([3,3,5]) wuerden am UNIQUE-Index von
-    // event_members scheitern und die ganze Transaktion abbrechen.
-    let recipient_ids: Vec<i64> = recipient_ids
-        .into_iter()
-        .collect::<std::collections::BTreeSet<i64>>()
-        .into_iter()
-        .collect();
-
     let uid = Uuid::new_v4().to_string();
 
     let mut tx = db.begin().await?;
+    sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
+    // D-38: inzwischen geloeschte Teilnehmer ueberspringen statt am
+    // Fremdschluessel zu scheitern.
+    let (recipient_ids, skipped_member_ids) =
+        split_existing_members_conn(&mut tx, &recipient_ids).await?;
 
     let result = sqlx::query(
         "INSERT INTO events (uid, title, start_at, end_at, location, description, manager_notes, all_day, event_type, status) \
@@ -236,20 +269,41 @@ pub(crate) async fn create_event_inner(
     tx.commit().await?;
     // SEC-08 / D-15: ID statt Titel, deshalb erst nach dem Commit.
     log::info!("Event erstellt: {} ({})", event_id, event_type);
+    log_skipped_members(event_id, &skipped_member_ids);
 
-    Ok(event_id)
+    Ok(CreateEventOutcome {
+        id: event_id,
+        skipped_member_ids,
+    })
 }
 
 /// Ergebnis von `update_event` (D-14).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum UpdateEventOutcome {
-    /// Gespeichert; `sequence` ist der Stand nach dem Speichern.
-    Saved { sequence: i64 },
+    /// Gespeichert; `sequence` ist der Stand nach dem Speichern,
+    /// `skipped_member_ids` die inzwischen geloeschten Teilnehmer (D-38).
+    Saved {
+        sequence: i64,
+        skipped_member_ids: Vec<i64>,
+    },
     /// Der Termin hat sich seit dem Laden geändert, nichts wurde geschrieben.
     Conflict { sequence: i64, status: String },
     /// Die Zeile wurde inzwischen gelöscht.
     Gone,
+}
+
+/// Ergebnis von `create_event`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateEventOutcome {
+    pub id: i64,
+    /// D-38: inzwischen geloeschte Teilnehmer, die nicht uebernommen wurden.
+    pub skipped_member_ids: Vec<i64>,
 }
 
 /// Update an existing event. Increments SEQUENCE only if at least one ICS-relevant field
@@ -321,14 +375,6 @@ pub(crate) async fn update_event_inner(
     // Flip-Helfer: der erhoeht die Sequenz selbst, dieses UPDATE ebenfalls.
     let end_at = validate_event_input(&title, &start_at, &end_at, all_day)?;
 
-    // Doppelte Empfaenger-IDs zusammenfuehren (sonst UNIQUE-Verletzung und
-    // falscher ics_changed-Vergleich weiter unten).
-    let recipient_ids: Vec<i64> = recipient_ids
-        .into_iter()
-        .collect::<std::collections::BTreeSet<i64>>()
-        .into_iter()
-        .collect();
-
     // M-5: read the old row and recipients INSIDE the transaction so the diff
     // (and the SEQUENCE bump it drives) is computed against the same snapshot
     // that the UPDATE writes. Reading on &state.db before begin() left a TOCTOU
@@ -370,6 +416,11 @@ pub(crate) async fn update_event_inner(
         });
     }
     validate_event_status(&status, &event_type, Some(&old_status))?;
+    // D-38: VOR `new_recipients`, sonst zaehlte das Ueberspringen geloeschter
+    // Teilnehmer als Aenderung und erhoehte die Sequenz. Fuehrt auch doppelte
+    // ids zusammen.
+    let (recipient_ids, skipped_member_ids) =
+        split_existing_members_conn(&mut tx, &recipient_ids).await?;
 
     let mut old_recipients: Vec<i64> =
         sqlx::query_scalar("SELECT member_id FROM event_members WHERE event_id = ?")
@@ -430,9 +481,11 @@ pub(crate) async fn update_event_inner(
 
     tx.commit().await?;
     log::info!("Event aktualisiert: {}", id);
+    log_skipped_members(id, &skipped_member_ids);
 
     Ok(UpdateEventOutcome::Saved {
         sequence: old_sequence + i64::from(ics_changed),
+        skipped_member_ids,
     })
 }
 
@@ -1701,6 +1754,7 @@ mod tests {
             recipient_ids,
         )
         .await
+        .map(|outcome| outcome.id)
     }
 
     async fn evt05_event_count(pool: &sqlx::SqlitePool) -> i64 {
@@ -2579,7 +2633,8 @@ mod tests {
             form.recipient_ids,
         )
         .await
-        .expect("create");
+        .expect("create")
+        .id;
         sqlx::query(
             "UPDATE events SET sequence = 4, updated_at = '2000-01-01 00:00:00' WHERE id = ?",
         )
@@ -2631,6 +2686,13 @@ mod tests {
         (format!("{row:?}"), members)
     }
 
+    fn d14_saved(sequence: i64) -> UpdateEventOutcome {
+        UpdateEventOutcome::Saved {
+            sequence,
+            skipped_member_ids: vec![],
+        }
+    }
+
     async fn d14_sequence(pool: &sqlx::SqlitePool, id: i64) -> i64 {
         sqlx::query_scalar("SELECT sequence FROM events WHERE id = ?")
             .bind(id)
@@ -2639,9 +2701,11 @@ mod tests {
             .expect("sequence")
     }
 
+    type D14Change = fn(&mut D14Form);
+
     #[test]
     fn d14_matching_sequence_saves_and_bumps() {
-        let changes: [(&str, fn(&mut D14Form)); 7] = [
+        let changes: [(&str, D14Change); 7] = [
             ("Titel", |f| f.title = "Neu".to_string()),
             ("Beginn", |f| f.start_at = "2026-11-26T17:00:00.000Z"),
             ("Ende", |f| f.end_at = "2026-11-26T21:00:00.000Z"),
@@ -2659,7 +2723,7 @@ mod tests {
 
                 let outcome = d14_update(&pool, id, form, Some(4)).await.expect(what);
 
-                assert_eq!(outcome, UpdateEventOutcome::Saved { sequence: 5 }, "{what}");
+                assert_eq!(outcome, d14_saved(5), "{what}");
                 assert_eq!(d14_sequence(&pool, id).await, 5, "{what}");
             }
         });
@@ -2675,7 +2739,7 @@ mod tests {
 
             let outcome = d14_update(&pool, id, form, Some(4)).await.expect("save");
 
-            assert_eq!(outcome, UpdateEventOutcome::Saved { sequence: 4 });
+            assert_eq!(outcome, d14_saved(4));
             let notes: String = sqlx::query_scalar("SELECT manager_notes FROM events WHERE id = ?")
                 .bind(id)
                 .fetch_one(&pool)
@@ -2787,7 +2851,7 @@ mod tests {
 
             let outcome = d14_update(&pool, id, d14_form(), None).await.expect("save");
 
-            assert_eq!(outcome, UpdateEventOutcome::Saved { sequence: 10 });
+            assert_eq!(outcome, d14_saved(10));
             let title: String = sqlx::query_scalar("SELECT title FROM events WHERE id = ?")
                 .bind(id)
                 .fetch_one(&pool)
@@ -2801,8 +2865,8 @@ mod tests {
     fn d14_outcome_serializes_as_contract() {
         let json = |o: UpdateEventOutcome| serde_json::to_value(o).expect("serialize");
         assert_eq!(
-            json(UpdateEventOutcome::Saved { sequence: 2 }),
-            serde_json::json!({ "kind": "saved", "sequence": 2 })
+            json(d14_saved(2)),
+            serde_json::json!({ "kind": "saved", "sequence": 2, "skippedMemberIds": [] })
         );
         assert_eq!(
             json(UpdateEventOutcome::Conflict {
@@ -2859,7 +2923,7 @@ mod tests {
                 .await;
 
                 let outcomes = [a.expect("first call"), b.expect("second call")];
-                let saved = UpdateEventOutcome::Saved { sequence: seq + 1 };
+                let saved = d14_saved(seq + 1);
                 let conflict = UpdateEventOutcome::Conflict {
                     sequence: seq + 1,
                     status: "TENTATIVE".to_string(),
@@ -2877,5 +2941,176 @@ mod tests {
                 let _ = std::fs::remove_file(file);
             }
         });
+    }
+
+    // ---- D-38: geloeschte Teilnehmer werden uebersprungen ----
+
+    async fn d38_create(pool: &sqlx::SqlitePool, recipient_ids: Vec<i64>) -> CreateEventOutcome {
+        let form = d14_form();
+        create_event_inner(
+            pool,
+            form.title,
+            form.start_at.to_string(),
+            form.end_at.to_string(),
+            form.location.map(str::to_string),
+            form.description.map(str::to_string),
+            form.manager_notes.map(str::to_string),
+            form.all_day,
+            form.event_type.to_string(),
+            form.status.to_string(),
+            recipient_ids,
+        )
+        .await
+        .expect("create")
+    }
+
+    async fn d38_members(pool: &sqlx::SqlitePool, event_id: i64) -> Vec<i64> {
+        d14_snapshot(pool, event_id).await.1
+    }
+
+    /// Loescht wie `members.rs`: Zeile weg (die Verknuepfung faellt per
+    /// Fremdschluessel mit), Sequenz der betroffenen Termine hoch.
+    async fn d38_delete_member(pool: &sqlx::SqlitePool, member_id: i64) {
+        sqlx::query(
+            "UPDATE events SET sequence = sequence + 1 \
+             WHERE id IN (SELECT event_id FROM event_members WHERE member_id = ?)",
+        )
+        .bind(member_id)
+        .execute(pool)
+        .await
+        .expect("bump");
+        sqlx::query("DELETE FROM members WHERE id = ?")
+            .bind(member_id)
+            .execute(pool)
+            .await
+            .expect("delete member");
+    }
+
+    /// Termin mit Teilnehmern 1 und 2, danach ist 2 geloescht. Liefert die
+    /// id und die NACH dem Loeschen gelesene Sequenz ("Meinen behalten").
+    async fn d38_seed_with_deleted_member(pool: &sqlx::SqlitePool) -> (i64, i64) {
+        evt05_seed_member(pool, 1).await;
+        evt05_seed_member(pool, 2).await;
+        let id = d38_create(pool, vec![1, 2]).await.id;
+        d38_delete_member(pool, 2).await;
+        assert_eq!(d38_members(pool, id).await, vec![1], "cascade");
+        (id, d14_sequence(pool, id).await)
+    }
+
+    #[test]
+    fn update_event_skips_deleted_member_without_bump() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (id, sequence) = d38_seed_with_deleted_member(&pool).await;
+            let mut form = d14_form();
+            form.recipient_ids = vec![1, 2];
+
+            let outcome = d14_update(&pool, id, form, Some(sequence))
+                .await
+                .expect("a deleted member must not fail the save");
+
+            assert_eq!(
+                outcome,
+                UpdateEventOutcome::Saved {
+                    sequence,
+                    skipped_member_ids: vec![2]
+                }
+            );
+            assert_eq!(d14_sequence(&pool, id).await, sequence);
+            assert_eq!(d38_members(&pool, id).await, vec![1]);
+        });
+    }
+
+    #[test]
+    fn update_event_skips_and_bumps_for_real_change() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let (id, sequence) = d38_seed_with_deleted_member(&pool).await;
+            let mut form = d14_form();
+            form.recipient_ids = vec![1, 2];
+            form.title = "Neu".to_string();
+
+            let outcome = d14_update(&pool, id, form, Some(sequence))
+                .await
+                .expect("save");
+
+            assert_eq!(
+                outcome,
+                UpdateEventOutcome::Saved {
+                    sequence: sequence + 1,
+                    skipped_member_ids: vec![2]
+                }
+            );
+            assert_eq!(d14_sequence(&pool, id).await, sequence + 1);
+            assert_eq!(d38_members(&pool, id).await, vec![1]);
+        });
+    }
+
+    #[test]
+    fn update_event_keeps_inactive_member() {
+        block_on(async {
+            let pool = setup_pool().await;
+            evt05_seed_member(&pool, 1).await;
+            evt05_seed_member(&pool, 2).await;
+            let id = d38_create(&pool, vec![1, 2]).await.id;
+            sqlx::query("UPDATE members SET active = 0 WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("deactivate");
+            let mut form = d14_form();
+            form.recipient_ids = vec![1, 2];
+
+            let outcome = d14_update(&pool, id, form, Some(0)).await.expect("save");
+
+            assert_eq!(outcome, d14_saved(0));
+            assert_eq!(d38_members(&pool, id).await, vec![1, 2]);
+        });
+    }
+
+    #[test]
+    fn create_event_skips_deleted_member() {
+        block_on(async {
+            let pool = setup_pool().await;
+            evt05_seed_member(&pool, 1).await;
+            evt05_seed_member(&pool, 2).await;
+            d38_delete_member(&pool, 2).await;
+
+            let outcome = d38_create(&pool, vec![1, 2, 2]).await;
+
+            assert_eq!(outcome.skipped_member_ids, vec![2]);
+            assert_eq!(d38_members(&pool, outcome.id).await, vec![1]);
+        });
+    }
+
+    #[test]
+    fn create_event_all_members_deleted() {
+        block_on(async {
+            let pool = setup_pool().await;
+
+            let outcome = d38_create(&pool, vec![9, 8]).await;
+
+            assert_eq!(outcome.skipped_member_ids, vec![8, 9]);
+            assert_eq!(d38_members(&pool, outcome.id).await, Vec::<i64>::new());
+        });
+    }
+
+    #[test]
+    fn skipped_members_outcomes_serialize_as_contract() {
+        assert_eq!(
+            serde_json::to_value(UpdateEventOutcome::Saved {
+                sequence: 4,
+                skipped_member_ids: vec![2]
+            })
+            .expect("serialize"),
+            serde_json::json!({ "kind": "saved", "sequence": 4, "skippedMemberIds": [2] })
+        );
+        assert_eq!(
+            serde_json::to_value(CreateEventOutcome {
+                id: 7,
+                skipped_member_ids: vec![]
+            })
+            .expect("serialize"),
+            serde_json::json!({ "id": 7, "skippedMemberIds": [] })
+        );
     }
 }
