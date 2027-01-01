@@ -62,6 +62,21 @@ fn reveal_main_window(app: &tauri::AppHandle, reload: bool) -> Result<(), String
     Ok(())
 }
 
+/// D-11: Reaktion auf einen zweiten Start: nur das vorhandene Fenster nach vorn
+/// holen. Sichtbar gemacht wird es hier nie, sonst erschiene es vor dem
+/// Datenbank-Setup (BEFUND-01: `main` startet versteckt).
+fn focus_running_window(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if let Err(e) = window.unminimize() {
+        log::warn!("Zweiter Start: unminimize() fehlgeschlagen: {}", e);
+    }
+    if let Err(e) = window.set_focus() {
+        log::warn!("Zweiter Start: set_focus() fehlgeschlagen: {}", e);
+    }
+}
+
 const KEEP_SENDING: &str = "Weiter senden";
 const CLOSE_ANYWAY: &str = "Trotzdem schließen";
 
@@ -145,6 +160,11 @@ pub fn run() {
     // `windows_subsystem = "windows"`, ein `.expect()` waere im Release ein
     // stiller Panic ohne sichtbare Konsole.
     if let Err(e) = tauri::Builder::default()
+        // D-10: muss das erste Plugin sein, damit die Zweitinstanz endet, bevor
+        // sie Datenbank oder Lösch-Flush berührt. D-12: gilt auch im Debug-Build.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            focus_running_window(app)
+        }))
         .setup(|app| {
             // PERS-03/D-01..D-06: setup_db liefert Result<SetupOutcome, StartupError>
             // statt zu paniken. Bei Err zeigt diese Schleife den blockierenden nativen
@@ -491,5 +511,94 @@ mod tests {
         ] {
             assert!(!super::closes_window(&keep), "{keep:?}");
         }
+    }
+
+    /// Produktivteil einer Quelle ohne Kommentarzeilen, für die SC3-Scans.
+    fn production_code(src: &str) -> String {
+        // core.autocrlf=true: der Arbeitsbaum kann CRLF sein.
+        let src = src.replace("\r\n", "\n");
+        src.split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production part")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    /// SC3 / D-10 bis D-12: Ein zweiter Start lässt sich ohne echte App nicht
+    /// auslösen, deshalb ein Quelltext-Scan. Er sichert: die Einzelinstanz ist
+    /// das erste Plugin, ohne Ausnahme für Debug-Builds, und der Callback macht
+    /// das Fenster nie sichtbar.
+    #[test]
+    fn sc3_single_instance_first_and_never_shows() {
+        let prod = production_code(include_str!("lib.rs"));
+        // Ab dem Builder: nur seine Kette zählt.
+        let builder = &prod[prod.find("tauri::Builder::default()").expect("builder")..];
+        let compact: String = builder.split_whitespace().collect();
+        assert!(
+            compact.starts_with(
+                "tauri::Builder::default().plugin(tauri_plugin_single_instance::init(\
+                 |app,_args,_cwd|{focus_running_window(app)}))"
+            ),
+            "die Einzelinstanz ist das erste Glied der Builder-Kette"
+        );
+
+        let start = prod
+            .find("\nfn focus_running_window(")
+            .expect("callback function");
+        let body = &prod[start..];
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        assert!(body.contains(".unminimize()"));
+        assert!(body.contains(".set_focus()"));
+        assert!(!body.contains("show"), "D-11: das Fenster wird nie gezeigt");
+        assert!(!body.contains("reveal_main_window"));
+    }
+
+    /// SC3 / D-13: `restart()` gibt die Sperre der Einzelinstanz nur frei, wenn
+    /// es abseits des Main-Threads läuft. Synchrone Funktionen laufen als
+    /// Command auf dem Main-Thread.
+    #[test]
+    fn sc3_restart_only_from_async() {
+        const HELPER: &str = "restart_after_post_close_failure";
+        let restarts = |code: &str| code.contains(".restart()") || code.contains("::restart(");
+
+        let lib = production_code(include_str!("lib.rs"));
+        assert!(
+            !restarts(&lib) && !lib.contains(HELPER),
+            "lib.rs startet nie neu"
+        );
+
+        let settings = production_code(include_str!("commands/settings.rs"));
+        assert!(!settings.contains("run_on_main_thread"));
+        let (mut name, mut is_async) = ("", false);
+        let (mut restart_calls, mut helper_calls) = (0, 0);
+        for line in settings.lines() {
+            let mut head = line.trim_start();
+            for visibility in ["pub(crate) ", "pub(super) ", "pub "] {
+                head = head.strip_prefix(visibility).unwrap_or(head);
+            }
+            let declared_async = head.starts_with("async ");
+            head = head.strip_prefix("async ").unwrap_or(head);
+            if let Some(rest) = head.strip_prefix("fn ") {
+                name = rest.split(['(', '<']).next().unwrap_or(rest);
+                is_async = declared_async;
+                if name == HELPER {
+                    continue;
+                }
+            }
+            if restarts(line) {
+                restart_calls += 1;
+                assert!(
+                    is_async || name == HELPER,
+                    "restart() in synchroner fn {name}"
+                );
+            }
+            if line.contains(HELPER) {
+                helper_calls += 1;
+                assert!(is_async, "{HELPER} aus synchroner fn {name}");
+            }
+        }
+        assert!(restart_calls > 0 && helper_calls > 0, "der Scan greift");
     }
 }
