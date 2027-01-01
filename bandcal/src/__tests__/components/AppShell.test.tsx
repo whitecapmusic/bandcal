@@ -3,6 +3,7 @@ import { useState, useSyncExternalStore } from 'react';
 import { render, screen, act, fireEvent, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider, useLocation } from 'react-router';
 import { Dialog } from 'radix-ui';
+import { toast } from 'sonner';
 import AppShell from '@/components/layout/AppShell';
 import SettingsPage from '@/routes/Settings';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
@@ -41,6 +42,9 @@ function setSyncing(running: boolean) {
 }
 
 const mockGetSettings = vi.fn();
+const mockGetStartupStatus = vi.fn(
+  (): Promise<unknown> => Promise.reject(new Error('nicht verfügbar')),
+);
 const mockConfirmCaldavServer = vi.fn();
 vi.mock('@/lib/api', async (importOriginal) => {
   const original = await importOriginal<typeof import('@/lib/api')>();
@@ -51,7 +55,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       getSettings: () => mockGetSettings() as Promise<unknown>,
       confirmCaldavServer: (...args: unknown[]) =>
         mockConfirmCaldavServer(...args) as Promise<unknown>,
-      getStartupStatus: () => Promise.reject(new Error('nicht verfügbar')),
+      getStartupStatus: () => mockGetStartupStatus(),
     },
   };
 });
@@ -378,5 +382,50 @@ describe('AppShell: Hinweis zum unbestätigten Server', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Server bestätigen' }));
     await waitFor(() => expect(hints()).not.toHaveTextContent('dav.fremd.example'));
     expect(hints()).toHaveTextContent('mail.fremd.example');
+  });
+});
+
+describe('AppShell Meldung „Zugangsdaten nicht lesbar“', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetSettings.mockRejectedValue('nicht verfügbar');
+    mockGetStartupStatus.mockResolvedValueOnce({
+      fallbackActive: false,
+      requestedPath: null,
+      credentialsUnreadable: true,
+      fallbackReason: null,
+    });
+  });
+
+  /** Drückt „Einstellungen öffnen“ so, wie sonner es tut. */
+  async function pressToastAction(): Promise<MouseEvent> {
+    await waitFor(() => expect(toast.warning).toHaveBeenCalled());
+    const options = vi.mocked(toast.warning).mock.calls[0][1] as unknown as {
+      action: { onClick: (e: MouseEvent) => void };
+    };
+    const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => {
+      options.action.onClick(ev);
+      await Promise.resolve();
+    });
+    return ev;
+  }
+
+  it('navigiert bei offenem Dialog nicht und lässt die Meldung stehen', async () => {
+    const router = renderShell(true);
+    await screen.findByText('Test-Dialog');
+    const ev = await pressToastAction();
+    expect(router.state.location.pathname).toBe('/');
+    expect(screen.getByLabelText('Testfeld')).toBeInTheDocument();
+    // sonner schließt die Meldung dann nicht.
+    expect(ev.defaultPrevented).toBe(true);
+  });
+
+  it('öffnet ohne Dialog die Einstellungen', async () => {
+    mockGetSettings.mockResolvedValue(mockSettings);
+    const router = renderShell(false);
+    const ev = await pressToastAction();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/settings'));
+    expect(ev.defaultPrevented).toBe(false);
   });
 });
