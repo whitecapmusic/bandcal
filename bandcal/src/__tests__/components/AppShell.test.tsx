@@ -421,6 +421,22 @@ describe('AppShell Meldung „Zugangsdaten nicht lesbar“', () => {
     expect(ev.defaultPrevented).toBe(true);
   });
 
+  it('öffnet die Einstellungen auch neben dem Mitglied-Detailpanel', async () => {
+    mockGetSettings.mockResolvedValue(mockSettings);
+    const router = renderShell(false);
+    // Das Panel ist nicht modal und enthält keine Eingaben.
+    const panel = document.createElement('aside');
+    panel.setAttribute('role', 'complementary');
+    panel.setAttribute('aria-label', 'Mitglied-Details');
+    document.body.append(panel);
+    try {
+      await pressToastAction();
+      await waitFor(() => expect(router.state.location.pathname).toBe('/settings'));
+    } finally {
+      panel.remove();
+    }
+  });
+
   it('öffnet ohne Dialog die Einstellungen', async () => {
     mockGetSettings.mockResolvedValue(mockSettings);
     const router = renderShell(false);

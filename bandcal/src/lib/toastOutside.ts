@@ -68,6 +68,10 @@ export function exemptToastsFromFocusTrap(): () => void {
     // ist davon ausgenommen: Markiert sein kann auch Text anderswo.
     const onButton = e.target instanceof Element && e.target.closest('button') !== null;
     if (!onButton && window.getSelection()?.toString()) return;
+    // „Details anzeigen“ per Tastatur (`detail` 0): Die Meldung bleibt stehen, der Nutzer liest weiter.
+    const onDisclosure =
+      e.target instanceof Element && e.target.closest('[aria-expanded]') !== null;
+    if (onDisclosure && e.detail === 0) return;
     if (origin instanceof HTMLElement && origin.isConnected) origin.focus({ preventScroll: true });
   };
   document.body.addEventListener('focusin', onFocusIn);

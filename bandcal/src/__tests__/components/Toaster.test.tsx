@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { Toaster } from '@/components/ui/sonner';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
 import { keepOpenForToast } from '@/lib/toastOutside';
+import { ErrorToast } from '@/components/ui/ErrorToast';
 import { settleFrames } from '@/test/settleFrames';
 
 vi.mock('@/hooks/useSettings', () => ({ useSettings: () => ({ settings: mockSettings }) }));
@@ -145,4 +146,29 @@ it('„Rückgängig“ gibt den Fokus auch zurück, wenn anderswo Text markiert 
 
   expect(input).toHaveFocus();
   window.getSelection()!.removeAllRanges();
+});
+
+it('„Details anzeigen“ per Tastatur lässt den Fokus auf dem Knopf', async () => {
+  const user = userEvent.setup();
+  render(<ModalWithToaster />);
+  const input = screen.getByLabelText('Titel');
+  act(() => input.focus());
+  act(
+    () =>
+      void toast.custom((id) => (
+        <ErrorToast id={id} message="Speichern fehlgeschlagen" details="SQLITE_BUSY" />
+      )),
+  );
+  const details = await screen.findByRole('button', { name: 'Details anzeigen' });
+  act(() => details.focus());
+
+  await user.keyboard('{Enter}');
+
+  expect(screen.getByText('SQLITE_BUSY')).toBeInTheDocument();
+  expect(details).toHaveFocus();
+  expect(details).toHaveAttribute('aria-expanded', 'true');
+
+  // Mit der Maus geht es danach im Formular weiter.
+  fireEvent.click(details, { detail: 1 });
+  expect(input).toHaveFocus();
 });

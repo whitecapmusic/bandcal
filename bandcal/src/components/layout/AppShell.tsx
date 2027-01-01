@@ -13,7 +13,7 @@ import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
 import { SettingsProvider, useSettings } from '../../hooks/useSettings';
 import { api, type Settings, type StartupStatus } from '../../lib/api';
 import { fallbackBannerText } from '../../lib/startupBanner';
-import { isAnyDialogOpen } from '../../lib/shortcuts';
+import { isAnyDialogOpen, isInputDialogOpen } from '../../lib/shortcuts';
 
 // Nav paths matching sidebar order: Dashboard, Mitglieder, Sperrtermine, Termine, Kalender, Einstellungen
 const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/settings'];
@@ -81,7 +81,7 @@ function AppShellInner() {
               // Per Alt+T auch über einem offenen Dialog auslösbar: Navigieren baute ihn
               // samt Eingaben ab. Mit `preventDefault` lässt sonner die Meldung stehen.
               onClick: (e) => {
-                if (isAnyDialogOpen()) {
+                if (isInputDialogOpen()) {
                   e.preventDefault();
                   return;
                 }

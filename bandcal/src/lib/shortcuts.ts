@@ -7,9 +7,15 @@
 // MemberDetailPanel ist ein eigenes Overlay (kein Radix) und rendert nur im
 // geoeffneten Zustand -- der Marker allein genuegt. DropdownMenu/Select sind
 // bewusst nicht enthalten (role="menu"/"listbox").
-export const OPEN_DIALOG_SELECTOR =
-  '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="complementary"][aria-label="Mitglied-Details"]';
+const OPEN_RADIX_DIALOG_SELECTOR =
+  '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]';
+export const OPEN_DIALOG_SELECTOR = `${OPEN_RADIX_DIALOG_SELECTOR}, [role="complementary"][aria-label="Mitglied-Details"]`;
 
 export function isAnyDialogOpen(root: ParentNode = document): boolean {
   return root.querySelector(OPEN_DIALOG_SELECTOR) !== null;
+}
+
+/** Wie `isAnyDialogOpen`, aber ohne das Mitglied-Detailpanel: Es enthält keine Eingaben. */
+export function isInputDialogOpen(root: ParentNode = document): boolean {
+  return root.querySelector(OPEN_RADIX_DIALOG_SELECTOR) !== null;
 }

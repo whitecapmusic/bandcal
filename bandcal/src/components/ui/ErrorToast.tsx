@@ -19,6 +19,7 @@ export function ErrorToast({ id, message, details }: ErrorToastProps) {
           <p className="font-medium">{message}</p>
           <button
             type="button"
+            aria-expanded={expanded}
             onClick={() => setExpanded(!expanded)}
             className="mt-1 flex items-center gap-1 text-xs text-red-300 hover:text-red-100 transition-colors"
           >
