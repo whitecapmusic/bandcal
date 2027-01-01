@@ -1035,3 +1035,26 @@ describe('useSyncState -- kein stehender Lade-Toast (O-1, Endpfad-Matrix)', () =
     expect(lastSyncToastAction()).toBe('dismiss');
   });
 });
+
+describe('useSyncState: Sync scheitert ganz', () => {
+  // Beim Start steht daneben die Lademeldung mit demselben Fehler.
+  it('nennt den Sync in der Meldung', async () => {
+    const { result } = await renderSyncState();
+    mockFullSync.mockRejectedValueOnce('Probe-Ausfall');
+    await act(() => result.current.triggerFullSync(false));
+    expect(mockToast.error).toHaveBeenCalledWith('Sync fehlgeschlagen: Probe-Ausfall', {
+      id: 'sync',
+      duration: Infinity,
+    });
+  });
+
+  it('nennt den Feed-Sync eines Mitglieds in der Meldung', async () => {
+    const { result } = await renderSyncState();
+    mockMemberSync.mockRejectedValueOnce('Probe-Ausfall');
+    await act(() => result.current.triggerMemberSync(1));
+    expect(mockToast.error).toHaveBeenCalledWith('Feed-Sync fehlgeschlagen: Probe-Ausfall', {
+      id: 'sync',
+      duration: Infinity,
+    });
+  });
+});

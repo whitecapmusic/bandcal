@@ -393,7 +393,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       // z.B. D-11-Guard-Kollision ("Es läuft bereits ein Sync — bitte warten
       // oder abbrechen") oder ein sonstiger invoke-Fehler.
-      const msg = typeof err === 'string' ? err : 'Sync fehlgeschlagen';
+      const msg = typeof err === 'string' ? `Sync fehlgeschlagen: ${err}` : 'Sync fehlgeschlagen';
       toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
       releaseBackendWork();
@@ -444,7 +444,8 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       }
       persistLastSync(new Date().toISOString());
     } catch (err) {
-      const msg = typeof err === 'string' ? err : 'Feed-Sync fehlgeschlagen';
+      const msg =
+        typeof err === 'string' ? `Feed-Sync fehlgeschlagen: ${err}` : 'Feed-Sync fehlgeschlagen';
       toast.error(msg, { id: 'sync', duration: Infinity });
     } finally {
       releaseBackendWork();

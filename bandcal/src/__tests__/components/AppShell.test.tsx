@@ -217,6 +217,47 @@ describe('AppShell: kein Seitenwechsel aus einem Dialog', () => {
     },
   );
 
+  // „Zurück“ und „Aktualisieren“ im Menü von WebView2 bauten den Dialog samt Eingaben ab.
+  const rightClick = (target: EventTarget) =>
+    dispatch(target, new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }));
+
+  it('sperrt das Kontextmenü auf und neben einem offenen Dialog', async () => {
+    await openDialog();
+    expect(rightClick(screen.getByText('Test-Dialog')).defaultPrevented).toBe(true);
+    expect(rightClick(screen.getByTestId('overlay')).defaultPrevented).toBe(true);
+  });
+
+  it('lässt das Kontextmenü in Textfeldern stehen, nicht in gesperrten oder Uhrzeitfeldern', async () => {
+    const input = (await openDialog()) as HTMLInputElement;
+    expect(rightClick(input).defaultPrevented).toBe(false);
+    input.disabled = true;
+    expect(rightClick(input).defaultPrevented).toBe(true);
+    input.disabled = false;
+    input.type = 'time';
+    expect(rightClick(input).defaultPrevented).toBe(true);
+  });
+
+  it('lässt das Kontextmenü auf markiertem Text stehen, daneben nicht', async () => {
+    await openDialog();
+    const title = screen.getByText('Test-Dialog');
+    const rect = { left: 0, right: 50, top: 0, bottom: 20 };
+    // jsdom kennt keine Maße.
+    Object.assign(Range.prototype, { getClientRects: () => [rect] });
+    window.getSelection()!.selectAllChildren(title);
+    const at = (clientX: number) =>
+      dispatch(
+        title,
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX, clientY: 10 }),
+      );
+    expect(at(10).defaultPrevented).toBe(false);
+    expect(at(200).defaultPrevented).toBe(true);
+    window.getSelection()!.removeAllRanges();
+  });
+
+  it('lässt das Kontextmenü ohne Dialog stehen', async () => {
+    expect(rightClick(await noDialog()).defaultPrevented).toBe(false);
+  });
+
   // Radix schließt schon beim `pointerdown` neben dem Dialog. Danach wäre beim `mouseup`
   // kein Dialog mehr offen, und die Seite würde wechseln.
   async function pressOnOverlay(button: number) {

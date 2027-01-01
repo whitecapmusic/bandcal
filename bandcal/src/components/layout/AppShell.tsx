@@ -13,7 +13,7 @@ import { SyncProvider, useSyncState } from '../../hooks/useSyncState';
 import { SettingsProvider, useSettings } from '../../hooks/useSettings';
 import { api, type Settings, type StartupStatus } from '../../lib/api';
 import { fallbackBannerText } from '../../lib/startupBanner';
-import { isAnyDialogOpen, isInputDialogOpen } from '../../lib/shortcuts';
+import { hasTextContextMenu, isAnyDialogOpen, isInputDialogOpen } from '../../lib/shortcuts';
 
 // Nav paths matching sidebar order: Dashboard, Mitglieder, Sperrtermine, Termine, Kalender, Einstellungen
 const NAV_PATHS = ['/', '/members', '/blockers', '/events', '/calendar', '/settings'];
@@ -189,13 +189,20 @@ function AppShellInner() {
       if (isHistoryButton(e) && isAnyDialogOpen()) e.preventDefault();
     }
 
+    // „Zurück“ und „Aktualisieren“ im Menü von WebView2 verwürfen die Eingaben ohne Rückfrage.
+    function blockPageMenu(e: MouseEvent) {
+      if (isInputDialogOpen() && !hasTextContextMenu(e)) e.preventDefault();
+    }
+
     window.addEventListener('keydown', blockHistoryKey, true);
     window.addEventListener('pointerdown', keepDialogOpen, true);
     window.addEventListener('mouseup', blockHistoryButton, true);
+    window.addEventListener('contextmenu', blockPageMenu, true);
     return () => {
       window.removeEventListener('keydown', blockHistoryKey, true);
       window.removeEventListener('pointerdown', keepDialogOpen, true);
       window.removeEventListener('mouseup', blockHistoryButton, true);
+      window.removeEventListener('contextmenu', blockPageMenu, true);
     };
   }, []);
 
