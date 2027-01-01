@@ -15,6 +15,8 @@ import { settleFrames } from '@/test/settleFrames';
 const mockListEvents = vi.fn();
 const mockSendInvitation = vi.fn();
 const mockSendCancel = vi.fn();
+/** Mitgeschickte Sequenz je Versand (D-39). */
+const sentSequence = vi.fn();
 
 vi.mock('@/hooks/useSyncState', () => ({
   useSyncState: () => ({ isSyncing: false, caldavSyncError: null }),
@@ -56,7 +58,10 @@ vi.mock('@/lib/api', async (importOriginal) => {
       getSendStatusesBatch: () => Promise.resolve({}),
       getEventSendStatus: () => Promise.resolve(null),
       getSettings: () => Promise.resolve(mockSettings),
-      sendEventInvitation: (id: number) => mockSendInvitation(id) as Promise<unknown>,
+      sendEventInvitation: (id: number, expectedSequence?: number) => {
+        sentSequence(expectedSequence);
+        return mockSendInvitation(id) as Promise<unknown>;
+      },
       sendEventCancel: () => mockSendCancel() as Promise<unknown>,
     },
   };
@@ -288,5 +293,59 @@ describe('„Erneut senden“ schließt nur den eigenen Sendedialog', () => {
     expect(within(layer).getByRole('status')).toBeEmptyDOMElement();
     expect(within(layer).getByRole('button', { name: 'Senden' })).toBeEnabled();
     expect(within(layer).queryByText(/hat sich geändert/)).not.toBeInTheDocument();
+  });
+});
+
+// D-39: Beide Öffner reichen ein Momentanobjekt herein. Im Termin-Dialog schlösse `onSent`
+// den Sendedialog, deshalb darf er bei `stale` nicht gerufen werden.
+describe('Veralteter Stand hält den Sendedialog beider Öffner offen', () => {
+  const at = (sequence: number, location: string): BandEvent => ({
+    ...thisMonth(FEST, 10),
+    sequence,
+    location,
+  });
+
+  it.each([
+    ['Termin-Dialog', undefined],
+    ['Kalender-Popup', 'calendar' as const],
+  ])('%s', async (_name, view) => {
+    mockListEvents.mockResolvedValue([at(2, 'Proberaum')]);
+    mockSendInvitation.mockReset();
+    mockSendInvitation.mockResolvedValueOnce(STALE).mockResolvedValue(DONE);
+    const user = mount(view);
+    let openSend: () => Promise<void>;
+    if (view) {
+      await user.click(await screen.findByTitle('Sommerfest'));
+      const popup = await screen.findByRole('dialog');
+      openSend = () => user.click(within(popup).getByRole('button', { name: 'Senden' }));
+    } else {
+      await screen.findByText('Sommerfest');
+      await user.click(row(1));
+      const edit = await screen.findByRole('dialog', { name: 'Termin bearbeiten' });
+      openSend = () => user.click(within(edit).getByRole('button', { name: 'Einladung senden' }));
+    }
+    // Seit dem Öffnen geändert: Der Sendedialog liest selbst.
+    mockListEvents.mockResolvedValue([at(3, 'Club')]);
+    await openSend();
+
+    const layer = await screen.findByRole('alertdialog');
+    expect(await within(layer).findByText('Ort: Club')).toBeInTheDocument();
+    mockListEvents.mockResolvedValue([at(4, 'Halle')]);
+    const send = () => within(layer).getByRole('button', { name: 'Senden' });
+    await user.click(send());
+
+    expect(await within(layer).findByText('Ort: Halle')).toBeInTheDocument();
+    await settleFrames();
+    expect(screen.getByRole('alertdialog')).toBe(layer);
+    expect(within(layer).getByRole('status')).toHaveTextContent(
+      'Der Termin hat sich geändert (Ort). Bitte prüfe ihn vor dem Senden.',
+    );
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(sentSequence.mock.calls).toEqual([[3]]);
+
+    await waitFor(() => expect(send()).toBeEnabled());
+    await user.click(send());
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(sentSequence.mock.calls).toEqual([[3], [4]]);
   });
 });
