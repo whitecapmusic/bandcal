@@ -897,7 +897,10 @@ pub async fn setup_db(app: &App, force_default: bool) -> Result<SetupOutcome, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::import_check::line_ending_fixtures::{flip_checksums, open};
+    use crate::import_check::line_ending_fixtures::{
+        checksum_of, copy_with_hot_wal, flip_checksums, migrator, open, set_checksum,
+        stored_checksums, with_sql,
+    };
     use sqlx::sqlite::SqlitePoolOptions;
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -2582,6 +2585,258 @@ mod tests {
             pool.close().await;
 
             assert_eq!(migration_table(&path).await, before);
+        });
+    }
+
+    /// Wie die Migrationsdateien beim Bauen ausgecheckt waren. `Mixed`: jede
+    /// Datei ganz LF oder ganz CRLF, abwechselnd.
+    #[derive(Clone, Copy, Debug)]
+    enum Build {
+        Lf,
+        Crlf,
+        Mixed,
+    }
+
+    const BUILDS: [Build; 3] = [Build::Lf, Build::Crlf, Build::Mixed];
+
+    /// Migrator eines solchen Builds, unabhängig von den Zeilenenden des
+    /// Checkouts, in dem die Tests laufen.
+    fn build(kind: Build) -> Migrator {
+        let migrations = migrator()
+            .iter()
+            .enumerate()
+            .map(|(index, migration)| {
+                let lf = migration.sql.as_str().replace("\r\n", "\n");
+                let crlf = match kind {
+                    Build::Lf => false,
+                    Build::Crlf => true,
+                    Build::Mixed => index % 2 == 1,
+                };
+                let sql = if crlf { lf.replace('\n', "\r\n") } else { lf };
+                with_sql(migration, sql)
+            })
+            .collect();
+        Migrator::with_migrations(migrations)
+    }
+
+    fn checksums(migrator: &Migrator) -> Vec<(i64, Vec<u8>)> {
+        migrator
+            .iter()
+            .map(|m| (m.version, m.checksum.to_vec()))
+            .collect()
+    }
+
+    /// Start mit diesem Build; der Pool wird gleich wieder geschlossen.
+    async fn start(path: &Path, migrator: Migrator) -> Result<(), StartupError> {
+        let (pool, _) = open_and_migrate_with(path, false, migrator).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    /// Der Start muss an den Migrationen scheitern, ohne Import-Texte im Dialog.
+    async fn assert_migration_rejected(path: &Path, migrator: Migrator, label: &str) {
+        match start(path, migrator).await {
+            Err(StartupError::Database { message, .. }) => {
+                assert!(
+                    message.starts_with("Datenbank-Migrationen fehlgeschlagen: "),
+                    "{label}: {message}"
+                );
+                assert!(!message.contains("übernommen"), "{label}: {message}");
+                assert!(
+                    !message.contains("Prüfsumme der Migration"),
+                    "{label}: {message}"
+                );
+            }
+            other => panic!("{label}: erwartet Migrationsfehler, bekam {other:?}"),
+        }
+    }
+
+    async fn execute(path: &Path, statement: &'static str) {
+        let pool = open(path).await;
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect(statement);
+        pool.close().await;
+    }
+
+    async fn member_names(path: &Path) -> String {
+        let pool = open(path).await;
+        let names = sqlx::query_scalar("SELECT group_concat(name) FROM members")
+            .fetch_one(&pool)
+            .await
+            .expect("members");
+        pool.close().await;
+        names
+    }
+
+    const ANNA: &str =
+        "INSERT INTO members (id, name, email) VALUES (1, 'Anna', 'anna@example.com')";
+
+    /// D-05: jede Paarung aus Build und Datenbank startet, auch ein zweites Mal.
+    #[test]
+    fn lineend_build_matrix() {
+        block_on(async {
+            for (lf, crlf) in checksums(&build(Build::Lf))
+                .into_iter()
+                .zip(checksums(&build(Build::Crlf)))
+            {
+                assert_ne!(lf, crlf, "die Fassungen müssen sich unterscheiden");
+            }
+            for database in BUILDS {
+                for app in BUILDS {
+                    let label = format!("Datenbank {database:?}, Build {app:?}");
+                    let dir = LineendDir::new("matrix");
+                    let path = dir.db();
+                    start(&path, build(database))
+                        .await
+                        .unwrap_or_else(|e| panic!("{label}: Anlage: {e:?}"));
+                    assert_eq!(
+                        stored_checksums(&path).await,
+                        checksums(&build(database)),
+                        "{label}"
+                    );
+                    let before = migration_table(&path).await;
+
+                    for run in 1..=2 {
+                        start(&path, build(app))
+                            .await
+                            .unwrap_or_else(|e| panic!("{label}: Start {run}: {e:?}"));
+                        assert_eq!(migration_table(&path).await, before, "{label}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// D-05: Update von v0.4 mit anderen Zeilenenden, die offenen Migrationen
+    /// laufen.
+    #[test]
+    fn lineend_from_v04_with_pending() {
+        const V04: i64 = 20261126130000;
+        block_on(async {
+            for (database, app) in [
+                (Build::Crlf, Build::Lf),
+                (Build::Lf, Build::Crlf),
+                (Build::Mixed, Build::Crlf),
+            ] {
+                let label = format!("Datenbank {database:?}, Build {app:?}");
+                let dir = LineendDir::new("v04");
+                let path = dir.db();
+                let mut older = build(database);
+                older.migrations = older
+                    .iter()
+                    .filter(|m| m.version <= V04)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into();
+                assert_eq!(older.migrations.last().map(|m| m.version), Some(V04));
+                start(&path, older)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: Anlage: {e:?}"));
+                execute(&path, ANNA).await;
+                let before = migration_table(&path).await;
+
+                start(&path, build(app))
+                    .await
+                    .unwrap_or_else(|e| panic!("{label}: Start: {e:?}"));
+
+                let after = migration_table(&path).await;
+                assert!(after.len() > before.len(), "{label}: nichts war offen");
+                assert_eq!(after.len(), build(app).migrations.len(), "{label}");
+                assert_eq!(after[..before.len()], before[..], "{label}");
+                assert_eq!(member_names(&path).await, "Anna", "{label}");
+            }
+        });
+    }
+
+    /// D-02: eine gefüllte `-wal` neben der Datenbank bleibt erhalten.
+    #[test]
+    fn lineend_hot_wal_survives() {
+        block_on(async {
+            let dir = LineendDir::new("wal");
+            let origin = dir.0.join("ursprung.sqlite");
+            start(&origin, build(Build::Crlf)).await.expect("Anlage");
+            execute(&origin, ANNA).await;
+            let path = dir.db();
+            // Die Umbenennung in „Berta“ steht nur in der `-wal`.
+            copy_with_hot_wal(&origin, &path).await;
+
+            start(&path, build(Build::Lf))
+                .await
+                .unwrap_or_else(|e| panic!("Start: {e:?}"));
+
+            assert_eq!(member_names(&path).await, "Berta");
+        });
+    }
+
+    /// D-03: geänderter Inhalt bleibt draußen, auch wenn zusätzlich die
+    /// Zeilenenden abweichen. Eine in sich gemischte Datei zählt dazu.
+    #[test]
+    fn lineend_start_rejects_changed_content() {
+        block_on(async {
+            let first = &build(Build::Lf).migrations[0];
+            let lf = first.sql.as_str().to_string();
+            let changed = format!("{lf}-- geändert");
+            let mixed = lf.replacen('\n', "\r\n", 1);
+            assert!(lf.matches('\n').count() > 1, "sonst wäre nichts gemischt");
+
+            for (case, sql) in [
+                ("geändert", changed.clone()),
+                ("geändert, CRLF", changed.replace('\n', "\r\n")),
+                ("in sich gemischt", mixed),
+            ] {
+                for app in [Build::Lf, Build::Crlf] {
+                    let label = format!("{case}, Build {app:?}");
+                    let dir = LineendDir::new("inhalt");
+                    let path = dir.db();
+                    start(&path, build(Build::Lf)).await.expect("Anlage");
+                    set_checksum(&path, first.version, checksum_of(first, sql.clone())).await;
+
+                    assert_migration_rejected(&path, build(app), &label).await;
+                }
+            }
+        });
+    }
+
+    /// D-03: eine Datenbank aus einer neueren Fassung startet nicht.
+    #[test]
+    fn lineend_start_rejects_unknown_version() {
+        block_on(async {
+            let dir = LineendDir::new("version");
+            let path = dir.db();
+            start(&path, build(Build::Crlf)).await.expect("Anlage");
+            execute(
+                &path,
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+                 execution_time) VALUES (99990101000000, 'neuer', 1, x'00', 0)",
+            )
+            .await;
+
+            assert_migration_rejected(&path, build(Build::Lf), "unbekannte Version").await;
+        });
+    }
+
+    /// D-03: ohne `_sqlx_migrations` wird nichts angepasst, jeder Build legt an
+    /// und speichert seine eigenen Prüfsummen.
+    #[test]
+    fn lineend_fresh_database() {
+        block_on(async {
+            for kind in BUILDS {
+                let dir = LineendDir::new("frisch");
+                let path = dir.db();
+                assert!(!path.exists());
+
+                start(&path, build(kind))
+                    .await
+                    .unwrap_or_else(|e| panic!("Build {kind:?}: {e:?}"));
+
+                assert_eq!(
+                    stored_checksums(&path).await,
+                    checksums(&build(kind)),
+                    "Build {kind:?}"
+                );
+            }
         });
     }
 }

@@ -745,7 +745,7 @@ fn sql_tokens(sql: &str) -> Vec<String> {
 /// Testhelfer rund um Zeilenenden und Prüfsummen, auch für die Tests in `db.rs`.
 #[cfg(test)]
 pub(crate) mod line_ending_fixtures {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use sqlx::migrate::{Migration, Migrator};
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -779,8 +779,8 @@ pub(crate) mod line_ending_fixtures {
         }
     }
 
-    /// Prüfsumme, die ein Build mit genau diesem Text gespeichert hätte.
-    pub(crate) fn checksum_of(migration: &Migration, sql: String) -> Vec<u8> {
+    /// Dieselbe Migration, wie sie ein Build mit diesem Text eingebettet hätte.
+    pub(crate) fn with_sql(migration: &Migration, sql: String) -> Migration {
         Migration::new(
             migration.version,
             migration.description.clone(),
@@ -788,8 +788,11 @@ pub(crate) mod line_ending_fixtures {
             AssertSqlSafe(sql).into_sql_str(),
             migration.no_tx,
         )
-        .checksum
-        .into_owned()
+    }
+
+    /// Prüfsumme, die ein Build mit genau diesem Text gespeichert hätte.
+    pub(crate) fn checksum_of(migration: &Migration, sql: String) -> Vec<u8> {
+        with_sql(migration, sql).checksum.into_owned()
     }
 
     pub(crate) async fn set_checksum(path: &Path, version: i64, checksum: Vec<u8>) {
@@ -830,6 +833,37 @@ pub(crate) mod line_ending_fixtures {
             assert_ne!(flipped, checksum, "Version {version}: nichts vertauscht");
             set_checksum(path, version, flipped).await;
         }
+    }
+
+    /// Kopiert `origin` samt nicht leerem WAL nach `target`; die letzte Änderung
+    /// steht nur im WAL.
+    pub(crate) async fn copy_with_hot_wal(origin: &Path, target: &Path) {
+        let writer = open(origin).await;
+        for statement in [
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA wal_autocheckpoint = 0",
+            "UPDATE members SET name = 'Berta' WHERE id = 1",
+        ] {
+            sqlx::query(statement)
+                .execute(&writer)
+                .await
+                .expect(statement);
+        }
+        std::fs::copy(origin, target).expect("copy db");
+        std::fs::copy(sibling(origin, "-wal"), sibling(target, "-wal")).expect("copy wal");
+        writer.close().await;
+        assert!(
+            std::fs::metadata(sibling(target, "-wal"))
+                .expect("wal")
+                .len()
+                > 0
+        );
+    }
+
+    pub(crate) fn sibling(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        name.into()
     }
 }
 
@@ -2075,37 +2109,6 @@ mod tests {
                 .expect(statement);
         }
         pool.close().await;
-    }
-
-    /// Kopiert `origin` samt nicht leerem WAL nach `target`; die letzte Änderung
-    /// steht nur im WAL.
-    async fn copy_with_hot_wal(origin: &Path, target: &Path) {
-        let writer = open(origin).await;
-        for statement in [
-            "PRAGMA journal_mode = WAL",
-            "PRAGMA wal_autocheckpoint = 0",
-            "UPDATE members SET name = 'Berta' WHERE id = 1",
-        ] {
-            sqlx::query(statement)
-                .execute(&writer)
-                .await
-                .expect(statement);
-        }
-        std::fs::copy(origin, target).expect("copy db");
-        std::fs::copy(sibling(origin, "-wal"), sibling(target, "-wal")).expect("copy wal");
-        writer.close().await;
-        assert!(
-            std::fs::metadata(sibling(target, "-wal"))
-                .expect("wal")
-                .len()
-                > 0
-        );
-    }
-
-    fn sibling(path: &Path, suffix: &str) -> PathBuf {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(suffix);
-        name.into()
     }
 
     fn file_names(folder: &Path) -> Vec<String> {
