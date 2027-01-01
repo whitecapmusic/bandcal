@@ -4,10 +4,12 @@
 //! geöffnet.
 //!
 //! D-11: sqlx hasht die rohen Bytes jeder Migration, ein Build mit CRLF
-//! speichert also andere Prüfsummen als einer mit LF. Angeglichen wird das beim
-//! Import in der `.part` und nicht über die Migrationen oder `.gitattributes`:
-//! jede bestehende Installation hat die Prüfsummen ihres Builds gespeichert, eine
-//! Änderung der Dateien sperrte sie aus.
+//! speichert also andere Prüfsummen als einer mit LF. Gelöst wird das nicht über
+//! die Migrationen oder `.gitattributes`: jede bestehende Installation hat die
+//! Prüfsummen ihres Builds gespeichert, eine Änderung der Dateien sperrte sie
+//! aus. Der Import gleicht deshalb die `.part` an. Start und „Übernehmen“ lassen
+//! die gespeicherten Prüfsummen stehen und passen den Migrator im Speicher an
+//! ([`adapt_line_endings`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,11 +26,6 @@ const PROBE_PREFIX: &str = "import-probe-";
 /// Meldung für jede Datei, die die Prüfung nicht besteht.
 const REJECTED: &str = "Diese Datei passt nicht zu BandCal und wurde nicht übernommen. \
      Deine Daten sind unverändert.";
-
-/// „Übernehmen“ ändert nie etwas, auch wenn nur die Zeilenenden abweichen.
-const OTHER_BUILD: &str = "Diese Datenbank wurde mit einer anderen Programmfassung angelegt und \
-     kann nicht direkt übernommen werden. Du kannst sie stattdessen unter „Aus Sicherung \
-     wiederherstellen“ einlesen.";
 
 /// `detail` nennt Tabelle oder Objekt, nie Zeileninhalte.
 fn rejected(detail: impl std::fmt::Display) -> AppError {
@@ -352,11 +349,10 @@ async fn check_probe(db: &Path, expected_version: i64) -> Result<()> {
 
 async fn check_pool(pool: &SqlitePool, expected_version: i64) -> Result<()> {
     check_readable(pool, expected_version).await?;
-    // Beim Import ist die `.part` hier schon angeglichen; übrig bleibt
-    // „Übernehmen“, das nichts angleicht.
-    if !line_ending_differences(pool).await?.is_empty() {
-        return Err(AppError::Other(OTHER_BUILD.to_string()));
-    }
+    // Lehnt fremden Inhalt mit eigener Meldung ab. Reine Zeilenenden-Unterschiede
+    // gehen durch: beim Import ist die `.part` hier schon angeglichen,
+    // „Übernehmen“ ändert die Datei nicht und der Start kommt damit zurecht.
+    line_ending_differences(pool).await?;
     check_migrated(pool).await
 }
 
@@ -417,10 +413,16 @@ async fn check_readable(pool: &SqlitePool, expected_version: i64) -> Result<()> 
 
 /// Probemigration, Einstellungszeile, Zugangsdaten und Struktur.
 async fn check_migrated(pool: &SqlitePool) -> Result<()> {
-    sqlx::migrate!("./migrations")
+    let mut migrator = sqlx::migrate!("./migrations");
+    let failed = |e: String| rejected(format!("Probemigration fehlgeschlagen: {e}"));
+    // Wie beim Start, sonst lehnte sqlx andere Zeilenenden hier ab.
+    adapt_line_endings(&mut migrator, pool)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    migrator
         .run(pool)
         .await
-        .map_err(|e| rejected(format!("Probemigration fehlgeschlagen: {e}")))?;
+        .map_err(|e| failed(e.to_string()))?;
 
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM settings WHERE id = 1")
         .fetch_one(pool)
@@ -2180,9 +2182,10 @@ mod tests {
         });
     }
 
-    /// D-11: „Übernehmen“ gleicht nichts an und ändert die Datei nie.
+    /// D-06: „Übernehmen“ nimmt andere Zeilenenden an und ändert die Datei
+    /// dabei nicht; der Start danach kommt damit zurecht.
     #[test]
-    fn sec07_adopt_rejects_other_line_endings() {
+    fn sec07_adopt_accepts_other_line_endings() {
         block_on(async {
             for case in ["alle", "jede zweite", "mit WAL"] {
                 let dir = Dir::new("adopt_zeilenenden");
@@ -2207,16 +2210,10 @@ mod tests {
                 };
                 let before = contents(&names);
 
-                let error = rejection(&dir, &target).await;
+                check_in_place(&target, &dir.probe_root, latest())
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
 
-                assert!(
-                    error.contains("mit einer anderen Programmfassung angelegt"),
-                    "{case}: {error}"
-                );
-                assert!(
-                    error.contains("„Aus Sicherung wiederherstellen“"),
-                    "{case}: {error}"
-                );
                 assert!(contents(&names) == before, "{case}: Datei verändert");
                 let added: Vec<String> = file_names(&folder)
                     .into_iter()
@@ -2224,6 +2221,18 @@ mod tests {
                     .collect();
                 assert!(added.is_empty(), "{case}: neue Dateien {added:?}");
                 assert_eq!(dir.leftovers(), 0);
+
+                // Dieselbe Datei öffnet danach der Start.
+                let (pool, _) = crate::db::open_and_migrate(&target, false)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: Start: {e:?}"));
+                let member: String = sqlx::query_scalar("SELECT name FROM members WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("member");
+                pool.close().await;
+                let expected = if case == "mit WAL" { "Berta" } else { "Anna" };
+                assert_eq!(member, expected, "{case}");
             }
         });
     }
@@ -2336,10 +2345,8 @@ mod tests {
         .map_or("sonstiger Fehler", |(_, kind)| *kind)
     }
 
-    /// Was der Start nach einem Import ohne die Importprüfung täte: Zeilenenden
-    /// angleichen (soweit erlaubt), migrieren, Zugangsdaten nachverschlüsseln.
-    /// Ohne das Angleichen scheiterte er allein an den Zeilenenden und bestätigte
-    /// jede Ablehnung.
+    /// Was der Start nach einem Import ohne die Importprüfung täte: migrieren
+    /// (andere Zeilenenden nimmt er selbst hin), Zugangsdaten nachverschlüsseln.
     async fn starts(copy: &Path, second: &Path) -> bool {
         if crate::commands::settings::copy_db_file_with_wal(copy, second)
             .await
@@ -2347,8 +2354,6 @@ mod tests {
         {
             return false;
         }
-        // Eine fremde Prüfsumme bleibt stehen, dann scheitert die Migration.
-        let _ = normalize_line_ending_checksums(second).await;
         let Ok((pool, _)) = crate::db::open_and_migrate(second, false).await else {
             return false;
         };
