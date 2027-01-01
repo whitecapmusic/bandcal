@@ -239,13 +239,13 @@ async function readEvent(event: BandEvent): Promise<BandEvent | null> {
 }
 
 /**
- * Weiche zwischen hartem Löschen und "Absagen und löschen". `last_sent_at` kennt nur
- * aktuelle Mitglieder; `has_sent_request` auch ausgetragene, deren Einladung gesendet
- * wurde oder möglicherweise angekommen ist (D-22). Dann lehnt das Backend das harte
- * Löschen ab.
+ * Weiche zwischen hartem Löschen und "Absagen und löschen" (D-19). `has_sent_request` heißt:
+ * Eine Einladung hat jemanden erreicht oder möglicherweise erreicht, auch ein inzwischen
+ * ausgetragenes Mitglied (D-22). Dann lehnt das Backend das harte Löschen ab. `last_sent_at`
+ * zählt nicht: Es ist der letzte Versuch an ein aktuelles Mitglied, auch ein gescheiterter.
  */
 function wasInvited(status: EventSendStatus | null | undefined): boolean {
-  return !!status && (status.has_sent_request || !!status.last_sent_at);
+  return !!status && status.has_sent_request;
 }
 
 export function useEventForm(params: UseEventFormParams): UseEventFormReturn {

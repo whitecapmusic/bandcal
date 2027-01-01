@@ -15,11 +15,12 @@ interface EventModalDialogsProps {
   /** In-flight guard for the destructive Confirm-Button. */
   isDeleting?: boolean;
   /**
-   * True if a REQUEST mail has already been sent for this event.
+   * True if an invitation reached or may have reached someone (`has_sent_request`, D-19),
+   * and while the send status is not loaded (fail-safe).
    * When true, the delete confirmation dialog uses the
    * "Termin absagen und löschen" wording so the user understands that
    * METHOD:CANCEL mails will go out as part of the action.
-   * Wired from `useEventForm.sendStatus?.last_sent_at`.
+   * Wired from `useEventForm.deleteIsCancelAndDelete`.
    */
   hasBeenSent?: boolean;
   sendDialogOpen: boolean;

@@ -380,7 +380,7 @@ export function EventModal(props: EventModalProps) {
                     <Send size={14} />
                     {form.isDirty
                       ? 'Speichern und senden'
-                      : form.sendStatus?.last_sent_at
+                      : form.sendStatus?.has_sent_request
                         ? 'Update senden'
                         : 'Einladung senden'}
                   </button>

@@ -158,10 +158,30 @@ beforeEach(() => {
 });
 
 describe('EventModal: Speichern und senden (D-13)', () => {
+  // D-19/D-24: Nur has_sent_request heißt „eingeladen“. last_sent_at steht auch nach einem
+  // komplett abgelehnten Versand.
   it.each([
-    ['Einladung senden', NOT_SENT],
-    ['Update senden', { ...NOT_SENT, last_sent_at: '2026-01-01T10:00:00.000Z' }],
-  ])('unverändert heißt der Knopf „%s“ und speichert nicht', async (label, status) => {
+    ['Einladung senden', 'nie versendet', NOT_SENT],
+    [
+      'Einladung senden',
+      'nur gescheiterter Versand',
+      {
+        ...NOT_SENT,
+        last_sent_at: '2026-01-01T10:00:00.000Z',
+        method: 'REQUEST',
+        recipients: [
+          {
+            member_id: 1,
+            member_name: 'Anna',
+            status: 'failed',
+            sent_at: '2026-01-01T10:00:00.000Z',
+            error: '550 abgelehnt',
+          },
+        ],
+      },
+    ],
+    ['Update senden', 'eingeladen', { ...NOT_SENT, has_sent_request: true }],
+  ])('unverändert heißt der Knopf „%s“ (%s) und speichert nicht', async (label, _fall, status) => {
     mockGetEventSendStatus.mockResolvedValue(status);
     await renderModal();
     expect(screen.queryByRole('button', { name: SAVE_AND_SEND })).not.toBeInTheDocument();
