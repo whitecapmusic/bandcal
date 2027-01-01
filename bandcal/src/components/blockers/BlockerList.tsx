@@ -170,7 +170,7 @@ export const BlockerList = memo(
       if (!deleteTarget) return;
       try {
         const rows = await api.deleteBlocker(deleteTarget.id, deleteSeries, allMembers);
-        offerBlockerUndo(rows, () => onDeleted?.());
+        offerBlockerUndo(rows, memberNameById, () => onDeleted?.());
         setDeleteConfirmOpen(false);
         setDeleteTarget(null);
         onDeleted?.();

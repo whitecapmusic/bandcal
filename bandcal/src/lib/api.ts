@@ -171,6 +171,13 @@ export interface BlockerRow {
   last_seen_sync: string | null;
 }
 
+/** Ergebnis von `restore_blockers`: Zeilen gelöschter Mitglieder werden übersprungen. */
+export interface RestoreBlockersOutcome {
+  restored: number;
+  /** Jede id einmal, aufsteigend. */
+  skippedMemberIds: number[];
+}
+
 /** BLOCK-08: Rückgabe von `create_blocker` -- signalisiert die 365-Instanz-Kappung
  *  statt sie still zu verwerfen (Plan 03-06). */
 export interface CreateBlockerResult {
@@ -779,7 +786,8 @@ export const api = {
   // Option<bool>, ein vergessenes drittes Argument kompiliert hier nicht.
   deleteBlocker: (id: number, deleteSeries: boolean, allMembers: boolean): Promise<BlockerRow[]> =>
     invoke('delete_blocker', { id, deleteSeries, allMembers }),
-  restoreBlockers: (rows: BlockerRow[]): Promise<void> => invoke('restore_blockers', { rows }),
+  restoreBlockers: (rows: BlockerRow[]): Promise<RestoreBlockersOutcome> =>
+    invoke('restore_blockers', { rows }),
   // D-03/BLOCK-05: Umfangs-Vorschau vor der Serien-Löschbestätigung (Plan 03-06).
   getBlockerSeriesScope: (id: number): Promise<BlockerSeriesScope> =>
     invoke('get_blocker_series_scope', { id }),

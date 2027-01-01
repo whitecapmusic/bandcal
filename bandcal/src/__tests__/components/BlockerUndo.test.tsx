@@ -57,11 +57,26 @@ const SERIE = [
   row(13, 1, '2026-07-01', 'Unterricht', 'r1'),
 ];
 
+/** Serie beider Mitglieder, Bens Zeile in der Mitte. */
+const SERIE_BEIDE = [
+  row(11, 1, '2026-06-17', 'Unterricht', 'r1'),
+  row(12, 2, '2026-06-24', 'Unterricht', 'r1'),
+  row(13, 1, '2026-07-01', 'Unterricht', 'r1'),
+];
+
+const SERIES_ALL_MEMBERS = 'Für alle Mitglieder löschen';
+
 const MEMBER_GONE =
   'Das Mitglied gibt es nicht mehr. Der Sperrtermin lässt sich nicht wiederherstellen.';
 
 const backend = {
   rows: [] as Row[],
+  members: [] as { id: number; name: string }[],
+  /** Mitglieder, die zusammen mit dem Löschen aus `list_members` verschwinden. */
+  removedOnDelete: [] as number[],
+  seriesScope: { thisMemberCount: 3, totalCount: 3, memberCount: 1 },
+  /** Ersetzt die Rückgabe von restore_blockers. */
+  restoreResult: null as { restored: number; skippedMemberIds: number[] } | null,
   /** Argumente jedes restore_blockers-Aufrufs. */
   restores: [] as unknown[],
   lists: 0,
@@ -76,8 +91,8 @@ function installBackend() {
     const args = (payload ?? {}) as Record<string, unknown>;
     switch (cmd) {
       case 'list_members':
-        return ['Anna', 'Ben'].map((name, i) => ({
-          id: i + 1,
+        return backend.members.map(({ id, name }) => ({
+          id,
           name,
           email: `${name.toLowerCase()}@test.local`,
           role: 'Musiker',
@@ -95,7 +110,7 @@ function installBackend() {
           .filter((r) => args.memberId === undefined || r.member_id === args.memberId)
           .map((r) => ({ ...r, deletable: 1 }));
       case 'get_blocker_series_scope':
-        return { thisMemberCount: 3, totalCount: 3, memberCount: 1 };
+        return backend.seriesScope;
       case 'delete_blocker': {
         // Tauri lehnt mit einem String ab, nicht mit einem Error.
         // eslint-disable-next-line @typescript-eslint/only-throw-error
@@ -107,14 +122,21 @@ function installBackend() {
             : r.id === target.id,
         );
         backend.rows = backend.rows.filter((r) => !gone.includes(r));
+        backend.members = backend.members.filter((m) => !backend.removedOnDelete.includes(m.id));
         return backend.deleteResult === undefined ? gone : backend.deleteResult;
       }
-      case 'restore_blockers':
+      case 'restore_blockers': {
         backend.restores.push(args);
         // eslint-disable-next-line @typescript-eslint/only-throw-error
         if (backend.restoreError) throw backend.restoreError;
-        backend.rows = [...backend.rows, ...(args.rows as Row[])];
-        return null;
+        const rows = args.rows as Row[];
+        const result = backend.restoreResult ?? { restored: rows.length, skippedMemberIds: [] };
+        backend.rows = [
+          ...backend.rows,
+          ...rows.filter((r) => !result.skippedMemberIds.includes(r.member_id)),
+        ];
+        return result;
+      }
       default:
         return null;
     }
@@ -137,6 +159,13 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-06-15T12:00:00'));
   backend.rows = [ZAHNARZT, URLAUB];
+  backend.members = [
+    { id: 1, name: 'Anna' },
+    { id: 2, name: 'Ben' },
+  ];
+  backend.removedOnDelete = [];
+  backend.seriesScope = { thisMemberCount: 3, totalCount: 3, memberCount: 1 };
+  backend.restoreResult = null;
   backend.restores = [];
   backend.lists = 0;
   backend.restoreError = null;
@@ -191,18 +220,67 @@ const undoButton = () => screen.findByRole('button', { name: 'Rückgängig' });
 
 const SERIES_ALL = 'Alle Wiederholungen (nur dieses Mitglied)';
 
+/** Namen im Mitgliederfilter der Liste. */
+const filterNames = () =>
+  within(screen.getByRole('combobox', { name: 'Mitglied filtern' }))
+    .getAllByRole('option')
+    .map((option) => option.textContent);
+
 describe.each([
   [
     'Liste',
     (title: string) => deleteFromList(title),
     () => deleteFromList('Unterricht', SERIES_ALL),
+    () => deleteFromList('Unterricht', SERIES_ALL_MEMBERS),
   ],
   [
     'Popup',
     (title: string) => deleteFromPopup(title),
     () => deleteFromPopup('Unterricht', SERIES_ALL),
+    () => deleteFromPopup('Unterricht', SERIES_ALL_MEMBERS),
   ],
-])('Sperrtermine: Rückgängig aus %s', (_name, removeOne, removeSeries) => {
+])('Sperrtermine: Rückgängig aus %s', (_name, removeOne, removeSeries, removeForAll) => {
+  it('names the member that is gone and counts only what came back', async () => {
+    backend.rows = [...SERIE_BEIDE, URLAUB];
+    backend.seriesScope = { thisMemberCount: 2, totalCount: 3, memberCount: 2 };
+    backend.removedOnDelete = [2];
+    backend.restoreResult = { restored: 2, skippedMemberIds: [2] };
+    const warning = vi.spyOn(toast, 'warning');
+    await renderPage();
+
+    await removeForAll();
+    const undo = await undoButton();
+    // Das Mitglied ist schon aus der geladenen Liste verschwunden, bevor „Rückgängig“ kommt.
+    await waitFor(() => expect(filterNames()).not.toContain('Ben'));
+
+    fireEvent.click(undo);
+
+    expect(await screen.findByText('2 von 3 Sperrterminen wiederhergestellt')).toBeInTheDocument();
+    expect(
+      screen.getByText('Übersprungen: Ben. Das Mitglied gibt es nicht mehr.'),
+    ).toBeInTheDocument();
+    expect(warning).toHaveBeenCalledWith(
+      '2 von 3 Sperrterminen wiederhergestellt',
+      expect.objectContaining({ duration: Infinity }),
+    );
+    expect(screen.queryByText('3 Sperrtermine wiederhergestellt')).toBeNull();
+    await waitFor(() => expect(inList('Unterricht')).toHaveLength(2));
+    expect(backend.restores).toEqual([{ rows: SERIE_BEIDE }]);
+    warning.mockRestore();
+  });
+
+  it('takes the number from the result, not from the deleted rows', async () => {
+    backend.rows = [...SERIE, URLAUB];
+    backend.restoreResult = { restored: 2, skippedMemberIds: [] };
+    await renderPage();
+
+    await removeSeries();
+    fireEvent.click(await undoButton());
+
+    expect(await screen.findByText('2 Sperrtermine wiederhergestellt')).toBeInTheDocument();
+    expect(screen.queryByText('3 Sperrtermine wiederhergestellt')).toBeNull();
+  });
+
   it('restores exactly the deleted row and shows it again', async () => {
     await renderPage();
 
@@ -327,6 +405,63 @@ describe('Sperrtermine: Rückgängig, Randfälle', () => {
     expect(await screen.findByText(MEMBER_GONE)).toBeInTheDocument();
     await waitFor(() => expect(backend.lists).toBeGreaterThan(before));
     expect(screen.queryByText('Sperrtermin wiederhergestellt')).toBeNull();
+  });
+
+  it('names every skipped member and uses the plural', async () => {
+    backend.members.push({ id: 3, name: 'Cleo' });
+    const cleo = row(14, 3, '2026-07-08', 'Unterricht', 'r1');
+    backend.rows = [...SERIE_BEIDE.slice(0, 2), cleo, URLAUB];
+    backend.seriesScope = { thisMemberCount: 1, totalCount: 3, memberCount: 3 };
+    backend.removedOnDelete = [2, 3];
+    backend.restoreResult = { restored: 1, skippedMemberIds: [2, 3] };
+    await renderPage();
+
+    await deleteFromList('Unterricht', SERIES_ALL_MEMBERS);
+    fireEvent.click(await undoButton());
+
+    expect(await screen.findByText('1 von 3 Sperrterminen wiederhergestellt')).toBeInTheDocument();
+    expect(
+      screen.getByText('Übersprungen: Ben, Cleo. Diese Mitglieder gibt es nicht mehr.'),
+    ).toBeInTheDocument();
+  });
+
+  it('calls a member it has no name for a deleted member', async () => {
+    backend.rows = [...SERIE, URLAUB];
+    backend.restoreResult = { restored: 2, skippedMemberIds: [99] };
+    await renderPage();
+
+    await deleteFromList('Unterricht', SERIES_ALL);
+    fireEvent.click(await undoButton());
+
+    expect(
+      await screen.findByText(
+        'Übersprungen: ein gelöschtes Mitglied. Das Mitglied gibt es nicht mehr.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/undefined/)).toBeNull();
+  });
+
+  it('claims no success when every member is gone, but still reloads', async () => {
+    backend.rows = [...SERIE, URLAUB];
+    backend.restoreError = MEMBER_GONE;
+    const success = vi.spyOn(toast, 'success');
+    const warning = vi.spyOn(toast, 'warning');
+    await renderPage();
+
+    await deleteFromList('Unterricht', SERIES_ALL);
+    const undo = await undoButton();
+    await waitFor(() => expect(inList('Unterricht')).toHaveLength(0));
+    const before = backend.lists;
+
+    fireEvent.click(undo);
+
+    expect(await screen.findByText(MEMBER_GONE)).toBeInTheDocument();
+    await waitFor(() => expect(backend.lists).toBeGreaterThan(before));
+    // Nur die Meldung zum Löschen, keine zum Wiederherstellen.
+    expect(success.mock.calls.map(([message]) => message)).toEqual(['3 Sperrtermine gelöscht']);
+    expect(warning).not.toHaveBeenCalled();
+    success.mockRestore();
+    warning.mockRestore();
   });
 
   it.each([[[]], [null]])('confirms without undo when delete returns %j', async (result) => {
