@@ -622,6 +622,40 @@ describe('useEventForm', () => {
       expect(mockToastSuccess).not.toHaveBeenCalled();
     });
 
+    // Die Antwort kommt erst, wenn schon ein anderes Formular offen ist.
+    it('späte Abweichung landet nicht im nächsten Formular', async () => {
+      let answer!: (value: unknown) => void;
+      mockCreateEventFromIcloud.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+      const params = makeParams({ prefill });
+      const { result, rerender } = renderHook((p: UseEventFormParams) => useEventForm(p), {
+        initialProps: params,
+      });
+      await waitFor(() => {
+        expect(result.current.title).toBe('iCloud Gig');
+      });
+      act(() => {
+        result.current.setEventType('Probe');
+        result.current.setRecipientIds([1]);
+      });
+      let saving!: Promise<void>;
+      act(() => {
+        saving = result.current.handleSave();
+      });
+
+      rerender(makeParams({ open: false }));
+      rerender(makeParams({ initialDate: new Date(2026, 5, 20) }));
+      await act(async () => {
+        answer({ kind: 'sourceChanged', current: SOURCE });
+        await saving;
+      });
+
+      expect(result.current.saveError).toBeNull();
+      expect(mockToastWarning.mock.calls).toEqual([
+        ['Nicht gespeichert: Der iCloud-Termin wurde inzwischen geändert oder gelöscht.'],
+      ]);
+      expect(mockToastSuccess).not.toHaveBeenCalled();
+    });
+
     it('ohne Vorbelegung bleibt es bei createEvent', async () => {
       const initialDate = new Date(2026, 5, 20, 14, 30);
       const params = makeParams({ initialDate });
