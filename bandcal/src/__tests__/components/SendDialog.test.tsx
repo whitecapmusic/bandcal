@@ -479,3 +479,161 @@ describe('SendDialog Anzeige aus der Datenbank (D-39, D-41)', () => {
     expect(sendButton()).toBeDisabled();
   });
 });
+
+// D-39: Bei `stale` sind alle Zähler 0. Das darf weder „Keine Empfänger“ heißen noch schließen.
+const STALE: SendResult = { succeeded: 0, failed: 0, skipped: 0, errors: [], stale: true };
+const DONE: SendResult = { succeeded: 1, failed: 0, skipped: 0, errors: [] };
+const NOT_SENT = 'Nicht gesendet: Der Termin wurde inzwischen geändert.';
+const OPEN_AGAIN = `${NOT_SENT} Öffne ihn und sende ihn erneut.`;
+
+async function clickSend() {
+  fireEvent.click(sendButton());
+  await flush();
+}
+
+async function answer(result: SendResult) {
+  await finishSend(result);
+  await flush();
+}
+
+describe('SendDialog veralteter Stand (D-39)', () => {
+  beforeEach(() => {
+    mockListEvents.mockResolvedValue([PASSED]);
+  });
+
+  it('sendet nicht, bleibt offen, zeigt den neuen Stand und verlangt einen neuen Klick', async () => {
+    const { onSent, onOpenChange } = await renderLoaded();
+    await clickSend();
+    mockListEvents.mockResolvedValue([NEWER]);
+
+    await answer(STALE);
+
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(onSent).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByText('Ort: Club XYZ')).toBeInTheDocument();
+    expectHint(HINT_ZEIT_ORT);
+    expect(mockSendEventInvitation).toHaveBeenCalledTimes(1);
+    expect(sendButton()).toBeEnabled();
+
+    await clickSend();
+    expect(mockSendEventInvitation).toHaveBeenLastCalledWith(7, 3);
+    await answer(DONE);
+    expect(onSent).toHaveBeenCalledOnce();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('Nachladen gescheitert: gesperrt, bis „Neu laden“ gelingt', async () => {
+    await renderLoaded();
+    await clickSend();
+    mockListEvents.mockRejectedValue('weg');
+    await answer(STALE);
+
+    expect(screen.getByText(NOT_SENT, { selector: 'p' })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(NOT_SENT);
+    expect(sendButton()).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Neu laden' }));
+    await flush();
+    expect(sendButton()).toBeDisabled();
+
+    mockListEvents.mockResolvedValue([NEWER]);
+    fireEvent.click(screen.getByRole('button', { name: 'Neu laden' }));
+    await flush();
+
+    expect(screen.queryByText(NOT_SENT, { selector: 'p' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Neu laden' })).not.toBeInTheDocument();
+    expectHint(HINT_ZEIT_ORT);
+    await clickSend();
+    expect(mockSendEventInvitation).toHaveBeenLastCalledWith(7, 3);
+  });
+
+  it('die Sperre bleibt, wenn ein Sync das Nachladen überholt und selbst scheitert', async () => {
+    const { sync } = await renderLoaded();
+    await clickSend();
+    mockListEvents.mockReturnValueOnce(new Promise<BandEvent[]>(() => undefined));
+    await answer(STALE);
+    expect(sendButton()).toBeDisabled();
+    mockListEvents.mockRejectedValue('weg');
+
+    await sync();
+
+    expect(screen.getByRole('button', { name: 'Neu laden' })).toBeInTheDocument();
+    expect(sendButton()).toBeDisabled();
+  });
+
+  /** Erster Versand zu `PASSED` scheitert teilweise; liefert die Aktion der stehenden Meldung. */
+  async function partialThenRetry() {
+    const view = await renderLoaded();
+    await clickSend();
+    await answer({ succeeded: 1, failed: 1, skipped: 0, errors: ['Postfach voll'] });
+    const options = vi.mocked(toast.warning).mock.calls[0]?.[1] as unknown as {
+      action: { onClick: () => void };
+    };
+    vi.mocked(toast.warning).mockClear();
+    view.onSent.mockClear();
+    view.onOpenChange.mockClear();
+    const retry = async () => {
+      await act(async () => {
+        options.action.onClick();
+        await Promise.resolve();
+      });
+      await flush();
+    };
+    return { ...view, retry };
+  }
+
+  const OTHER: BandEvent = { ...PASSED, id: 9, uid: 'anderer', title: 'Anderer Termin' };
+
+  it('„Erneut senden“, Dialog für einen anderen Termin offen: der bleibt unberührt', async () => {
+    const { retry, show, onSent } = await partialThenRetry();
+    mockListEvents.mockResolvedValue([OTHER]);
+    show(OTHER, false);
+    show(OTHER);
+    await flush();
+    const reads = mockListEvents.mock.calls.length;
+
+    await retry();
+
+    expect(mockSendEventInvitation).toHaveBeenLastCalledWith(7, 2);
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+    expect(sendButton()).toBeEnabled();
+
+    await answer(STALE);
+
+    expect(toast.warning).toHaveBeenCalledWith(OPEN_AGAIN, { duration: Infinity });
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(onSent).not.toHaveBeenCalled();
+    expect(mockListEvents).toHaveBeenCalledTimes(reads);
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+    expect(screen.queryByText(/hat sich geändert/)).not.toBeInTheDocument();
+    expect(screen.getByText('Anderer Termin')).toBeInTheDocument();
+    expect(sendButton()).toBeEnabled();
+  });
+
+  it('„Erneut senden“ bei geschlossenem Dialog: nur die Meldung', async () => {
+    const { retry, show, onSent } = await partialThenRetry();
+    show(PASSED, false);
+
+    await retry();
+    await answer(STALE);
+
+    expect(toast.warning).toHaveBeenCalledWith(OPEN_AGAIN, { duration: Infinity });
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(onSent).not.toHaveBeenCalled();
+  });
+
+  it('„Erneut senden“ am wieder geöffneten Dialog: der Hinweis nennt die Änderung seit dem Versand', async () => {
+    const { retry, show } = await partialThenRetry();
+    mockListEvents.mockResolvedValue([NEWER]);
+    show(NEWER, false);
+    show(NEWER);
+    await flush();
+    expect(screen.queryByText(/hat sich geändert/)).not.toBeInTheDocument();
+
+    await retry();
+    await answer(STALE);
+
+    expectHint(HINT_ZEIT_ORT);
+  });
+});

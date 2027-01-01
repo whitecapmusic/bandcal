@@ -27,6 +27,7 @@ interface SendDialogProps {
 
 const MISSING_TEXT = 'Diesen Termin gibt es nicht mehr.';
 const CANCELLED_TEXT = 'Der Termin wurde inzwischen abgesagt.';
+const STALE_TEXT = 'Nicht gesendet: Der Termin wurde inzwischen geändert.';
 
 /** Was sich gegenüber dem zuletzt gezeigten Stand geändert hat (D-39). */
 function changeHintText(before: BandEvent, after: BandEvent): string {
@@ -74,6 +75,9 @@ export function SendDialog({
   // Zeile aus der Datenbank. `undefined`: noch nicht oder nicht gelesen, `null`: gelöscht.
   const [row, setRow] = useState<BandEvent | null | undefined>(undefined);
   const [changeHint, setChangeHint] = useState<string | null>(null);
+  // Nach `stale` darf der alte Stand nicht wieder sendbar werden: gesperrt, bis die Zeile
+  // neu gelesen ist.
+  const [staleLock, setStaleLock] = useState<'laden' | 'gescheitert' | null>(null);
 
   const eventRef = useRef(event);
   eventRef.current = event;
@@ -122,7 +126,12 @@ export function SendDialog({
       setSendStatus(details.value[1]);
     }
     // Scheitert das Nachladen, bleibt der zuletzt gezeigte Stand stehen.
-    if (found !== undefined) setRow(found);
+    if (found !== undefined) {
+      setRow(found);
+      setStaleLock(null);
+    } else {
+      setStaleLock((lock) => lock && 'gescheitert');
+    }
     if (found) {
       if (found.sequence !== lastShownRef.current.sequence) {
         const hint = changeHintText(lastShownRef.current, found);
@@ -150,6 +159,7 @@ export function SendDialog({
     setIsSending(false);
     setRow(undefined);
     setChangeHint(null);
+    setStaleLock(null);
     setLiveStatus('');
     setLoading(true);
     lastShownRef.current = eventRef.current;
@@ -174,6 +184,23 @@ export function SendDialog({
     await handleSend();
   }
 
+  function reloadAfterStale() {
+    setStaleLock('laden');
+    void load();
+  }
+
+  /** D-39: Das Backend hat nichts gesendet, der Nutzer muss den neuen Stand bestätigen. */
+  function handleStale(target: BandEvent) {
+    if (shownEventIdRef.current !== target.id) {
+      toast.warning(`${STALE_TEXT} Öffne ihn und sende ihn erneut.`, { duration: Infinity });
+      return;
+    }
+    // Der Hinweis nennt, was sich seit dem abgeschickten Stand geändert hat.
+    lastShownRef.current = target;
+    setLiveStatus(STALE_TEXT);
+    reloadAfterStale();
+  }
+
   // G-09-1: has_pending_update heißt "Termin schuldet Mail", auch bei nie versendeten
   // Terminen. "Erneut senden" gilt nur, wenn schon einmal eine Einladung rausging.
   const isUpdate =
@@ -186,31 +213,40 @@ export function SendDialog({
   async function handleSend() {
     // Der Stand beim Klick: Lädt während des Versands etwas nach, ändert das den Auftrag nicht.
     const target = shown;
-    setChangeHint(null);
-    setIsSending(true);
-    setProgress({ current: 0, total: 0, memberName: '' });
-    setLiveStatus(''); // Reset live-Region
+    // „Erneut senden“ aus einer stehenden Meldung läuft auch bei geschlossenem oder fremdem
+    // Dialog. Dessen Anzeige gehört dann nicht zu diesem Versand.
+    const isShown = () => shownEventIdRef.current === target.id;
+    const announce = (text: string) => {
+      if (isShown()) setLiveStatus(text);
+    };
+    const startedHere = isShown();
 
-    // [FE-BUG-02 / D-05] Cleanup vorherigen Listener vor Re-Registration
-    // (verhindert Listener-Leak bei Retry via Toast-Action oder Doppelklick).
-    if (unlistenRef.current) {
-      unlistenRef.current();
-      unlistenRef.current = null;
+    if (startedHere) {
+      setChangeHint(null);
+      setIsSending(true);
+      setProgress({ current: 0, total: 0, memberName: '' });
+      setLiveStatus(''); // Reset live-Region
+
+      // [FE-BUG-02 / D-05] Cleanup vorherigen Listener vor Re-Registration
+      // (verhindert Listener-Leak bei Retry via Toast-Action oder Doppelklick).
+      if (unlistenRef.current) {
+        unlistenRef.current();
+        unlistenRef.current = null;
+      }
+
+      // Register Tauri event listener for send progress
+      unlistenRef.current = await listen<SendProgress>('send_progress', (ev) => {
+        const p = ev.payload;
+        // [MAIL-10] send_progress ist ein globaler Bus: Fortschritt fremder
+        // Termine (z.B. Mail-Phase von full_sync) darf diesen Dialog nicht bewegen.
+        if (p.event_id !== target.id) return;
+        setProgress({ current: p.current, total: p.total, memberName: p.member_name });
+      });
     }
-
-    // Register Tauri event listener for send progress
-    const unlisten = await listen<SendProgress>('send_progress', (ev) => {
-      const p = ev.payload;
-      // [MAIL-10] send_progress ist ein globaler Bus: Fortschritt fremder
-      // Termine (z.B. Mail-Phase von full_sync) darf diesen Dialog nicht bewegen.
-      if (p.event_id !== target.id) return;
-      setProgress({ current: p.current, total: p.total, memberName: p.member_name });
-    });
-    unlistenRef.current = unlisten;
 
     // Ankündigung: Versand startet (nach Listener-Registrierung, vor API-Call)
     const currentRecipientCount = sendStatus?.recipients.length ?? recipientCount;
-    setLiveStatus(
+    announce(
       cancelOnly
         ? 'Versand startet: offene Absagen'
         : `Versand startet, ${currentRecipientCount} Empfänger`,
@@ -219,12 +255,17 @@ export function SendDialog({
     let apiSucceeded = false;
     try {
       const result = await api.sendEventInvitation(target.id, target.sequence);
+      // Vor jeder Zahlenauswertung: Bei `stale` sind alle Zähler 0.
+      if (result.stale) {
+        handleStale(target);
+        return;
+      }
       const { succeeded, failed, skipped, errors } = result;
       const total = succeeded + failed;
 
       if (total === 0 && skipped > 0) {
         // [MAIL-06 / UI-SPEC S6] Alle Empfänger hatten den Stand schon: nichts versendet.
-        setLiveStatus('Versand abgeschlossen: Alle Einladungen bereits aktuell');
+        announce('Versand abgeschlossen: Alle Einladungen bereits aktuell');
         toast.info('Alle Einladungen bereits aktuell', {
           description:
             'Alle Empfänger haben den aktuellen Stand schon erhalten. Es wurde keine E-Mail versendet.',
@@ -232,16 +273,16 @@ export function SendDialog({
         });
       } else if (total === 0) {
         // Kein Empfänger und nichts übersprungen: darf nicht „bereits aktuell“ behaupten.
-        setLiveStatus('Versand abgeschlossen: Keine Empfänger');
+        announce('Versand abgeschlossen: Keine Empfänger');
         toast.info('Keine Empfänger. Es wurde keine E-Mail versendet.', { duration: 4000 });
       } else if (failed === 0) {
-        setLiveStatus(`Versand abgeschlossen: ${succeeded} von ${total} erfolgreich`);
+        announce(`Versand abgeschlossen: ${succeeded} von ${total} erfolgreich`);
         toast.success(`${succeeded}/${total} ${cancelOnly ? 'Absagen' : 'Einladungen'} gesendet`, {
           ...(skipped > 0 ? { description: `${skipped} bereits aktuell, übersprungen` } : {}),
           duration: 4000,
         });
       } else if (succeeded > 0) {
-        setLiveStatus(
+        announce(
           `Versand abgeschlossen: ${succeeded} von ${total} erfolgreich, ${failed} fehlgeschlagen`,
         );
         toast.warning(`${succeeded}/${total} gesendet, ${failed} fehlgeschlagen`, {
@@ -253,7 +294,7 @@ export function SendDialog({
           },
         });
       } else {
-        setLiveStatus(`Versand fehlgeschlagen: 0 von ${total}`);
+        announce(`Versand fehlgeschlagen: 0 von ${total}`);
         toast.error(`Versand fehlgeschlagen: ${sendErrorText(errors)}`, {
           duration: Infinity,
         });
@@ -261,15 +302,17 @@ export function SendDialog({
 
       apiSucceeded = true;
     } catch (err) {
-      setLiveStatus('Versand fehlgeschlagen');
+      announce('Versand fehlgeschlagen');
       toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
         duration: Infinity,
       });
     } finally {
-      setIsSending(false);
-      if (unlistenRef.current) {
-        unlistenRef.current();
-        unlistenRef.current = null;
+      if (startedHere) {
+        setIsSending(false);
+        if (unlistenRef.current) {
+          unlistenRef.current();
+          unlistenRef.current = null;
+        }
       }
     }
 
@@ -370,6 +413,19 @@ export function SendDialog({
                 </p>
               )}
 
+              {staleLock === 'gescheitert' && (
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-destructive">{STALE_TEXT}</p>
+                  <button
+                    type="button"
+                    onClick={reloadAfterStale}
+                    className="flex-shrink-0 px-3 py-1 rounded-md border border-border text-xs hover:bg-muted transition-colors"
+                  >
+                    Neu laden
+                  </button>
+                </div>
+              )}
+
               {/* Conflict warning */}
               {conflicts.length > 0 && (
                 <div className="flex items-start gap-2 rounded-md border border-amber-400 bg-amber-50 px-3 py-2 text-amber-800 dark:bg-amber-900/20 dark:border-amber-600 dark:text-amber-200">
@@ -443,7 +499,7 @@ export function SendDialog({
             <button
               type="button"
               onClick={() => void handleSend()}
-              disabled={isSending || loading || missing || cancelled}
+              disabled={isSending || loading || missing || cancelled || staleLock !== null}
               className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-primary text-primary-foreground text-sm font-medium hover:bg-primary/90 transition-colors disabled:opacity-50"
             >
               <Send size={14} />
