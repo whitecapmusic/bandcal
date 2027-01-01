@@ -686,8 +686,15 @@ pub(crate) async fn full_sync_inner(
             result.cancelled = true;
             return Ok(result);
         }
-        match send_invitation_inner(db, app, *event_id, shared_mailer.as_ref(), Some(&settings))
-            .await
+        match send_invitation_inner(
+            db,
+            app,
+            *event_id,
+            None,
+            shared_mailer.as_ref(),
+            Some(&settings),
+        )
+        .await
         {
             Ok(r) => {
                 result.new_emails_sent += r.succeeded as i64;
@@ -722,8 +729,15 @@ pub(crate) async fn full_sync_inner(
             result.cancelled = true;
             return Ok(result);
         }
-        match send_invitation_inner(db, app, *event_id, shared_mailer.as_ref(), Some(&settings))
-            .await
+        match send_invitation_inner(
+            db,
+            app,
+            *event_id,
+            None,
+            shared_mailer.as_ref(),
+            Some(&settings),
+        )
+        .await
         {
             Ok(r) => {
                 result.update_emails_sent += r.succeeded as i64;
