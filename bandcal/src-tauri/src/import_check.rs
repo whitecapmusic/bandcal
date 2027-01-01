@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use sqlx::migrate::Migration;
+use sqlx::migrate::{Migration, Migrator};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, SqlSafeStr, SqlitePool};
 
@@ -173,6 +173,37 @@ fn is_line_ending_variant(migration: &Migration, checksum: &[u8]) -> bool {
         );
         variant.checksum[..] == checksum[..]
     })
+}
+
+/// D-01: passt `migrator` im Speicher an eine Datenbank an, die ein Build mit
+/// anderen Zeilenenden migriert hat. Liest nur. Jede andere Abweichung bleibt
+/// stehen und wird danach von sqlx abgelehnt (D-03). Der Fehler bleibt ein
+/// `sqlx::Error`, damit keine Import-Meldung in den Startdialog gerät.
+pub(crate) async fn adapt_line_endings(
+    migrator: &mut Migrator,
+    pool: &SqlitePool,
+) -> sqlx::Result<()> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if tables == 0 {
+        return Ok(());
+    }
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations")
+            .fetch_all(pool)
+            .await?;
+    for migration in migrator.migrations.to_mut() {
+        let Some((_, stored)) = applied.iter().find(|(v, _)| *v == migration.version) else {
+            continue;
+        };
+        if migration.checksum[..] != stored[..] && is_line_ending_variant(migration, stored) {
+            migration.checksum = stored.clone().into();
+        }
+    }
+    Ok(())
 }
 
 /// D-11: setzt in der `.part` die Prüfsummen, die nur wegen der Zeilenenden
@@ -711,11 +742,101 @@ fn sql_tokens(sql: &str) -> Vec<String> {
     tokens
 }
 
+/// Testhelfer rund um Zeilenenden und Prüfsummen, auch für die Tests in `db.rs`.
+#[cfg(test)]
+pub(crate) mod line_ending_fixtures {
+    use std::path::Path;
+
+    use sqlx::migrate::{Migration, Migrator};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use sqlx::{AssertSqlSafe, SqlSafeStr, SqlitePool};
+
+    pub(crate) fn migrator() -> Migrator {
+        sqlx::migrate!("./migrations")
+    }
+
+    pub(crate) async fn open(path: &Path) -> SqlitePool {
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .foreign_keys(false),
+            )
+            .await
+            .expect("open temp db")
+    }
+
+    /// Die jeweils andere Zeilenenden-Fassung eines SQL-Texts. Je nach Checkout
+    /// ist das eingebettete SQL CRLF oder LF, die Richtung steht also nie fest.
+    pub(crate) fn other_line_endings(sql: &str) -> String {
+        let lf = sql.replace("\r\n", "\n");
+        if sql == lf {
+            lf.replace('\n', "\r\n")
+        } else {
+            lf
+        }
+    }
+
+    /// Prüfsumme, die ein Build mit genau diesem Text gespeichert hätte.
+    pub(crate) fn checksum_of(migration: &Migration, sql: String) -> Vec<u8> {
+        Migration::new(
+            migration.version,
+            migration.description.clone(),
+            migration.migration_type,
+            AssertSqlSafe(sql).into_sql_str(),
+            migration.no_tx,
+        )
+        .checksum
+        .into_owned()
+    }
+
+    pub(crate) async fn set_checksum(path: &Path, version: i64, checksum: Vec<u8>) {
+        let pool = open(path).await;
+        let changed = sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
+            .bind(checksum)
+            .bind(version)
+            .execute(&pool)
+            .await
+            .expect("set checksum")
+            .rows_affected();
+        assert_eq!(changed, 1, "Version {version} nicht angewendet");
+        pool.close().await;
+    }
+
+    pub(crate) async fn stored_checksums(path: &Path) -> Vec<(i64, Vec<u8>)> {
+        let pool = open(path).await;
+        let rows =
+            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&pool)
+                .await
+                .expect("checksums");
+        pool.close().await;
+        rows
+    }
+
+    /// Wie von einem Build mit anderen Zeilenenden angelegt: jede `step`-te
+    /// angewendete Migration trägt die Prüfsumme der anderen Fassung.
+    pub(crate) async fn flip_checksums(path: &Path, step: usize) {
+        let applied = stored_checksums(path).await;
+        let migrator = migrator();
+        for (version, checksum) in applied.into_iter().step_by(step) {
+            let migration = migrator
+                .iter()
+                .find(|m| m.version == version)
+                .expect("bekannte Version");
+            let flipped = checksum_of(migration, other_line_endings(migration.sql.as_str()));
+            assert_ne!(flipped, checksum, "Version {version}: nichts vertauscht");
+            set_checksum(path, version, flipped).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::line_ending_fixtures::*;
     use super::*;
-    use sqlx::migrate::{Migration, Migrator};
-    use sqlx::{AssertSqlSafe, SqlSafeStr};
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
         tauri::async_runtime::block_on(fut)
@@ -754,10 +875,6 @@ mod tests {
         }
     }
 
-    fn migrator() -> Migrator {
-        sqlx::migrate!("./migrations")
-    }
-
     fn latest() -> i64 {
         migrator()
             .migrations
@@ -765,19 +882,6 @@ mod tests {
             .map(|m| m.version)
             .max()
             .expect("migrations")
-    }
-
-    async fn open(path: &Path) -> SqlitePool {
-        SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(
-                SqliteConnectOptions::new()
-                    .filename(path)
-                    .create_if_missing(true)
-                    .foreign_keys(false),
-            )
-            .await
-            .expect("open temp db")
     }
 
     /// Datenbank mit den ersten `count` Migrationen.
@@ -1629,75 +1733,11 @@ mod tests {
         });
     }
 
-    /// Die jeweils andere Zeilenenden-Fassung eines SQL-Texts. Je nach Checkout
-    /// ist das eingebettete SQL CRLF oder LF, die Richtung steht also nie fest.
-    fn other_line_endings(sql: &str) -> String {
-        let lf = sql.replace("\r\n", "\n");
-        if sql == lf {
-            lf.replace('\n', "\r\n")
-        } else {
-            lf
-        }
-    }
-
-    /// Prüfsumme, die ein Build mit genau diesem Text gespeichert hätte.
-    fn checksum_of(migration: &Migration, sql: String) -> Vec<u8> {
-        Migration::new(
-            migration.version,
-            migration.description.clone(),
-            migration.migration_type,
-            AssertSqlSafe(sql).into_sql_str(),
-            migration.no_tx,
-        )
-        .checksum
-        .into_owned()
-    }
-
-    async fn set_checksum(path: &Path, version: i64, checksum: Vec<u8>) {
-        let pool = open(path).await;
-        let changed = sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
-            .bind(checksum)
-            .bind(version)
-            .execute(&pool)
-            .await
-            .expect("set checksum")
-            .rows_affected();
-        assert_eq!(changed, 1, "Version {version} nicht angewendet");
-        pool.close().await;
-    }
-
-    async fn stored_checksums(path: &Path) -> Vec<(i64, Vec<u8>)> {
-        let pool = open(path).await;
-        let rows =
-            sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
-                .fetch_all(&pool)
-                .await
-                .expect("checksums");
-        pool.close().await;
-        rows
-    }
-
     fn embedded_checksums() -> Vec<(i64, Vec<u8>)> {
         migrator()
             .iter()
             .map(|m| (m.version, m.checksum.to_vec()))
             .collect()
-    }
-
-    /// Wie von einem Build mit anderen Zeilenenden angelegt: jede `step`-te
-    /// angewendete Migration trägt die Prüfsumme der anderen Fassung.
-    async fn flip_checksums(path: &Path, step: usize) {
-        let applied = stored_checksums(path).await;
-        let migrator = migrator();
-        for (version, checksum) in applied.into_iter().step_by(step) {
-            let migration = migrator
-                .iter()
-                .find(|m| m.version == version)
-                .expect("bekannte Version");
-            let flipped = checksum_of(migration, other_line_endings(migration.sql.as_str()));
-            assert_ne!(flipped, checksum, "Version {version}: nichts vertauscht");
-            set_checksum(path, version, flipped).await;
-        }
     }
 
     /// Journal-Modus der App. Sauber geschlossen liegt keine `-wal` daneben, der

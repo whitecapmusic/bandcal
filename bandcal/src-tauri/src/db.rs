@@ -1,3 +1,5 @@
+use crate::import_check::adapt_line_endings;
+use sqlx::migrate::Migrator;
 use sqlx::{sqlite::SqliteConnectOptions, Pool, Row, Sqlite, SqlitePool};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -660,6 +662,16 @@ pub(crate) async fn open_and_migrate(
     db_path: &Path,
     is_network: bool,
 ) -> Result<(SqlitePool, bool), StartupError> {
+    open_and_migrate_with(db_path, is_network, sqlx::migrate!("./migrations")).await
+}
+
+/// Rumpf von [`open_and_migrate`]. Der Migrator kommt von außen, damit Tests
+/// einen Build mit anderen Zeilenenden nachstellen können.
+async fn open_and_migrate_with(
+    db_path: &Path,
+    is_network: bool,
+    mut migrator: Migrator,
+) -> Result<(SqlitePool, bool), StartupError> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| StartupError::Database {
             message: format!("Datenbank-Verzeichnis konnte nicht angelegt werden: {}", e),
@@ -811,13 +823,21 @@ pub(crate) async fn open_and_migrate(
         }
     }
 
-    sqlx::migrate!("./migrations").run(&db).await.map_err(|e| {
+    let migration_failed = |e: String| {
         log::error!("Datenbank-Migrationen fehlgeschlagen: {}", e);
         StartupError::Database {
             message: format!("Datenbank-Migrationen fehlgeschlagen: {}", e),
             db_path: db_path.to_path_buf(),
         }
-    })?;
+    };
+    // D-01: ein Build mit anderen Zeilenenden hat andere Prüfsummen gespeichert.
+    adapt_line_endings(&mut migrator, &db)
+        .await
+        .map_err(|e| migration_failed(e.to_string()))?;
+    migrator
+        .run(&db)
+        .await
+        .map_err(|e| migration_failed(e.to_string()))?;
 
     log::info!("Migrationen ausgefuehrt");
 
@@ -877,6 +897,7 @@ pub async fn setup_db(app: &App, force_default: bool) -> Result<SetupOutcome, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import_check::line_ending_fixtures::{flip_checksums, open};
     use sqlx::sqlite::SqlitePoolOptions;
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
@@ -2501,6 +2522,66 @@ mod tests {
                 panic!("{message}");
             }
             println!("Original unverändert, Kopie gelöscht");
+        });
+    }
+
+    /// Eigener Ordner je Fall, damit `-wal`, `-shm` und Sicherungen mit ihm
+    /// verschwinden.
+    struct LineendDir(PathBuf);
+
+    impl LineendDir {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "bandcal_test_lineend_{tag}_{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&root).expect("create dir");
+            Self(root)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.0.join("bandcal.sqlite")
+        }
+    }
+
+    impl Drop for LineendDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Alle Spalten von `_sqlx_migrations`.
+    async fn migration_table(path: &Path) -> Vec<(i64, String, String, bool, Vec<u8>, i64)> {
+        let pool = open(path).await;
+        let rows = sqlx::query_as(
+            "SELECT version, description, CAST(installed_on AS TEXT), success, checksum, \
+             execution_time FROM _sqlx_migrations ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("_sqlx_migrations");
+        pool.close().await;
+        rows
+    }
+
+    /// D-01: Ein Build mit anderen Zeilenenden hat die Datenbank angelegt. Der
+    /// Start gelingt und schreibt `_sqlx_migrations` nicht um.
+    #[test]
+    fn lineend_start_accepts_other_build() {
+        block_on(async {
+            let dir = LineendDir::new("start");
+            let path = dir.db();
+            let (pool, _) = open_and_migrate(&path, false).await.expect("Anlage");
+            pool.close().await;
+            flip_checksums(&path, 1).await;
+            let before = migration_table(&path).await;
+
+            let (pool, _) = open_and_migrate(&path, false)
+                .await
+                .unwrap_or_else(|e| panic!("Start: {e:?}"));
+            pool.close().await;
+
+            assert_eq!(migration_table(&path).await, before);
         });
     }
 }
