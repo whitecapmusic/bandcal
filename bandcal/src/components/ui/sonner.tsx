@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import {
   CircleCheckIcon,
   InfoIcon,
@@ -7,11 +8,14 @@ import {
 } from 'lucide-react';
 import { Toaster as Sonner, type ToasterProps } from 'sonner';
 import { useSettings } from '@/hooks/useSettings';
+import { exemptToastsFromFocusTrap } from '@/lib/toastOutside';
 
 const Toaster = ({ ...props }: ToasterProps) => {
   // Derive theme reactively from SettingsContext (not a render-time DOM snapshot).
   const { settings } = useSettings();
   const theme: ToasterProps['theme'] = settings?.theme === 'light' ? 'light' : 'dark';
+
+  useEffect(exemptToastsFromFocusTrap, []);
 
   return (
     <Sonner

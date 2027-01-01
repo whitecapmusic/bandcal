@@ -36,3 +36,42 @@ export function keepOpenForToast(e: Event): void {
   );
   if (inToaster || overToast(original)) e.preventDefault();
 }
+
+/**
+ * Nimmt die Meldungen aus der Fokusfalle modaler Radix-Dialoge. Die holte den Fokus bei Alt+T
+ * sofort zurück und markierte dabei den Feldinhalt: „Rückgängig“ war per Tastatur unerreichbar,
+ * und das nächste Zeichen ersetzte die Eingabe.
+ *
+ * Die Falle hört am `document`. Am `body` angehalten, erreichen die Ereignisse React und damit
+ * sonner trotzdem.
+ *
+ * Nach einem Knopfdruck in der Meldung geht der Fokus dorthin zurück, wo er vorher war. sonner
+ * tut das nur, wenn keine weitere Meldung mehr steht. Gibt die Funktion zum Abmelden zurück.
+ */
+export function exemptToastsFromFocusTrap(): () => void {
+  const inToaster = (node: EventTarget | null) =>
+    node instanceof Element && node.closest(TOASTER) !== null;
+  let origin: EventTarget | null = null;
+  const onFocusIn = (e: FocusEvent) => {
+    if (!inToaster(e.target)) return;
+    e.stopPropagation();
+    if (!inToaster(e.relatedTarget)) origin = e.relatedTarget;
+  };
+  const onFocusOut = (e: FocusEvent) => {
+    if (inToaster(e.relatedTarget)) e.stopPropagation();
+  };
+  // Läuft nach der Aktion selbst: Hat sie den Fokus schon versetzt, bleibt er dort.
+  const onClick = (e: MouseEvent) => {
+    const onButton = e.target instanceof Element && e.target.closest('button') !== null;
+    if (!onButton || !inToaster(e.target) || !inToaster(document.activeElement)) return;
+    if (origin instanceof HTMLElement) origin.focus({ preventScroll: true });
+  };
+  document.body.addEventListener('focusin', onFocusIn);
+  document.body.addEventListener('focusout', onFocusOut);
+  document.body.addEventListener('click', onClick);
+  return () => {
+    document.body.removeEventListener('focusin', onFocusIn);
+    document.body.removeEventListener('focusout', onFocusOut);
+    document.body.removeEventListener('click', onClick);
+  };
+}
