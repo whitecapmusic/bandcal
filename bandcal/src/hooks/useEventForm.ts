@@ -720,14 +720,16 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     };
   }, [open, event, initialDate, prefill, setSaveError, applyFields, applyRecipients, applyEvent]);
 
+  // Während des Löschens speichert und sendet nichts: Der Dialog könnte schließen, und das Ende
+  // des Löschens träfe den inzwischen geöffneten Termin.
   async function handleSave(): Promise<void> {
-    if (openingSendRef.current) return;
+    if (deletingRef.current || openingSendRef.current) return;
     intentRef.current = 'save';
     await handleSubmit();
   }
 
   async function handleSaveAndSend(): Promise<void> {
-    if (!event || openingSendRef.current) return;
+    if (!event || deletingRef.current || openingSendRef.current) return;
     intentRef.current = 'send';
     // Festgehalten beim Absenden: Die Felder bleiben offen, später Getipptes ist ungespeichert.
     const saved = currentSnapshot();
@@ -768,7 +770,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   }
 
   async function handleOpenSend(): Promise<void> {
-    if (saving || openingSendRef.current) return;
+    if (saving || deletingRef.current || openingSendRef.current) return;
     // Fehlt nach dem Speichern noch der neue Stand, wird er erst geholt: Der Sendedialog
     // zeigt nie Älteres als das zuletzt Gespeicherte.
     if (event && reloadedHere && !reloadedHere.row) {
@@ -859,6 +861,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   async function handleKeepMine(): Promise<void> {
     if (!conflict || conflict.status === 'CANCELLED' || loadingFreshRef.current) return;
+    // Vor dem Schließen der Rückfrage, sonst verschwände sie, ohne zu speichern.
+    if (deletingRef.current) return;
     baseRef.current = { sequence: conflict.sequence, status: conflict.status };
     setConflict(null);
     await (conflict.intent === 'send' ? handleSaveAndSend() : handleSave());
