@@ -23,6 +23,14 @@ use send_activity::CloseDecision;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::Manager;
+use tauri_plugin_window_state::{StateFlags, WindowExt};
+
+/// D-07: Was das Window-State-Plugin speichert und wiederherstellt: alles außer
+/// `VISIBLE`, sonst zeigte es das Fenster selbst. Builder und `restore_state`
+/// müssen dieselben Flags bekommen.
+fn window_state_flags() -> StateFlags {
+    StateFlags::all().difference(StateFlags::VISIBLE)
+}
 
 /// BEFUND-01: Zeigt das beim Start versteckte Hauptfenster `main`.
 ///
@@ -48,6 +56,13 @@ fn reveal_main_window(app: &tauri::AppHandle, reload: bool) -> Result<(), String
                 log::error!("Webview-Reload (eval-Fallback) fehlgeschlagen: {}", e2);
             }
         }
+    }
+
+    // D-08: Größe und Position erst jetzt, nach dem Datenbank-Setup.
+    // `maximize()` kann ein verstecktes Fenster schon sichtbar machen, früher
+    // aufgerufen blitzte es vor dem Setup auf.
+    if let Err(e) = window.restore_state(window_state_flags()) {
+        log::warn!("Fensterzustand nicht wiederhergestellt: {}", e);
     }
 
     if let Err(e) = window.show() {
@@ -151,7 +166,7 @@ pub fn run() {
 
     // WR-05': `build(context)`-Fehler (z.B. fehlende WebView2-Laufzeitumgebung,
     // gescheiterte Fenster-/Webview-Erstellung) treten VOR der abgesicherten
-    // DB-Startschleife auf. Die vier `app.handle().plugin(...)?`-Aufrufe im
+    // DB-Startschleife auf. Die drei `app.handle().plugin(...)?`-Aufrufe im
     // `setup`-Closure unten bleiben unangetastet -- sie sind auf Windows-Desktop
     // nachweislich infallibel (kein `plugins`-Block in `tauri.conf.json`), und
     // ein Setup-Fehler erreicht diesen `run()`-Fehlerpfad ohnehin nie (Tauri
@@ -165,6 +180,14 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             focus_running_window(app)
         }))
+        // D-07: am Builder, damit das Plugin `main` schon beim Anlegen
+        // beobachtet. D-08: wiederhergestellt wird erst in `reveal_main_window`.
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(window_state_flags())
+                .skip_initial_state("main")
+                .build(),
+        )
         .setup(|app| {
             // PERS-03/D-01..D-06: setup_db liefert Result<SetupOutcome, StartupError>
             // statt zu paniken. Bei Err zeigt diese Schleife den blockierenden nativen
@@ -333,12 +356,6 @@ pub fn run() {
 
             // Register the dialog plugin (for native file save/open dialogs)
             app.handle().plugin(tauri_plugin_dialog::init())?;
-
-            // Register the window-state plugin (desktop only)
-            // This persists window size and position across restarts
-            #[cfg(desktop)]
-            app.handle()
-                .plugin(tauri_plugin_window_state::Builder::default().build())?;
 
             // Register the opener plugin (for opening URLs/files)
             app.handle().plugin(tauri_plugin_opener::init())?;
@@ -553,6 +570,86 @@ mod tests {
         assert!(body.contains(".set_focus()"));
         assert!(!body.contains("show"), "D-11: das Fenster wird nie gezeigt");
         assert!(!body.contains("reveal_main_window"));
+    }
+
+    /// SC2 / D-07, D-08: Ob das echte Fenster Größe und Position wiederbekommt,
+    /// zeigt erst der Live-Lauf. Der Scan sichert die Verdrahtung: das Plugin
+    /// hängt am Builder (im `setup` wäre `main` schon gebaut), lässt `main` beim
+    /// Anlegen in Ruhe, und wiederhergestellt wird erst vor dem Anzeigen.
+    #[test]
+    fn sc2_window_state_wiring() {
+        fn at(code: &str, needle: &str) -> usize {
+            code.find(needle)
+                .unwrap_or_else(|| panic!("{needle} fehlt"))
+        }
+        let prod = production_code(include_str!("lib.rs"));
+        // Ab dem Builder: nur seine Kette zählt.
+        let builder = &prod[at(&prod, "tauri::Builder::default()")..];
+        let chain: String = builder.split_whitespace().collect();
+
+        let single = at(&chain, ".plugin(tauri_plugin_single_instance::init(");
+        let state = at(
+            &chain,
+            ".plugin(tauri_plugin_window_state::Builder::default()",
+        );
+        let setup = at(&chain, ".setup(");
+        assert!(
+            single < state && state < setup,
+            "window-state hängt zwischen Einzelinstanz und `setup` am Builder"
+        );
+        let registration = &chain[state..setup];
+        assert!(registration.contains(".skip_initial_state(\"main\")"));
+        assert!(registration.contains(".with_state_flags(window_state_flags())"));
+
+        let setup_body = &chain[setup..at(&chain, ".on_window_event(on_window_event)")];
+        assert!(!setup_body.contains("tauri_plugin_window_state"));
+        assert!(
+            at(setup_body, "app.manage(AppState{") < at(setup_body, "reveal_main_window("),
+            "angezeigt wird erst nach dem Datenbank-Setup"
+        );
+
+        let reveal = &prod[at(&prod, "\nfn reveal_main_window(")..];
+        let reveal: String = reveal[..at(reveal, "\n}\n")].split_whitespace().collect();
+        assert!(
+            at(&reveal, ".restore_state(window_state_flags())") < at(&reveal, ".show()"),
+            "erst Größe und Position setzen, dann anzeigen"
+        );
+        assert_eq!(
+            prod.matches("restore_state(").count(),
+            1,
+            "wiederhergestellt wird nur an dieser Stelle"
+        );
+    }
+
+    /// SC2 / D-07: Mit `VISIBLE` zeigte das Plugin das Fenster selbst, also vor
+    /// dem Datenbank-Setup (BEFUND-01).
+    #[test]
+    fn sc2_window_state_flags() {
+        use tauri_plugin_window_state::StateFlags;
+        let flags = super::window_state_flags();
+        for wanted in [
+            StateFlags::SIZE,
+            StateFlags::POSITION,
+            StateFlags::MAXIMIZED,
+        ] {
+            assert!(flags.contains(wanted), "{wanted:?} fehlt");
+        }
+        assert!(!flags.contains(StateFlags::VISIBLE), "VISIBLE ist verboten");
+    }
+
+    /// SC2 / BEFUND-01: `skip_initial_state` und `restore_state` vor dem Anzeigen
+    /// helfen nur, wenn `main` versteckt startet.
+    #[test]
+    fn sc2_main_window_starts_hidden() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
+        let main = config["app"]["windows"]
+            .as_array()
+            .expect("windows")
+            .iter()
+            .find(|window| window["label"] == "main")
+            .expect("window main");
+        assert_eq!(main["visible"].as_bool(), Some(false));
     }
 
     /// SC3 / D-13: `restart()` gibt die Sperre der Einzelinstanz nur frei, wenn
