@@ -116,8 +116,14 @@ export interface UseEventFormReturn {
    * the "absagen und löschen" variant. Fail-safe: when the open-effect status
    * fetch has not yet resolved (or failed), this is `true` so the dialog never
    * tells the user "Löschen" while a CANCEL is actually about to fire.
+   * Always `false` for a cancelled event: `handleDelete` never cancels it again.
    */
   deleteIsCancelAndDelete: boolean;
+  /**
+   * Warum sich ein abgesagter Termin nicht löschen lässt: `invited` = er hat jemanden
+   * erreicht, `unknown` = der Versandstand fehlt. null = keine Sperre.
+   */
+  cancelledDeleteBlock: 'invited' | 'unknown' | null;
 
   // Conflicts
   conflicts: ConflictInfo[];
@@ -153,6 +159,10 @@ export interface UseEventFormReturn {
   onOpenChange: (open: boolean) => void;
 }
 
+export const CANCELLED_DELETE_TEXT =
+  'Abgesagte Termine bleiben als Nachweis erhalten und können nicht gelöscht werden';
+/** Anfang der Ablehnung von `delete_event` für einen Termin, der jemanden erreicht hat. */
+const ALREADY_SENT_PREFIX = 'Termin wurde bereits versendet';
 const GONE_TEXT =
   'Der Termin wurde inzwischen gelöscht. Deine Eingaben sind noch da, sie lassen sich hier aber nicht mehr speichern.';
 const TYPED_MEANWHILE_TEXT =
@@ -890,21 +900,29 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     // state is now only used for dialog labelling, not for this decision.
     //
     // Fail-safe: if the delete-time fetch throws, treat the event as
-    // possibly-sent (hasBeenSent=true) → cancel-and-delete. Unknown status
-    // must never collapse to a silent hard delete.
-    let hasBeenSent: boolean;
+    // possibly-sent → cancel-and-delete. Unknown status must never collapse
+    // to a silent hard delete.
+    //
+    // D-21/D-22: Ein abgesagter Termin geht nie in cancel_and_delete_event, das Backend
+    // lehnt das ab. Bei unbekanntem Stand entscheidet dort die Sperre in delete_event.
+    const cancelled = currentEvent.status === 'CANCELLED';
+    let fresh: EventSendStatus | null = null; // null: Abfrage gescheitert
     try {
-      const fresh = await api.getEventSendStatus(currentEvent.id);
-      hasBeenSent = wasInvited(fresh);
+      fresh = await api.getEventSendStatus(currentEvent.id);
     } catch (err) {
-      console.warn(
-        '[useEventForm] getEventSendStatus failed at delete time, defaulting to cancel-and-delete',
-        err,
-      );
-      hasBeenSent = true; // defensive: unknown = possibly-sent → cancel-and-delete
+      console.warn('[useEventForm] getEventSendStatus failed at delete time', err);
     }
+    const viaCancel = !cancelled && (fresh === null || wasInvited(fresh));
     try {
-      if (hasBeenSent) {
+      if (cancelled && wasInvited(fresh)) {
+        if (openUidRef.current === currentEvent.uid) {
+          setSendStatus(fresh);
+          setSendStatusLoaded(true);
+        }
+        setSaveError(CANCELLED_DELETE_TEXT);
+        return;
+      }
+      if (viaCancel) {
         const { failed, errors } = await api.cancelAndDeleteEvent(currentEvent.id);
         if (failed > 0) {
           // D-23: der Termin ist abgesagt, aber nicht alle wissen es. Der Toast ist global
@@ -915,24 +933,30 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
             duration: Infinity,
           });
         }
-      } else if (!(await scheduleEventDelete(currentEvent))) {
-        // D-03: Kein „Rückgängig“ möglich (Backend beschäftigt), sofort löschen.
+      } else if (fresh === null || !(await scheduleEventDelete(currentEvent))) {
+        // Sofort löschen, ohne „Rückgängig“: Backend beschäftigt (D-03), oder der Stand ist
+        // unbekannt und eine Ablehnung käme sonst erst nach der Frist.
         await api.deleteEvent(currentEvent.id);
         toast.success('Termin gelöscht');
       }
       onSaved();
       onOpenChange(false);
     } catch (err) {
+      // Der Rat des Backends („absagen und löschen“) ist für abgesagte Termine falsch.
+      const reason =
+        cancelled && typeof err === 'string' && err.startsWith(ALREADY_SENT_PREFIX)
+          ? CANCELLED_DELETE_TEXT
+          : err;
       setSaveError(
-        typeof err === 'string'
-          ? err
-          : hasBeenSent
+        typeof reason === 'string'
+          ? reason
+          : viaCancel
             ? 'Absage und Löschen fehlgeschlagen'
             : 'Löschen fehlgeschlagen',
       );
       showApiError(
-        err,
-        hasBeenSent
+        reason,
+        viaCancel
           ? 'Termin konnte nicht abgesagt und gelöscht werden'
           : 'Termin konnte nicht gelöscht werden',
       );
@@ -960,16 +984,28 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
 
   // Der Stand vom Öffnen des Fensters kann veraltet sein, etwa nach einer Einladung aus
   // demselben Fenster. Sonst hiesse es nur „Löschen“, obwohl handleDelete Absagen verschickt.
+  // Abgesagte Termine fragen hier nicht neu: Ihre Rückfrage heißt immer „Löschen“, und
+  // handleDelete liest den Stand selbst. Eine neue Abfrage setzte ihn auf „unbekannt“, der
+  // Knopf wäre gesperrt und verlöre beim Abbrechen den Fokus.
+  const isCancelled = currentEvent?.status === 'CANCELLED';
   function changeDeleteConfirmOpen(v: boolean) {
     setDeleteConfirmOpen(v);
-    if (v && currentEvent) refreshSendStatus(currentEvent);
+    if (v && currentEvent && !isCancelled) refreshSendStatus(currentEvent);
   }
 
   // Dialog wording must match the fail-safe ACTION in handleDelete:
   //   - resolved + sent      → true  ("Absagen und löschen")
   //   - resolved + not sent  → false ("Löschen")
   //   - not yet loaded/failed → true  (fail-safe: handleDelete will cancel-and-delete)
-  const deleteIsCancelAndDelete = sendStatusLoaded ? wasInvited(sendStatus) : true;
+  //   - event CANCELLED      → false (D-22: nur noch „Löschen“, siehe cancelledDeleteBlock)
+  const deleteIsCancelAndDelete = !isCancelled && (!sendStatusLoaded || wasInvited(sendStatus));
+  const cancelledDeleteBlock = !isCancelled
+    ? null
+    : !sendStatusLoaded
+      ? 'unknown'
+      : wasInvited(sendStatus)
+        ? 'invited'
+        : null;
 
   return {
     isEdit,
@@ -1022,6 +1058,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     sendStatus,
     knownSendStatus: sendStatusLoaded ? sendStatus : null,
     deleteIsCancelAndDelete,
+    cancelledDeleteBlock,
 
     conflicts,
 
