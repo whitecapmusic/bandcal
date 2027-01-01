@@ -7,6 +7,7 @@ import {
   type EventStatus,
   type EventSendStatus,
   type ConflictInfo,
+  type ICloudSource,
   EVENT_TYPE_COLORS,
 } from '@/lib/api';
 import { useConflicts } from '@/hooks/useConflicts';
@@ -17,6 +18,10 @@ import { sendErrorText } from '@/lib/sendErrors';
 import { scheduleEventDelete } from '@/lib/pendingDeletes';
 import { parseLocalISO, parseTimeFromISO, buildLocalISO } from '@/lib/dates';
 
+const SOURCE_CHANGED_TEXT =
+  'Der iCloud-Termin wurde inzwischen geändert. Es wurde nichts angelegt. Schließe das Fenster und leite ihn erneut weiter.';
+const SOURCE_GONE_TEXT = 'Den iCloud-Termin gibt es nicht mehr. Es wurde nichts angelegt.';
+
 /** Pre-fill data from an iCloud event for the forward flow */
 export interface EventPrefill {
   title: string;
@@ -24,7 +29,11 @@ export interface EventPrefill {
   endAt: string;
   location: string;
   description: string;
+  /** D-30: ganztägige iCloud-Termine bleiben es; ihr Ende ist schon inklusiv (23:59:59). */
+  allDay: boolean;
   icloudEventId: number;
+  /** D-25: der Quellstand beim Öffnen, unbearbeitet. */
+  source: ICloudSource;
 }
 
 /** Welcher Knopf gespeichert hat; „Meinen behalten“ wiederholt genau ihn. */
@@ -321,7 +330,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const [recipientsLoaded, setRecipientsLoaded] = useState(false);
 
   // iCloud event ID for forward tracking
-  const [icloudEventId, setIcloudEventId] = useState<number | null>(null);
+  // Die Vorbelegung beim Öffnen: iCloud-Id und gesehener Quellstand gehören zusammen.
+  const [forwardFrom, setForwardFrom] = useState<EventPrefill | null>(null);
 
   // Enabled event types from settings
   const [enabledTypes, setEnabledTypes] = useState<string[]>(['gig']);
@@ -434,7 +444,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         // darf er ohne Dauer bleiben, auch verschoben.
         const zeroDurationAllowed = currentEvent
           ? currentEvent.start_at === currentEvent.end_at
-          : icloudEventId !== null;
+          : forwardFrom !== null;
         if (zeroDurationAllowed) {
           // [D-13] iCloud-Forward: Termine ohne Dauer sind erlaubt, abgelehnt wird nur
           // end < start (Parität zu Batch-Forward und Backend validate_event_input).
@@ -499,11 +509,11 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           return false;
         }
         baseRef.current = { sequence: outcome.sequence, status: base.status };
-      } else if (icloudEventId !== null) {
+      } else if (forwardFrom !== null) {
         // [D-23] Weiterleiten: Anlegen und Verknuepfen in einer Transaktion,
         // der Status (Option) kommt aus dem Backend.
-        await api.createEventFromIcloud(
-          icloudEventId,
+        const outcome = await api.createEventFromIcloud(
+          forwardFrom.icloudEventId,
           title.trim(),
           startAt,
           endAt,
@@ -513,7 +523,26 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           allDay,
           eventType,
           recipientIds,
+          forwardFrom.source,
         );
+        if (outcome.kind === 'created') skippedRef.current = outcome.skippedMemberIds;
+        // Wie beim Speichern oben: der Fehlertext gehört nicht in ein inzwischen anderes Formular.
+        if (run !== formRunRef.current) {
+          if (outcome.kind === 'created') return;
+          toast.warning(
+            'Nicht gespeichert: Der iCloud-Termin wurde inzwischen geändert oder gelöscht.',
+          );
+          return false;
+        }
+        if (outcome.kind === 'sourceChanged') {
+          setSaveError(SOURCE_CHANGED_TEXT);
+          return false;
+        }
+        if (outcome.kind === 'sourceGone') {
+          setSaveError(SOURCE_GONE_TEXT);
+          onSaved();
+          return false;
+        }
       } else {
         const created = await api.createEvent(
           title.trim(),
@@ -618,7 +647,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         // bleiben (sonst koennte ein neues Event mit unbekanntem Teilnehmerkreis
         // faelschlich als "geladen" gelten).
         setRecipientsLoaded(false);
-        setIcloudEventId(null);
+        setForwardFrom(null);
         // Edit mode: populate from event (unchanged — preserves original selection)
         applyEvent(event, currentEventMemberIds);
         // [D-06c / AUD-008] "Unbekannt" (eventMemberIds === undefined, z.B.
@@ -661,7 +690,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
               location: prefill.location,
               description: prefill.description,
               managerNotes: '',
-              allDay: false,
+              allDay: prefill.allDay,
             },
             null,
           );
@@ -688,7 +717,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
             null,
           );
         }
-        setIcloudEventId(prefill?.icloudEventId ?? null);
+        setForwardFrom(prefill ?? null);
         setRecipientIds([]);
         setOriginalRecipientIds([]);
 

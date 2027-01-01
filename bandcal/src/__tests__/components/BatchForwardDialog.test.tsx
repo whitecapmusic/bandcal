@@ -77,6 +77,24 @@ function icloudEvent(id: number, title: string): ICloudEvent {
   };
 }
 
+function created(id: number, skippedMemberIds: number[] = []) {
+  return { kind: 'created' as const, id, skippedMemberIds };
+}
+
+const CHANGED = {
+  kind: 'sourceChanged' as const,
+  current: {
+    title: 'Stadtfest',
+    startAt: '2026-04-11T20:00:00.000Z',
+    endAt: '2026-04-11T23:00:00.000Z',
+    location: 'Club XYZ',
+    description: null,
+    allDay: 0,
+  },
+};
+const GONE = { kind: 'sourceGone' as const };
+const SKIPPED_HINT = '1 Teilnehmer gibt es nicht mehr und wurde nicht übernommen.';
+
 const MAYBE =
   'Bert: Zeitüberschreitung beim Senden nach 60 Sekunden. Die E-Mail ist möglicherweise schon angekommen.';
 
@@ -111,7 +129,10 @@ describe('BatchForwardDialog', () => {
       { id: 3, active: 0 },
     ]);
     mocks.createEvent.mockResolvedValue(7);
-    mocks.createEventFromIcloud.mockResolvedValueOnce(101).mockResolvedValueOnce(102);
+    mocks.createEventFromIcloud
+      .mockReset()
+      .mockResolvedValueOnce(created(101))
+      .mockResolvedValueOnce(created(102));
     mocks.sendEventInvitation.mockResolvedValue({
       succeeded: 2,
       failed: 0,
@@ -136,6 +157,14 @@ describe('BatchForwardDialog', () => {
       false,
       'Gig',
       [1, 2],
+      {
+        title: 'Stadtfest',
+        startAt: '2026-04-10T20:00:00.000Z',
+        endAt: '2026-04-10T23:00:00.000Z',
+        location: 'Club XYZ',
+        description: null,
+        allDay: 0,
+      },
     );
     expect(mocks.createEvent).not.toHaveBeenCalled();
     expect(mocks.toast.success).toHaveBeenCalledWith('2 Termine weitergeleitet', {
@@ -149,7 +178,7 @@ describe('BatchForwardDialog', () => {
     mocks.createEventFromIcloud
       .mockReset()
       .mockRejectedValueOnce('Dieser iCloud-Termin wurde bereits in BandCal übernommen')
-      .mockResolvedValueOnce(102);
+      .mockResolvedValueOnce(created(102));
 
     await forwardAll();
 
@@ -216,5 +245,90 @@ describe('BatchForwardDialog', () => {
       `2 von 2 Termine weitergeleitet, 2 E-Mails fehlgeschlagen — Versand für "Stadtfest": Anna: abgelehnt; Versand für "Clubabend": ${MAYBE}`,
       { duration: Infinity },
     );
+  });
+  // D-28: geänderte oder verschwundene Quellen werden weder angelegt noch verschickt.
+  it('verschickt einen in iCloud geänderten Termin nicht und nennt ihn beim Namen', async () => {
+    mocks.createEventFromIcloud
+      .mockReset()
+      .mockResolvedValueOnce(CHANGED)
+      .mockResolvedValueOnce(created(102));
+
+    await forwardAll({ sendImmediately: true });
+
+    expect(mocks.sendEventInvitation.mock.calls).toEqual([[102]]);
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      '1 von 2 Termine weitergeleitet — In iCloud geändert und deshalb nicht weitergeleitet: "Stadtfest"',
+      { duration: Infinity },
+    );
+  });
+
+  it('nennt einen in iCloud verschwundenen Termin', async () => {
+    mocks.createEventFromIcloud
+      .mockReset()
+      .mockResolvedValueOnce(GONE)
+      .mockResolvedValueOnce(created(102));
+
+    await forwardAll({ sendImmediately: true });
+
+    expect(mocks.sendEventInvitation.mock.calls).toEqual([[102]]);
+    expect(mocks.toast.warning).toHaveBeenCalledWith(
+      '1 von 2 Termine weitergeleitet — In iCloud nicht mehr vorhanden: "Stadtfest"',
+      { duration: Infinity },
+    );
+  });
+
+  // Die Termine des Dialogs sind ein Momentstand: er muss auch ohne Erfolg schließen,
+  // `onForwarded` lädt die Importliste neu.
+  it('meldet alle geänderten Termine als Fehler und lädt die Liste trotzdem neu', async () => {
+    mocks.createEventFromIcloud.mockReset().mockResolvedValue(CHANGED);
+
+    const { onForwarded } = await forwardAll({ sendImmediately: true });
+
+    expect(mocks.sendEventInvitation).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledWith(
+      'Weiterleitung fehlgeschlagen: In iCloud geändert und deshalb nicht weitergeleitet: "Stadtfest", "Clubabend"',
+      { duration: Infinity },
+    );
+    expect(onForwarded).toHaveBeenCalledTimes(1);
+  });
+
+  it('zählt auch einen geänderten Termin im Fortschritt mit', async () => {
+    let finish!: (value: unknown) => void;
+    mocks.createEventFromIcloud
+      .mockReset()
+      .mockResolvedValueOnce(CHANGED)
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const onForwarded = vi.fn();
+    render(
+      <BatchForwardDialog open onOpenChange={vi.fn()} events={events} onForwarded={onForwarded} />,
+    );
+    await screen.findByText('Alle');
+    for (const select of screen.getAllByRole('combobox')) {
+      fireEvent.change(select, { target: { value: 'Gig' } });
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Weiterleiten' }));
+
+    expect(await screen.findByText('1 von 2 Termine weitergeleitet...')).toBeInTheDocument();
+    finish(created(102));
+    await waitFor(() => {
+      expect(onForwarded).toHaveBeenCalled();
+    });
+  });
+
+  // D-38: dieselbe id in zwei Terminen ist ein Teilnehmer.
+  it('warnt einmal vor übersprungenen Teilnehmern statt Erfolg zu melden', async () => {
+    mocks.createEventFromIcloud
+      .mockReset()
+      .mockResolvedValueOnce(created(101, [2]))
+      .mockResolvedValueOnce(created(102, [2]));
+
+    await forwardAll();
+
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    expect(mocks.toast.warning.mock.calls).toEqual([
+      [`2 von 2 Termine weitergeleitet — ${SKIPPED_HINT}`, { duration: Infinity }],
+    ]);
   });
 });

@@ -12,6 +12,7 @@ import {
   type EventType,
   type EventConflict,
   type EventSendStatus,
+  toIcloudSource,
 } from '@/lib/api';
 import { useTheme } from '@/hooks/useTheme';
 import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
@@ -599,7 +600,9 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       endAt: icloudEvent.endAt,
       location: icloudEvent.location ?? '',
       description: icloudEvent.description ?? '',
+      allDay: icloudEvent.allDay === 1,
       icloudEventId: icloudEvent.id,
+      source: toIcloudSource(icloudEvent),
     });
     setModalOpen(true);
   }
