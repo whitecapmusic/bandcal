@@ -50,9 +50,9 @@ beforeEach(() => {
       case 'get_dashboard_stats':
         return { total: 0, options: 0, negotiating: 0, confirmed: 0, cancelled: 0 };
       case 'create_event':
-        return 1;
+        return { id: 1, skippedMemberIds: [] };
       case 'update_event':
-        return { kind: 'saved', sequence: 1 };
+        return { kind: 'saved', sequence: 1, skippedMemberIds: [] };
       case 'delete_event':
         return null;
       case 'create_blocker':

@@ -157,7 +157,9 @@ async function openFromPopup(user: User) {
 async function clickAndLoseFocus(user: User, name: string) {
   let finish!: () => void;
   mockUpdateEvent.mockReturnValue(
-    new Promise((resolve) => (finish = () => resolve({ kind: 'saved', sequence: 1 }))),
+    new Promise(
+      (resolve) => (finish = () => resolve({ kind: 'saved', sequence: 1, skippedMemberIds: [] })),
+    ),
   );
   const button = inEdit(name);
   await user.click(button);
@@ -192,7 +194,7 @@ beforeEach(() => {
   resetSyncActivityForTests({ idle: true });
   localStorage.clear();
   mockListEvents.mockResolvedValue([FEST]);
-  mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1 });
+  mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1, skippedMemberIds: [] });
   mockSendStatus.mockResolvedValue(NEVER_SENT);
 });
 

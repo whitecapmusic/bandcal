@@ -143,7 +143,7 @@ async function saveIntoConflict(save = 'Speichern', outcome = conflict()) {
 beforeEach(() => {
   vi.clearAllMocks();
   mockUpdateEvent.mockReset();
-  mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 8 });
+  mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 8, skippedMemberIds: [] });
   mockListEvents.mockReset();
   mockListEvents.mockResolvedValue([FRESH]);
   mockGetEventMembers.mockReset();
@@ -356,7 +356,7 @@ describe('EventModal: Aufruf von update_event', () => {
     mockIPC((cmd, payload) => {
       if (cmd !== 'update_event') return null;
       payloads.push(payload);
-      return { kind: 'saved', sequence: 4 };
+      return { kind: 'saved', sequence: 4, skippedMemberIds: [] };
     });
     await renderModal();
     typeTitle('Meine Eingabe');
@@ -364,5 +364,49 @@ describe('EventModal: Aufruf von update_event', () => {
     await clickAndSettle('Speichern');
 
     expect(payloads).toEqual([expect.objectContaining({ expectedSequence: EVENT.sequence })]);
+  });
+});
+
+// D-38: Ein Teilnehmer wurde gelöscht, während der Termin offen war.
+describe('EventModal: gelöschter Teilnehmer beim Speichern (D-38)', () => {
+  const saved = (skippedMemberIds: number[]) => ({ kind: 'saved', sequence: 8, skippedMemberIds });
+  const hint = (description: string) => [
+    ['Termin gespeichert', { description, duration: Infinity }],
+  ];
+
+  it.each([
+    [[2], '1 Teilnehmer gibt es nicht mehr und wurde nicht übernommen.'],
+    [[2, 4], '2 Teilnehmer gibt es nicht mehr und wurden nicht übernommen.'],
+  ])('„Meinen behalten“, übersprungen %j: schließt und nennt die Zahl', async (ids, text) => {
+    const { onOpenChange } = await saveIntoConflict();
+    mockUpdateEvent.mockResolvedValueOnce(saved(ids));
+
+    await clickAndSettle('Meinen behalten');
+
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(vi.mocked(toast.warning).mock.calls).toEqual(hint(text));
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('ohne Übersprungene bleibt es bei „Termin gespeichert“', async () => {
+    await saveIntoConflict();
+
+    await clickAndSettle('Meinen behalten');
+
+    expect(vi.mocked(toast.success).mock.calls).toEqual([['Termin gespeichert']]);
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('„Meinen behalten“ nach „Speichern und senden“: Hinweis und Sendedialog', async () => {
+    mockListEvents.mockResolvedValue([{ ...FRESH, title: 'Meine Eingabe', sequence: 8 }]);
+    await saveIntoConflict('Speichern und senden');
+    mockUpdateEvent.mockResolvedValueOnce(saved([1]));
+
+    await clickAndSettle('Meinen behalten');
+
+    expect(screen.getByText('Sendedialog für Meine Eingabe')).toBeInTheDocument();
+    expect(vi.mocked(toast.warning).mock.calls).toEqual(
+      hint('1 Teilnehmer gibt es nicht mehr und wurde nicht übernommen.'),
+    );
   });
 });

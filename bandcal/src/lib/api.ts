@@ -344,11 +344,18 @@ export interface RecipientStatus {
   error: string | null;
 }
 
+/** Ergebnis von `create_event`. */
+export interface CreateEventOutcome {
+  id: number;
+  /** D-38: inzwischen gelöschte Teilnehmer, die nicht übernommen wurden. */
+  skippedMemberIds: number[];
+}
+
 /**
  * Ergebnis von `update_event` (D-14). Bei `conflict` und `gone` wurde nichts geschrieben.
  */
 export type UpdateEventOutcome =
-  | { kind: 'saved'; sequence: number }
+  | { kind: 'saved'; sequence: number; skippedMemberIds: number[] }
   | { kind: 'conflict'; sequence: number; status: EventStatus }
   | { kind: 'gone' };
 
@@ -828,7 +835,7 @@ export const api = {
     eventType: string,
     status: string,
     recipientIds: number[],
-  ): Promise<number> =>
+  ): Promise<CreateEventOutcome> =>
     invoke('create_event', {
       title,
       startAt,

@@ -130,7 +130,7 @@ const pointerDownAt = (target: Element, point: { clientX: number; clientY: numbe
 beforeEach(() => {
   vi.clearAllMocks();
   mockListMembers.mockResolvedValue([mockMember]);
-  mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1 });
+  mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1, skippedMemberIds: [] });
   mockCancelAndDeleteEvent.mockResolvedValue({ succeeded: 1, failed: 0, skipped: 0, errors: [] });
   mockGetEventSendStatus.mockResolvedValue(INVITED);
   toaster = document.createElement('ol');

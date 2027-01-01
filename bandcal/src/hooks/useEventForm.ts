@@ -212,6 +212,19 @@ function recipientsKey(ids: number[]): string {
   return JSON.stringify([...ids].sort((a, b) => a - b));
 }
 
+/** D-38: Erfolgsmeldung nach dem Speichern, mit Hinweis auf übersprungene Teilnehmer. */
+function toastSaved(skippedCount: number) {
+  if (skippedCount === 0) {
+    toast.success('Termin gespeichert');
+    return;
+  }
+  const verb = skippedCount === 1 ? 'wurde' : 'wurden';
+  toast.warning('Termin gespeichert', {
+    description: `${skippedCount} Teilnehmer gibt es nicht mehr und ${verb} nicht übernommen.`,
+    duration: Infinity,
+  });
+}
+
 /** [FE-BUG-04 / W2] parseTimeFromISO wirft bei korruptem Wert — Form-Init darf daran nicht crashen. */
 function timeOrDefault(iso: string, fallback: string, source: string): string {
   try {
@@ -342,6 +355,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // Neu/Weiterleiten: true, solange listMembers offen ist. Speichern legte sonst einen
   // Termin ohne Teilnehmer an.
   const membersPendingRef = useRef(false);
+  // D-38: vom Backend übersprungene Teilnehmer des laufenden Speicherns.
+  const skippedRef = useRef<number[]>([]);
 
   const currentFields = fieldsKey({
     eventType,
@@ -382,6 +397,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
       // Vor dem ersten `await` festgehalten.
       const intent = intentRef.current;
       const run = formRunRef.current;
+      skippedRef.current = [];
       if (!isEdit && membersPendingRef.current) {
         throw new Error('Teilnehmer werden noch geladen, bitte gleich noch einmal speichern');
       }
@@ -464,6 +480,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           recipientIds,
           base.sequence,
         );
+        if (outcome.kind === 'saved') skippedRef.current = outcome.skippedMemberIds;
         // Inzwischen ist ein anderes Formular offen: Ausgangsstand, Wahl und Fehlertext sind
         // seine. `saved` läuft trotzdem in den Erfolg, beim einfachen „Speichern“ schließt
         // der den Dialog samt dem neuen Formular.
@@ -498,7 +515,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           recipientIds,
         );
       } else {
-        await api.createEvent(
+        const created = await api.createEvent(
           title.trim(),
           startAt,
           endAt,
@@ -510,10 +527,11 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           'TENTATIVE' as EventStatus,
           recipientIds,
         );
+        skippedRef.current = created.skippedMemberIds;
       }
     },
     onSuccess: () => {
-      toast.success('Termin gespeichert');
+      toastSaved(skippedRef.current.length);
       onSaved();
       onOpenChange(false);
     },
@@ -747,7 +765,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     const run = formRunRef.current;
     await submitWith({
       onSuccess: async () => {
-        toast.success('Termin gespeichert');
+        const skipped = skippedRef.current;
+        toastSaved(skipped.length);
         const row = await readEvent(event);
         let status: EventSendStatus | null = null;
         try {
@@ -761,16 +780,25 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           return;
         }
         setReloaded({ source: event, row });
-        setOriginalRecipientIds(savedRecipients);
+        // Erst vergleichen, dann bereinigen: Das Entfernen gelöschter Teilnehmer ist kein
+        // Weitertippen.
+        const typedMeanwhile = snapshotRef.current !== saved;
+        const isKept = (id: number) => !skipped.includes(id);
+        const keptRecipients = savedRecipients.filter(isKept);
+        if (skipped.length > 0) setRecipientIds((ids) => ids.filter(isKept));
+        setOriginalRecipientIds(keptRecipients);
         // Ohne Antwort bleibt der bekannte Stand, sonst hieße ein schon versendeter Termin
         // wieder „Einladung senden“. Für das Löschen gilt er dann als unbekannt.
         if (status) setSendStatus(status);
         setSendStatusLoaded(status !== null);
-        markPristine(saved);
+        const baselineSaved = JSON.parse(saved) as Baseline;
+        markPristine(
+          JSON.stringify({ ...baselineSaved, recipients: recipientsKey(keptRecipients) }),
+        );
         onSaved();
         if (!row) {
           toast.warning('Gespeichert. Der Sendedialog konnte nicht geöffnet werden.');
-        } else if (snapshotRef.current !== saved) {
+        } else if (typedMeanwhile) {
           toast.warning(TYPED_MEANWHILE_TEXT);
         } else {
           setSendDialogOpen(true);
