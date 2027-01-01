@@ -164,7 +164,7 @@ pub(crate) async fn split_existing_members_conn(
 }
 
 /// Nur die Anzahl, keine Namen im Log (SEC-08).
-fn log_skipped_members(event_id: i64, skipped: &[i64]) {
+pub(crate) fn log_skipped_members(event_id: i64, skipped: &[i64]) {
     if !skipped.is_empty() {
         log::info!(
             "Event {}: {} gelöschte Teilnehmer übersprungen",
@@ -662,7 +662,7 @@ const FORWARD_SOURCE_SQL: &str =
 
 /// Schreibsperre als erste Anweisung: eine Transaktion, die erst liest und dann
 /// schreibt, scheitert sonst, wenn dazwischen ein anderer Schreiber committet.
-const TAKE_WRITE_LOCK_SQL: &str = "UPDATE settings SET id = id WHERE id = 1";
+pub(crate) const TAKE_WRITE_LOCK_SQL: &str = "UPDATE settings SET id = id WHERE id = 1";
 
 /// Remote-DELETE einer iCloud-Ressource ueber `resolve_url` (H02, HTTPS-only).
 ///

@@ -1,5 +1,8 @@
 use crate::caldav;
-use crate::commands::events::{validate_event_input, Event};
+use crate::commands::events::{
+    log_skipped_members, split_existing_members_conn, validate_event_input, Event,
+    TAKE_WRITE_LOCK_SQL,
+};
 use crate::dateutil::{format_utc_canonical, normalize_datetime_to_canonical, SyncWindow};
 use crate::{
     db::AppState,
@@ -2367,15 +2370,16 @@ async fn import_one_candidate(
             SourceOrigin::Auto { account },
         )
         .await?;
-        if created.is_none() {
+        let Some((event_id, skipped)) = created else {
             tx.rollback().await?;
             log::info!(
                 "Auto-Import: iCloud-Termin {} uebersprungen, inzwischen vergeben, gesperrt oder weg",
                 icloud_event_id
             );
             return Ok(false);
-        }
+        };
         tx.commit().await?;
+        log_skipped_members(event_id, &skipped);
         Ok(true)
     }
     .await;
@@ -4017,6 +4021,9 @@ pub async fn forward_icloud_event(
     forward_icloud_event_inner(&state.db, icloud_event_id, bandcal_event_id).await
 }
 
+/// D-29: die iCloud-Quelle ist inzwischen verschwunden.
+const SOURCE_GONE_TEXT: &str = "Den iCloud-Termin gibt es nicht mehr. Es wurde nichts angelegt.";
+
 /// Inner impl callable without Tauri `State` (for tests).
 async fn forward_icloud_event_inner(
     db: &sqlx::SqlitePool,
@@ -4037,9 +4044,7 @@ async fn forward_icloud_event_inner(
     .fetch_optional(db)
     .await?;
 
-    let row = row.ok_or_else(|| {
-        AppError::Other(format!("iCloud-Event {} nicht gefunden", icloud_event_id))
-    })?;
+    let row = row.ok_or_else(|| AppError::Other(SOURCE_GONE_TEXT.to_string()))?;
 
     // Defense-in-depth: BandCal-eigene Events (UID *@bandcal.app) duerfen nie
     // forwarded werden — sie sind interne Roundtrip-Duplikate, keine echten
@@ -4128,9 +4133,42 @@ struct ForwardedEventFields {
     recipient_ids: Vec<i64>,
 }
 
+/// D-25: was die Oberflaeche von der iCloud-Quelle gezeigt hat, roh wie in
+/// `icloud_events`. Wird nur verglichen, nie gespeichert.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcloudSourceSnapshot {
+    pub title: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub location: Option<String>,
+    pub description: Option<String>,
+    pub all_day: i64,
+}
+
+/// Ergebnis von [`create_event_from_icloud`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum CreateFromIcloudOutcome {
+    /// `skipped_member_ids`: inzwischen geloeschte Teilnehmer (D-38).
+    Created {
+        id: i64,
+        skipped_member_ids: Vec<i64>,
+    },
+    /// Die Quelle zeigt nicht mehr, was der Nutzer gesehen hat (D-25).
+    SourceChanged { current: IcloudSourceSnapshot },
+    /// Die Quelle gibt es nicht mehr (D-29).
+    SourceGone,
+}
+
 /// D-23: legt aus einem iCloud-Termin einen BandCal-Termin an (Status Option) und
 /// verknuepft beides in einer Transaktion. Lehnt ab, wenn die Quelle schon
-/// vergeben ist. Gibt die id des neuen Termins zurueck.
+/// vergeben ist. Weicht sie von `expected_source` ab oder ist sie weg, wird
+/// nichts angelegt und das Ergebnis sagt es.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_event_from_icloud(
@@ -4145,7 +4183,8 @@ pub async fn create_event_from_icloud(
     all_day: bool,
     event_type: String,
     recipient_ids: Vec<i64>,
-) -> Result<i64> {
+    expected_source: IcloudSourceSnapshot,
+) -> Result<CreateFromIcloudOutcome> {
     let fields = ForwardedEventFields {
         title,
         start_at,
@@ -4157,7 +4196,7 @@ pub async fn create_event_from_icloud(
         event_type,
         recipient_ids,
     };
-    create_event_from_icloud_inner(&state.db, icloud_event_id, fields).await
+    create_event_from_icloud_inner(&state.db, icloud_event_id, fields, expected_source).await
 }
 
 /// Inner impl callable without Tauri `State` (for tests).
@@ -4165,7 +4204,8 @@ async fn create_event_from_icloud_inner(
     db: &sqlx::SqlitePool,
     icloud_event_id: i64,
     mut fields: ForwardedEventFields,
-) -> Result<i64> {
+    expected_source: IcloudSourceSnapshot,
+) -> Result<CreateFromIcloudOutcome> {
     log::info!(
         "Event aus iCloud Event {} erstellt ({})",
         icloud_event_id,
@@ -4181,30 +4221,60 @@ async fn create_event_from_icloud_inner(
     )?;
     fields.start_at = normalize_datetime_to_canonical(&fields.start_at);
     fields.end_at = normalize_datetime_to_canonical(&end_at);
-    let member_ids: Vec<i64> = fields
-        .recipient_ids
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<i64>>()
-        .into_iter()
-        .collect();
-
+    // Sperre vor dem Lesen: zwischen Vergleich und Anlegen schreibt kein Sync.
     let mut tx = db.begin().await?;
+    sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
+    let source = sqlx::query(concat!(
+        "SELECT ie.title, ie.start_at, ie.end_at, ie.location, ie.description, ie.all_day, (",
+        source_is_free!(),
+        ") AS free FROM icloud_events ie WHERE ie.id = ?"
+    ))
+    .bind(icloud_event_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(source) = source else {
+        tx.rollback().await?;
+        return Ok(CreateFromIcloudOutcome::SourceGone);
+    };
+    // Vor dem Vergleich: eine vergebene Quelle hilft kein Neuladen.
+    if !source.get::<bool, _>("free") {
+        tx.rollback().await?;
+        return Err(AppError::Other(
+            source_rejection_reason(db, icloud_event_id).await?,
+        ));
+    }
+    let current = IcloudSourceSnapshot {
+        title: source.get("title"),
+        start_at: source.get("start_at"),
+        end_at: source.get("end_at"),
+        location: source.get("location"),
+        description: source.get("description"),
+        all_day: source.get("all_day"),
+    };
+    if current != expected_source {
+        tx.rollback().await?;
+        return Ok(CreateFromIcloudOutcome::SourceChanged { current });
+    }
+
     let created = insert_event_for_source_conn(
         &mut tx,
         icloud_event_id,
-        &member_ids,
+        &fields.recipient_ids,
         SourceOrigin::Manual(&fields),
     )
     .await?;
-    let Some(event_id) = created else {
+    let Some((event_id, skipped_member_ids)) = created else {
         tx.rollback().await?;
         return Err(AppError::Other(
             source_rejection_reason(db, icloud_event_id).await?,
         ));
     };
     tx.commit().await?;
-    Ok(event_id)
+    log_skipped_members(event_id, &skipped_member_ids);
+    Ok(CreateFromIcloudOutcome::Created {
+        id: event_id,
+        skipped_member_ids,
+    })
 }
 
 /// Woher der Termin kommt, den [`insert_event_for_source_conn`] anlegt.
@@ -4218,16 +4288,18 @@ enum SourceOrigin<'a> {
 }
 
 /// D-23: legt aus der iCloud-Quelle hoechstens einen Termin an (Option, Sequenz 0,
-/// neue UUID), weist die Mitglieder zu und verknuepft ihn. `None`: die Quelle ist
-/// vergeben, gesperrt oder weg, nichts geschrieben. Der Aufrufer stellt die
-/// Transaktion und ruft dies als erste Anweisung: weil sie schreibt, sieht die
-/// Bedingung den neuesten Stand, und andere Schreiber warten bis zum Commit.
+/// neue UUID), weist die Mitglieder zu und verknuepft ihn. Gibt Termin-id und
+/// die uebersprungenen, inzwischen geloeschten Mitglieder zurueck (D-38).
+/// `None`: die Quelle ist vergeben, gesperrt oder weg, nichts geschrieben. Der
+/// Aufrufer stellt die Transaktion, die vor jedem Lesen schreibt (Schreibsperre
+/// oder diese Funktion als erste Anweisung): so sieht die Bedingung den neuesten
+/// Stand, und andere Schreiber warten bis zum Commit.
 async fn insert_event_for_source_conn(
     conn: &mut sqlx::SqliteConnection,
     icloud_event_id: i64,
     member_ids: &[i64],
     origin: SourceOrigin<'_>,
-) -> Result<Option<i64>> {
+) -> Result<Option<(i64, Vec<i64>)>> {
     let uid = uuid::Uuid::new_v4().to_string();
     let insert = match origin {
         SourceOrigin::Auto { account } => sqlx::query(concat!(
@@ -4268,6 +4340,7 @@ async fn insert_event_for_source_conn(
     }
     let event_id = inserted.last_insert_rowid();
 
+    let (member_ids, skipped) = split_existing_members_conn(conn, member_ids).await?;
     for member_id in member_ids {
         sqlx::query("INSERT INTO event_members (event_id, member_id) VALUES (?, ?)")
             .bind(event_id)
@@ -4296,7 +4369,7 @@ async fn insert_event_for_source_conn(
         clear_import_block_conn(conn, &source_uid).await?;
     }
 
-    Ok(Some(event_id))
+    Ok(Some((event_id, skipped)))
 }
 
 /// Meldung zur Ablehnung von [`insert_event_for_source_conn`]; liest erst nach
@@ -4318,7 +4391,7 @@ async fn source_rejection_reason(db: &sqlx::SqlitePool, icloud_event_id: i64) ->
     .fetch_optional(db)
     .await?;
     let Some(row) = row else {
-        return Ok(format!("iCloud-Event {} nicht gefunden", icloud_event_id));
+        return Ok(SOURCE_GONE_TEXT.to_string());
     };
     let reason = if row.get("own") {
         "Dieser iCloud-Termin wurde von BandCal selbst angelegt und lässt sich nicht übernehmen"
@@ -17937,6 +18010,26 @@ mod tests {
         }
     }
 
+    /// Der Stand aus `sc6c_seed_source`, wie ihn die Oberflaeche gezeigt hat.
+    /// Bewusst von Hand: aus der Zeile gelesen pruefte der Vergleich sich selbst.
+    fn sc6c_expected() -> IcloudSourceSnapshot {
+        IcloudSourceSnapshot {
+            title: "Quelle".to_string(),
+            start_at: SC6C_START.to_string(),
+            end_at: SC6C_END.to_string(),
+            location: Some("Ort iCloud".to_string()),
+            description: Some("Text iCloud".to_string()),
+            all_day: 0,
+        }
+    }
+
+    fn sc6c_created_id(outcome: CreateFromIcloudOutcome) -> i64 {
+        match outcome {
+            CreateFromIcloudOutcome::Created { id, .. } => id,
+            other => panic!("nicht angelegt: {other:?}"),
+        }
+    }
+
     async fn sc6c_setup() -> sqlx::SqlitePool {
         let pool = setup_pool().await;
         sc6c_seed_members(&pool).await;
@@ -17949,9 +18042,11 @@ mod tests {
         block_on(async {
             let pool = sc6c_setup().await;
 
-            let id = create_event_from_icloud_inner(&pool, 1, sc6c_fields())
-                .await
-                .expect("create");
+            let id = sc6c_created_id(
+                create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
+                    .await
+                    .expect("create"),
+            );
 
             assert_eq!(count_table(&pool, "events").await, 1);
             let row = sqlx::query("SELECT * FROM events WHERE id = ?")
@@ -18015,7 +18110,7 @@ mod tests {
                 ("detached", "früheren Kalender"),
                 ("tombstone", "zur Löschung vorgemerkt"),
                 ("own", "von BandCal selbst"),
-                ("unknown", "nicht gefunden"),
+                ("unknown", ""),
             ] {
                 let pool = sc6c_setup().await;
                 let mut source = 1;
@@ -18053,11 +18148,21 @@ mod tests {
                 let events = count_table(&pool, "events").await;
                 let forwards = count_table(&pool, "icloud_event_forwards").await;
 
-                let err = create_event_from_icloud_inner(&pool, source, sc6c_fields())
-                    .await
-                    .expect_err(case);
+                let result =
+                    create_event_from_icloud_inner(&pool, source, sc6c_fields(), sc6c_expected())
+                        .await;
 
-                assert!(err.to_string().contains(expected), "{case}: {err}");
+                // D-29: eine verschwundene Quelle ist ein Ergebnis, kein Fehler.
+                if case == "unknown" {
+                    assert_eq!(
+                        result.expect(case),
+                        CreateFromIcloudOutcome::SourceGone,
+                        "{case}"
+                    );
+                } else {
+                    let err = result.expect_err(case);
+                    assert!(err.to_string().contains(expected), "{case}: {err}");
+                }
                 assert_eq!(count_table(&pool, "events").await, events, "{case}");
                 assert_eq!(
                     count_table(&pool, "icloud_event_forwards").await,
@@ -18130,7 +18235,9 @@ mod tests {
                 )
                 .await
                 .map(|outcome| outcome.id);
-                let linked = create_event_from_icloud_inner(&pool, source, fields).await;
+                let linked = create_event_from_icloud_inner(&pool, source, fields, sc6c_expected())
+                    .await
+                    .map(sc6c_created_id);
 
                 match (manual, linked) {
                     (Ok(a), Ok(b)) => {
@@ -18160,7 +18267,7 @@ mod tests {
             .await
             .expect("blocks");
 
-            create_event_from_icloud_inner(&pool, 1, sc6c_fields())
+            create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
                 .await
                 .expect("create");
 
@@ -18187,7 +18294,7 @@ mod tests {
             .await
             .expect("trigger");
 
-            let err = create_event_from_icloud_inner(&pool, 1, sc6c_fields())
+            let err = create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
                 .await
                 .expect_err("Verknuepfung scheitert");
 
@@ -18229,8 +18336,8 @@ mod tests {
             drop((first_conn, second_conn));
 
             let (first, second) = futures::join!(
-                create_event_from_icloud_inner(&pool, 1, sc6c_fields()),
-                create_event_from_icloud_inner(&pool, 1, sc6c_fields()),
+                create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected()),
+                create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected()),
             );
 
             let results = [first, second];
@@ -18247,7 +18354,7 @@ mod tests {
             assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
 
             // Zweimal nacheinander: auch spaeter nur eine Ablehnung.
-            create_event_from_icloud_inner(&pool, 1, sc6c_fields())
+            create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
                 .await
                 .expect_err("dritter Aufruf");
             assert_eq!(count_table(&pool, "events").await, 1);
@@ -18255,6 +18362,249 @@ mod tests {
             pool.close().await;
             let _ = std::fs::remove_file(&path);
         });
+    }
+
+    async fn sc6c_block(pool: &sqlx::SqlitePool) {
+        sqlx::query("INSERT INTO icloud_import_blocks (icloud_uid, account) VALUES ('ic-a', '')")
+            .execute(pool)
+            .await
+            .expect("block");
+    }
+
+    async fn sc6c_assert_nothing_written(pool: &sqlx::SqlitePool, case: &str) {
+        for table in ["events", "event_members", "icloud_event_forwards"] {
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(pool)
+                    .await
+                    .expect("count");
+            assert_eq!(count, 0, "{case}: {table}");
+        }
+        assert_eq!(
+            sc6_blocks(pool).await,
+            vec![sc6_block("ic-a", "")],
+            "{case}: Sperre bleibt"
+        );
+    }
+
+    /// D-25: jedes der sechs Felder, das iCloud zeigte, zaehlt.
+    #[test]
+    fn create_from_icloud_reports_changed_source() {
+        block_on(async {
+            type Change = fn(&mut IcloudSourceSnapshot);
+            let cases: [(&str, &str, Change); 6] = [
+                ("title", "title = 'Neu'", |s| s.title = "Neu".to_string()),
+                ("start", "start_at = '2026-06-01T11:00:00.000Z'", |s| {
+                    s.start_at = "2026-06-01T11:00:00.000Z".to_string()
+                }),
+                ("end", "end_at = '2026-06-01T13:00:00.000Z'", |s| {
+                    s.end_at = "2026-06-01T13:00:00.000Z".to_string()
+                }),
+                ("location", "location = 'Neuer Ort'", |s| {
+                    s.location = Some("Neuer Ort".to_string())
+                }),
+                ("description", "description = NULL", |s| {
+                    s.description = None
+                }),
+                ("allDay", "all_day = 1", |s| s.all_day = 1),
+            ];
+            for (case, set, change) in cases {
+                let pool = sc6c_setup().await;
+                sc6c_block(&pool).await;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE icloud_events SET {set} WHERE id = 1"
+                )))
+                .execute(&pool)
+                .await
+                .expect("sync");
+                let mut current = sc6c_expected();
+                change(&mut current);
+
+                let outcome =
+                    create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
+                        .await
+                        .expect(case);
+
+                assert_eq!(
+                    outcome,
+                    CreateFromIcloudOutcome::SourceChanged { current },
+                    "{case}"
+                );
+                sc6c_assert_nothing_written(&pool, case).await;
+            }
+        });
+    }
+
+    /// D-25: verglichen wird nur der Quellstand, nie das bearbeitete Formular.
+    #[test]
+    fn create_from_icloud_ignores_edited_fields() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+            let mut fields = sc6c_fields();
+            fields.title = "Ganz anders".to_string();
+            fields.start_at = "2026-07-01T18:00:00.000Z".to_string();
+            fields.end_at = "2026-07-01T20:00:00.000Z".to_string();
+
+            let outcome = create_event_from_icloud_inner(&pool, 1, fields, sc6c_expected())
+                .await
+                .expect("create");
+
+            let id = sc6c_created_id(outcome);
+            let title: String = sqlx::query_scalar("SELECT title FROM events WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("event");
+            assert_eq!(title, "Ganz anders");
+        });
+    }
+
+    #[test]
+    fn create_from_icloud_source_gone() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+            sc6c_block(&pool).await;
+            sqlx::query("DELETE FROM icloud_events WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("sync");
+
+            let outcome = create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
+                .await
+                .expect("Ergebnis statt Fehler");
+
+            assert_eq!(outcome, CreateFromIcloudOutcome::SourceGone);
+            sc6c_assert_nothing_written(&pool, "gone").await;
+        });
+    }
+
+    /// Eine vergebene Quelle hilft kein Neuladen: die Begruendung geht vor.
+    #[test]
+    fn create_from_icloud_busy_source_still_rejected() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+            create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
+                .await
+                .expect("create");
+            sqlx::query("UPDATE icloud_events SET title = 'Neu' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("sync");
+
+            let err = create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
+                .await
+                .expect_err("vergeben");
+
+            assert!(
+                err.to_string().contains("bereits in BandCal übernommen"),
+                "{err}"
+            );
+            assert_eq!(count_table(&pool, "events").await, 1);
+        });
+    }
+
+    #[test]
+    fn create_from_icloud_skips_deleted_member() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+            sqlx::query("DELETE FROM members WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("delete");
+
+            let outcome = create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
+                .await
+                .expect("create");
+
+            let CreateFromIcloudOutcome::Created {
+                id,
+                skipped_member_ids,
+            } = outcome
+            else {
+                panic!("nicht angelegt: {outcome:?}");
+            };
+            assert_eq!(skipped_member_ids, vec![2]);
+            let members: Vec<i64> =
+                sqlx::query_scalar("SELECT member_id FROM event_members WHERE event_id = ?")
+                    .bind(id)
+                    .fetch_all(&pool)
+                    .await
+                    .expect("members");
+            assert_eq!(members, vec![1]);
+        });
+    }
+
+    #[test]
+    fn auto_import_skips_deleted_member() {
+        block_on(async {
+            let pool = sc6c_setup().await;
+            let (account, rows) = auto_import_candidates(&pool).await.expect("candidates");
+            // Die Liste wurde vor dem Loeschen geladen.
+            sqlx::query("DELETE FROM members WHERE id = 2")
+                .execute(&pool)
+                .await
+                .expect("delete");
+
+            assert!(import_one_candidate(&pool, &account, &[1, 2], &rows[0]).await);
+
+            let members: Vec<i64> = sqlx::query_scalar("SELECT member_id FROM event_members")
+                .fetch_all(&pool)
+                .await
+                .expect("members");
+            assert_eq!(members, vec![1]);
+        });
+    }
+
+    /// Die Namen sind der Vertrag mit `api.ts`.
+    #[test]
+    fn create_from_icloud_outcome_serializes_as_contract() {
+        let json =
+            |outcome| serde_json::to_value::<CreateFromIcloudOutcome>(outcome).expect("json");
+        assert_eq!(
+            json(CreateFromIcloudOutcome::Created {
+                id: 7,
+                skipped_member_ids: vec![],
+            }),
+            serde_json::json!({"kind": "created", "id": 7, "skippedMemberIds": []})
+        );
+        let current = IcloudSourceSnapshot {
+            location: None,
+            description: None,
+            ..sc6c_expected()
+        };
+        let raw = serde_json::json!({
+            "title": "Quelle",
+            "startAt": SC6C_START,
+            "endAt": SC6C_END,
+            "location": null,
+            "description": null,
+            "allDay": 0,
+        });
+        assert_eq!(
+            json(CreateFromIcloudOutcome::SourceChanged {
+                current: current.clone()
+            }),
+            serde_json::json!({"kind": "sourceChanged", "current": raw.clone()})
+        );
+        assert_eq!(
+            json(CreateFromIcloudOutcome::SourceGone),
+            serde_json::json!({"kind": "sourceGone"})
+        );
+        let read: IcloudSourceSnapshot = serde_json::from_value(raw).expect("from camelCase");
+        assert_eq!(read, current);
+    }
+
+    /// Als `Option` schaltete ein falsch benannter Schluessel den Vergleich still ab.
+    #[test]
+    fn create_from_icloud_requires_expected_source() {
+        let src = include_str!("caldav.rs").replace("\r\n", "\n");
+        let start = src
+            .find("pub async fn create_event_from_icloud(")
+            .expect("command");
+        let len = src[start..].find(") -> Result<").expect("signature");
+        assert!(src[start..start + len]
+            .lines()
+            .any(|line| line.trim() == "expected_source: IcloudSourceSnapshot,"));
     }
 
     /// Die Oberflaeche erreicht den Command nur ueber `generate_handler!`.
@@ -18295,7 +18645,7 @@ mod tests {
             let (account, rows) = auto_import_candidates(&pool).await.expect("candidates");
             assert_eq!(rows.len(), 1);
 
-            create_event_from_icloud_inner(&pool, 1, sc6c_fields())
+            create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
                 .await
                 .expect("manual");
 
@@ -18311,7 +18661,7 @@ mod tests {
             let pool = sc6c_setup().await;
             assert_eq!(auto_import_icloud_events(&pool).await.expect("import"), 1);
 
-            let err = create_event_from_icloud_inner(&pool, 1, sc6c_fields())
+            let err = create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
                 .await
                 .expect_err("schon importiert");
 
