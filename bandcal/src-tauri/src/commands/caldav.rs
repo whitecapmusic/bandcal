@@ -3044,12 +3044,12 @@ async fn delete_orphaned_event_copies<R: caldav::push::PushRemote>(
             break;
         }
         let item_id: i64 = row.get("item_id");
-        let href: String = row.get("caldav_href");
-        if !href_is_below(&href, &base) {
+        let resource_url: String = row.get("caldav_href");
+        if !href_is_below(&resource_url, &base) {
             log::warn!(
                 "Termin-Kopie {} liegt nicht im Terminkalender und bleibt: {}",
                 item_id,
-                crate::logging::url_for_log(&href)
+                crate::logging::url_for_log(&resource_url)
             );
             continue;
         }

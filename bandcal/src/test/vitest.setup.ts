@@ -1,9 +1,13 @@
 import { afterEach, beforeAll, beforeEach, vi } from 'vitest';
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 import '@testing-library/jest-dom/vitest';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { randomFillSync } from 'crypto';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
+
+// Eine Rollen-Abfrage auf einer ganzen Seite dauert in jsdom bis zu einer Sekunde, unter Last
+// mehr. Mit den üblichen 1000 ms bleibt `findBy…` dann nur ein einziger Versuch.
+configure({ asyncUtilTimeout: 5000 });
 
 // WebCrypto polyfill for jsdom (needed for uuid generation etc.)
 beforeAll(() => {
