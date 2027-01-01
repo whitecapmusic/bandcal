@@ -154,4 +154,26 @@ describe('SendStatusBadge G-09-1 / D-24', () => {
       expect(screen.queryByText(/Abgesagt/)).not.toBeInTheDocument();
     },
   );
+
+  // D-20: abgesagter Termin, dessen Einladung komplett abgelehnt wurde. Keine Absage offen,
+  // also has_pending_update false, und trotzdem hat niemand etwas bekommen.
+  it('nur gescheiterte Einladungen ohne offene Mail -> "Nicht gesendet", nie grün', () => {
+    renderBadge(
+      status({
+        recipients: [failedRecipient],
+        has_sent_request: false,
+        has_pending_update: false,
+      }),
+    );
+    const badge = screen.getByText('Nicht gesendet (1 fehlgeschlagen)');
+    expect(badge.className).toContain('bg-amber-100');
+    expect(badge.className).not.toContain('bg-green');
+    expect(screen.queryByText(/^Gesendet/)).not.toBeInTheDocument();
+  });
+
+  it('eingeladen mit späterem Fehlschlag ohne offene Mail -> grün "Gesendet (1 fehlgeschlagen)"', () => {
+    renderBadge(status({ recipients: [failedRecipient], has_pending_update: false }));
+    const badge = screen.getByText('Gesendet (1 fehlgeschlagen)');
+    expect(badge.className).toContain('bg-green-100');
+  });
 });
