@@ -82,8 +82,8 @@ describe('useEventForm', () => {
     vi.clearAllMocks();
     resetPendingDeletesForTests();
     resetSyncActivityForTests();
-    mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1 });
-    mockCreateEvent.mockResolvedValue(99);
+    mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1, skippedMemberIds: [] });
+    mockCreateEvent.mockResolvedValue({ id: 99, skippedMemberIds: [] });
     mockCreateEventFromIcloud.mockResolvedValue(99);
     mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
     mockCancelAndDeleteEvent.mockResolvedValue({
@@ -476,6 +476,54 @@ describe('useEventForm', () => {
       });
       return rendered;
     }
+
+    // D-38: Das Weiterleiten meldet keine Übersprungenen, der Hinweis davor darf nicht kleben.
+    it('neuer Termin mit gelöschtem Teilnehmer: Hinweis, beim nächsten Formular nicht mehr', async () => {
+      mockCreateEvent.mockResolvedValue({ id: 99, skippedMemberIds: [2] });
+      const initialDate = new Date(2026, 5, 20);
+      const { result, rerender } = renderHook(
+        (params: UseEventFormParams) => useEventForm(params),
+        { initialProps: makeParams({ initialDate }) },
+      );
+      await waitFor(() => {
+        expect(result.current.startDate).not.toBeNull();
+      });
+      act(() => {
+        result.current.setTitle('Eigener Gig');
+        result.current.setRecipientIds([1, 2]);
+      });
+
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      expect(mockToastWarning.mock.calls).toEqual([
+        [
+          'Termin gespeichert',
+          {
+            description: '1 Teilnehmer gibt es nicht mehr und wurde nicht übernommen.',
+            duration: Infinity,
+          },
+        ],
+      ]);
+      expect(mockToastSuccess).not.toHaveBeenCalled();
+
+      rerender(makeParams({ open: false }));
+      rerender(makeParams({ prefill }));
+      await waitFor(() => {
+        expect(result.current.title).toBe('iCloud Gig');
+      });
+      act(() => {
+        result.current.setEventType('Probe');
+      });
+      await act(async () => {
+        await result.current.handleSave();
+      });
+
+      expect(mockCreateEventFromIcloud).toHaveBeenCalledTimes(1);
+      expect(mockToastSuccess.mock.calls).toEqual([['Termin gespeichert']]);
+      expect(mockToastWarning).toHaveBeenCalledTimes(1);
+    });
 
     it('mit iCloud-Vorbelegung legt genau ein Command den Termin an', async () => {
       const params = makeParams({ prefill });

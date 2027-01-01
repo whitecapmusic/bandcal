@@ -80,7 +80,7 @@ const NOT_SENT: EventSendStatus = {
 };
 
 const SAVE_AND_SEND = 'Speichern und senden';
-const SAVED = { kind: 'saved', sequence: 1 };
+const SAVED = { kind: 'saved', sequence: 1, skippedMemberIds: [] };
 const SENT: EventSendStatus = {
   ...NOT_SENT,
   last_sent_at: '2026-01-01T10:00:00.000Z',
@@ -101,7 +101,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function renderModal(event: BandEvent = mockEvent) {
+async function renderModal(event: BandEvent = mockEvent, memberIds: number[] = [1]) {
   const onOpenChange = vi.fn();
   const onSaved = vi.fn();
   const modal = (open: boolean, shown: BandEvent) => (
@@ -109,7 +109,7 @@ async function renderModal(event: BandEvent = mockEvent) {
       open={open}
       onOpenChange={onOpenChange}
       event={shown}
-      eventMemberIds={[1]}
+      eventMemberIds={memberIds}
       onSaved={onSaved}
     />
   );
@@ -436,7 +436,7 @@ describe('EventModal: erwartete Sequenz (D-14, G6)', () => {
     ['liefert schon Neueres', () => mockListEvents.mockResolvedValue([{ ...EVENT, sequence: 9 }])],
   ])('Nachladen %s: das nächste Speichern schickt die eigene Sequenz', async (_name, arrange) => {
     arrange();
-    mockUpdateEvent.mockResolvedValueOnce({ kind: 'saved', sequence: 4 });
+    mockUpdateEvent.mockResolvedValueOnce({ kind: 'saved', sequence: 4, skippedMemberIds: [] });
     const { onOpenChange } = await renderModal(EVENT);
     typeTitle('Erste Änderung');
     await clickAndSettle(SAVE_AND_SEND);
@@ -452,7 +452,7 @@ describe('EventModal: erwartete Sequenz (D-14, G6)', () => {
   it('ein fremder Konflikt nach gescheitertem Neuladen wird erkannt', async () => {
     mockListEvents.mockRejectedValue('weg');
     mockUpdateEvent
-      .mockResolvedValueOnce({ kind: 'saved', sequence: 4 })
+      .mockResolvedValueOnce({ kind: 'saved', sequence: 4, skippedMemberIds: [] })
       .mockResolvedValueOnce({ kind: 'conflict', sequence: 6, status: 'TENTATIVE' });
     const { onOpenChange, onSaved } = await renderModal(EVENT);
     typeTitle('Erste Änderung');
@@ -561,5 +561,59 @@ describe('EventModal: Versandstand im offenen Dialog', () => {
     await saveAndClose('Neuer Titel');
 
     expect(button('Update senden')).toBeInTheDocument();
+  });
+});
+
+// D-38: Mitglied 3 wurde gelöscht, während der Termin offen war.
+describe('EventModal: „Speichern und senden“ mit gelöschtem Teilnehmer (D-38)', () => {
+  const SKIPPED = { kind: 'saved', sequence: 1, skippedMemberIds: [3] };
+  const HINT = [
+    'Termin gespeichert',
+    {
+      description: '1 Teilnehmer gibt es nicht mehr und wurde nicht übernommen.',
+      duration: Infinity,
+    },
+  ];
+  const recipientsButton = () => screen.getByRole('button', { name: /^Teilnehmer/ });
+
+  it('öffnet den Sendedialog und gilt danach als unverändert', async () => {
+    mockUpdateEvent.mockResolvedValue(SKIPPED);
+    const { onOpenChange } = await renderModal(mockEvent, [1, 3]);
+    typeTitle('Neuer Titel');
+
+    await clickAndSettle(SAVE_AND_SEND);
+
+    expect(sendDialog()).toBeInTheDocument();
+    expect(vi.mocked(toast.warning).mock.calls).toEqual([HINT]);
+    expect(cancelDialogProps.mock.lastCall?.[0]).toMatchObject({ eventMemberIds: [1] });
+    await closeSendDialog();
+    expect(recipientsButton()).toHaveTextContent('1 ausgewählt');
+    expect(screen.queryByRole('button', { name: SAVE_AND_SEND })).not.toBeInTheDocument();
+    fireEvent.click(button('Abbrechen'));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('weitergetippt: die Eingabe bleibt ungespeichert, nur der Gelöschte fällt weg', async () => {
+    const pending = deferred<unknown>();
+    mockUpdateEvent.mockReturnValue(pending.promise);
+    await renderModal(mockEvent, [1, 3]);
+    typeTitle('Abgeschickt');
+    await clickAndSettle(SAVE_AND_SEND);
+
+    typeTitle('Abgeschickt und mehr');
+    await act(async () => {
+      pending.resolve(SKIPPED);
+      await pending.promise;
+    });
+    await tick();
+
+    expect(sendDialog()).not.toBeInTheDocument();
+    expect(toast.warning).toHaveBeenLastCalledWith(TYPED_MEANWHILE);
+    expect(titleInput()).toHaveValue('Abgeschickt und mehr');
+    expect(recipientsButton()).toHaveTextContent('1 ausgewählt');
+    expect(button(SAVE_AND_SEND)).toBeEnabled();
+    // Zurück auf den gespeicherten Stand: nichts mehr offen.
+    typeTitle('Abgeschickt');
+    expect(screen.queryByRole('button', { name: SAVE_AND_SEND })).not.toBeInTheDocument();
   });
 });
