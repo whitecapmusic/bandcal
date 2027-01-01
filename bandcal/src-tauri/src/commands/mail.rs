@@ -109,6 +109,10 @@ pub struct SendResult {
     /// without the field deserializable.
     #[serde(default)]
     pub skipped: usize,
+    /// D-39: nichts gesendet, weil der Termin sich seit der Anzeige geändert
+    /// hat. Alle Zähler sind dann 0.
+    #[serde(default)]
+    pub stale: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,8 +1745,9 @@ pub async fn send_event_invitation(
     state: State<'_, AppState>,
     app: tauri::AppHandle,
     event_id: i64,
+    expected_sequence: Option<i64>,
 ) -> Result<SendResult> {
-    send_invitation_inner(&state.db, &app, event_id, None, None).await
+    send_invitation_inner(&state.db, &app, event_id, expected_sequence, None, None).await
 }
 
 /// Inner implementation of send_event_invitation, callable without Tauri State wrapper.
@@ -1755,6 +1760,7 @@ pub(crate) async fn send_invitation_inner(
     db: &sqlx::SqlitePool,
     app: &tauri::AppHandle,
     event_id: i64,
+    expected_sequence: Option<i64>,
     shared_mailer: Option<&TimedMailer>,
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
@@ -1767,6 +1773,7 @@ pub(crate) async fn send_invitation_inner(
         db,
         &emit,
         event_id,
+        expected_sequence,
         shared_mailer.map(|m| m as &dyn MailSender),
         shared_settings,
     )
@@ -1781,6 +1788,7 @@ pub(crate) async fn send_invitation_core(
     db: &sqlx::SqlitePool,
     emit: &(dyn Fn(&SendProgress) + Send + Sync),
     event_id: i64,
+    expected_sequence: Option<i64>,
     shared_mailer: Option<&dyn MailSender>,
     shared_settings: Option<&crate::commands::settings::Settings>,
 ) -> Result<SendResult> {
@@ -1846,6 +1854,25 @@ pub(crate) async fn send_invitation_core(
     // STATUS:CANCELLED can leave; open CANCEL mails are `send_cancel_core`'s job.
     if ics_status == "CANCELLED" {
         return Err(AppError::EventCancelled);
+    }
+
+    // D-39: der Nutzer hat einen anderen Stand gesehen als die eben geladene
+    // Zeile. Unter der Sendesperre und vor jedem Kontakt mit dem Mailer.
+    // Ohne Erwartung (D-40) wird nicht verglichen.
+    if let Some(expected) = expected_sequence.filter(|&expected| expected != event_seq) {
+        log::info!(
+            "E-Mail-Einladung nicht gesendet: Termin {} wurde geändert (erwartet {}, aktuell {})",
+            event_id,
+            expected,
+            event_seq
+        );
+        return Ok(SendResult {
+            succeeded: 0,
+            failed: 0,
+            errors: Vec::new(),
+            skipped: 0,
+            stale: true,
+        });
     }
 
     // Load all non-Manager active event members
@@ -2356,6 +2383,7 @@ pub(crate) async fn send_invitation_core(
         failed,
         errors,
         skipped,
+        stale: false,
     })
 }
 
@@ -2900,6 +2928,7 @@ pub(crate) async fn send_cancel_core(
         failed,
         errors,
         skipped,
+        stale: false,
     })
 }
 
@@ -4202,7 +4231,7 @@ mod tests {
             };
             let emit = |_: &SendProgress| {};
 
-            send_invitation_core(&pool, &emit, 1, Some(&probe), Some(&settings))
+            send_invitation_core(&pool, &emit, 1, None, Some(&probe), Some(&settings))
                 .await
                 .expect("invitation");
             send_cancel_core(&pool, &emit, 1, None, true, Some(&probe), Some(&settings))
@@ -4228,7 +4257,7 @@ mod tests {
             let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
             let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
 
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
                 .await
                 .expect("core runs without AppHandle");
 
@@ -4273,7 +4302,7 @@ mod tests {
             let rec = RecordingSender::new();
             let emit = |_: &SendProgress| {};
 
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings)).await;
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings)).await;
 
             assert!(
                 matches!(r, Err(AppError::EventCancelled)),
@@ -4285,7 +4314,7 @@ mod tests {
 
             // Refused before a mailer is built: without a shared one, the
             // unreachable SMTP server is never contacted.
-            let r = send_invitation_core(&pool, &emit, 1, None, Some(&settings)).await;
+            let r = send_invitation_core(&pool, &emit, 1, None, None, Some(&settings)).await;
             assert!(matches!(r, Err(AppError::EventCancelled)));
         });
     }
@@ -4304,7 +4333,7 @@ mod tests {
             let rec = RecordingSender::new();
             let emit = |_: &SendProgress| {};
 
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings)).await;
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings)).await;
 
             assert!(matches!(r, Err(AppError::EventGone)));
             assert!(rec.sent().is_empty());
@@ -4375,7 +4404,7 @@ mod tests {
                 to
             };
 
-            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+            send_invitation_core(&pool, &emit, 1, None, Some(&sender), Some(&settings))
                 .await
                 .expect("running send finishes");
             assert_eq!(recipients("REQUEST"), both);
@@ -4522,7 +4551,7 @@ mod tests {
             let emit = |_: &SendProgress| {};
             let both = vec!["anna@band.de".to_string(), "bert@band.de".to_string()];
 
-            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+            send_invitation_core(&pool, &emit, 1, None, Some(&sender), Some(&settings))
                 .await
                 .expect("running send finishes");
             assert_eq!(d21_recipients(&sender.rec.sent()), both);
@@ -4534,7 +4563,7 @@ mod tests {
             assert_eq!(saved, (Some("Halle 7".to_string()), 2));
 
             assert_eq!(d21_updated_ids(&pool).await, vec![1]);
-            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+            send_invitation_core(&pool, &emit, 1, None, Some(&sender), Some(&settings))
                 .await
                 .expect("update send");
             assert_eq!(
@@ -4551,7 +4580,7 @@ mod tests {
 
             // Third run: nothing is owed and nothing goes out.
             assert!(d21_updated_ids(&pool).await.is_empty());
-            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+            send_invitation_core(&pool, &emit, 1, None, Some(&sender), Some(&settings))
                 .await
                 .expect("third send");
             assert_eq!(sender.rec.sent().len(), 4);
@@ -4570,7 +4599,7 @@ mod tests {
             let emit = |_: &SendProgress| {};
             let both = vec!["anna@band.de".to_string(), "bert@band.de".to_string()];
 
-            send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
+            send_invitation_core(&pool, &emit, 1, None, Some(&sender), Some(&settings))
                 .await
                 .expect("running send finishes");
             assert_eq!(d21_recipients(&sender.rec.sent()), both);
@@ -4586,9 +4615,10 @@ mod tests {
             assert_eq!(send_log_rows(&pool, 1).await, rows);
 
             assert!(d21_updated_ids(&pool).await.is_empty());
-            let second = send_invitation_core(&pool, &emit, 1, Some(&sender), Some(&settings))
-                .await
-                .expect("second send");
+            let second =
+                send_invitation_core(&pool, &emit, 1, None, Some(&sender), Some(&settings))
+                    .await
+                    .expect("second send");
             assert_eq!((second.succeeded, second.failed, second.skipped), (0, 0, 2));
             assert_eq!(sender.rec.sent().len(), 2);
             assert_eq!(send_log_rows(&pool, 1).await, rows);
@@ -4607,7 +4637,7 @@ mod tests {
             let rec = RecordingSender::new();
             let emit = |_: &SendProgress| {};
 
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
                 .await
                 .expect("core runs");
 
@@ -4631,7 +4661,7 @@ mod tests {
             let rec = RecordingSender::failing(&["bert@band.de"]);
             let emit = |_: &SendProgress| {};
 
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
                 .await
                 .expect("per-recipient failures are Ok(SendResult)");
 
@@ -4647,6 +4677,150 @@ mod tests {
                 ]
             );
         });
+    }
+
+    /// `invitation_fixture` mit dem Termin auf `sequence` 3.
+    async fn invitation_fixture_at_seq_3(pool: &sqlx::SqlitePool) {
+        invitation_fixture(pool).await;
+        sqlx::query("UPDATE events SET sequence = 3 WHERE id = 1")
+            .execute(pool)
+            .await
+            .expect("sequence");
+    }
+
+    /// D-39: Weicht die gezeigte `sequence` ab, geht nichts nach außen. Der
+    /// Lauf ohne geteilten Transport belegt, dass vor dem ersten SMTP-Kontakt
+    /// geprüft wird: der Verbindungstest gegen den unerreichbaren Server käme
+    /// sonst als Fehler zurück.
+    #[test]
+    fn send_invitation_stale_sequence_sends_nothing() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture_at_seq_3(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
+            let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
+
+            for mailer in [Some(&rec as &dyn MailSender), None] {
+                let r = send_invitation_core(&pool, &emit, 1, Some(2), mailer, Some(&settings))
+                    .await
+                    .expect("veralteter Stand ist kein Fehler");
+
+                assert!(r.stale);
+                assert_eq!((r.succeeded, r.failed, r.skipped), (0, 0, 0));
+                assert!(r.errors.is_empty(), "{:?}", r.errors);
+            }
+
+            assert!(rec.sent().is_empty());
+            assert!(emitted.lock().unwrap().is_empty());
+            assert!(send_log_rows(&pool, 1).await.is_empty());
+        });
+    }
+
+    #[test]
+    fn send_invitation_matching_sequence_sends() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture_at_seq_3(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, Some(3), Some(&rec), Some(&settings))
+                .await
+                .expect("passender Stand");
+
+            assert!(!r.stale);
+            assert_eq!((r.succeeded, r.failed, r.skipped), (2, 0, 0));
+            assert_eq!(rec.sent().len(), 2);
+        });
+    }
+
+    /// D-40: Voll-Sync und Sammel-Weiterleiten schicken keine Erwartung mit.
+    #[test]
+    fn send_invitation_without_expectation_sends() {
+        block_on(async {
+            let pool = mem_pool().await;
+            invitation_fixture_at_seq_3(&pool).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
+                .await
+                .expect("ohne Erwartung");
+
+            assert!(!r.stale);
+            assert_eq!((r.succeeded, r.failed, r.skipped), (2, 0, 0));
+            assert_eq!(rec.sent().len(), 2);
+        });
+    }
+
+    #[test]
+    fn send_invitation_cancelled_beats_stale() {
+        block_on(async {
+            let pool = mem_pool().await;
+            insert_event(&pool, 1, "CANCELLED", 3).await;
+            let settings = unreachable_smtp_settings();
+            let rec = RecordingSender::new();
+            let emit = |_: &SendProgress| {};
+
+            let r =
+                send_invitation_core(&pool, &emit, 1, Some(2), Some(&rec), Some(&settings)).await;
+
+            assert!(matches!(r, Err(AppError::EventCancelled)), "{r:?}");
+            assert!(rec.sent().is_empty());
+        });
+    }
+
+    #[test]
+    fn send_result_serializes_stale() {
+        let result = SendResult {
+            succeeded: 0,
+            failed: 0,
+            errors: Vec::new(),
+            skipped: 0,
+            stale: true,
+        };
+        let json = serde_json::to_value(&result).expect("serialize");
+        assert_eq!(json["stale"], serde_json::Value::Bool(true));
+
+        let old: SendResult =
+            serde_json::from_str(r#"{"succeeded":1,"failed":0,"errors":[]}"#).expect("altes JSON");
+        assert!(!old.stale);
+    }
+
+    /// D-39: Das Frontend schickt `expectedSequence`. Heißt der Parameter hier
+    /// anders oder reicht eine Hülle ihn nicht weiter, liest der Kern `None`
+    /// und prüft still nichts.
+    #[test]
+    fn send_event_invitation_names_expected_sequence() {
+        let src = include_str!("mail.rs").replace("\r\n", "\n");
+        let compact = |s: &str| s.split_whitespace().collect::<String>();
+        for (entry, call) in [
+            (
+                "pub async fn send_event_invitation(",
+                "send_invitation_inner(&state.db,&app,event_id,expected_sequence,",
+            ),
+            (
+                "pub(crate) async fn send_invitation_inner(",
+                "send_invitation_core(db,&emit,event_id,expected_sequence,",
+            ),
+        ] {
+            let start = src.find(entry).expect("function present");
+            let function = &src[start..];
+            let function = &function[..function.find("\n}\n").expect("end of function")];
+            let (signature, body) = function.split_once("{\n").expect("body");
+            assert!(
+                compact(signature).contains("event_id:i64,expected_sequence:Option<i64>,"),
+                "{entry}: Parameter direkt hinter event_id"
+            );
+            assert!(
+                compact(body).contains(call),
+                "{entry}: expected_sequence muss weitergereicht werden"
+            );
+        }
     }
 
     /// Cancelled all-day event 1 (seq 3); Anna and Bert got a REQUEST at seq 2.
@@ -4868,7 +5042,7 @@ mod tests {
             let rec = RecordingSender::new();
             let emit = |_: &SendProgress| {};
 
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
                 .await
                 .expect("core runs");
 
@@ -4909,7 +5083,7 @@ mod tests {
                 let rec = RecordingSender::new();
                 let emit = |_: &SendProgress| {};
 
-                let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+                let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
                     .await
                     .expect("core runs");
 
@@ -5018,7 +5192,7 @@ mod tests {
             let rec = RecordingSender::new();
             let emit = |_: &SendProgress| {};
 
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
                 .await
                 .expect("core runs");
 
@@ -5074,7 +5248,7 @@ mod tests {
     ) -> (SendResult, Vec<Recorded>) {
         let settings = unreachable_smtp_settings();
         let emit = |_: &SendProgress| {};
-        let r = send_invitation_core(pool, &emit, 1, Some(sender), Some(&settings))
+        let r = send_invitation_core(pool, &emit, 1, None, Some(sender), Some(&settings))
             .await
             .expect("invitation core runs");
         (r, sender.sent())
@@ -5182,7 +5356,7 @@ mod tests {
             let rec = RecordingSender::new();
             let emitted = std::sync::Mutex::new(Vec::<SendProgress>::new());
             let emit = |p: &SendProgress| emitted.lock().unwrap().push(p.clone());
-            let r = send_invitation_core(&pool, &emit, 1, Some(&rec), Some(&settings))
+            let r = send_invitation_core(&pool, &emit, 1, None, Some(&rec), Some(&settings))
                 .await
                 .expect("invitation core runs");
 
@@ -5975,9 +6149,16 @@ mod tests {
 
             let hanging = SmtpFake::start(Mode::SilentAfterData);
             let settings = fake_smtp_settings(&hanging);
-            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
-                .await
-                .expect("Ergebnis je Empfänger");
+            let r = within(send_invitation_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect("Ergebnis je Empfänger");
             let elapsed = hanging.first_connection().expect("connected").elapsed();
 
             assert_eq!((r.succeeded, r.failed), (0, 3), "{:?}", r.errors);
@@ -6000,9 +6181,16 @@ mod tests {
 
             let healthy = SmtpFake::start(Mode::Normal);
             let settings = fake_smtp_settings(&healthy);
-            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
-                .await
-                .expect("Wiederholung");
+            let r = within(send_invitation_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect("Wiederholung");
 
             assert_eq!((r.succeeded, r.failed), (3, 0), "{:?}", r.errors);
             let messages = healthy.messages();
@@ -6026,10 +6214,17 @@ mod tests {
 
             let silent = SmtpFake::start(Mode::SilentAfterConnect);
             let settings = fake_smtp_settings(&silent);
-            let err = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
-                .await
-                .expect_err("Verbindungstest muss scheitern")
-                .to_string();
+            let err = within(send_invitation_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect_err("Verbindungstest muss scheitern")
+            .to_string();
             let elapsed = silent.first_connection().expect("connected").elapsed();
 
             assert!(err.contains("nicht innerhalb von 5 Sekunden"), "{err}");
@@ -6040,9 +6235,16 @@ mod tests {
 
             let healthy = SmtpFake::start(Mode::Normal);
             let settings = fake_smtp_settings(&healthy);
-            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
-                .await
-                .expect("Sperre ist frei");
+            let r = within(send_invitation_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect("Sperre ist frei");
             assert_eq!((r.succeeded, r.failed), (2, 0), "{:?}", r.errors);
         });
     }
@@ -6181,6 +6383,7 @@ mod tests {
                     &pool,
                     &emit,
                     event_id,
+                    None,
                     Some(&mailer),
                     Some(&settings),
                 ))
@@ -6232,6 +6435,7 @@ mod tests {
             &pool,
             &emit,
             1,
+            None,
             Some(&mailer),
             Some(&settings),
         ))
@@ -6362,6 +6566,7 @@ mod tests {
                     &pool,
                     &emit,
                     event_id,
+                    None,
                     Some(&mailer),
                     Some(&settings),
                 ))
@@ -6412,9 +6617,16 @@ mod tests {
             let server = SmtpFake::start(Mode::Reject("bert@band.de".to_string()));
             let settings = fake_smtp_settings(&server);
 
-            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
-                .await
-                .expect("Ergebnis je Empfänger");
+            let r = within(send_invitation_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect("Ergebnis je Empfänger");
 
             assert_eq!((r.succeeded, r.failed), (2, 1), "{:?}", r.errors);
             let rows = send_log_errors(&pool, 1).await;
@@ -6438,10 +6650,17 @@ mod tests {
             let server = SmtpFake::start(Mode::RejectNoop);
             let settings = fake_smtp_settings(&server);
 
-            let err = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
-                .await
-                .expect_err("Gate")
-                .to_string();
+            let err = within(send_invitation_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect_err("Gate")
+            .to_string();
 
             assert!(err.contains("nicht bestätigt"), "{err}");
             assert!(send_log_errors(&pool, 1).await.is_empty());
@@ -6559,6 +6778,7 @@ mod tests {
             &emit,
             4711,
             None,
+            None,
             Some(&settings),
         ))
         .await
@@ -6585,6 +6805,7 @@ mod tests {
             &pool,
             &emit,
             4711,
+            None,
             None,
             Some(&settings),
         ))
@@ -6623,9 +6844,16 @@ mod tests {
 
         // 5. Kein Server erreichbar: Einladung und Absage scheitern am Test.
         let dead = unreachable_smtp_settings();
-        within(send_invitation_core(&pool, &emit, 4712, None, Some(&dead)))
-            .await
-            .expect_err("Einladung ohne Server");
+        within(send_invitation_core(
+            &pool,
+            &emit,
+            4712,
+            None,
+            None,
+            Some(&dead),
+        ))
+        .await
+        .expect_err("Einladung ohne Server");
         within(send_cancel_core(
             &pool,
             &emit,
@@ -6709,6 +6937,7 @@ mod tests {
             pool,
             &emit,
             1,
+            None,
             Some(&mailer),
             Some(&settings),
         ))
@@ -6847,9 +7076,16 @@ mod tests {
             let healthy = SmtpFake::start(Mode::Normal);
             let settings = fake_smtp_settings(&healthy);
             let emit = |_: &SendProgress| {};
-            let r = within(send_invitation_core(&pool, &emit, 1, None, Some(&settings)))
-                .await
-                .expect("Update");
+            let r = within(send_invitation_core(
+                &pool,
+                &emit,
+                1,
+                None,
+                None,
+                Some(&settings),
+            ))
+            .await
+            .expect("Update");
 
             assert_eq!((r.succeeded, r.failed), (1, 0), "{:?}", r.errors);
             assert_one_cancel_to_anna(&healthy, &invitation);
@@ -7246,7 +7482,7 @@ mod tests {
         let emit = |_: &SendProgress| {};
         let outcome: Result<()> = match path {
             SendPath::TestMail => send_test_email_inner(pool, "probe@band.de").await.map(drop),
-            SendPath::Invitation => send_invitation_core(pool, &emit, 1, None, None)
+            SendPath::Invitation => send_invitation_core(pool, &emit, 1, None, None, None)
                 .await
                 .map(drop),
             SendPath::Cancel => send_cancel_core(pool, &emit, 1, None, true, None, None)
