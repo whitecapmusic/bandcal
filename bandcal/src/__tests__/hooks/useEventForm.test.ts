@@ -67,6 +67,15 @@ function makeParams(overrides: Partial<UseEventFormParams> = {}): UseEventFormPa
   };
 }
 
+const SOURCE = {
+  title: 'iCloud Gig',
+  startAt: '2026-04-10T20:00:00.000Z',
+  endAt: '2026-04-10T23:00:00.000Z',
+  location: 'Club XYZ',
+  description: null,
+  allDay: 0,
+};
+
 const NEVER_INVITED: EventSendStatus = {
   last_sent_at: null,
   has_pending_update: false,
@@ -84,7 +93,11 @@ describe('useEventForm', () => {
     resetSyncActivityForTests();
     mockUpdateEvent.mockResolvedValue({ kind: 'saved', sequence: 1, skippedMemberIds: [] });
     mockCreateEvent.mockResolvedValue({ id: 99, skippedMemberIds: [] });
-    mockCreateEventFromIcloud.mockResolvedValue(99);
+    mockCreateEventFromIcloud.mockResolvedValue({
+      kind: 'created',
+      id: 99,
+      skippedMemberIds: [],
+    });
     mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);
     mockCancelAndDeleteEvent.mockResolvedValue({
       succeeded: 1,
@@ -357,6 +370,7 @@ describe('useEventForm', () => {
         location: 'Club XYZ',
         description: 'Support act',
         icloudEventId: 42,
+        source: SOURCE,
       };
 
       // Act
@@ -382,6 +396,7 @@ describe('useEventForm', () => {
         location: 'Club XYZ',
         description: 'Support act',
         icloudEventId: 42,
+        source: SOURCE,
       };
 
       it('forward with start == end creates the event from the iCloud source', async () => {
@@ -459,6 +474,7 @@ describe('useEventForm', () => {
       location: 'Club XYZ',
       description: 'Support act',
       icloudEventId: 42,
+      source: SOURCE,
     };
 
     async function saveForward(params: UseEventFormParams) {
@@ -477,7 +493,7 @@ describe('useEventForm', () => {
       return rendered;
     }
 
-    // D-38: Das Weiterleiten meldet keine Übersprungenen, der Hinweis davor darf nicht kleben.
+    // D-38: Der Hinweis des vorigen Speicherns darf beim Weiterleiten nicht kleben.
     it('neuer Termin mit gelöschtem Teilnehmer: Hinweis, beim nächsten Formular nicht mehr', async () => {
       mockCreateEvent.mockResolvedValue({ id: 99, skippedMemberIds: [2] });
       const initialDate = new Date(2026, 5, 20);
@@ -543,9 +559,64 @@ describe('useEventForm', () => {
         false,
         'Probe',
         [3, 4],
+        SOURCE,
       );
       expect(mockCreateEvent).not.toHaveBeenCalled();
       expect(params.onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    it('nennt beim Weiterleiten übersprungene Teilnehmer', async () => {
+      mockCreateEventFromIcloud.mockResolvedValue({
+        kind: 'created',
+        id: 99,
+        skippedMemberIds: [4],
+      });
+      const params = makeParams({ prefill });
+
+      await saveForward(params);
+
+      expect(mockToastWarning.mock.calls).toEqual([
+        [
+          'Termin gespeichert',
+          {
+            description: '1 Teilnehmer gibt es nicht mehr und wurde nicht übernommen.',
+            duration: Infinity,
+          },
+        ],
+      ]);
+      expect(params.onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    // D-25: kein Erfolg, das Fenster bleibt mit der Eingabe offen.
+    it('geänderte Quelle: Fehler im offenen Fenster, keine Erfolgsmeldung', async () => {
+      mockCreateEventFromIcloud.mockResolvedValue({
+        kind: 'sourceChanged',
+        current: { ...SOURCE, title: 'Neu' },
+      });
+      const params = makeParams({ prefill });
+
+      const { result } = await saveForward(params);
+
+      expect(result.current.saveError).toBe(
+        'Der iCloud-Termin wurde inzwischen geändert. Es wurde nichts angelegt. Schließe das Fenster und leite ihn erneut weiter.',
+      );
+      expect(params.onSaved).not.toHaveBeenCalled();
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockToastSuccess).not.toHaveBeenCalled();
+    });
+
+    it('verschwundene Quelle: Fehler, Fenster offen, die Liste lädt neu', async () => {
+      mockCreateEventFromIcloud.mockResolvedValue({ kind: 'sourceGone' });
+      const params = makeParams({ prefill });
+
+      const { result } = await saveForward(params);
+
+      expect(result.current.saveError).toBe(
+        'Den iCloud-Termin gibt es nicht mehr. Es wurde nichts angelegt.',
+      );
+      expect(params.onSaved).toHaveBeenCalledTimes(1);
+      expect(params.onOpenChange).not.toHaveBeenCalled();
+      expect(mockToastSuccess).not.toHaveBeenCalled();
     });
 
     it('ohne Vorbelegung bleibt es bei createEvent', async () => {
@@ -604,6 +675,7 @@ describe('useEventForm', () => {
       location: 'Club XYZ',
       description: 'Support act',
       icloudEventId: 42,
+      source: SOURCE,
     };
     const PENDING_TEXT = 'Teilnehmer werden noch geladen, bitte gleich noch einmal speichern';
 
@@ -704,7 +776,8 @@ describe('useEventForm', () => {
 
           const create = p ? mockCreateEventFromIcloud : mockCreateEvent;
           expect(create).toHaveBeenCalledTimes(1);
-          expect(create.mock.calls[0]?.slice(-1)[0]).toEqual(outcome === 'Erfolg' ? [1, 2, 3] : []);
+          // `recipientIds` ist bei beiden Commands das zehnte Argument.
+          expect(create.mock.calls[0]?.[9]).toEqual(outcome === 'Erfolg' ? [1, 2, 3] : []);
         });
       }
     }

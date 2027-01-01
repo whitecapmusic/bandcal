@@ -559,6 +559,30 @@ export interface ICloudEvent {
   forwardedEventId: number | null;
 }
 
+/** D-25: was iCloud zeigte, roh. Das Backend vergleicht es vor dem Anlegen Feld für Feld. */
+export type ICloudSource = Pick<
+  ICloudEvent,
+  'title' | 'startAt' | 'endAt' | 'location' | 'description' | 'allDay'
+>;
+
+/** Reine Auswahl ohne Umwandlung: `null` bleibt `null`, `allDay` bleibt 0 oder 1. */
+export function toIcloudSource({
+  title,
+  startAt,
+  endAt,
+  location,
+  description,
+  allDay,
+}: ICloudEvent): ICloudSource {
+  return { title, startAt, endAt, location, description, allDay };
+}
+
+/** Gegenstück zu `CreateFromIcloudOutcome` in `commands/caldav.rs`. */
+export type CreateFromIcloudOutcome =
+  | { kind: 'created'; id: number; skippedMemberIds: number[] }
+  | { kind: 'sourceChanged'; current: ICloudSource }
+  | { kind: 'sourceGone' };
+
 export interface CalendarInfo {
   href: string;
   displayName: string;
@@ -923,7 +947,8 @@ export const api = {
     invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
   disconnectCaldav: (): Promise<BlockerCleanupResult> => invoke('disconnect_caldav'),
   listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),
-  /** D-23: legt den Termin an (Status Option) und verknüpft ihn in einem Schritt. */
+  /** D-23: legt den Termin an (Status Option) und verknüpft ihn in einem Schritt.
+   *  Weicht die Quelle von `expectedSource` ab, wird nichts angelegt (D-25). */
   createEventFromIcloud: (
     icloudEventId: number,
     title: string,
@@ -935,7 +960,8 @@ export const api = {
     allDay: boolean,
     eventType: string,
     recipientIds: number[],
-  ): Promise<number> =>
+    expectedSource: ICloudSource,
+  ): Promise<CreateFromIcloudOutcome> =>
     invoke('create_event_from_icloud', {
       icloudEventId,
       title,
@@ -947,6 +973,7 @@ export const api = {
       allDay,
       eventType,
       recipientIds,
+      expectedSource,
     }),
   checkIcloudChanges: (): Promise<ICloudChangeInfo[]> => invoke('check_icloud_changes'),
   pushBlockersToCaldav: (): Promise<PushCaldavResult> => invoke('push_blockers_to_caldav'),

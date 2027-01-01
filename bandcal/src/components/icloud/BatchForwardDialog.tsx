@@ -11,6 +11,7 @@ import {
   type EventType,
   type ConflictInfo,
   EVENT_TYPE_LABELS,
+  toIcloudSource,
 } from '@/lib/api';
 import { RecipientPicker } from '@/components/events/RecipientPicker';
 import { useConflicts } from '@/hooks/useConflicts';
@@ -155,6 +156,10 @@ export function BatchForwardDialog({
     let failed = 0;
     let failedMails = 0;
     const errors: string[] = [];
+    // D-28: nicht weitergeleitet, weil iCloud inzwischen etwas anderes zeigt.
+    const changed: string[] = [];
+    const gone: string[] = [];
+    const skippedIds = new Set<number>();
     // Derselbe Grund (etwa ein nicht bestätigter Server) steht nur einmal in der Meldung.
     const sendFailures = new Map<string, string[]>();
 
@@ -165,7 +170,7 @@ export function BatchForwardDialog({
 
       try {
         // [D-23] Anlegen und Verknuepfen in einer Transaktion (Status Option).
-        const newEventId = await api.createEventFromIcloud(
+        const outcome = await api.createEventFromIcloud(
           ev.id,
           ev.title,
           ev.startAt,
@@ -176,29 +181,42 @@ export function BatchForwardDialog({
           ev.allDay === 1,
           row.eventType,
           recipientIds,
+          toIcloudSource(ev),
         );
 
-        // Send invitation if checkbox is checked. A send failure does not undo
-        // the (already committed) forward, so it is recorded as an error detail
-        // without incrementing `failed`.
-        if (sendImmediately) {
-          try {
-            // D-23: gescheiterte Empfänger stehen im Ergebnis, nicht in einer Ausnahme.
-            const result = await api.sendEventInvitation(newEventId);
-            if (result.failed > 0) {
-              failedMails += result.failed;
-              // Ein Eintrag je Termin: das Backend stellt möglicherweise angekommene
-              // Mails nach vorn, so bleibt der Hinweis bei jedem Termin sichtbar.
-              errors.push(`Versand für "${ev.title}": ${sendErrorText(result.errors)}`);
-            }
-          } catch (err) {
-            // M-7: surface the concrete reason instead of a generic message.
-            const reason = typeof err === 'string' ? err : 'Fehler';
-            sendFailures.set(reason, [...(sendFailures.get(reason) ?? []), `"${ev.title}"`]);
-          }
-        }
+        switch (outcome.kind) {
+          case 'sourceChanged':
+            changed.push(`"${ev.title}"`);
+            break;
+          case 'sourceGone':
+            gone.push(`"${ev.title}"`);
+            break;
+          case 'created':
+            for (const id of outcome.skippedMemberIds) skippedIds.add(id);
 
-        succeeded++;
+            // Send invitation if checkbox is checked. A send failure does not undo
+            // the (already committed) forward, so it is recorded as an error detail
+            // without incrementing `failed`.
+            if (sendImmediately) {
+              try {
+                // D-23: gescheiterte Empfänger stehen im Ergebnis, nicht in einer Ausnahme.
+                const result = await api.sendEventInvitation(outcome.id);
+                if (result.failed > 0) {
+                  failedMails += result.failed;
+                  // Ein Eintrag je Termin: das Backend stellt möglicherweise angekommene
+                  // Mails nach vorn, so bleibt der Hinweis bei jedem Termin sichtbar.
+                  errors.push(`Versand für "${ev.title}": ${sendErrorText(result.errors)}`);
+                }
+              } catch (err) {
+                // M-7: surface the concrete reason instead of a generic message.
+                const reason = typeof err === 'string' ? err : 'Fehler';
+                sendFailures.set(reason, [...(sendFailures.get(reason) ?? []), `"${ev.title}"`]);
+              }
+            }
+
+            succeeded++;
+            break;
+        }
       } catch (err) {
         failed++;
         errors.push(`"${ev.title}": ${typeof err === 'string' ? err : 'Fehler'}`);
@@ -208,8 +226,18 @@ export function BatchForwardDialog({
     }
 
     setForwarding(false);
+    if (changed.length > 0) {
+      errors.push(`In iCloud geändert und deshalb nicht weitergeleitet: ${changed.join(', ')}`);
+    }
+    if (gone.length > 0) {
+      errors.push(`In iCloud nicht mehr vorhanden: ${gone.join(', ')}`);
+    }
     for (const [reason, titles] of sendFailures) {
       errors.push(`Versand für ${titles.join(', ')} fehlgeschlagen: ${reason}`);
+    }
+    if (skippedIds.size > 0) {
+      const verb = skippedIds.size === 1 ? 'wurde' : 'wurden';
+      errors.push(`${skippedIds.size} Teilnehmer gibt es nicht mehr und ${verb} nicht übernommen.`);
     }
 
     if (failed === 0 && failedMails === 0 && errors.length === 0) {
@@ -224,17 +252,18 @@ export function BatchForwardDialog({
           ? ''
           : `, ${failedMails === 1 ? '1 E-Mail' : `${failedMails} E-Mails`} fehlgeschlagen`;
       const detail = errors.length > 0 ? ` — ${errors.join('; ')}` : '';
-      toast.warning(
-        `${succeeded} von ${succeeded + failed} Termine weitergeleitet${mails}${detail}`,
-        { duration: Infinity },
-      );
+      toast.warning(`${succeeded} von ${events.length} Termine weitergeleitet${mails}${detail}`, {
+        duration: Infinity,
+      });
     } else {
       toast.error(`Weiterleitung fehlgeschlagen: ${errors.join('; ')}`, {
         duration: Infinity,
       });
     }
 
-    if (succeeded > 0) {
+    // Auch ohne Erfolg: die Termine des Dialogs sind überholt, ein zweiter Versuch scheiterte
+    // wieder. `onForwarded` schließt ihn und lädt die Importliste neu.
+    if (succeeded > 0 || changed.length > 0 || gone.length > 0) {
       onForwarded();
     }
   }
