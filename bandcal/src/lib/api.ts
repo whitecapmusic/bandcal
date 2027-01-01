@@ -400,6 +400,8 @@ export interface SendResult {
   failed: number;
   /** MAIL-06: Empfänger, die den aktuellen Stand schon hatten (serde default 0). */
   skipped: number;
+  /** D-39: true heißt, nichts ging raus: Der Termin hat sich seit der Anzeige geändert. */
+  stale?: boolean;
   errors: string[];
 }
 
@@ -799,8 +801,10 @@ export const api = {
     invoke('get_event_send_status', { eventId }),
   getSendStatusesBatch: (eventIds: number[]): Promise<Record<number, EventSendStatus>> =>
     invoke('get_send_statuses_batch', { eventIds }),
-  sendEventInvitation: (eventId: number): Promise<SendResult> =>
-    invoke('send_event_invitation', { eventId }),
+  // D-39: `expectedSequence` ist der Stand, den der Nutzer gesehen hat. Ohne ihn (`null`) prüft
+  // das Backend nichts (D-40).
+  sendEventInvitation: (eventId: number, expectedSequence?: number): Promise<SendResult> =>
+    invoke('send_event_invitation', { eventId, expectedSequence: expectedSequence ?? null }),
   sendEventCancel: (eventId: number, cancelReason?: string): Promise<SendResult> =>
     invoke('send_event_cancel', { eventId, cancelReason: cancelReason ?? null }),
 
