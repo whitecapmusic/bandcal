@@ -12,7 +12,7 @@ import { keepOpenForToast } from '@/lib/toastOutside';
 import { useKeepFocusWhileBusy } from '@/hooks/useKeepFocusWhileBusy';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { cn } from '@/lib/utils';
-import { useEventForm, type UseEventFormParams } from '@/hooks/useEventForm';
+import { useEventForm, CANCELLED_DELETE_TEXT, type UseEventFormParams } from '@/hooks/useEventForm';
 
 export { type EventPrefill } from '@/hooks/useEventForm';
 
@@ -326,11 +326,13 @@ export function EventModal(props: EventModalProps) {
                   <button
                     type="button"
                     onClick={() => form.setDeleteConfirmOpen(true)}
-                    disabled={form.saving || form.event?.status === 'CANCELLED'}
+                    disabled={form.saving || form.cancelledDeleteBlock !== null}
                     title={
-                      form.event?.status === 'CANCELLED'
-                        ? 'Abgesagte Termine bleiben als Nachweis erhalten und können nicht gelöscht werden'
-                        : undefined
+                      form.cancelledDeleteBlock === 'invited'
+                        ? CANCELLED_DELETE_TEXT
+                        : form.cancelledDeleteBlock === 'unknown'
+                          ? 'Der Versandstand ist nicht bekannt. Schließe den Termin und öffne ihn erneut.'
+                          : undefined
                     }
                     className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                   >
