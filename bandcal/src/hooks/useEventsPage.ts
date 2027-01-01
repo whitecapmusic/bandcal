@@ -600,6 +600,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
       endAt: icloudEvent.endAt,
       location: icloudEvent.location ?? '',
       description: icloudEvent.description ?? '',
+      allDay: icloudEvent.allDay === 1,
       icloudEventId: icloudEvent.id,
       source: toIcloudSource(icloudEvent),
     });

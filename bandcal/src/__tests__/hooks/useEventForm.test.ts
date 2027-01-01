@@ -369,6 +369,7 @@ describe('useEventForm', () => {
         endAt: '2026-04-10T23:00:00.000Z',
         location: 'Club XYZ',
         description: 'Support act',
+        allDay: false,
         icloudEventId: 42,
         source: SOURCE,
       };
@@ -395,6 +396,7 @@ describe('useEventForm', () => {
         endAt: '2026-04-10T20:00:00.000Z',
         location: 'Club XYZ',
         description: 'Support act',
+        allDay: false,
         icloudEventId: 42,
         source: SOURCE,
       };
@@ -473,6 +475,7 @@ describe('useEventForm', () => {
       endAt: '2026-04-10T23:00:00.000Z',
       location: 'Club XYZ',
       description: 'Support act',
+      allDay: false,
       icloudEventId: 42,
       source: SOURCE,
     };
@@ -674,6 +677,7 @@ describe('useEventForm', () => {
       endAt: '2026-04-10T23:00:00.000Z',
       location: 'Club XYZ',
       description: 'Support act',
+      allDay: false,
       icloudEventId: 42,
       source: SOURCE,
     };

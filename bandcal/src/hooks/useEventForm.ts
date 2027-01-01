@@ -29,6 +29,8 @@ export interface EventPrefill {
   endAt: string;
   location: string;
   description: string;
+  /** D-30: ganztägige iCloud-Termine bleiben es; ihr Ende ist schon inklusiv (23:59:59). */
+  allDay: boolean;
   icloudEventId: number;
   /** D-25: der Quellstand beim Öffnen, unbearbeitet. */
   source: ICloudSource;
@@ -688,7 +690,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
               location: prefill.location,
               description: prefill.description,
               managerNotes: '',
-              allDay: false,
+              allDay: prefill.allDay,
             },
             null,
           );
