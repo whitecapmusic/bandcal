@@ -45,8 +45,9 @@ export function keepOpenForToast(e: Event): void {
  * Die Falle hört am `document`. Am `body` angehalten, erreichen die Ereignisse React und damit
  * sonner trotzdem.
  *
- * Nach einem Knopfdruck in der Meldung geht der Fokus dorthin zurück, wo er vorher war. sonner
- * tut das nur, wenn keine weitere Meldung mehr steht. Gibt die Funktion zum Abmelden zurück.
+ * Nach einem Klick in die Meldung, auch auf ihren Text, geht der Fokus dorthin zurück, wo er
+ * vorher war. sonner tut das nur, wenn keine weitere Meldung mehr steht. Gibt die Funktion zum
+ * Abmelden zurück.
  */
 export function exemptToastsFromFocusTrap(): () => void {
   const inToaster = (node: EventTarget | null) =>
@@ -62,9 +63,10 @@ export function exemptToastsFromFocusTrap(): () => void {
   };
   // Läuft nach der Aktion selbst: Hat sie den Fokus schon versetzt, bleibt er dort.
   const onClick = (e: MouseEvent) => {
-    const onButton = e.target instanceof Element && e.target.closest('button') !== null;
-    if (!onButton || !inToaster(e.target) || !inToaster(document.activeElement)) return;
-    if (origin instanceof HTMLElement) origin.focus({ preventScroll: true });
+    if (!inToaster(e.target) || !inToaster(document.activeElement)) return;
+    // Wer Meldungstext zum Kopieren markiert, verlöre die Markierung an das Feld.
+    if (window.getSelection()?.toString()) return;
+    if (origin instanceof HTMLElement && origin.isConnected) origin.focus({ preventScroll: true });
   };
   document.body.addEventListener('focusin', onFocusIn);
   document.body.addEventListener('focusout', onFocusOut);

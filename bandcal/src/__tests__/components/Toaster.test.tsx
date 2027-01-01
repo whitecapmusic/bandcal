@@ -58,3 +58,71 @@ it('Alt+T erreicht „Rückgängig“ über einem modalen Dialog, Eingabe und Fo
   expect(input).toHaveValue('Getippt');
   expect(onOpenChange).not.toHaveBeenCalled();
 });
+
+function ModalWithToaster({ field = true }: { field?: boolean }) {
+  return (
+    <>
+      <Dialog.Root open>
+        <Dialog.Portal>
+          <Dialog.Content aria-describedby={undefined} onInteractOutside={keepOpenForToast}>
+            <Dialog.Title>Termin bearbeiten</Dialog.Title>
+            {field && <input aria-label="Titel" defaultValue="" />}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+      <Toaster />
+    </>
+  );
+}
+
+it('ein Mausklick auf den Meldungstext gibt den Fokus in den Dialog zurück', async () => {
+  // jsdom kennt kein Pointer-Capture, sonner ruft es beim Drücken auf.
+  Object.assign(Element.prototype, { setPointerCapture: () => undefined });
+  const user = userEvent.setup();
+  render(<ModalWithToaster />);
+  const input = screen.getByLabelText<HTMLInputElement>('Titel');
+  await user.type(input, 'Getippt');
+  // Wie die „Rückgängig“-Meldungen: über dem Dialog anklickbar.
+  act(() => void toast('Termin gelöscht', { style: { pointerEvents: 'auto' } }));
+
+  await user.click(await screen.findByText('Termin gelöscht'));
+
+  expect(input).toHaveFocus();
+});
+
+it('lässt markierten Meldungstext markiert', async () => {
+  render(<ModalWithToaster />);
+  act(() => screen.getByLabelText('Titel').focus());
+  act(() => void toast('Termin gelöscht'));
+  const text = await screen.findByText('Termin gelöscht');
+  const item = text.closest('li')!;
+
+  // Ziehen über den Text: Fokus auf der Meldung, Auswahl steht, dann `click`.
+  act(() => item.focus());
+  window.getSelection()!.selectAllChildren(text);
+  fireEvent.click(text);
+
+  expect(item).toHaveFocus();
+  expect(window.getSelection()!.toString()).toBe('Termin gelöscht');
+  window.getSelection()!.removeAllRanges();
+});
+
+it('springt nicht zu einem inzwischen ausgehängten Ursprung zurück', async () => {
+  const view = render(<ModalWithToaster />);
+  const input = screen.getByLabelText('Titel');
+  act(() => input.focus());
+  act(
+    () =>
+      void toast('Termin gelöscht', {
+        action: { label: 'Rückgängig', onClick: (e) => e.preventDefault() },
+      }),
+  );
+  const button = await screen.findByText('Rückgängig');
+  act(() => button.focus());
+  view.rerender(<ModalWithToaster field={false} />);
+  const focus = vi.spyOn(input, 'focus');
+
+  fireEvent.click(button);
+
+  expect(focus).not.toHaveBeenCalled();
+});
