@@ -19,6 +19,7 @@ const Toaster = ({ ...props }: ToasterProps) => {
       className="toaster group"
       // Undo toasts must stay reachable when several entries are deleted in a row.
       visibleToasts={6}
+      containerAriaLabel="Meldungen"
       toastOptions={{
         duration: 5000,
       }}
