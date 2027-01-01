@@ -107,6 +107,29 @@ describe('Fokus nach gescheitertem Speichern', () => {
   });
 });
 
+describe('Fokus nach „Meinen behalten“', () => {
+  // Öffner der Rückfrage ist der Speicherknopf, beim Schließen ist er wieder gesperrt.
+  it.each(['Speichern', 'Speichern und senden'])(
+    '„%s“, erneut gescheitert: liegt auf dem Titelfeld',
+    async (name) => {
+      save.mockResolvedValueOnce({ kind: 'conflict', sequence: 7, status: 'TENTATIVE' });
+      const user = userEvent.setup();
+      render(dialogs.Termin);
+      await settleFrames();
+      if (name !== 'Speichern') await user.type(screen.getByLabelText(/^Titel/), ' neu');
+      await user.click(screen.getByRole('button', { name }));
+      await user.click(await screen.findByRole('button', { name: 'Meinen behalten' }));
+      await act(() => settleFrames());
+
+      await act(async () => {
+        fail('Datenbank gesperrt');
+        await settleFrames();
+      });
+      expect(screen.getByLabelText(/^Titel/)).toHaveFocus();
+    },
+  );
+});
+
 describe('useKeepFocusWhileBusy', () => {
   function Harness({ active }: { active?: boolean }) {
     const [busy, setBusy] = useState(false);
