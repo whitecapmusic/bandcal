@@ -407,6 +407,63 @@ describe('Sperrtermine: Rückgängig, Randfälle', () => {
     expect(screen.queryByText('Sperrtermin wiederhergestellt')).toBeNull();
   });
 
+  it('names every skipped member and uses the plural', async () => {
+    backend.members.push({ id: 3, name: 'Cleo' });
+    const cleo = row(14, 3, '2026-07-08', 'Unterricht', 'r1');
+    backend.rows = [...SERIE_BEIDE.slice(0, 2), cleo, URLAUB];
+    backend.seriesScope = { thisMemberCount: 1, totalCount: 3, memberCount: 3 };
+    backend.removedOnDelete = [2, 3];
+    backend.restoreResult = { restored: 1, skippedMemberIds: [2, 3] };
+    await renderPage();
+
+    await deleteFromList('Unterricht', SERIES_ALL_MEMBERS);
+    fireEvent.click(await undoButton());
+
+    expect(await screen.findByText('1 von 3 Sperrterminen wiederhergestellt')).toBeInTheDocument();
+    expect(
+      screen.getByText('Übersprungen: Ben, Cleo. Diese Mitglieder gibt es nicht mehr.'),
+    ).toBeInTheDocument();
+  });
+
+  it('calls a member it has no name for a deleted member', async () => {
+    backend.rows = [...SERIE, URLAUB];
+    backend.restoreResult = { restored: 2, skippedMemberIds: [99] };
+    await renderPage();
+
+    await deleteFromList('Unterricht', SERIES_ALL);
+    fireEvent.click(await undoButton());
+
+    expect(
+      await screen.findByText(
+        'Übersprungen: ein gelöschtes Mitglied. Das Mitglied gibt es nicht mehr.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/undefined/)).toBeNull();
+  });
+
+  it('claims no success when every member is gone, but still reloads', async () => {
+    backend.rows = [...SERIE, URLAUB];
+    backend.restoreError = MEMBER_GONE;
+    const success = vi.spyOn(toast, 'success');
+    const warning = vi.spyOn(toast, 'warning');
+    await renderPage();
+
+    await deleteFromList('Unterricht', SERIES_ALL);
+    const undo = await undoButton();
+    await waitFor(() => expect(inList('Unterricht')).toHaveLength(0));
+    const before = backend.lists;
+
+    fireEvent.click(undo);
+
+    expect(await screen.findByText(MEMBER_GONE)).toBeInTheDocument();
+    await waitFor(() => expect(backend.lists).toBeGreaterThan(before));
+    // Nur die Meldung zum Löschen, keine zum Wiederherstellen.
+    expect(success.mock.calls.map(([message]) => message)).toEqual(['3 Sperrtermine gelöscht']);
+    expect(warning).not.toHaveBeenCalled();
+    success.mockRestore();
+    warning.mockRestore();
+  });
+
   it.each([[[]], [null]])('confirms without undo when delete returns %j', async (result) => {
     backend.deleteResult = result;
     await renderPage();
