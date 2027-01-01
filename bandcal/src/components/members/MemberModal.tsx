@@ -61,6 +61,8 @@ export function MemberModal({
 
   // Unsaved changes confirmation dialog
   const [discardOpen, setDiscardOpen] = useState(false);
+  // Schließt der Elternteil, bleibt keine Rückfrage für das nächste Öffnen stehen.
+  if (!open && discardOpen) setDiscardOpen(false);
 
   // Current member feeds (refreshed after feed operations)
   const [currentFeeds, setCurrentFeeds] = useState<MemberFeed[]>(feeds);
@@ -139,6 +141,8 @@ export function MemberModal({
 
   const handleRequestClose = useCallback(
     (open: boolean) => {
+      // Der Ausgang des Speicherns ist noch offen: weder schließen noch fragen.
+      if (!open && saving) return;
       if (!open && dirty) {
         // Show confirmation dialog instead of closing
         setDiscardOpen(true);
@@ -146,7 +150,7 @@ export function MemberModal({
         onOpenChange(open);
       }
     },
-    [dirty, onOpenChange],
+    [dirty, saving, onOpenChange],
   );
 
   function handleDiscard() {
@@ -383,7 +387,9 @@ export function MemberModal({
       </Dialog.Root>
 
       {/* Unsaved changes confirmation */}
-      <DiscardDialog open={discardOpen} onOpenChange={setDiscardOpen} onDiscard={handleDiscard} />
+      {open && (
+        <DiscardDialog open={discardOpen} onOpenChange={setDiscardOpen} onDiscard={handleDiscard} />
+      )}
     </>
   );
 }

@@ -1003,6 +1003,53 @@ describe('useEventForm', () => {
     });
   });
 
+  describe('während des Löschens', () => {
+    /** Termin mit versendeter Einladung, „Absagen und löschen“ bleibt hängen. */
+    async function renderDeletable() {
+      mockGetEventSendStatus.mockResolvedValue({ ...NEVER_INVITED, has_sent_request: true });
+      mockCancelAndDeleteEvent.mockImplementation(() => new Promise(() => undefined));
+      const params = makeParams({ event: mockEvent, eventMemberIds: [1] });
+      const view = renderHook(() => useEventForm(params));
+      await waitFor(() => expect(view.result.current.title).toBe(mockEvent.title));
+      return { ...view, params };
+    }
+
+    async function startDelete(form: () => ReturnType<typeof useEventForm>) {
+      act(() => void form().handleDelete());
+      await waitFor(() => expect(mockCancelAndDeleteEvent).toHaveBeenCalled());
+    }
+
+    it.each(['handleSave', 'handleSaveAndSend', 'handleOpenSend'] as const)(
+      '%s tut nichts',
+      async (handler) => {
+        const { result, params } = await renderDeletable();
+        await startDelete(() => result.current);
+
+        await act(() => result.current[handler]());
+
+        expect(mockUpdateEvent).not.toHaveBeenCalled();
+        expect(result.current.sendDialogOpen).toBe(false);
+        expect(params.onOpenChange).not.toHaveBeenCalled();
+      },
+    );
+
+    it('handleKeepMine lässt den Konflikt stehen und speichert nicht', async () => {
+      mockUpdateEvent.mockResolvedValueOnce({
+        kind: 'conflict',
+        sequence: 7,
+        status: 'TENTATIVE',
+      });
+      const { result } = await renderDeletable();
+      await act(() => result.current.handleSave());
+      await startDelete(() => result.current);
+
+      await act(() => result.current.handleKeepMine());
+
+      expect(mockUpdateEvent).toHaveBeenCalledOnce();
+      expect(result.current.conflict).not.toBeNull();
+    });
+  });
+
   describe('Löschdialog nach Versand aus dem offenen Fenster', () => {
     it('lädt den Versandstand beim Öffnen neu und kündigt Absagen an', async () => {
       mockGetEventSendStatus.mockResolvedValue(NEVER_INVITED);

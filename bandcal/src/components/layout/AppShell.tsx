@@ -78,7 +78,15 @@ function AppShellInner() {
             duration: Infinity,
             action: {
               label: 'Einstellungen öffnen',
-              onClick: () => void navigate('/settings'),
+              // Per Alt+T auch über einem offenen Dialog auslösbar: Navigieren baute ihn
+              // samt Eingaben ab. Mit `preventDefault` lässt sonner die Meldung stehen.
+              onClick: (e) => {
+                if (isAnyDialogOpen()) {
+                  e.preventDefault();
+                  return;
+                }
+                void navigate('/settings');
+              },
             },
           });
           // D-14: Backend-Einmal-Flag quittieren -- ohne Quittung erscheint

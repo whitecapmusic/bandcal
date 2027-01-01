@@ -49,7 +49,9 @@ const DATE_WORD = /^(\d{1,2})\.(\d{1,2})(?=\.\d{0,4}$|$)/;
 
 /**
  * Ein Datumswort gilt auch ohne führende Nullen („1.7.2099“) und beginnt nie
- * mitten in einer Zahl, sonst fände „1.07.“ auch den 11.07.
+ * mitten in einer Zahl, sonst fände „1.07.“ auch den 11.07. Ein zweistelliges
+ * Jahr gilt zusätzlich als 20yy; als Anfang („24.12.20“ auf dem Weg zu
+ * „24.12.2026“) zählt es weiter.
  */
 function contains(text: string, word: string): boolean {
   if (!DATE_WORD.test(word)) return text.includes(word);
@@ -57,8 +59,11 @@ function contains(text: string, word: string): boolean {
     DATE_WORD,
     (_, day: string, month: string) => `${day.padStart(2, '0')}.${month.padStart(2, '0')}`,
   );
+  const fullYear = padded.replace(/^(\d\d\.\d\d\.)(\d\d)$/, '$120$2');
   // Ein Datumswort besteht nur aus Ziffern und Punkten.
-  return [word, padded].some((w) => new RegExp(`(?<!\\d)${w.split('.').join('\\.')}`).test(text));
+  return [word, padded, fullYear].some((w) =>
+    new RegExp(`(?<!\\d)${w.split('.').join('\\.')}`).test(text),
+  );
 }
 
 function readDate(iso: string): Date | null {
