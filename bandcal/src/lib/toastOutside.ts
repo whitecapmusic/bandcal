@@ -64,8 +64,10 @@ export function exemptToastsFromFocusTrap(): () => void {
   // Läuft nach der Aktion selbst: Hat sie den Fokus schon versetzt, bleibt er dort.
   const onClick = (e: MouseEvent) => {
     if (!inToaster(e.target) || !inToaster(document.activeElement)) return;
-    // Wer Meldungstext zum Kopieren markiert, verlöre die Markierung an das Feld.
-    if (window.getSelection()?.toString()) return;
+    // Wer Meldungstext zum Kopieren markiert, verlöre die Markierung an das Feld. Ein Knopfdruck
+    // ist davon ausgenommen: Markiert sein kann auch Text anderswo.
+    const onButton = e.target instanceof Element && e.target.closest('button') !== null;
+    if (!onButton && window.getSelection()?.toString()) return;
     if (origin instanceof HTMLElement && origin.isConnected) origin.focus({ preventScroll: true });
   };
   document.body.addEventListener('focusin', onFocusIn);

@@ -126,3 +126,23 @@ it('springt nicht zu einem inzwischen ausgehängten Ursprung zurück', async () 
 
   expect(focus).not.toHaveBeenCalled();
 });
+
+it('„Rückgängig“ gibt den Fokus auch zurück, wenn anderswo Text markiert ist', async () => {
+  render(<ModalWithToaster />);
+  const input = screen.getByLabelText('Titel');
+  act(() => input.focus());
+  act(
+    () =>
+      void toast('Termin gelöscht', {
+        action: { label: 'Rückgängig', onClick: (e) => e.preventDefault() },
+      }),
+  );
+  const button = await screen.findByText('Rückgängig');
+  act(() => button.focus());
+  window.getSelection()!.selectAllChildren(screen.getByText('Termin bearbeiten'));
+
+  fireEvent.click(button);
+
+  expect(input).toHaveFocus();
+  window.getSelection()!.removeAllRanges();
+});
