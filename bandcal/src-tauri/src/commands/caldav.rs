@@ -57,6 +57,8 @@ pub struct ICloudEventRow {
 pub struct SelectCalendarResponse {
     pub ok: bool,
     pub sync_warning: Option<String>,
+    /// D-31: offene Löschungen, deren Kopie im bisherigen Kalender bleibt.
+    pub remaining_event_copies: usize,
 }
 
 /// Ergebnis des Aufraeumens eigener Blocker-Segmente im bisherigen Kalender
@@ -66,6 +68,16 @@ pub struct SelectCalendarResponse {
 pub struct BlockerCleanupResponse {
     pub removed: usize,
     pub remaining: usize,
+}
+
+/// Ergebnis des Trennens: eigene Sperrtermine (`removed`, `remaining`) und die
+/// offenen Löschungen, deren Kopie in iCloud bleibt (D-31).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisconnectResponse {
+    pub removed: usize,
+    pub remaining: usize,
+    pub remaining_event_copies: usize,
 }
 
 /// Result of a CalDAV sync operation (camelCase for frontend).
@@ -426,9 +438,10 @@ async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Res
         .execute(&mut *conn)
         .await?;
     // D-13 (INT-03): Tombstones gehoeren zum bisherigen Konto/Kalender; ein Retry
-    // wuerde an der geleerten Verbindung scheitern. Ohne Remote-DELETE verwerfen
-    // (D-15), sonst bliebe die Warnung nach einem Neuverbinden stehen. D-37: die
-    // UIDs bleiben als Sperre.
+    // wuerde an der geleerten Verbindung scheitern. Hier verwerfen, sonst bliebe
+    // die Warnung nach einem Neuverbinden stehen: beim Trennen ging der letzte
+    // Versuch schon vorher raus (D-31), beim Kontowechsel geht nichts raus (D-33).
+    // D-37: die UIDs bleiben als Sperre.
     let account = current_account_conn(conn).await?;
     convert_tombstones_to_blocks_conn(conn, &account).await?;
     // CAL-05/D-14: der CTag-Zustand beider Kalender gilt nicht mehr.
@@ -612,8 +625,8 @@ pub(crate) async fn block_detached_source_conn(
     Ok(())
 }
 
-/// D-37: Tombstones, die ohne Remote-Zugriff verworfen werden (Trennen, Konto-
-/// und Kalenderwechsel), werden zu Import-Sperren des bisherigen Kontos --
+/// D-37: Tombstones, die verworfen werden (Trennen, Konto- und Kalenderwechsel),
+/// werden zu Import-Sperren des bisherigen Kontos --
 /// bestaetigte wie unbestaetigte, denn iCloud kann die Quelle noch listen. Danach
 /// ist die Tombstone-Tabelle leer. Der Aufrufer stellt die Transaktion.
 async fn convert_tombstones_to_blocks_conn(
@@ -2637,11 +2650,13 @@ pub(crate) async fn test_caldav_connection_inner(
 /// DB part of `select_caldav_calendar` (everything before the initial sync):
 /// on a real calendar switch detaches the forward links and drops the push_log
 /// rows of the previous event calendar, clears the CTag and persists the selection.
+/// Returns how many open deletions stayed in the old calendar (D-31), 0 without a
+/// switch.
 pub(crate) async fn switch_event_calendar_inner(
     db: &sqlx::SqlitePool,
     calendar_path: &str,
     calendar_name: &str,
-) -> Result<()> {
+) -> Result<usize> {
     // Check if a different calendar was previously connected
     let prev = sqlx::query(
         "SELECT caldav_calendar_path, caldav_connected, caldav_principal_path \
@@ -2656,7 +2671,11 @@ pub(crate) async fn switch_event_calendar_inner(
     // If switching calendars, clear old cache. CAL-09: Forward-Links werden dabei
     // nicht verworfen, sondern abgetrennt (Re-Attach bei gleicher UID im neuen
     // Kalender) -- ein Wechsel sagt kein weitergeleitetes Event ab und erzeugt keine Duplikate.
+    let mut remaining_event_copies = 0;
     if prev_connected == 1 && !prev_path.is_empty() && prev_path != calendar_path {
+        // D-31: als Erstes, solange Einstellungen, Push-Log und Tombstones noch
+        // zum alten Kalender gehoeren.
+        remaining_event_copies = delete_open_event_copies(db).await?;
         let detached = detach_forwards_for_calendar_switch(db).await?;
         log::info!(
             "Kalenderwechsel: {} Forward-Links abgetrennt (CAL-09)",
@@ -2666,8 +2685,9 @@ pub(crate) async fn switch_event_calendar_inner(
         // den ALTEN Kalender. Der initiale Sync darunter wuerde sie sonst gegen den
         // REPORT des neuen Kalenders pruefen und jedes Event, das dort fehlt, als
         // "auf iCloud geloescht" unwiderruflich absagen. Ohne Zeile gilt das Event
-        // als ungepusht: der naechste Push legt es im neuen Kalender an (die Kopien
-        // im alten Kalender bleiben, wie bei purge_stale_event_push_log).
+        // als ungepusht: der naechste Push legt es im neuen Kalender an. Die Kopien
+        // bestehender Termine bleiben im alten Kalender (D-36, wie bei
+        // purge_stale_event_push_log).
         let purged = sqlx::query("DELETE FROM caldav_push_log WHERE item_type = 'event'")
             .execute(db)
             .await?
@@ -2677,10 +2697,10 @@ pub(crate) async fn switch_event_calendar_inner(
             purged
         );
         // D-13 (INT-03): die Tombstones der Quell-Kopien zeigen auf den ALTEN Kalender;
-        // ihr href ist im neuen nicht erreichbar. Ohne Remote-DELETE verwerfen (wie die
-        // push_log-Zeilen oben, D-15) -- sonst wuerde jeder Sync einen DELETE gegen
-        // einen href des falschen Kalenders versuchen und dauerhaft warnen. D-37: die
-        // UIDs bleiben als Sperre, sonst kaemen die Termine bei der Rueckkehr wieder.
+        // ihr href ist im neuen nicht erreichbar. Nach dem letzten Versuch oben
+        // (D-31) verwerfen -- sonst wuerde jeder Sync einen DELETE gegen einen href
+        // des falschen Kalenders versuchen und dauerhaft warnen. D-37: die UIDs
+        // bleiben als Sperre, sonst kaemen die Termine bei der Rueckkehr wieder.
         let account = normalize_principal(&prev.get::<String, _>("caldav_principal_path"));
         let mut tx = db.begin().await?;
         convert_tombstones_to_blocks_conn(&mut tx, &account).await?;
@@ -2698,7 +2718,7 @@ pub(crate) async fn switch_event_calendar_inner(
     .bind(calendar_name)
     .execute(db)
     .await?;
-    Ok(())
+    Ok(remaining_event_copies)
 }
 
 /// Select a CalDAV calendar: clear old cache if switching, persist selection, trigger immediate sync.
@@ -2769,7 +2789,8 @@ pub(crate) async fn select_caldav_calendar_inner(
 ) -> Result<SelectCalendarResponse> {
     ensure_own_calendar_path(db, calendar_path).await?;
     log::info!("Kalender ausgewaehlt");
-    switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
+    let remaining_event_copies =
+        switch_event_calendar_inner(db, calendar_path, calendar_name).await?;
 
     // BE-ERR-01 / D-06/D-07/D-08 (Phase 15): kein "let _ =" mehr.
     // Der initiale Sync ist best-effort; sein Fehler wird nicht-fatal als
@@ -2801,6 +2822,7 @@ pub(crate) async fn select_caldav_calendar_inner(
     Ok(SelectCalendarResponse {
         ok: true,
         sync_warning,
+        remaining_event_copies,
     })
 }
 
@@ -2918,7 +2940,8 @@ const MAX_DELETE_ERRORS_IN_A_ROW: usize = 3;
 ///
 /// - Geloescht wird nur ueber `caldav_push_log`-Zeilen der Typen `blocker` und
 ///   `blocker_segment`, nie nach UID-Muster oder Kalender-Listing (D-11).
-/// - Kopien von Terminen (`event`) bleiben liegen (D-14).
+/// - Kopien von Terminen (`event`) fasst diese Funktion nicht an; offene
+///   Loeschungen uebernimmt [`delete_open_event_copies`] (D-31, D-36).
 /// - Zugangsdaten gehen nur an Adressen unterhalb von `base` (D-12). Zeilen mit
 ///   anderer oder fehlender Adresse zaehlen als verblieben; auf die Fehlerfolge
 ///   wirken sie nicht.
@@ -3049,8 +3072,6 @@ async fn delete_orphaned_event_copies<R: caldav::push::PushRemote>(
 /// Termin-Kopien und die unbestätigten Tombstones (D-32). Liefert, wie viele
 /// übrig bleiben. Lässt sich der Versuch nicht starten, zählt alles als übrig.
 /// `Err` nur bei einem Fehler der lokalen Datenbank.
-// Die Aufrufer (Trennen, Kalenderwechsel) folgen im nächsten Schritt.
-#[allow(dead_code)]
 async fn delete_open_event_copies(db: &sqlx::SqlitePool) -> Result<usize> {
     let orphans: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM caldav_push_log \
@@ -3124,7 +3145,7 @@ fn href_is_below(href: &str, base: &str) -> bool {
 
 /// Disconnect CalDAV: clear all cached data and reset settings.
 #[tauri::command]
-pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<BlockerCleanupResponse> {
+pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<DisconnectResponse> {
     // D-01: kein Trennen mitten in einem Sync.
     let _guard = state
         .try_begin_cancellable()
@@ -3133,14 +3154,15 @@ pub async fn disconnect_caldav(state: State<'_, AppState>) -> Result<BlockerClea
 }
 
 /// Body of `disconnect_caldav` (without the Tauri State wrapper, testable).
-pub(crate) async fn disconnect_caldav_inner(
-    db: &sqlx::SqlitePool,
-) -> Result<BlockerCleanupResponse> {
+pub(crate) async fn disconnect_caldav_inner(db: &sqlx::SqlitePool) -> Result<DisconnectResponse> {
     // SC3 / D-11: zuerst die eigenen Segmente remote loeschen -- danach sind
     // Push-Log und Zugangsdaten leer. Siehe `delete_own_blocker_segments`.
     // Bewusst VOR der Transaktion: dabei laeuft HTTP, und jedes erfolgreiche
     // DELETE schreibt ueber den Pool.
     let cleanup = cleanup_blocker_segments(db).await?;
+    // D-31: ein letzter Versuch fuer offene Loeschungen, aus demselben Grund vor
+    // der Transaktion.
+    let remaining_event_copies = delete_open_event_copies(db).await?;
 
     // D-22: alles Lokale ganz oder gar nicht.
     let mut tx = db.begin().await?;
@@ -3150,7 +3172,11 @@ pub(crate) async fn disconnect_caldav_inner(
     crate::server_trust::clear_caldav();
 
     log::info!("CalDAV getrennt -- Cache und Push-Log geloescht");
-    Ok(cleanup)
+    Ok(DisconnectResponse {
+        removed: cleanup.removed,
+        remaining: cleanup.remaining,
+        remaining_event_copies,
+    })
 }
 
 /// Alle lokalen Schritte des Trennens. Der Aufrufer stellt die Transaktion;
@@ -16430,7 +16456,7 @@ mod tests {
         });
     }
 
-    /// D-14: Kopien von Terminen bleiben im Event-Kalender liegen.
+    /// D-14, D-36: Kopien bestehender Termine bleiben im Event-Kalender liegen.
     #[test]
     fn int11_disconnect_keeps_event_copies_remote() {
         block_on(async {
@@ -16439,6 +16465,8 @@ mod tests {
             fake.set_delete_status(204);
             seed_caldav_settings(&pool, &fake).await;
             let base = fake.base_url();
+            // D-31, D-36: Termin 1 besteht, seine Kopie ist keine offene Löschung.
+            insert_event(&pool, 1, "CONFIRMED", "Gig", CAL13_START, CAL13_END, 0).await;
             int11_seed_log_row(&pool, "event", 1, &format!("{base}/cal/e.ics")).await;
             int11_seed_log_row(&pool, "blocker_segment", 11, &format!("{base}/block/a.ics")).await;
 
@@ -16639,6 +16667,141 @@ mod tests {
 
             assert_eq!(delete_open_event_copies(&pool).await.expect("cleanup"), 0);
             assert_eq!(trust_requests_seen(&fake), 0);
+        });
+    }
+
+    // ----- SC-7 / D-31, D-34: der Versuch beim Trennen und Kalenderwechsel -----
+
+    /// Verbunden am Fake: eine verwaiste Termin-Kopie und ein offener Tombstone.
+    async fn open_seed_orphan_and_tombstone(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        seed_caldav_settings(pool, fake).await;
+        sc6_set_principal(pool, SC6_PRINCIPAL).await;
+        let base = fake.base_url();
+        int11_seed_log_row(pool, "event", 1, &format!("{base}/cal/1.ics")).await;
+        int03_seed_tombstone(pool, "src-1", "/cal/src-1.ics").await;
+    }
+
+    #[test]
+    fn disconnect_reports_remaining_event_copies() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(500);
+            open_seed_orphan_and_tombstone(&pool, &fake).await;
+
+            let result = disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert_eq!(fake_delete_count(&fake), 2);
+            assert_eq!(int11_connected(&pool).await, 0);
+            assert_eq!(count_table(&pool, "caldav_push_log").await, 0);
+            assert_eq!(int03_tombstones(&pool).await, 0);
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("src-1", SC6_PRINCIPAL)]
+            );
+            assert_eq!(
+                serde_json::to_value(result).expect("json"),
+                serde_json::json!({ "removed": 0, "remaining": 0, "remainingEventCopies": 2 })
+            );
+        });
+    }
+
+    /// D-34: Die Import-Sperre gilt auch nach erfolgreichem Löschen.
+    #[test]
+    fn disconnect_deletes_open_event_copies() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            open_seed_orphan_and_tombstone(&pool, &fake).await;
+
+            let result = disconnect_caldav_inner(&pool).await.expect("disconnect");
+
+            assert_eq!(fake_delete_count(&fake), 2);
+            assert_eq!(result.remaining_event_copies, 0);
+            assert_eq!(
+                sc6_blocks(&pool).await,
+                vec![sc6_block("src-1", SC6_PRINCIPAL)]
+            );
+        });
+    }
+
+    /// Die Waise beweist die Reihenfolge: nach dem Leeren des Push-Logs ist ihre
+    /// Adresse weg.
+    #[test]
+    fn calendar_switch_deletes_open_event_copies_before_purge() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            open_seed_orphan_and_tombstone(&pool, &fake).await;
+
+            let response = select_caldav_calendar_inner(&pool, &no_cancel(), "/other/", "Anderer")
+                .await
+                .expect("switch");
+
+            assert_eq!(fake_delete_count(&fake), 2);
+            assert_eq!(response.remaining_event_copies, 0);
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_path").await, "/other/");
+            assert_eq!(count_table(&pool, "caldav_push_log").await, 0);
+        });
+    }
+
+    #[test]
+    fn calendar_switch_reports_remaining_event_copies() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(500);
+            open_seed_orphan_and_tombstone(&pool, &fake).await;
+
+            let response = select_caldav_calendar_inner(&pool, &no_cancel(), "/other/", "Anderer")
+                .await
+                .expect("switch");
+
+            assert_eq!(
+                serde_json::to_value(response).expect("json")["remainingEventCopies"],
+                serde_json::json!(2)
+            );
+            assert_eq!(sc6_setting(&pool, "caldav_calendar_path").await, "/other/");
+        });
+    }
+
+    #[test]
+    fn calendar_switch_same_path_sends_nothing() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            open_seed_orphan_and_tombstone(&pool, &fake).await;
+
+            let remaining = switch_event_calendar_inner(&pool, "/cal/", "Band")
+                .await
+                .expect("same calendar");
+
+            assert_eq!(remaining, 0);
+            assert_eq!(fake_delete_count(&fake), 0);
+            assert_eq!(int11_log_rows(&pool).await, vec!["event:1"]);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 1);
+        });
+    }
+
+    /// D-36: Die Kopie eines bestehenden Termins bleibt im alten Kalender.
+    #[test]
+    fn calendar_switch_keeps_live_event_copies() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            seed_caldav_settings(&pool, &fake).await;
+            seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+
+            let remaining = switch_event_calendar_inner(&pool, "/other/", "Anderer")
+                .await
+                .expect("switch");
+
+            assert_eq!(remaining, 0);
+            assert_eq!(fake_delete_count(&fake), 0);
         });
     }
 
@@ -17077,7 +17240,12 @@ mod tests {
             sc6_block_reconnect(&pool, &fake, SC6_PRINCIPAL).await;
 
             assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
-            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            // D-31: genau ein letzter Versuch
+            assert_eq!(
+                fake_delete_count(&fake),
+                2,
+                "ein letzter Versuch beim Trennen"
+            );
             sc6_block_only_guard_left(&pool).await;
             assert_eq!(
                 sc6_blocks(&pool).await,
@@ -17131,7 +17299,12 @@ mod tests {
                 .expect("switch back");
             sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
             assert_eq!(count_table(&pool, "events").await, 0, "bleibt weg");
-            assert_eq!(fake_delete_count(&fake), 1, "kein weiteres DELETE");
+            // D-31: genau ein letzter Versuch
+            assert_eq!(
+                fake_delete_count(&fake),
+                2,
+                "ein letzter Versuch beim ersten Wechsel"
+            );
             sc6_block_only_guard_left(&pool).await;
         });
     }
