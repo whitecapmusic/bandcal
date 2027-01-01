@@ -128,6 +128,21 @@ describe('searchEntries', () => {
     expect(ids(search('1.7', version))).toEqual(['event-3']);
   });
 
+  it('findet den Tag auch mit zweistelligem Jahr', () => {
+    const on = (day: string) => ({
+      start_at: `${day}T20:00:00.000Z`,
+      end_at: `${day}T23:00:00.000Z`,
+    });
+    const events = [event(1, on('2026-12-24')), event(2, on('2025-12-24'))];
+    expect(ids(search('24.12.26', events))).toEqual(['event-1']);
+    const july = [event(3, on('2026-07-01'))];
+    expect(ids(search('1.7.26', july))).toEqual(['event-3']);
+    // Beim Tippen des vollen Jahres wird die Liste nie leer.
+    for (const query of ['24.12.', '24.12.2', '24.12.20', '24.12.202', '24.12.2026']) {
+      expect(ids(search(query, events)), query).toContain('event-1');
+    }
+  });
+
   it('findet einen mehrtägigen Eintrag auch über einen Tag in der Mitte', () => {
     const blockers = [
       blocker(3, { start_at: '2027-02-10T00:00:00.000Z', end_at: '2027-02-20T23:59:59.000Z' }),
