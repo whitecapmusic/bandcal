@@ -99,6 +99,10 @@ npm run tauri build
 cd src-tauri && cargo check
 ```
 
+BandCal runs as a single instance, so close an installed BandCal before
+`npm run tauri dev` (details and separate test profiles:
+[bandcal/README.md](bandcal/README.md#quick-start)).
+
 ### Tests
 
 ```bash
