@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { SendDialog } from '@/components/events/SendDialog';
 import { mockEvent, mockSendStatus } from '@/__tests__/fixtures/fixtures';
-import type { SendProgress, SendResult } from '@/lib/api';
+import type { BandEvent, SendProgress, SendResult } from '@/lib/api';
 
 // MAIL-10: send_progress ist ein globaler Tauri-Bus. Der Dialog darf nur auf
 // Fortschritt seines eigenen Termins reagieren. Getestet wird die Naht: der
@@ -12,10 +12,19 @@ const mockCheckSendConflicts = vi.fn();
 const mockGetEventSendStatus = vi.fn();
 const mockSendEventInvitation = vi.fn();
 const mockListen = vi.fn();
+const mockListEvents = vi.fn();
+/** Der Mock ist nicht reaktiv: Wert ändern, dann `rerender`. */
+let isSyncing = false;
+
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ isSyncing, caldavSyncError: null }),
+}));
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: (...args: unknown[]) => mockListen(...args) as Promise<() => void>,
 }));
+
+vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
 
 vi.mock('sonner', () => ({
   toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn(), info: vi.fn() },
@@ -27,6 +36,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     ...original,
     api: {
       ...original.api,
+      listEvents: () => mockListEvents() as Promise<unknown>,
       checkSendConflicts: (...args: unknown[]) =>
         mockCheckSendConflicts(...args) as Promise<unknown>,
       getEventSendStatus: (...args: unknown[]) =>
@@ -38,6 +48,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 });
 
 import { toast } from 'sonner';
+import { showApiError } from '@/lib/errors';
 
 const EVENT = { ...mockEvent, id: 7 };
 
@@ -82,6 +93,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   progressHandler = null;
   resolveSend = null;
+  isSyncing = false;
+  mockListEvents.mockResolvedValue([EVENT]);
   unlistenSpy = vi.fn();
   mockListen.mockImplementation((_name: string, cb: typeof progressHandler) => {
     progressHandler = cb;
@@ -286,5 +299,183 @@ describe('SendDialog IN-03 reine Absage-Schuld', () => {
       duration: 4000,
     });
     expect(toast.success).not.toHaveBeenCalledWith('1/1 Einladungen gesendet', expect.anything());
+  });
+});
+
+// D-39/D-41: Gezeigt wird die Zeile aus der Datenbank, und genau deren Sequenz geht mit.
+const PASSED: BandEvent = { ...EVENT, sequence: 2, location: 'Proberaum' };
+const NEWER: BandEvent = {
+  ...PASSED,
+  sequence: 3,
+  start_at: '2026-06-06T20:00:00.000Z',
+  end_at: '2026-06-06T23:00:00.000Z',
+  location: 'Club XYZ',
+};
+const HINT_ZEIT_ORT = 'Der Termin hat sich geändert (Zeit, Ort). Bitte prüfe ihn vor dem Senden.';
+const HINT_ORT = 'Der Termin hat sich geändert (Ort). Bitte prüfe ihn vor dem Senden.';
+const LOAD_FAILED = 'Sende-Dialog konnte nicht geladen werden';
+
+const sendButton = () => screen.getByRole('button', { name: /^Senden$/ });
+const flush = () => act(() => new Promise<void>((r) => setTimeout(r, 0)));
+
+async function renderLoaded(event: BandEvent = PASSED) {
+  const onSent = vi.fn();
+  const onOpenChange = vi.fn();
+  const dialog = (shown: BandEvent, open = true) => (
+    <SendDialog open={open} onOpenChange={onOpenChange} event={shown} onSent={onSent} />
+  );
+  const view = render(dialog(event));
+  await flush();
+  return {
+    onSent,
+    onOpenChange,
+    show: (shown: BandEvent, open = true) => view.rerender(dialog(shown, open)),
+    /** Ein Sync läuft an und endet bei offenem Dialog. */
+    sync: async (shown: BandEvent = event) => {
+      isSyncing = true;
+      view.rerender(dialog(shown));
+      isSyncing = false;
+      view.rerender(dialog(shown));
+      await flush();
+    },
+  };
+}
+
+/** Der Hinweis steht sichtbar im Dialog und in der Live-Region. */
+function expectHint(text: string) {
+  expect(screen.getByRole('status')).toHaveTextContent(text);
+  expect(screen.getByText(text, { selector: 'p' })).toBeInTheDocument();
+}
+
+describe('SendDialog Anzeige aus der Datenbank (D-39, D-41)', () => {
+  it('zeigt den neuen Stand und schickt dessen Sequenz', async () => {
+    mockListEvents.mockResolvedValue([{ ...NEWER, id: 8, uid: 'anderer' }, NEWER]);
+    await renderLoaded();
+
+    expect(screen.getByText('Samstag, 6. Juni 2026, 20:00 bis 23:00 Uhr')).toBeInTheDocument();
+    expect(screen.getByText('Ort: Club XYZ')).toBeInTheDocument();
+    expectHint(HINT_ZEIT_ORT);
+
+    fireEvent.click(sendButton());
+    await flush();
+    expect(mockSendEventInvitation).toHaveBeenCalledWith(7, 3);
+  });
+
+  it('ohne Ort und ohne Änderung: „nicht angegeben“, kein Hinweis', async () => {
+    const ohne = { ...PASSED, location: null };
+    mockListEvents.mockResolvedValue([ohne]);
+    await renderLoaded(ohne);
+
+    expect(screen.getByText('Ort: nicht angegeben')).toBeInTheDocument();
+    expect(screen.queryByText(/hat sich geändert/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['Titel', { title: 'Neu' }],
+    ['Beschreibung', { description: 'Neu' }],
+    ['Status', { status: 'CONFIRMED' as const }],
+    ['Teilnehmer', {}],
+  ])('der Hinweis nennt „%s“', async (name, change) => {
+    mockListEvents.mockResolvedValue([{ ...PASSED, sequence: 3, ...change }]);
+    await renderLoaded();
+
+    expectHint(`Der Termin hat sich geändert (${name}). Bitte prüfe ihn vor dem Senden.`);
+  });
+
+  it('lädt nach dem Sync-Ende neu, ohne zu senden', async () => {
+    mockListEvents.mockResolvedValue([PASSED]);
+    const { sync } = await renderLoaded();
+    mockListEvents.mockResolvedValue([{ ...PASSED, sequence: 3, location: 'Club XYZ' }]);
+
+    await sync();
+
+    expect(screen.getByText('Ort: Club XYZ')).toBeInTheDocument();
+    expectHint(HINT_ORT);
+    expect(mockSendEventInvitation).not.toHaveBeenCalled();
+  });
+
+  it('gescheitertes Nachladen nach dem Sync lässt die geladene Zeile stehen', async () => {
+    mockListEvents.mockResolvedValue([NEWER]);
+    const { sync } = await renderLoaded();
+    mockListEvents.mockRejectedValue('weg');
+
+    await sync();
+
+    expect(showApiError).toHaveBeenCalledWith('weg', LOAD_FAILED);
+    expect(screen.getByText('Ort: Club XYZ')).toBeInTheDocument();
+    fireEvent.click(sendButton());
+    await flush();
+    expect(mockSendEventInvitation).toHaveBeenCalledWith(7, 3);
+  });
+
+  it('eine überholte Antwort wird verworfen', async () => {
+    let late!: (rows: BandEvent[]) => void;
+    mockListEvents.mockReturnValueOnce(
+      new Promise<BandEvent[]>((resolve) => {
+        late = resolve;
+      }),
+    );
+    mockListEvents.mockResolvedValue([NEWER]);
+    const { sync } = await renderLoaded();
+    expect(screen.getByText('Lade...')).toBeInTheDocument();
+
+    await sync();
+    await act(async () => {
+      late([PASSED]);
+      await Promise.resolve();
+    });
+    await flush();
+
+    expect(screen.getByText('Ort: Club XYZ')).toBeInTheDocument();
+    expect(screen.queryByText('Lade...')).not.toBeInTheDocument();
+  });
+
+  it('Sync-Ende während des Versands: Fortschritt und Sperre bleiben', async () => {
+    const { sync } = await renderLoaded();
+    fireEvent.click(sendButton());
+    await flush();
+    emit({ current: 1, total: 3, member_name: 'Anna' });
+
+    await sync();
+
+    expect(screen.queryByText('Lade...')).not.toBeInTheDocument();
+    expect(screen.getByText(/1\/3 gesendet/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Sende...' })).toBeDisabled();
+  });
+
+  it('Laden gescheitert: Fehlermeldung, übergebenes Objekt, dessen Sequenz', async () => {
+    mockListEvents.mockRejectedValue('weg');
+    await renderLoaded();
+
+    expect(showApiError).toHaveBeenCalledWith('weg', LOAD_FAILED);
+    expect(screen.getByText('Ort: Proberaum')).toBeInTheDocument();
+    fireEvent.click(sendButton());
+    await flush();
+    expect(mockSendEventInvitation).toHaveBeenCalledWith(7, 2);
+  });
+
+  // Das Backend lehnt die Konfliktprüfung für einen gelöschten Termin ab (`fetch_one`).
+  it('Termin gelöscht: Meldung statt Angaben, „Senden“ gesperrt', async () => {
+    mockListEvents.mockResolvedValue([{ ...PASSED, uid: 'neu-vergeben' }]);
+    mockCheckSendConflicts.mockRejectedValue('Query returned no rows');
+    await renderLoaded();
+
+    expect(
+      screen.getByText('Diesen Termin gibt es nicht mehr.', { selector: 'p' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(PASSED.title)).not.toBeInTheDocument();
+    expect(sendButton()).toBeDisabled();
+    expect(showApiError).not.toHaveBeenCalled();
+  });
+
+  it('Termin abgesagt: Meldung, „Senden“ gesperrt', async () => {
+    mockListEvents.mockResolvedValue([{ ...PASSED, sequence: 3, status: 'CANCELLED' }]);
+    await renderLoaded();
+
+    expect(
+      screen.getByText('Der Termin wurde inzwischen abgesagt.', { selector: 'p' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Bitte prüfe ihn vor dem Senden/)).not.toBeInTheDocument();
+    expect(sendButton()).toBeDisabled();
   });
 });

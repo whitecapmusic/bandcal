@@ -26,6 +26,10 @@ vi.mock('@/hooks/useSettings', () => ({
 }));
 
 vi.mock('@/lib/errors', () => ({ showApiError: vi.fn() }));
+// Der offene Sendedialog lädt nach jedem Sync-Ende neu.
+vi.mock('@/hooks/useSyncState', () => ({
+  useSyncState: () => ({ isSyncing: false, caldavSyncError: null }),
+}));
 vi.mock('@/components/events/CancelDialog', () => ({
   CancelDialog: (props: { eventMemberIds?: number[] }) => {
     cancelDialogProps(props);
@@ -396,6 +400,9 @@ describe('EventModal: Speichern und senden (D-13)', () => {
     rerender(false);
     rerender(true);
     await tick();
+    // Der Sendedialog zeigt sonst die Datenbankzeile; erst ohne sie ist das übergebene
+    // Objekt zu sehen.
+    mockListEvents.mockRejectedValue('weg');
     await clickAndSettle('Einladung senden');
 
     expect(titleInput()).toHaveValue('Bandprobe');
