@@ -5247,7 +5247,7 @@ async fn retry_source_tombstones_limited(
                     remaining += 1;
                 } else {
                     log::info!(
-                        "Tombstone-Retry: {} ist kein Einzeltermin mehr, Original bleibt in iCloud",
+                        "Tombstone-Retry: {} nicht als Einzeltermin erkannt, Original bleibt in iCloud",
                         uid
                     );
                 }

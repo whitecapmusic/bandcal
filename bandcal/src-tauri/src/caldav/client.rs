@@ -587,7 +587,11 @@ pub(crate) async fn fetch_calendar_resource(
     )
     .await?;
 
-    let report = xml::parse_calendar_events(&resp, calendar_url).map_err(CaldavError::Other)?;
+    let report = xml::parse_calendar_events(&resp, calendar_url).map_err(|e| {
+        log::warn!("CalDAV-Einzelabruf: Antwort nicht lesbar");
+        CaldavError::Other(e)
+    })?;
+    let (found_count, missing_count) = (report.events.len(), report.missing_hrefs.len());
     let asked = |other: &str| xml::same_resource(calendar_url, href, other);
     let found = report.events.into_iter().find(|(h, _, _)| asked(h));
     match found {
@@ -596,9 +600,17 @@ pub(crate) async fn fetch_calendar_resource(
             etag: Some(etag).filter(|e| !e.is_empty()),
         }),
         None if report.missing_hrefs.iter().any(|h| asked(h)) => Ok(FetchedResource::Gone),
-        _ => Err(CaldavError::Other(
-            "CalDAV-Abruf ohne verwertbare Antwort".to_string(),
-        )),
+        _ => {
+            log::warn!(
+                "CalDAV-Einzelabruf ohne verwertbare Antwort ({} mit Daten, {} leer, {} als fehlend gemeldet)",
+                found_count,
+                report.empty_count,
+                missing_count
+            );
+            Err(CaldavError::Other(
+                "CalDAV-Abruf ohne verwertbare Antwort".to_string(),
+            ))
+        }
     }
 }
 
@@ -1100,8 +1112,13 @@ pub(crate) async fn caldav_delete_if_unchanged(
         log::info!("CalDAV DELETE erfolgreich (Status {})", status);
         Ok(DeleteOutcome::Gone)
     } else if status.as_u16() == 412 {
+        log::info!(
+            "CalDAV DELETE abgelehnt (Status {}), Stand geaendert",
+            status
+        );
         Ok(DeleteOutcome::Changed)
     } else if status.as_u16() == 401 {
+        log::warn!("CalDAV DELETE abgelehnt (Status {})", status);
         Err("App-Passwort ungültig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
         let text = read_body_capped(response, MAX_HTTP_BODY_BYTES)
