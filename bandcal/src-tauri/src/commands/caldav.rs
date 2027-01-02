@@ -13075,6 +13075,55 @@ mod tests {
             .expect("title");
     }
 
+    /// Die Kalenderauswahl hat keine eigenen Meldefelder: Absagen und Verschonte
+    /// des ersten Syncs stehen in `sync_warning`, hinter den übrigen Warnungen.
+    #[test]
+    fn w2_select_calendar_reports_cancel_notices() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            for id in [1, 2] {
+                let href = format!("{}/cal/uid-{id}.ics", fake.base_url());
+                seed_pushed_event(&pool, id, &href).await;
+                w2_title(&pool, id).await;
+            }
+            // Eine abgetrennte, verschwundene Quelle liefert eine vorhandene Warnung.
+            let start = berlin(chrono::Utc::now() + chrono::Duration::days(30));
+            insert_event(&pool, 3, "TENTATIVE", "Probe weg", &start, &start, 0).await;
+            sqlx::query(
+                "INSERT INTO icloud_event_forwards_detached \
+                 (bandcal_event_id, icloud_uid, source_start_at, detached_at) \
+                 VALUES (3, 'weg', ?, '2026-05-01T00:00:00.000Z')",
+            )
+            .bind(&start)
+            .execute(&pool)
+            .await
+            .expect("seed detached");
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+
+            let response = select_caldav_calendar_inner(&pool, &no_cancel(), "/cal/", "Band")
+                .await
+                .expect("select calendar");
+
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_status(&pool, 2).await, "CONFIRMED");
+            let warning = response.sync_warning.expect("Warnung nach der Auswahl");
+            let cancelled = warning
+                .find("In BandCal abgesagt: „Auftritt 1“ am ")
+                .unwrap_or_else(|| panic!("Absage fehlt: {warning}"));
+            let skipped = warning
+                .find("Nicht abgesagt: „Auftritt 2“ am ")
+                .unwrap_or_else(|| panic!("Verschonter fehlt: {warning}"));
+            let existing = warning
+                .find("Probe weg")
+                .unwrap_or_else(|| panic!("vorhandene Warnung verloren: {warning}"));
+            assert!(existing < cancelled && cancelled < skipped, "{warning}");
+        });
+    }
+
     /// Wie `int09_zombie_setup` (weitergeleitet, mit gepushter Kopie), die Quelle
     /// hat eine Adresse und steht am Server noch.
     async fn w2_forwarded_setup() -> (sqlx::SqlitePool, FakeCaldav) {
