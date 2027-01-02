@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Dialog } from 'radix-ui';
 import { X, Send, Cloud, ChevronDown } from 'lucide-react';
 import { Input } from '@/components/ui/input';
@@ -22,6 +22,8 @@ type EventModalProps = UseEventFormParams & {
   returnFocusFallback?: () => HTMLElement | null;
   /** D-24: `true`: Termin ist weg, der Aufrufer hat gemeldet und neu geladen. */
   reportIfGone?: (id: number) => Promise<boolean>;
+  /** D-42: Ein Wiederholungsversuch war veraltet und dieses Fenster kann ihn nicht vorlegen. */
+  onStale?: (eventId: number) => void;
 };
 
 export function EventModal(props: EventModalProps) {
@@ -41,6 +43,35 @@ export function EventModal(props: EventModalProps) {
     if (!next && (form.saving || form.isDeleting)) return;
     if (!next && form.isDirty) setDiscardOpen(true);
     else onOpenChange(next);
+  }
+
+  // D-42: Die stehende Meldung hält den Rückruf vom ersten Versand fest, deshalb alles aus der
+  // Ref. Beim Aushängen geleert, dann entscheidet die Seite.
+  const latestRef = useRef<{ open: boolean; form: typeof form } | null>(null);
+  useLayoutEffect(() => {
+    latestRef.current = { open, form };
+    return () => {
+      latestRef.current = null;
+    };
+  });
+
+  function handleStale(eventId: number) {
+    const now = latestRef.current;
+    const current = now?.form;
+    // Den eigenen Sendedialog nur, wenn genau dieser Termin offen ist, nichts ungespeichert ist
+    // und nichts darüber liegt. Ist er schon offen, bliebe der Klick ohne Wirkung.
+    const canShow =
+      now?.open === true &&
+      current?.event?.id === eventId &&
+      !current.isDirty &&
+      !current.saving &&
+      !current.isDeleting &&
+      !current.deleteConfirmOpen &&
+      !current.sendDialogOpen &&
+      !current.cancelDialogOpen &&
+      current.conflict === null;
+    if (canShow) void current.handleOpenSend();
+    else props.onStale?.(eventId);
   }
 
   // D-24: Ist der Termin weg, schließen Absagedialog und Termin-Dialog.
@@ -449,6 +480,7 @@ export function EventModal(props: EventModalProps) {
         onSendDialogOpenChange={form.setSendDialogOpen}
         onSent={form.handleSent}
         getSendFocusFallback={() => sendButtonRef.current}
+        onStale={props.onStale && handleStale}
         cancelDialogOpen={form.cancelDialogOpen}
         onCancelDialogOpenChange={form.setCancelDialogOpen}
         sendStatus={form.knownSendStatus}
