@@ -590,22 +590,199 @@ describe('useEventForm', () => {
       expect(params.onSaved).toHaveBeenCalledTimes(1);
     });
 
-    // D-25: kein Erfolg, das Fenster bleibt mit der Eingabe offen.
-    it('geänderte Quelle: Fehler im offenen Fenster, keine Erfolgsmeldung', async () => {
-      mockCreateEventFromIcloud.mockResolvedValue({
+    // D-26: Hat sich die Quelle geändert, entscheidet der Nutzer.
+    describe('geänderte Quelle', () => {
+      const CURRENT = {
+        title: 'iCloud Gig verlegt',
+        startAt: '2026-04-11T18:00:00.000Z',
+        endAt: '2026-04-11T19:30:00.000Z',
+        location: 'Stadthalle',
+        description: null,
+        allDay: 0,
+      };
+      const NEWER = { ...CURRENT, title: 'iCloud Gig abermals' };
+      const changed = (current: typeof SOURCE | typeof CURRENT = CURRENT) => ({
         kind: 'sourceChanged',
-        current: { ...SOURCE, title: 'Neu' },
+        current,
       });
-      const params = makeParams({ prefill });
+      const callArgs = () => mockCreateEventFromIcloud.mock.calls as unknown[][];
 
-      const { result } = await saveForward(params);
+      async function saveIntoChange(params = makeParams({ prefill })) {
+        mockCreateEventFromIcloud.mockResolvedValueOnce(changed());
+        const rendered = await saveForward(params);
+        return { ...rendered, params };
+      }
 
-      expect(result.current.saveError).toBe(
-        'Der iCloud-Termin wurde inzwischen geändert. Es wurde nichts angelegt. Schließe das Fenster und leite ihn erneut weiter.',
-      );
-      expect(params.onSaved).not.toHaveBeenCalled();
-      expect(params.onOpenChange).not.toHaveBeenCalled();
-      expect(mockToastSuccess).not.toHaveBeenCalled();
+      it('wird zur Rückfrage, ohne Fehlertext und Erfolg', async () => {
+        const { result, params } = await saveIntoChange();
+
+        expect(result.current.sourceConflict).toEqual({ seen: SOURCE, current: CURRENT });
+        expect(result.current.saveError).toBeNull();
+        expect(params.onSaved).not.toHaveBeenCalled();
+        expect(params.onOpenChange).not.toHaveBeenCalled();
+        expect(mockToastSuccess).not.toHaveBeenCalled();
+        expect(mockCreateEventFromIcloud).toHaveBeenCalledTimes(1);
+      });
+
+      it('„Neuen Stand laden“ übernimmt die Quellfelder und lässt die eigenen Angaben', async () => {
+        const { result, params } = await saveIntoChange();
+
+        act(() => {
+          result.current.handleLoadSource();
+        });
+
+        expect(result.current.sourceConflict).toBeNull();
+        expect(result.current.title).toBe('iCloud Gig verlegt');
+        expect(result.current.startDate).toEqual(new Date(2026, 3, 11, 18, 0));
+        expect(result.current.startTime).toBe('18:00');
+        expect(result.current.endTime).toBe('19:30');
+        expect(result.current.allDay).toBe(false);
+        expect(result.current.location).toBe('Stadthalle');
+        expect(result.current.description).toBe('');
+        expect(result.current.eventType).toBe('Probe');
+        expect(result.current.recipientIds).toEqual([3, 4]);
+        expect(result.current.managerNotes).toBe('Gage offen');
+        expect(mockCreateEventFromIcloud).toHaveBeenCalledTimes(1);
+        expect(params.onOpenChange).not.toHaveBeenCalled();
+
+        await act(async () => {
+          await result.current.handleSave();
+        });
+
+        expect(callArgs()[1]).toEqual([
+          42,
+          'iCloud Gig verlegt',
+          '2026-04-11T18:00:00.000Z',
+          '2026-04-11T19:30:00.000Z',
+          'Stadthalle',
+          null,
+          'Gage offen',
+          false,
+          'Probe',
+          [3, 4],
+          CURRENT,
+        ]);
+      });
+
+      it('ein ganztägiger neuer Stand wird ganztägig geladen', async () => {
+        const allDay = {
+          ...CURRENT,
+          startAt: '2026-04-11T00:00:00.000Z',
+          endAt: '2026-04-12T23:59:59.000Z',
+          allDay: 1,
+        };
+        mockCreateEventFromIcloud.mockResolvedValueOnce(changed(allDay));
+        const { result } = await saveForward(makeParams({ prefill }));
+
+        act(() => {
+          result.current.handleLoadSource();
+        });
+        await act(async () => {
+          await result.current.handleSave();
+        });
+
+        expect(result.current.allDay).toBe(true);
+        expect(callArgs()[1].slice(2, 4)).toEqual([allDay.startAt, allDay.endAt]);
+        expect(callArgs()[1][7]).toBe(true);
+      });
+
+      // Verwerfen-Schutz: der geladene Stand gilt als Ausgang, Eigenes bleibt ungespeichert.
+      it('nach dem Laden zählen nur die eigenen Angaben als ungespeichert', async () => {
+        mockListMembers.mockResolvedValue([{ id: 3, active: 1 }]);
+        mockCreateEventFromIcloud.mockResolvedValueOnce(changed());
+        const params = makeParams({ prefill });
+        const { result } = renderHook(() => useEventForm(params));
+        await waitFor(() => {
+          expect(result.current.recipientIds).toEqual([3]);
+        });
+        act(() => {
+          result.current.setEventType('Probe');
+        });
+        await act(async () => {
+          await result.current.handleSave();
+        });
+
+        act(() => {
+          result.current.handleLoadSource();
+        });
+        expect(result.current.isDirty).toBe(true);
+
+        act(() => {
+          result.current.setEventType(null);
+        });
+        expect(result.current.isDirty).toBe(false);
+      });
+
+      it('„Meinen behalten“ legt mit denselben Werten gegen den neuen Stand an', async () => {
+        const { result, params } = await saveIntoChange();
+
+        await act(async () => {
+          await result.current.handleKeepOverSource();
+        });
+
+        expect(callArgs()).toHaveLength(2);
+        expect(callArgs()[1]).toEqual([...callArgs()[0].slice(0, -1), CURRENT]);
+        expect(result.current.sourceConflict).toBeNull();
+        expect(mockToastSuccess.mock.calls).toEqual([['Termin gespeichert']]);
+        expect(params.onOpenChange).toHaveBeenCalledWith(false);
+      });
+
+      it('ändert sich die Quelle noch einmal, fragt es wieder', async () => {
+        const { result, params } = await saveIntoChange();
+        mockCreateEventFromIcloud.mockResolvedValueOnce(changed(NEWER));
+
+        await act(async () => {
+          await result.current.handleKeepOverSource();
+        });
+
+        expect(result.current.sourceConflict).toEqual({ seen: CURRENT, current: NEWER });
+        expect(params.onOpenChange).not.toHaveBeenCalled();
+        expect(mockToastSuccess).not.toHaveBeenCalled();
+      });
+
+      it('„Zurück“ lässt den alten Vergleichsstand stehen', async () => {
+        const { result } = await saveIntoChange();
+
+        act(() => {
+          result.current.dismissSourceConflict();
+        });
+        expect(result.current.sourceConflict).toBeNull();
+        expect(result.current.title).toBe('iCloud Gig');
+
+        await act(async () => {
+          await result.current.handleSave();
+        });
+
+        expect(callArgs()[1].slice(-1)).toEqual([SOURCE]);
+      });
+
+      it('die Rückfrage überlebt weder Schließen noch ein neues Formular', async () => {
+        mockCreateEventFromIcloud.mockResolvedValueOnce(changed());
+        const first = makeParams({ prefill });
+        const { result, rerender } = renderHook((p: UseEventFormParams) => useEventForm(p), {
+          initialProps: first,
+        });
+        await waitFor(() => {
+          expect(result.current.title).toBe('iCloud Gig');
+        });
+        act(() => {
+          result.current.setEventType('Probe');
+          result.current.setRecipientIds([1]);
+        });
+        await act(async () => {
+          await result.current.handleSave();
+        });
+        expect(result.current.sourceConflict).not.toBeNull();
+
+        rerender({ ...first, open: false });
+        expect(result.current.sourceConflict).toBeNull();
+
+        rerender(first);
+        await waitFor(() => {
+          expect(result.current.title).toBe('iCloud Gig');
+        });
+        expect(result.current.sourceConflict).toBeNull();
+      });
     });
 
     it('verschwundene Quelle: Fehler, Fenster offen, die Liste lädt neu', async () => {
@@ -650,6 +827,7 @@ describe('useEventForm', () => {
       });
 
       expect(result.current.saveError).toBeNull();
+      expect(result.current.sourceConflict).toBeNull();
       expect(mockToastWarning.mock.calls).toEqual([
         ['Nicht gespeichert: Der iCloud-Termin wurde inzwischen geändert oder gelöscht.'],
       ]);
