@@ -1600,6 +1600,11 @@ async fn pull_and_reconcile_events(
         // iCloud als Geister-Termin bei Mitgliedern.
         //
         // Soll-Verhalten (symmetrisch zu `cancel_and_delete_event` in events.rs):
+        //   vorab (W-2): Einzelabruf der Quell-Adresse. Nur 404/410 fuehrt zu den
+        //      folgenden Schritten. Steht die Quelle noch, ist die Antwort unklar
+        //      oder fehlt eine pruefbare Adresse: Meldung, Termin zurueckgestellt
+        //      (`deferred_event_ids`), Forward, Quelle und Kopie bleiben. Bereits
+        //      abgesagte Termine werden nicht abgefragt.
         //   0. Preflight `cancel_preflight_error` (INT-09, D-13). Ok(Some) =
         //      Absage-ICS nicht baubar: kein Flip und kein Retry (D-22), Meldung
         //      in `errors`. Err = DB-Fehler: Meldung, Termin zurueckgestellt, Retry
@@ -1667,11 +1672,70 @@ async fn pull_and_reconcile_events(
 
         let mut cancelled_count = 0usize;
         // WR-01 (quick 261210-ihi): Termine, deren Preflight oder Flip an einem
-        // DB-Fehler scheiterte. Ihr Forward und ihre iCloud-Quelle werden in
+        // DB-Fehler scheiterte, und (W-2) Termine, deren Loeschung der Einzelabruf
+        // nicht belegt. Ihr Forward und ihre iCloud-Quelle werden in
         // Step A/B verschont, damit `zombie_forward_candidates` sie im naechsten
         // Lauf wiederfindet.
         let mut deferred_event_ids: Vec<i64> = Vec::new();
         for ev_id in &forwarded_event_ids {
+            // W-2: Abfrage VOR Preflight und Remote-DELETE. Sonst verlore ein
+            // Termin mit kaputten Ganztagsdaten in Step A/B seinen Forward,
+            // obwohl die Quelle noch da ist.
+            let candidate = match load_forwarded_candidate(db, *ev_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    log::warn!(
+                        "Zombie cascade: Kandidat fuer Event {} nicht lesbar: {}",
+                        ev_id,
+                        e
+                    );
+                    errors.push(format!(
+                        "Termin {} konnte nicht auf Absage geprüft werden (iCloud-Quelle entfernt), neuer Versuch beim nächsten Sync: {}",
+                        ev_id, e
+                    ));
+                    deferred_event_ids.push(*ev_id);
+                    cascade_incomplete = true;
+                    continue;
+                }
+            };
+            if candidate.status != "CANCELLED" {
+                match absence.ask(candidate.href.as_deref()).await {
+                    Absence::Gone => {}
+                    Absence::Exists => {
+                        notices.skip(*ev_id, &candidate, SKIPPED_FORWARD_EXISTS);
+                        deferred_event_ids.push(*ev_id);
+                        continue;
+                    }
+                    Absence::Unclear => {
+                        notices.skip_unclear(*ev_id, &candidate);
+                        deferred_event_ids.push(*ev_id);
+                        continue;
+                    }
+                    Absence::NoAddress => {
+                        notices.skip(*ev_id, &candidate, SKIPPED_NO_ADDRESS);
+                        deferred_event_ids.push(*ev_id);
+                        continue;
+                    }
+                    // Return statt break: Step A/B loeschten sonst die Forwards
+                    // ungeprueft gebliebener Kandidaten, deren Absage waere fuer
+                    // immer verloren.
+                    Absence::Aborted => {
+                        log::info!("CalDAV Sync abgebrochen durch Benutzer (Zombie-Kaskade)");
+                        return Ok(EventPullOutcome {
+                            synced,
+                            deleted: zombie_deleted,
+                            errors,
+                            cancelled: true,
+                            sync_warning,
+                            incomplete: true,
+                            missing_known: false,
+                            notices,
+                            unclear_pushed,
+                        });
+                    }
+                }
+            }
+
             // 0) INT-09 (D-13): Preflight VOR dem Remote-DELETE. Zwei Faelle:
             //    - Ok(Some): Das Absage-ICS laesst sich nicht bauen (kaputte
             //      Ganztagsdaten). Der Termin bleibt aktiv: kein Remote-DELETE der
@@ -1885,6 +1949,7 @@ async fn pull_and_reconcile_events(
             // push-log delete retry).
             if newly_cancelled {
                 cancelled_count += 1;
+                notices.cancel(*ev_id, &candidate);
             }
         }
         if cancelled_count > 0 {
@@ -1906,6 +1971,8 @@ async fn pull_and_reconcile_events(
         // Quelle (FK ist AN), Step B wuerde ihn sonst doch mitnehmen. Tests:
         // ihi_zombie_flip_db_error_defers_and_retries und
         // ihi_zombie_preflight_db_error_defers.
+        // W-2: Dasselbe gilt fuer Termine, deren Loeschung der Einzelabruf nicht
+        // belegt (Tests: w2_forwarded_*).
         let deferred_json =
             serde_json::to_string(&deferred_event_ids).unwrap_or_else(|_| "[]".to_string());
         // Gegencheck-Nachbesserung: bei gescheitertem Lookup (`lookup_failed`)
@@ -3273,6 +3340,7 @@ impl AbsenceCheck<'_> {
 
 const SKIPPED_PUSHED_EXISTS: &str =
     "steht noch in iCloud, BandCal kann dort das bisherige Datum wieder eintragen";
+const SKIPPED_FORWARD_EXISTS: &str = "das Original steht noch in iCloud";
 const SKIPPED_UNCLEAR: &str =
     "iCloud hat nicht eindeutig geantwortet, neuer Versuch beim nächsten Sync";
 const SKIPPED_NO_ADDRESS: &str =
@@ -3305,6 +3373,22 @@ async fn load_pushed_candidate(
     sqlx::query_as(
         "SELECT e.status, e.title, e.start_at, cpl.caldav_href AS href FROM events e \
          LEFT JOIN caldav_push_log cpl ON cpl.item_type = 'event' AND cpl.item_id = e.id \
+         WHERE e.id = ?",
+    )
+    .bind(event_id)
+    .fetch_one(db)
+    .await
+}
+
+/// Wie [`load_pushed_candidate`], die Adresse ist die der iCloud-Quelle.
+async fn load_forwarded_candidate(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+) -> sqlx::Result<CancelCandidate> {
+    sqlx::query_as(
+        "SELECT e.status, e.title, e.start_at, ie.href FROM events e \
+         INNER JOIN icloud_event_forwards ief ON ief.bandcal_event_id = e.id \
+         INNER JOIN icloud_events ie ON ie.id = ief.icloud_event_id \
          WHERE e.id = ?",
     )
     .bind(event_id)
@@ -10938,6 +11022,7 @@ mod tests {
 
             // Lauf 3: neuer CTag, A geaendert, B auf iCloud geloescht -> voller Pull
             // importiert die Aenderung UND die Loeschung.
+            fake.set_resource("ev-b", FakeResource::Missing(404));
             fake.set_ctag(Some("c2"));
             fake.set_report(&[("ev-a", "A neu")]);
             sync_caldav_inner(&pool, &cancel).await.expect("run 3");
@@ -11971,6 +12056,8 @@ mod tests {
             insert_forward(&pool, 11, 4, "Gig", s2s, s2e, "e2", false).await;
             seed_mail_ready(&pool, 3).await;
             seed_mail_ready(&pool, 4).await;
+            mark_source_gone(&pool, &fake, "src-s1").await;
+            mark_source_gone(&pool, &fake, "src-s2").await;
             fake.set_ctag(Some("c1"));
             fake.set_report(&[("ev-other", "Anderes")]);
 
@@ -12940,6 +13027,322 @@ mod tests {
         ] {
             assert_eq!(path(href), None, "{href:?}");
         }
+    }
+
+    // ----- 270102-pd6 / W-2: weitergeleitete Termine und Kaskade -----
+
+    const W2_FORWARD_EXISTS: &str = "(das Original steht noch in iCloud)";
+
+    async fn w2_source_href(pool: &sqlx::SqlitePool, uid: &str, href: Option<&str>) {
+        sqlx::query("UPDATE icloud_events SET href = ? WHERE uid = ?")
+            .bind(href)
+            .bind(uid)
+            .execute(pool)
+            .await
+            .expect("source href");
+    }
+
+    /// Gibt der Quelle eine Adresse im Kalender und meldet sie am Testserver als
+    /// geloescht.
+    async fn mark_source_gone(pool: &sqlx::SqlitePool, fake: &FakeCaldav, uid: &str) {
+        w2_source_href(pool, uid, Some(&format!("/cal/{uid}.ics"))).await;
+        fake.set_resource(uid, FakeResource::Missing(404));
+    }
+
+    async fn w2_title(pool: &sqlx::SqlitePool, id: i64) {
+        sqlx::query("UPDATE events SET title = ? WHERE id = ?")
+            .bind(format!("Auftritt {id}"))
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("title");
+    }
+
+    /// Wie `int09_zombie_setup` (weitergeleitet, mit gepushter Kopie), die Quelle
+    /// hat eine Adresse und steht am Server noch.
+    async fn w2_forwarded_setup() -> (sqlx::SqlitePool, FakeCaldav) {
+        let (pool, fake) = int09_zombie_setup().await;
+        w2_source_href(&pool, "src-x", Some("/cal/src-x.ics")).await;
+        fake.set_resource("src-x", FakeResource::default_for("src-x"));
+        seed_mail_ready(&pool, 1).await;
+        w2_title(&pool, 1).await;
+        (pool, fake)
+    }
+
+    /// Zweiter weitergeleiteter Termin `id` mit gepushter Kopie aus der Quelle `uid`.
+    async fn w2_add_forward(pool: &sqlx::SqlitePool, ic_id: i64, id: i64, uid: &str) {
+        seed_pushed_event(pool, id, &format!("/cal/uid-{id}.ics")).await;
+        let s = chrono::Utc::now() + chrono::Duration::days(30);
+        let start = berlin(s);
+        let end = berlin(s + chrono::Duration::hours(2));
+        insert_icloud(pool, ic_id, uid, "Gig", &start, &end, "e1").await;
+        insert_forward(pool, ic_id, id, "Gig", &start, &end, "e1", false).await;
+        w2_title(pool, id).await;
+    }
+
+    async fn w2_forwards(pool: &sqlx::SqlitePool, event_id: i64) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = ?")
+            .bind(event_id)
+            .fetch_one(pool)
+            .await
+            .expect("count")
+    }
+
+    /// Termin 1 ist unveraendert aktiv, Forward, Quelle und push_log stehen.
+    async fn w2_assert_kept(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        assert_eq!(event_status(pool, 1).await, "CONFIRMED");
+        assert_eq!(event_sequence(pool, 1).await, 0);
+        assert_eq!(fake.request_count("DELETE"), 0);
+        assert_eq!(w2_forwards(pool, 1).await, 1, "Forward bleibt");
+        assert!(
+            icloud_uids(pool).await.contains(&"src-x".to_string()),
+            "Quelle bleibt"
+        );
+        assert_eq!(event_push_log_rows(pool).await, 1);
+    }
+
+    #[test]
+    fn w2_forwarded_gone_cancels_and_reports() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+            fake.set_resource("src-x", FakeResource::Missing(404));
+
+            let r = w2_sync(&pool).await;
+
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(fake.request_count("DELETE"), 1);
+            assert_eq!(w2_forwards(&pool, 1).await, 0);
+            assert!(!icloud_uids(&pool).await.contains(&"src-x".to_string()));
+            assert_eq!(r.auto_cancelled, vec![w2_label(&pool, 1).await]);
+            assert!(r.cancel_skipped.is_empty(), "{:?}", r.cancel_skipped);
+        });
+    }
+
+    #[test]
+    fn w2_forwarded_exists_pull_keeps_forward_and_copy() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+
+            for ctag in ["c1", "c2"] {
+                fake.set_ctag(Some(ctag));
+                let r = w2_sync(&pool).await;
+                w2_assert_kept(&pool, &fake).await;
+                assert!(cancel_mail_candidates(&pool).await.is_empty(), "{ctag}");
+                assert!(r.errors.is_empty(), "{:?}", r.errors);
+                assert_eq!(
+                    r.cancel_skipped,
+                    vec![format!("{} {W2_FORWARD_EXISTS}", w2_label(&pool, 1).await)],
+                    "{ctag}"
+                );
+                assert_eq!(int09_stored_ctag(&pool).await.as_deref(), Some(ctag));
+            }
+
+            // Gegenprobe: erst die belegte Loeschung raeumt ab.
+            fake.set_ctag(Some("c3"));
+            fake.set_resource("src-x", FakeResource::Missing(404));
+            w2_sync(&pool).await;
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(fake.request_count("DELETE"), 1);
+        });
+    }
+
+    #[test]
+    fn w2_forwarded_exists_full_stays_successful() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+            // Absolut wie nach einem echten PUT, sonst raeumt der Push die Zeile weg.
+            sqlx::query("UPDATE caldav_push_log SET caldav_href = ? WHERE item_id = 1")
+                .bind(format!("{}/cal/uid-1.ics", fake.base_url()))
+                .execute(&pool)
+                .await
+                .expect("href");
+            fake.set_put(201, "");
+            let before: (String, String) =
+                sqlx::query_as("SELECT title, start_at FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+
+            let result = w2_full(&pool, false).await;
+
+            assert_eq!(fake.request_count("PUT"), 0);
+            assert!(
+                result.success,
+                "{:?} {:?}",
+                result.icloud_errors, result.sync_errors
+            );
+            assert_eq!(int09_stored_ctag(&pool).await.as_deref(), Some("c1"));
+            let after: (String, String) =
+                sqlx::query_as("SELECT title, start_at FROM events WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(after, before, "Apply aendert nichts");
+            w2_assert_kept(&pool, &fake).await;
+            assert_eq!(result.icloud_cancel_skipped.len(), 1);
+        });
+    }
+
+    #[test]
+    fn w2_forwarded_unclear_stays_active_and_retries() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+            fake.set_multiget_status(500);
+
+            let r = w2_sync(&pool).await;
+            w2_assert_kept(&pool, &fake).await;
+            assert_eq!(int09_stored_ctag(&pool).await, None);
+            assert_eq!(r.errors, vec![W2_UNCLEAR_LINE.to_string()]);
+            assert_eq!(r.cancel_skipped.len(), 1, "{:?}", r.cancel_skipped);
+            assert!(r.cancel_skipped[0].contains("nicht eindeutig geantwortet"));
+
+            fake.set_multiget_status(207);
+            fake.set_resource("src-x", FakeResource::Missing(404));
+            w2_sync(&pool).await;
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+        });
+    }
+
+    #[test]
+    fn w2_forwarded_no_address_is_never_asked() {
+        block_on(async {
+            for href in [
+                None,
+                Some(""),
+                Some("https://fremd.example/cal/src-x.ics"),
+                Some("/other/src-x.ics"),
+            ] {
+                let (pool, fake) = w2_forwarded_setup().await;
+                w2_source_href(&pool, "src-x", href).await;
+                fake.set_resource("src-x", FakeResource::Missing(404));
+
+                for ctag in ["c1", "c2"] {
+                    fake.set_ctag(Some(ctag));
+                    let r = w2_sync(&pool).await;
+                    w2_assert_kept(&pool, &fake).await;
+                    assert_eq!(fake.request_count("MULTIGET"), 0, "{href:?}");
+                    assert!(r.errors.is_empty(), "{href:?}: {:?}", r.errors);
+                    assert_eq!(int09_stored_ctag(&pool).await.as_deref(), Some(ctag));
+                    assert_eq!(r.cancel_skipped.len(), 1, "{href:?}");
+                    assert!(
+                        r.cancel_skipped[0].contains("sage ihn selbst ab"),
+                        "{href:?}: {:?}",
+                        r.cancel_skipped
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn w2_forwarded_corrupt_dates_exists_keeps_forward() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+            int09_corrupt_all_day_dates(&pool, 1).await;
+
+            let r = w2_sync(&pool).await;
+
+            assert!(
+                !r.errors.iter().any(|e| e.contains("nicht abgesagt")),
+                "{:?}",
+                r.errors
+            );
+            w2_assert_kept(&pool, &fake).await;
+        });
+    }
+
+    #[test]
+    fn w2_forwarded_cancel_between_keeps_unchecked() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+            w2_add_forward(&pool, 6, 2, "src-y").await;
+            mark_source_gone(&pool, &fake, "src-x").await;
+            mark_source_gone(&pool, &fake, "src-y").await;
+            fake.set_report(&[
+                ("uid-1@bandcal.app", "Gig"),
+                ("uid-2@bandcal.app", "Gig"),
+                ("ev-a", "A"),
+            ]);
+            let cancel = Arc::new(AtomicBool::new(false));
+            fake.state.lock().unwrap().cancel_on_delete = Some(cancel.clone());
+
+            let result = full_sync_inner(&pool, None, &cancel, false)
+                .await
+                .expect("full_sync_inner");
+
+            assert!(result.cancelled);
+            let first_cancelled = event_status(&pool, 1).await == "CANCELLED";
+            let (done, open) = if first_cancelled { (1, 2) } else { (2, 1) };
+            assert_eq!(event_status(&pool, done).await, "CANCELLED");
+            assert_eq!(event_status(&pool, open).await, "CONFIRMED");
+            assert_eq!(
+                result.icloud_auto_cancelled,
+                vec![w2_label(&pool, done).await]
+            );
+            assert_eq!(w2_forwards(&pool, open).await, 1, "Forward bleibt");
+            let sources = icloud_uids(&pool).await;
+            assert!(sources.contains(&"src-x".to_string()), "{sources:?}");
+            assert!(sources.contains(&"src-y".to_string()), "{sources:?}");
+
+            fake.state.lock().unwrap().cancel_on_delete = None;
+            w2_sync(&pool).await;
+            assert_eq!(event_status(&pool, open).await, "CANCELLED");
+        });
+    }
+
+    #[test]
+    fn w2_forwarded_shared_limit_over_both_loops() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1, 2]).await;
+            w2_add_forward(&pool, 5, 3, "src-x").await;
+            w2_add_forward(&pool, 6, 4, "src-y").await;
+            w2_source_href(&pool, "src-x", Some("/cal/src-x.ics")).await;
+            w2_source_href(&pool, "src-y", Some("/cal/src-y.ics")).await;
+            fake.set_report(&[
+                ("uid-3@bandcal.app", "Gig"),
+                ("uid-4@bandcal.app", "Gig"),
+                ("ev-a", "A"),
+            ]);
+            fake.set_multiget_status(500);
+
+            let r = w2_sync(&pool).await;
+
+            assert_eq!(fake.request_count("MULTIGET"), 3);
+            assert_eq!(r.cancel_skipped.len(), 4, "{:?}", r.cancel_skipped);
+            assert_eq!(
+                r.errors,
+                vec![
+                    "Absage nicht prüfbar bei 4 Termin(en), neuer Versuch beim nächsten Sync"
+                        .to_string()
+                ]
+            );
+            assert_eq!(w2_forwards(&pool, 3).await, 1);
+            assert_eq!(w2_forwards(&pool, 4).await, 1);
+        });
+    }
+
+    /// Kopie noch da, Quelle weg: abgesagt und nicht zugleich als verschont
+    /// gemeldet.
+    #[test]
+    fn w2_forwarded_both_paths_report_only_cancelled() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+            sqlx::query("UPDATE caldav_push_log SET caldav_href = ? WHERE item_id = 1")
+                .bind(format!("{}/cal/uid-1.ics", fake.base_url()))
+                .execute(&pool)
+                .await
+                .expect("href");
+            fake.set_resource("src-x", FakeResource::Missing(404));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let r = w2_sync(&pool).await;
+
+            assert_eq!(fake.request_count("MULTIGET"), 2);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(r.auto_cancelled, vec![w2_label(&pool, 1).await]);
+            assert!(r.cancel_skipped.is_empty(), "{:?}", r.cancel_skipped);
+        });
     }
 
     /// Re-selecting the SAME calendar is no switch: push_log stays.
@@ -14157,6 +14560,7 @@ mod tests {
         let end = berlin(s + chrono::Duration::hours(2));
         insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
         insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+        mark_source_gone(&pool, &fake, "src-x").await;
         fake.set_ctag(Some("c1"));
         fake.set_delete_status(delete_status);
         fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
@@ -14238,6 +14642,7 @@ mod tests {
         let end = berlin(s + chrono::Duration::hours(2));
         insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
         insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+        mark_source_gone(&pool, &fake, "src-x").await;
         fake.set_ctag(Some("c1"));
         fake.set_delete_status(204);
         fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
@@ -14827,6 +15232,7 @@ mod tests {
             let end = berlin(s + chrono::Duration::hours(2));
             insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
             insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            mark_source_gone(&pool, &fake, "src-x").await;
             fake.set_ctag(Some("c1"));
             fake.set_delete_status(204);
             fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
@@ -14928,6 +15334,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("confirm seed");
+            mark_source_gone(&pool, &fake, "src-x").await;
             fake.set_ctag(Some("c1"));
             fake.set_delete_status(delete_status);
             fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
@@ -22135,6 +22542,7 @@ mod tests {
             let (start, end) = e3_slot(30);
             insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
             insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            mark_source_gone(&pool, &fake, "src-x").await;
             fake.set_delete_status(delete_status);
             fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
 
@@ -22873,6 +23281,7 @@ mod tests {
             let end = berlin(s + chrono::Duration::hours(2));
             insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
             insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+            mark_source_gone(&pool, &fake, "src-x").await;
             fake.set_ctag(Some("c1"));
             fake.set_delete_status(204);
             fake.set_report(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")]);
@@ -24007,6 +24416,7 @@ mod tests {
                 let end = berlin(s + chrono::Duration::hours(2));
                 insert_icloud(&pool, 5, "src-x", "Gig", &start, &end, "e1").await;
                 insert_forward(&pool, 5, 1, "Gig", &start, &end, "e1", false).await;
+                mark_source_gone(&pool, &fake, "src-x").await;
                 fake.set_ctag(Some("c1"));
                 fake.set_delete_status(204);
                 fake.set_report_with_extra(&[("uid-1@bandcal.app", "Gig"), ("ev-a", "A")], &extra);
