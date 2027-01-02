@@ -69,7 +69,7 @@ fn work_offset(info: &MONITORINFO) -> (i32, i32) {
     )
 }
 
-/// `None`, wenn das Fenster nicht mehr lebt. Sonst siehe [`normal_if_maximized`].
+/// `None`, wenn Windows nichts liefert, meist weil das Fenster weg ist. Sonst siehe [`normal_if_maximized`].
 fn read_window(window: &WebviewWindow) -> Option<Option<Normal>> {
     let hwnd = window.hwnd().ok()?;
     let mut placement = WINDOWPLACEMENT {
