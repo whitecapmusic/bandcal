@@ -1677,11 +1677,17 @@ async fn pull_and_reconcile_events(
         // Step A/B verschont, damit `zombie_forward_candidates` sie im naechsten
         // Lauf wiederfindet.
         let mut deferred_event_ids: Vec<i64> = Vec::new();
+        // Zwei fehlende Quellen listen denselben Termin zweimal.
+        let mut seen_event_ids = std::collections::HashSet::new();
         for ev_id in &forwarded_event_ids {
+            if !seen_event_ids.insert(*ev_id) {
+                continue;
+            }
             // W-2: Abfrage VOR Preflight und Remote-DELETE. Sonst verlore ein
             // Termin mit kaputten Ganztagsdaten in Step A/B seinen Forward,
             // obwohl die Quelle noch da ist.
-            let candidate = match load_forwarded_candidate(db, *ev_id).await {
+            let loaded = load_forwarded_candidates(db, *ev_id, db_start, db_end, &uids_json).await;
+            let candidates = match loaded {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!(
@@ -1698,24 +1704,14 @@ async fn pull_and_reconcile_events(
                     continue;
                 }
             };
-            if candidate.status != "CANCELLED" {
+            // Abgesagt wird nur, wenn JEDE fehlende Quelle als weg gemeldet ist.
+            let mut kept = false;
+            for candidate in candidates.iter().filter(|c| c.status != "CANCELLED") {
                 match absence.ask(candidate.href.as_deref()).await {
-                    Absence::Gone => {}
-                    Absence::Exists => {
-                        notices.skip(*ev_id, &candidate, SKIPPED_FORWARD_EXISTS);
-                        deferred_event_ids.push(*ev_id);
-                        continue;
-                    }
-                    Absence::Unclear => {
-                        notices.skip_unclear(*ev_id, &candidate);
-                        deferred_event_ids.push(*ev_id);
-                        continue;
-                    }
-                    Absence::NoAddress => {
-                        notices.skip(*ev_id, &candidate, SKIPPED_NO_ADDRESS);
-                        deferred_event_ids.push(*ev_id);
-                        continue;
-                    }
+                    Absence::Gone => continue,
+                    Absence::Exists => notices.skip(*ev_id, candidate, SKIPPED_FORWARD_EXISTS),
+                    Absence::Unclear => notices.skip_unclear(*ev_id, candidate),
+                    Absence::NoAddress => notices.skip(*ev_id, candidate, SKIPPED_NO_ADDRESS),
                     // Return statt break: Step A/B loeschten sonst die Forwards
                     // ungeprueft gebliebener Kandidaten, deren Absage waere fuer
                     // immer verloren.
@@ -1734,6 +1730,12 @@ async fn pull_and_reconcile_events(
                         });
                     }
                 }
+                kept = true;
+                break;
+            }
+            if kept {
+                deferred_event_ids.push(*ev_id);
+                continue;
             }
 
             // 0) INT-09 (D-13): Preflight VOR dem Remote-DELETE. Zwei Faelle:
@@ -1949,7 +1951,9 @@ async fn pull_and_reconcile_events(
             // push-log delete retry).
             if newly_cancelled {
                 cancelled_count += 1;
-                notices.cancel(*ev_id, &candidate);
+                if let Some(candidate) = candidates.first() {
+                    notices.cancel(*ev_id, candidate);
+                }
             }
         }
         if cancelled_count > 0 {
@@ -3380,19 +3384,29 @@ async fn load_pushed_candidate(
     .await
 }
 
-/// Wie [`load_pushed_candidate`], die Adresse ist die der iCloud-Quelle.
-async fn load_forwarded_candidate(
+/// Wie [`load_pushed_candidate`], je fehlender iCloud-Quelle des Termins eine
+/// Zeile mit deren Adresse. Ein Termin kann aus mehreren Quellen gespeist sein
+/// (`forward_icloud_event`). Fenster und UID-Filter wie
+/// [`zombie_forward_candidates`].
+async fn load_forwarded_candidates(
     db: &sqlx::SqlitePool,
     event_id: i64,
-) -> sqlx::Result<CancelCandidate> {
+    db_start: &str,
+    db_end: &str,
+    uids_json: &str,
+) -> sqlx::Result<Vec<CancelCandidate>> {
     sqlx::query_as(
         "SELECT e.status, e.title, e.start_at, ie.href FROM events e \
          INNER JOIN icloud_event_forwards ief ON ief.bandcal_event_id = e.id \
          INNER JOIN icloud_events ie ON ie.id = ief.icloud_event_id \
-         WHERE e.id = ?",
+         WHERE e.id = ? AND ie.start_at >= ? AND ie.start_at < ? \
+         AND ie.uid NOT IN (SELECT value FROM json_each(?))",
     )
     .bind(event_id)
-    .fetch_one(db)
+    .bind(db_start)
+    .bind(db_end)
+    .bind(uids_json)
+    .fetch_all(db)
     .await
 }
 
@@ -3410,6 +3424,7 @@ impl CancelNotices {
     fn cancel(&mut self, event_id: i64, candidate: &CancelCandidate) {
         // Ein Termin kann gepusht UND weitergeleitet sein.
         self.skipped.retain(|(id, _)| *id != event_id);
+        self.unclear.remove(&event_id);
         self.cancelled.push((event_id, candidate.label()));
     }
 
@@ -13342,6 +13357,63 @@ mod tests {
             assert_eq!(event_status(&pool, 1).await, "CANCELLED");
             assert_eq!(r.auto_cancelled, vec![w2_label(&pool, 1).await]);
             assert!(r.cancel_skipped.is_empty(), "{:?}", r.cancel_skipped);
+        });
+    }
+
+    /// Kopie unklar, Quelle weg: abgesagt, also auch nicht mehr als unklar
+    /// gezaehlt.
+    #[test]
+    fn w2_forwarded_cancelled_is_no_longer_unclear() {
+        block_on(async {
+            let (pool, fake) = w2_forwarded_setup().await;
+            sqlx::query("UPDATE caldav_push_log SET caldav_href = ? WHERE item_id = 1")
+                .bind(format!("{}/cal/uid-1.ics", fake.base_url()))
+                .execute(&pool)
+                .await
+                .expect("href");
+            fake.set_resource(
+                "uid-1",
+                FakeResource::Body("<d:multistatus xmlns:d=\"DAV:\"/>".to_string()),
+            );
+            fake.set_resource("src-x", FakeResource::Missing(404));
+            fake.set_report(&[("ev-a", "A")]);
+
+            let r = w2_sync(&pool).await;
+
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert!(r.cancel_skipped.is_empty(), "{:?}", r.cancel_skipped);
+        });
+    }
+
+    /// Ein Termin mit zwei fehlenden Quellen wird nur abgesagt, wenn beide weg
+    /// sind.
+    #[test]
+    fn w2_forwarded_two_sources_need_both_gone() {
+        block_on(async {
+            for (gone, kept) in [("src-x", "src-y"), ("src-y", "src-x")] {
+                let (pool, fake) = w2_forwarded_setup().await;
+                let s = chrono::Utc::now() + chrono::Duration::days(30);
+                let start = berlin(s);
+                let end = berlin(s + chrono::Duration::hours(2));
+                insert_icloud(&pool, 6, "src-y", "Gig", &start, &end, "e1").await;
+                insert_forward(&pool, 6, 1, "Gig", &start, &end, "e1", false).await;
+                w2_source_href(&pool, "src-y", Some("/cal/src-y.ics")).await;
+                fake.set_resource(gone, FakeResource::Missing(404));
+
+                let r = w2_sync(&pool).await;
+
+                assert_eq!(event_status(&pool, 1).await, "CONFIRMED", "{gone}");
+                assert_eq!(fake.request_count("DELETE"), 0, "{gone}");
+                assert_eq!(w2_forwards(&pool, 1).await, 2, "{gone}");
+                assert_eq!(r.cancel_skipped.len(), 1, "{:?}", r.cancel_skipped);
+
+                fake.set_ctag(Some("c2"));
+                fake.set_resource(kept, FakeResource::Missing(404));
+                let r = w2_sync(&pool).await;
+                assert_eq!(event_status(&pool, 1).await, "CANCELLED", "{gone}");
+                assert_eq!(r.auto_cancelled.len(), 1);
+            }
         });
     }
 
