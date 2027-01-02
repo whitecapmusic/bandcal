@@ -225,20 +225,20 @@ function cancelledDescription(cancelled: string[]): React.ReactNode {
 /** W-2: eigene Meldungen neben dem `sync`-Toast, in jedem Ergebnispfad und
  *  auch beim stillen Autostart -- eine Absage ist endgültig. */
 function showCancelNotices(result: FullSyncResult): void {
-  const cancelled = result.icloudAutoCancelled;
-  if (cancelled.length > 0) {
-    // Ohne id, damit ein späterer Lauf die Meldung nicht ersetzt; ungekürzt,
-    // weil im Log nur IDs stehen.
-    toast.warning('In BandCal abgesagt', {
-      description: cancelledDescription(cancelled),
-      duration: Infinity,
-    });
-  }
   if (result.icloudCancelSkipped.length > 0) {
     // Feste id: der Zustand wiederholt sich.
     toast.warning('Termine nicht abgesagt', {
       id: 'icloud-cancel-skipped',
       description: `Sie fehlen im Abruf aus iCloud, in BandCal bleiben sie unverändert: ${joinWarnings(result.icloudCancelSkipped)}. Hast du einen davon in iCloud verschoben, passe ihn in BandCal an.`,
+      duration: Infinity,
+    });
+  }
+  const cancelled = result.icloudAutoCancelled;
+  if (cancelled.length > 0) {
+    // Zuletzt, damit die endgültige Absage im Stapel obenauf liegt. Ohne id,
+    // damit ein späterer Lauf sie nicht ersetzt; ungekürzt, weil im Log nur IDs stehen.
+    toast.warning('In BandCal abgesagt', {
+      description: cancelledDescription(cancelled),
       duration: Infinity,
     });
   }

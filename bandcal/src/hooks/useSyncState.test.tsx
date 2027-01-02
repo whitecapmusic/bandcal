@@ -1166,6 +1166,14 @@ describe('useSyncState: Meldungen zu automatischen Absagen (W-2)', () => {
     },
   );
 
+  it('die endgültige Absage kommt zuletzt und liegt damit obenauf', async () => {
+    await syncWith(bothLists);
+
+    const titles = mockToast.warning.mock.calls.map(([title]) => title as string);
+    expect(titles).toContain(SKIPPED_TITLE);
+    expect(titles.indexOf(CANCELLED_TITLE)).toBeGreaterThan(titles.indexOf(SKIPPED_TITLE));
+  });
+
   it('ohne Absagen und Verschonte kommt keine der beiden Meldungen', async () => {
     await syncWith({});
 
