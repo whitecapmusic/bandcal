@@ -675,6 +675,10 @@ export interface FullSyncResult {
   icloudSyncWarning?: string | null;
   // CAL-08: nicht-fatale Blocker-Pull-Warnungen, Plan 03-04/03-05
   icloudWarnings: string[];
+  /** W-2: automatisch abgesagte Termine (Titel und Datum). */
+  icloudAutoCancelled: string[];
+  /** W-2: im Abruf fehlende, aber nicht abgesagte Termine samt Grund. */
+  icloudCancelSkipped: string[];
 
   /** B6-Pflichtfeld: nicht-fatale Per-Event-CalDAV-Fehler + Mail-Erkennungs-
    *  Query-Fehler. Ohne dieses Feld waere D-12 ("zero errors of any kind")

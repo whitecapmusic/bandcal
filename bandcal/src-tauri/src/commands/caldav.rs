@@ -114,6 +114,16 @@ pub struct SyncCaldavResponse {
     /// folgt in Plan 03-05, Anzeige in Plan 03-07.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// W-2: in diesem Lauf automatisch abgesagte Termine (Titel und Datum).
+    #[serde(default)]
+    pub auto_cancelled: Vec<String>,
+    /// W-2: im Abruf fehlende, aber nicht abgesagte Termine samt Grund.
+    #[serde(default)]
+    pub cancel_skipped: Vec<String>,
+    /// Als unklar verschonte gepushte Termine; der Push desselben Voll-Syncs
+    /// laesst sie aus.
+    #[serde(skip)]
+    pub unclear_event_ids: Vec<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,6 +1127,10 @@ struct EventPullOutcome {
     /// true = `source_missing` ist aktuell, die Warnung darf erscheinen. Anders
     /// als bei `incomplete` zaehlt ein leerer REPORT als vollstaendig (D-13).
     missing_known: bool,
+    /// W-2: Meldungen zu Absagen und Verschonten, auch bei Abbruch.
+    notices: CancelNotices,
+    /// Als unklar verschonte gepushte Termine (Push-Ausschluss).
+    unclear_pushed: Vec<i64>,
 }
 
 /// Upsert eines gepullten iCloud-Events in den Cache `icloud_events`. Liefert
@@ -1244,6 +1258,10 @@ async fn pull_and_reconcile_events(
     // wuerde diesen Retry verhindern, also darf der CTag dann nicht gespeichert werden.
     let mut cascade_incomplete = false;
 
+    // W-2: Meldungen und Push-Ausschluss beider Absageschleifen.
+    let mut notices = CancelNotices::default();
+    let mut unclear_pushed: Vec<i64> = Vec::new();
+
     // D-13 (Phase 14): cancel check before entering upsert loop
     if cancel.load(Ordering::SeqCst) {
         log::info!("CalDAV Sync abgebrochen durch Benutzer (vor Upsert-Loop)");
@@ -1255,6 +1273,8 @@ async fn pull_and_reconcile_events(
             sync_warning,
             incomplete: true,
             missing_known: false,
+            notices,
+            unclear_pushed,
         });
     }
 
@@ -1298,6 +1318,8 @@ async fn pull_and_reconcile_events(
                 sync_warning,
                 incomplete: true,
                 missing_known: false,
+                notices,
+                unclear_pushed,
             });
         }
 
@@ -1398,6 +1420,8 @@ async fn pull_and_reconcile_events(
             sync_warning,
             incomplete: true,
             missing_known: false,
+            notices,
+            unclear_pushed,
         });
     }
 
@@ -1423,6 +1447,14 @@ async fn pull_and_reconcile_events(
         // If a pushed event's caldav_uid is no longer in the REPORT, iCloud deleted it.
         // Cancel locally instead of re-pushing.
         let current_base = caldav::push::normalize_calendar_base(calendar_url);
+        let mut absence = AbsenceCheck {
+            client,
+            calendar_url,
+            username,
+            password,
+            cancel,
+            limit: DeleteErrorLimit::capped(),
+        };
         let pushed_events_result =
             find_pushed_events_in_window(db, db_start, db_end, &current_base).await;
 
@@ -1443,10 +1475,57 @@ async fn pull_and_reconcile_events(
                             sync_warning,
                             incomplete: true,
                             missing_known: false,
+                            notices,
+                            unclear_pushed,
                         });
                     }
                     if !fetched_uid_set.contains(caldav_uid.as_str()) {
-                        // Event was pushed but no longer on iCloud -> cancel locally.
+                        // Event was pushed but is missing from the REPORT. W-2: only
+                        // a 404/410 on its own address means deleted -> cancel.
+                        let candidate = match load_pushed_candidate(db, *item_id).await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                errors.push(format!(
+                                    "Remote-Löschung: Absage-Prüfung für Termin {} fehlgeschlagen: {}",
+                                    item_id, e
+                                ));
+                                continue;
+                            }
+                        };
+                        if candidate.status != "CANCELLED" {
+                            match absence.ask(candidate.href.as_deref()).await {
+                                Absence::Gone => {}
+                                Absence::Exists => {
+                                    notices.skip(*item_id, &candidate, SKIPPED_PUSHED_EXISTS);
+                                    continue;
+                                }
+                                Absence::Unclear => {
+                                    notices.skip_unclear(*item_id, &candidate);
+                                    unclear_pushed.push(*item_id);
+                                    continue;
+                                }
+                                Absence::NoAddress => {
+                                    notices.skip(*item_id, &candidate, SKIPPED_NO_ADDRESS);
+                                    continue;
+                                }
+                                Absence::Aborted => {
+                                    log::info!(
+                                        "CalDAV Sync abgebrochen durch Benutzer (Absage-Prüfung)"
+                                    );
+                                    return Ok(EventPullOutcome {
+                                        synced,
+                                        deleted: zombie_deleted,
+                                        errors,
+                                        cancelled: true,
+                                        sync_warning,
+                                        incomplete: true,
+                                        missing_known: false,
+                                        notices,
+                                        unclear_pushed,
+                                    });
+                                }
+                            }
+                        }
                         // INT-09 (D-13): preflight first; an event whose CANCEL ICS
                         // cannot be built is NOT flipped. The error blocks the CTag
                         // and the push_log row stays, so every run reports it again
@@ -1468,14 +1547,16 @@ async fn pull_and_reconcile_events(
                                 continue;
                             }
                         }
-                        if let Err(e) =
-                            crate::commands::mail::validate_and_flip_cancel(db, *item_id).await
-                        {
-                            errors.push(format!(
-                                "Remote-Löschung: Absage für Termin {} fehlgeschlagen: {}",
-                                item_id, e
-                            ));
-                            continue;
+                        match crate::commands::mail::validate_and_flip_cancel(db, *item_id).await {
+                            Ok(true) => notices.cancel(*item_id, &candidate),
+                            Ok(false) => {}
+                            Err(e) => {
+                                errors.push(format!(
+                                    "Remote-Löschung: Absage für Termin {} fehlgeschlagen: {}",
+                                    item_id, e
+                                ));
+                                continue;
+                            }
                         }
                         if let Err(e) = sqlx::query(
                             "DELETE FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
@@ -1868,6 +1949,10 @@ async fn pull_and_reconcile_events(
                 zombie_deleted
             );
         }
+
+        // W-2: eine Zeile fuer alle unklaren Termine, ohne Titel (`errors` landet
+        // im Log). Sie verhindert den CTag, der naechste Lauf fragt erneut.
+        errors.extend(notices.unclear_line());
     }
 
     // Review WR-01: an empty REPORT skips the deletion detection above (safety
@@ -1940,6 +2025,8 @@ async fn pull_and_reconcile_events(
         // veraltete Merker. In allen anderen Faellen ist `incomplete` hier schon wahr.
         incomplete: incomplete || !missing_known,
         missing_known,
+        notices,
+        unclear_pushed,
     })
 }
 
@@ -2008,6 +2095,7 @@ pub(crate) async fn sync_caldav_run_at(
                 cancelled: false,
                 sync_warning: None,
                 warnings: std::mem::take(pending_warnings),
+                ..Default::default()
             });
         }
     }
@@ -2037,6 +2125,7 @@ pub(crate) async fn sync_caldav_run_at(
             cancelled: false,
             sync_warning: None,
             warnings: std::mem::take(pending_warnings),
+            ..Default::default()
         });
     }
 
@@ -2057,6 +2146,7 @@ pub(crate) async fn sync_caldav_run_at(
                 cancelled: false,
                 sync_warning: None,
                 warnings: std::mem::take(pending_warnings),
+                ..Default::default()
             });
         }
     };
@@ -2118,6 +2208,8 @@ pub(crate) async fn sync_caldav_run_at(
             incomplete: false,
             // Der Merker stammt aus dem vollen Abruf, dessen CTag noch gilt.
             missing_known: true,
+            notices: CancelNotices::default(),
+            unclear_pushed: Vec::new(),
         }
     } else {
         pull_and_reconcile_events(
@@ -2136,6 +2228,8 @@ pub(crate) async fn sync_caldav_run_at(
     let mut errors = outcome.errors;
     let sync_warning = outcome.sync_warning;
     let pull_incomplete = outcome.incomplete;
+    let unclear_event_ids = outcome.unclear_pushed;
+    let (auto_cancelled, cancel_skipped) = outcome.notices.into_texts();
     if outcome.cancelled {
         return Ok(SyncCaldavResponse {
             synced,
@@ -2144,6 +2238,9 @@ pub(crate) async fn sync_caldav_run_at(
             cancelled: true,
             sync_warning,
             warnings: std::mem::take(pending_warnings),
+            auto_cancelled,
+            cancel_skipped,
+            unclear_event_ids,
         });
     }
 
@@ -2248,6 +2345,9 @@ pub(crate) async fn sync_caldav_run_at(
         cancelled: false,
         sync_warning,
         warnings: std::mem::take(pending_warnings),
+        auto_cancelled,
+        cancel_skipped,
+        unclear_event_ids,
     })
 }
 
@@ -2318,21 +2418,25 @@ async fn missing_source_titles(db: &sqlx::SqlitePool, window: &SyncWindow) -> Re
     Ok(titles)
 }
 
+/// Titel fuer Meldungen, hoechstens 60 Zeichen.
+fn short_title(title: &str) -> String {
+    match title.char_indices().nth(60) {
+        Some((cut, _)) => format!("{}…", &title[..cut]),
+        None => title.to_string(),
+    }
+}
+
 /// E-3 (D-14): eine Meldung fuer alle betroffenen Termine -- hoechstens drei
 /// Titel zu je 60 Zeichen. Der Text behauptet nicht, die Quelle sei geloescht.
 fn missing_source_warning(titles: &[String]) -> Option<String> {
     const SHOWN: usize = 3;
-    const MAX_CHARS: usize = 60;
     if titles.is_empty() {
         return None;
     }
     let shown = titles
         .iter()
         .take(SHOWN)
-        .map(|title| match title.char_indices().nth(MAX_CHARS) {
-            Some((cut, _)) => format!("{}…", &title[..cut]),
-            None => title.clone(),
-        })
+        .map(|title| short_title(title))
         .collect::<Vec<_>>()
         .join(", ");
     let more = match titles.len().saturating_sub(SHOWN) {
@@ -2862,15 +2966,23 @@ pub(crate) async fn select_caldav_calendar_inner(
     let sync_warning = match sync_result {
         // D-09: sonst erfuehre man erst beim naechsten Sync, welche Termine nicht
         // uebertragen werden. D-24: auch die ausgesetzte Loesch-Erkennung.
-        Ok(response) => Some(
-            response
-                .sync_warning
-                .into_iter()
-                .chain(response.warnings)
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
-        .filter(|w| !w.is_empty()),
+        Ok(response) => {
+            // W-2: dieser Weg hat keine eigenen Meldefelder.
+            let notice = |prefix: &str, list: Vec<String>| {
+                (!list.is_empty()).then(|| format!("{prefix}: {}", list.join(", ")))
+            };
+            Some(
+                response
+                    .sync_warning
+                    .into_iter()
+                    .chain(response.warnings)
+                    .chain(notice("In BandCal abgesagt", response.auto_cancelled))
+                    .chain(notice("Nicht abgesagt", response.cancel_skipped))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+            .filter(|w| !w.is_empty())
+        }
         Err(e) => {
             // SEC-08: Der Text kann die Serverantwort zitieren (XML-Parser),
             // deshalb nur Fehlerart und Statuscode.
@@ -3075,6 +3187,174 @@ impl DeleteErrorLimit {
 
     fn record(&mut self, succeeded: bool) {
         self.in_a_row = if succeeded { 0 } else { self.in_a_row + 1 };
+    }
+}
+
+/// W-2: Pfad einer Ressource, die direkt im Kalender liegt, sonst `None`. Eine
+/// Adresse ausserhalb beantwortet der Server mit 404, ohne dass der Termin
+/// geloescht waere. Nur der Pfad, damit der Einzelabruf fuer absolute
+/// (push_log) und relative Adressen (REPORT) gleich aussieht.
+fn calendar_resource_path(calendar_url: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let base = reqwest::Url::parse(&caldav::push::normalize_calendar_base(calendar_url)).ok()?;
+    let url = base.join(href).ok()?;
+    if url.origin() != base.origin() || url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    let path = percent_decode(url.path());
+    let name = path.strip_prefix(&percent_decode(base.path()))?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some(url.path().to_string())
+}
+
+/// W-2: Was der Einzelabruf ueber eine im REPORT fehlende Ressource sagt.
+enum Absence {
+    /// Der Server meldet die Adresse mit 404/410 als weg.
+    Gone,
+    Exists,
+    Unclear,
+    /// Keine Adresse, die sich im Kalender pruefen laesst.
+    NoAddress,
+    /// Der Benutzer hat abgebrochen.
+    Aborted,
+}
+
+/// W-2: "Fehlt im REPORT" beweist keine Loeschung. Eine Instanz je Pull, damit
+/// die Fehlergrenze fuer beide Absageschleifen gemeinsam gilt.
+struct AbsenceCheck<'a> {
+    client: &'a caldav::client::CalDavClient,
+    calendar_url: &'a str,
+    username: &'a str,
+    password: &'a str,
+    cancel: &'a Arc<AtomicBool>,
+    limit: DeleteErrorLimit,
+}
+
+impl AbsenceCheck<'_> {
+    async fn ask(&mut self, href: Option<&str>) -> Absence {
+        use caldav::client::{CaldavError, FetchedResource};
+        if self.cancel.load(Ordering::SeqCst) {
+            return Absence::Aborted;
+        }
+        let Some(path) = href.and_then(|h| calendar_resource_path(self.calendar_url, h)) else {
+            return Absence::NoAddress;
+        };
+        if self.limit.reached() {
+            return Absence::Unclear;
+        }
+        // Fehlertexte nicht loggen, sie koennen die Serverantwort zitieren.
+        let answer = caldav::client::fetch_calendar_resource(
+            self.client,
+            self.calendar_url,
+            &path,
+            self.username,
+            self.password,
+        )
+        .await;
+        // Nur Transport- und HTTP-Fehler zaehlen: drei dauerhaft unklare
+        // Ressourcen sperrten sonst alle folgenden.
+        self.limit
+            .record(matches!(answer, Ok(_) | Err(CaldavError::Unusable(_))));
+        if self.cancel.load(Ordering::SeqCst) {
+            return Absence::Aborted;
+        }
+        match answer {
+            Ok(FetchedResource::Gone) => Absence::Gone,
+            Ok(FetchedResource::Found { .. }) => Absence::Exists,
+            Err(_) => Absence::Unclear,
+        }
+    }
+}
+
+const SKIPPED_PUSHED_EXISTS: &str =
+    "steht noch in iCloud, BandCal kann dort das bisherige Datum wieder eintragen";
+const SKIPPED_UNCLEAR: &str =
+    "iCloud hat nicht eindeutig geantwortet, neuer Versuch beim nächsten Sync";
+const SKIPPED_NO_ADDRESS: &str =
+    "in iCloud nicht prüfbar; sage ihn selbst ab, falls er dort gelöscht ist";
+
+/// W-2: Daten eines Termins, der abgesagt werden soll.
+#[derive(sqlx::FromRow)]
+struct CancelCandidate {
+    status: String,
+    title: String,
+    start_at: String,
+    href: Option<String>,
+}
+
+impl CancelCandidate {
+    /// „Titel“ am TT.MM.JJJJ; ohne lesbares Datum nur der Titel.
+    fn label(&self) -> String {
+        let title = short_title(&self.title);
+        match crate::dateutil::date_prefix(&self.start_at) {
+            Ok(d) => format!("„{title}“ am {}.{}.{}", &d[8..10], &d[5..7], &d[0..4]),
+            Err(_) => format!("„{title}“"),
+        }
+    }
+}
+
+async fn load_pushed_candidate(
+    db: &sqlx::SqlitePool,
+    event_id: i64,
+) -> sqlx::Result<CancelCandidate> {
+    sqlx::query_as(
+        "SELECT e.status, e.title, e.start_at, cpl.caldav_href AS href FROM events e \
+         LEFT JOIN caldav_push_log cpl ON cpl.item_type = 'event' AND cpl.item_id = e.id \
+         WHERE e.id = ?",
+    )
+    .bind(event_id)
+    .fetch_one(db)
+    .await
+}
+
+/// W-2: Meldungen eines Laufs. Titel stehen nur hier, nie in `errors` oder Logs.
+#[derive(Debug, Default)]
+struct CancelNotices {
+    cancelled: Vec<(i64, String)>,
+    /// Hoechstens ein Eintrag je Termin.
+    skipped: Vec<(i64, String)>,
+    /// Termine, zu denen iCloud nicht eindeutig geantwortet hat.
+    unclear: std::collections::BTreeSet<i64>,
+}
+
+impl CancelNotices {
+    fn cancel(&mut self, event_id: i64, candidate: &CancelCandidate) {
+        // Ein Termin kann gepusht UND weitergeleitet sein.
+        self.skipped.retain(|(id, _)| *id != event_id);
+        self.cancelled.push((event_id, candidate.label()));
+    }
+
+    fn skip(&mut self, event_id: i64, candidate: &CancelCandidate, reason: &str) {
+        let known = |list: &[(i64, String)]| list.iter().any(|(id, _)| *id == event_id);
+        if !known(&self.skipped) && !known(&self.cancelled) {
+            self.skipped
+                .push((event_id, format!("{} ({reason})", candidate.label())));
+        }
+    }
+
+    fn skip_unclear(&mut self, event_id: i64, candidate: &CancelCandidate) {
+        self.unclear.insert(event_id);
+        self.skip(event_id, candidate, SKIPPED_UNCLEAR);
+    }
+
+    fn unclear_line(&self) -> Option<String> {
+        match self.unclear.len() {
+            0 => None,
+            n => Some(format!(
+                "Absage nicht prüfbar bei {n} Termin(en), neuer Versuch beim nächsten Sync"
+            )),
+        }
+    }
+
+    /// (Abgesagte, Verschonte) als Texte.
+    fn into_texts(self) -> (Vec<String>, Vec<String>) {
+        let texts = |list: Vec<(i64, String)>| list.into_iter().map(|(_, t)| t).collect();
+        (texts(self.cancelled), texts(self.skipped))
     }
 }
 
@@ -3998,6 +4278,7 @@ pub async fn sync_caldav_blockers_inner(
         cancelled: outcome.cancelled,
         sync_warning: outcome.sync_warning,
         warnings: outcome.warnings,
+        ..Default::default()
     })
 }
 
@@ -5823,6 +6104,7 @@ pub(crate) async fn push_events_to_caldav_inner(
     db: &sqlx::SqlitePool,
     cancel: &Arc<AtomicBool>,
     app: Option<&tauri::AppHandle>,
+    skip_event_ids: &[i64],
 ) -> Result<PushCaldavResponse> {
     let settings = read_caldav_push_settings(db, "event").await?;
     let (calendar_url, username, password) = match settings {
@@ -5834,7 +6116,11 @@ pub(crate) async fn push_events_to_caldav_inner(
 
     let client = caldav_home_client(db).await.map_err(AppError::Other)?;
 
-    let events = load_events_for_push(db).await?;
+    let mut events = load_events_for_push(db).await?;
+    // W-2: Ein PUT legte eine vielleicht geloeschte Ressource neu an, die
+    // Loeschung waere dann nicht mehr erkennbar. Die Orphan-Bereinigung haengt
+    // am push_log, nicht an dieser Liste.
+    events.retain(|(event, _)| !skip_event_ids.contains(&event.id));
 
     let current_base = caldav::push::normalize_calendar_base(&calendar_url);
     purge_stale_event_push_log(db, &current_base).await;
@@ -10145,6 +10431,8 @@ mod tests {
         /// Antwort) -- simuliert ein Abbruch-Flag, das erst NACH dem Pull-Kopf
         /// gesetzt wird. Default `None`.
         cancel_on_delete: Option<Arc<AtomicBool>>,
+        /// W-2: wie `cancel_on_delete`, beim Eingang eines Einzelabrufs.
+        cancel_on_multiget: Option<Arc<AtomicBool>>,
         /// G-08-3: Status fuer REPORT-Requests. Default 207 (Erfolg); jeder andere
         /// Status liefert den Body "boom" und macht `caldav_request` zu Err.
         report_status: u16,
@@ -10252,6 +10540,7 @@ mod tests {
                 report_body: Self::report(&[]),
                 delete_status: 405,
                 cancel_on_delete: None,
+                cancel_on_multiget: None,
                 report_status: 207,
                 error_body: "boom".to_string(),
                 put_status: 405,
@@ -10314,6 +10603,11 @@ mod tests {
                         req3.lock().unwrap().push(method.clone());
                         let (status, body) = {
                             let mut st = state3.lock().unwrap();
+                            if method == "MULTIGET" {
+                                if let Some(flag) = &st.cancel_on_multiget {
+                                    flag.store(true, Ordering::SeqCst);
+                                }
+                            }
                             match method.as_str() {
                                 "MULTIGET" if st.multiget_status == 207 => {
                                     let href = request_body
@@ -11475,6 +11769,8 @@ mod tests {
             seed_mail_ready(&pool, 1).await;
             seed_mail_ready(&pool, 2).await;
 
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            fake.set_resource("uid-2", FakeResource::Missing(404));
             fake.set_ctag(Some("c1"));
             fake.set_report(&[("ev-other", "Anderes")]);
             let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
@@ -11531,6 +11827,9 @@ mod tests {
             .await;
             seed_mail_ready(&pool, id).await;
         }
+        fake.set_resource("uid-1", FakeResource::Missing(404));
+        fake.set_resource("uid-2", FakeResource::Missing(404));
+        fake.set_resource("uid-3", FakeResource::Missing(404));
         fake.set_ctag(Some("c1"));
         fake.set_report(&[("ev-other", "Anderes")]);
         let r = sync_caldav_inner_at(&pool, &no_cancel(), int02_instant(now))
@@ -11799,6 +12098,8 @@ mod tests {
             seed_mail_ready(&pool, 1).await;
             seed_mail_ready(&pool, 2).await;
 
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            fake.set_resource("uid-2", FakeResource::Missing(404));
             int01_sync_with_empty_looking_report(&pool, &fake).await;
 
             assert_eq!(event_status(&pool, 2).await, "CANCELLED", "control");
@@ -11841,6 +12142,8 @@ mod tests {
             seed_mail_ready(&pool, 1).await;
             seed_mail_ready(&pool, 2).await;
 
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            fake.set_resource("uid-2", FakeResource::Missing(404));
             int01_sync_with_empty_looking_report(&pool, &fake).await;
 
             assert_eq!(event_status(&pool, 2).await, "CANCELLED", "control");
@@ -12149,6 +12452,7 @@ mod tests {
             seed_pushed_event(&pool, 2, &format!("{}/cal/uid-2.ics", fake.base_url())).await;
             seed_pushed_event(&pool, 3, &format!("{}/old-cal/uid-3.ics", fake.base_url())).await;
 
+            fake.set_resource("uid-1", FakeResource::Missing(404));
             fake.set_ctag(Some("c1"));
             // uid-2 is still on the server, uid-1 was deleted there.
             fake.set_report(&[("uid-2@bandcal.app", "Gig"), ("ev-other", "Anderes")]);
@@ -12192,6 +12496,7 @@ mod tests {
             seed_mail_ready(&pool, 1).await;
             int09_corrupt_all_day_dates(&pool, 1).await;
 
+            fake.set_resource("uid-1", FakeResource::Missing(404));
             fake.set_ctag(Some("c1"));
             fake.set_report(&[("ev-other", "Anderes")]);
             let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
@@ -12234,6 +12539,7 @@ mod tests {
                     .unwrap();
             int09_corrupt_all_day_dates(&pool, 1).await;
 
+            fake.set_resource("uid-1", FakeResource::Missing(404));
             fake.set_ctag(Some("c1"));
             fake.set_report(&[("ev-other", "Anderes")]);
             for run in 1..=2 {
@@ -12268,6 +12574,372 @@ mod tests {
             );
             assert_eq!(cancel_mail_candidates(&pool).await, vec![1]);
         });
+    }
+
+    // ----- 270102-pd6 / W-2: gepushte Termine erst nach Einzelabruf absagen -----
+
+    const W2_UNCLEAR_LINE: &str =
+        "Absage nicht prüfbar bei 1 Termin(en), neuer Versuch beim nächsten Sync";
+
+    /// Gepushter Termin mit absoluter Adresse im Testkalender, mailfaehig.
+    async fn w2_seed_pushed(pool: &sqlx::SqlitePool, id: i64, href: &str) {
+        seed_pushed_event(pool, id, href).await;
+        seed_mail_ready(pool, id).await;
+        sqlx::query("UPDATE events SET title = ? WHERE id = ?")
+            .bind(format!("Auftritt {id}"))
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("title");
+    }
+
+    /// Gepushte Termine, die alle im (nicht leeren) REPORT fehlen.
+    async fn w2_setup(ids: &[i64]) -> (sqlx::SqlitePool, FakeCaldav) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        seed_caldav_settings(&pool, &fake).await;
+        for id in ids {
+            let href = format!("{}/cal/uid-{id}.ics", fake.base_url());
+            w2_seed_pushed(&pool, *id, &href).await;
+        }
+        fake.set_ctag(Some("c1"));
+        fake.set_report(&[("ev-other", "Anderes")]);
+        (pool, fake)
+    }
+
+    /// „Titel“ am TT.MM.JJJJ, wie es die Meldung nennen muss.
+    async fn w2_label(pool: &sqlx::SqlitePool, id: i64) -> String {
+        let (title, start): (String, String) =
+            sqlx::query_as("SELECT title, start_at FROM events WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("label");
+        format!(
+            "„{title}“ am {}.{}.{}",
+            &start[8..10],
+            &start[5..7],
+            &start[0..4]
+        )
+    }
+
+    async fn w2_sync(pool: &sqlx::SqlitePool) -> SyncCaldavResponse {
+        sync_caldav_inner(pool, &no_cancel()).await.expect("sync")
+    }
+
+    async fn w2_full(pool: &sqlx::SqlitePool, notify: bool) -> FullSyncResult {
+        full_sync_inner(pool, None, &no_cancel(), notify)
+            .await
+            .expect("full_sync_inner")
+    }
+
+    async fn w2_content_hash(pool: &sqlx::SqlitePool, id: i64) -> String {
+        sqlx::query_scalar(
+            "SELECT content_hash FROM caldav_push_log WHERE item_type = 'event' AND item_id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("hash")
+    }
+
+    #[test]
+    fn w2_pushed_gone_cancels_and_reports() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1]).await;
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+
+            let r = w2_sync(&pool).await;
+
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(event_sequence(&pool, 1).await, 1);
+            assert_eq!(r.auto_cancelled, vec![w2_label(&pool, 1).await]);
+            assert!(r.cancel_skipped.is_empty(), "{:?}", r.cancel_skipped);
+            assert_eq!(fake.request_count("MULTIGET"), 1);
+            assert_eq!(int09_stored_ctag(&pool).await.as_deref(), Some("c1"));
+        });
+    }
+
+    #[test]
+    fn w2_pushed_exists_stays_active_until_gone() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1]).await;
+
+            let r = w2_sync(&pool).await;
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+            assert_eq!(event_push_log_rows(&pool).await, 1);
+            assert!(cancel_mail_candidates(&pool).await.is_empty());
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert!(r.auto_cancelled.is_empty(), "{:?}", r.auto_cancelled);
+            assert_eq!(
+                r.cancel_skipped,
+                vec![format!(
+                    "{} (steht noch in iCloud, BandCal kann dort das bisherige Datum wieder eintragen)",
+                    w2_label(&pool, 1).await
+                )]
+            );
+            assert_eq!(int09_stored_ctag(&pool).await.as_deref(), Some("c1"));
+
+            w2_sync(&pool).await;
+            assert_eq!(fake.request_count("MULTIGET"), 1, "gleicher CTag");
+
+            fake.set_ctag(Some("c2"));
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            w2_sync(&pool).await;
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+        });
+    }
+
+    #[test]
+    fn w2_pushed_unclear_stays_active_and_retries() {
+        block_on(async {
+            for case in ["500", "401", "403", "body"] {
+                let (pool, fake) = w2_setup(&[1]).await;
+                match case {
+                    "body" => fake.set_resource(
+                        "uid-1",
+                        FakeResource::Body("<d:multistatus xmlns:d=\"DAV:\">".to_string()),
+                    ),
+                    status => fake.set_multiget_status(status.parse().unwrap()),
+                }
+
+                let r = w2_sync(&pool).await;
+                assert_eq!(event_status(&pool, 1).await, "CONFIRMED", "{case}");
+                assert_eq!(int09_stored_ctag(&pool).await, None, "{case}");
+                assert_eq!(r.errors, vec![W2_UNCLEAR_LINE.to_string()], "{case}");
+                assert_eq!(
+                    r.cancel_skipped,
+                    vec![format!(
+                        "{} (iCloud hat nicht eindeutig geantwortet, neuer Versuch beim nächsten Sync)",
+                        w2_label(&pool, 1).await
+                    )],
+                    "{case}"
+                );
+
+                fake.set_multiget_status(207);
+                fake.set_resource("uid-1", FakeResource::Missing(404));
+                w2_sync(&pool).await;
+                assert_eq!(event_status(&pool, 1).await, "CANCELLED", "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn w2_pushed_limit_stops_after_three_errors() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1, 2, 3, 4, 5]).await;
+            fake.set_multiget_status(500);
+
+            let r = w2_sync(&pool).await;
+
+            assert_eq!(fake.request_count("MULTIGET"), 3);
+            for id in 1..=5 {
+                assert_eq!(event_status(&pool, id).await, "CONFIRMED", "{id}");
+            }
+            assert_eq!(r.cancel_skipped.len(), 5, "{:?}", r.cancel_skipped);
+            assert_eq!(
+                r.errors,
+                vec![
+                    "Absage nicht prüfbar bei 5 Termin(en), neuer Versuch beim nächsten Sync"
+                        .to_string()
+                ]
+            );
+        });
+    }
+
+    /// Eine 207-Antwort ohne verwertbaren Eintrag ist unklar, sperrt aber die
+    /// folgenden Abfragen nicht.
+    #[test]
+    fn w2_pushed_unusable_answers_do_not_count() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1, 2, 3, 4]).await;
+            for id in 1..=3 {
+                fake.set_resource(
+                    &format!("uid-{id}"),
+                    FakeResource::Body("<d:multistatus xmlns:d=\"DAV:\"/>".to_string()),
+                );
+            }
+            fake.set_resource("uid-4", FakeResource::Missing(404));
+
+            w2_sync(&pool).await;
+
+            assert_eq!(fake.request_count("MULTIGET"), 4);
+            assert_eq!(event_status(&pool, 4).await, "CANCELLED");
+        });
+    }
+
+    #[test]
+    fn w2_pushed_foreign_address_is_never_asked() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            seed_caldav_settings(&pool, &fake).await;
+            let sub = format!("{}/cal/sub/uid-1.ics", fake.base_url());
+            let query = format!("{}/cal/uid-2.ics?x=1", fake.base_url());
+            w2_seed_pushed(&pool, 1, &sub).await;
+            w2_seed_pushed(&pool, 2, &query).await;
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            fake.set_resource("uid-2", FakeResource::Missing(404));
+            fake.set_ctag(Some("c1"));
+            fake.set_report(&[("ev-other", "Anderes")]);
+
+            let r = w2_sync(&pool).await;
+
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_status(&pool, 2).await, "CONFIRMED");
+            assert_eq!(fake.request_count("MULTIGET"), 0);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!(int09_stored_ctag(&pool).await.as_deref(), Some("c1"));
+            assert_eq!(r.cancel_skipped.len(), 2, "{:?}", r.cancel_skipped);
+            for text in &r.cancel_skipped {
+                assert!(
+                    text.ends_with(
+                        "(in iCloud nicht prüfbar; sage ihn selbst ab, falls er dort gelöscht ist)"
+                    ),
+                    "{text}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn w2_pushed_cancel_mid_check_cancels_nothing() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1, 2]).await;
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            fake.set_resource("uid-2", FakeResource::Missing(404));
+            let cancel = Arc::new(AtomicBool::new(false));
+            fake.state.lock().unwrap().cancel_on_multiget = Some(cancel.clone());
+
+            let r = sync_caldav_inner(&pool, &cancel).await.expect("sync");
+
+            assert!(r.cancelled);
+            assert_eq!(fake.request_count("MULTIGET"), 1);
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(event_status(&pool, 2).await, "CONFIRMED");
+            assert_eq!(int09_stored_ctag(&pool).await, None);
+        });
+    }
+
+    #[test]
+    fn w2_pushed_exists_with_notify_sends_no_cancel() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1]).await;
+            fake.set_put(201, "");
+
+            let result = w2_full(&pool, true).await;
+
+            assert_eq!(
+                result.icloud_cancel_skipped.len(),
+                1,
+                "{:?}",
+                result.icloud_cancel_skipped
+            );
+            assert!(result.icloud_auto_cancelled.is_empty());
+            assert!(
+                result.success,
+                "{:?} {:?}",
+                result.icloud_errors, result.sync_errors
+            );
+            assert!(cancel_mail_candidates(&pool).await.is_empty());
+            assert_eq!(event_sequence(&pool, 1).await, 0);
+        });
+    }
+
+    #[test]
+    fn w2_pushed_unclear_no_repush() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1]).await;
+            fake.set_put(201, "");
+            fake.set_multiget_status(500);
+
+            let result = w2_full(&pool, false).await;
+            assert_eq!(fake.request_count("PUT"), 0);
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+            assert_eq!(w2_content_hash(&pool, 1).await, "old-hash");
+            assert_eq!(result.icloud_cancel_skipped.len(), 1);
+
+            fake.set_multiget_status(207);
+            fake.set_resource("uid-1", FakeResource::Missing(404));
+            let result = w2_full(&pool, false).await;
+            assert_eq!(event_status(&pool, 1).await, "CANCELLED");
+            assert_eq!(result.icloud_auto_cancelled, vec![w2_label(&pool, 1).await]);
+            assert_eq!(fake.request_count("PUT"), 0);
+        });
+    }
+
+    /// Ist-Verhalten: Nur eine lokale Aenderung (oder ein fehlender ETag/Hash)
+    /// traegt das BandCal-Datum wieder nach iCloud.
+    #[test]
+    fn w2_pushed_push_repeats_only_after_local_change() {
+        block_on(async {
+            let (pool, fake) = w2_setup(&[1]).await;
+            fake.set_put(201, "");
+            w2_full(&pool, false).await;
+            let first = fake.request_count("PUT");
+            assert_eq!(first, 1);
+            // Der Testserver liefert keinen ETag-Header.
+            sqlx::query(
+                "UPDATE caldav_push_log SET caldav_etag = 'e' WHERE item_type = 'event' AND item_id = 1",
+            )
+            .execute(&pool)
+            .await
+            .expect("etag");
+
+            fake.set_ctag(Some("c2"));
+            w2_full(&pool, false).await;
+            assert_eq!(fake.request_count("PUT"), first);
+
+            sqlx::query("UPDATE events SET title = 'Neu' WHERE id = 1")
+                .execute(&pool)
+                .await
+                .expect("rename");
+            fake.set_ctag(Some("c3"));
+            w2_full(&pool, false).await;
+            assert_eq!(fake.request_count("PUT"), first + 1);
+            assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
+        });
+    }
+
+    #[test]
+    fn w2_calendar_resource_path_only_inside_calendar() {
+        const CAL: &str = "https://p01-caldav.icloud.com/123/calendars/Band%40x/";
+        let path = |href: &str| calendar_resource_path(CAL, href);
+        let inside = Some("/123/calendars/Band%40x/a.ics".to_string());
+
+        assert_eq!(path("/123/calendars/Band%40x/a.ics"), inside);
+        assert_eq!(
+            path("https://p01-caldav.icloud.com:443/123/calendars/Band%40x/a.ics"),
+            inside
+        );
+        assert_eq!(
+            path("/123/calendars/Band@x/a.ics"),
+            Some("/123/calendars/Band@x/a.ics".to_string())
+        );
+        assert_eq!(
+            calendar_resource_path(CAL.trim_end_matches('/'), "a.ics"),
+            inside
+        );
+        for href in [
+            "",
+            "   ",
+            "/123/calendars/Band%40x/",
+            "/123/calendars/Band%40x/sub/a.ics",
+            "/123/calendars/Band%40x/../a.ics",
+            "/123/calendars/Band%40x/%2E%2E/a.ics",
+            "/123/calendars/Band%40x/sub%2Fa.ics",
+            "/123/calendars/Band%40x2/a.ics",
+            "/123/calendars/Band%40x/a.ics?x=1",
+            "/123/calendars/Band%40x/a.ics#f",
+            "https://fremd.example/123/calendars/Band%40x/a.ics",
+            "https://p01-caldav.icloud.com:8443/123/calendars/Band%40x/a.ics",
+            "http://p01-caldav.icloud.com/123/calendars/Band%40x/a.ics",
+            "//fremd.example/123/calendars/Band%40x/a.ics",
+        ] {
+            assert_eq!(path(href), None, "{href:?}");
+        }
     }
 
     /// Re-selecting the SAME calendar is no switch: push_log stays.
@@ -22288,7 +22960,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("foreign event path");
-            let result = push_events_to_caldav_inner(&pool, &no_cancel(), None).await;
+            let result = push_events_to_caldav_inner(&pool, &no_cancel(), None, &[]).await;
             observed.push((
                 "Event-Push",
                 outcome(result),
@@ -22663,7 +23335,7 @@ mod tests {
 
         // Push: erst 405, dann 201.
         fake.set_put(405, SEC08_SERVER_TEXT);
-        let pushed = push_events_to_caldav_inner(&pool, &cancel, None)
+        let pushed = push_events_to_caldav_inner(&pool, &cancel, None, &[])
             .await
             .expect("Push mit 405");
         assert!(
@@ -22675,7 +23347,7 @@ mod tests {
             pushed.errors
         );
         fake.set_put(201, "");
-        let pushed = push_events_to_caldav_inner(&pool, &cancel, None)
+        let pushed = push_events_to_caldav_inner(&pool, &cancel, None, &[])
             .await
             .expect("Push mit 201");
         assert_eq!(pushed.pushed, 2, "{:?}", pushed.errors);
@@ -22784,7 +23456,7 @@ mod tests {
         )
         .await
         .expect("zurueck zum ersten Kalender");
-        push_events_to_caldav_inner(&pool, &cancel, None)
+        push_events_to_caldav_inner(&pool, &cancel, None, &[])
             .await
             .expect("Push nach Wechsel");
         sqlx::query("UPDATE events SET status = 'CANCELLED' WHERE id = 101")
@@ -22792,11 +23464,11 @@ mod tests {
             .await
             .unwrap();
         fake.set_delete_status(405);
-        push_events_to_caldav_inner(&pool, &cancel, None)
+        push_events_to_caldav_inner(&pool, &cancel, None, &[])
             .await
             .expect("Orphan-DELETE mit 405");
         fake.set_delete_status(204);
-        push_events_to_caldav_inner(&pool, &cancel, None)
+        push_events_to_caldav_inner(&pool, &cancel, None, &[])
             .await
             .expect("Orphan-DELETE mit 204");
         sqlx::query(
@@ -23021,7 +23693,7 @@ mod tests {
         .expect("Termin anlegen")
         .id;
         fake.set_put(201, "");
-        push_events_to_caldav_inner(&pool, &cancel, None)
+        push_events_to_caldav_inner(&pool, &cancel, None, &[])
             .await
             .expect("Push");
         // Der Fake spricht http; nur ein relativer href kommt durch resolve_url.
@@ -23233,6 +23905,7 @@ mod tests {
         // Absolut wie nach einem echten PUT: nur so zaehlt die Zeile zum Kalender.
         let href = format!("{}/cal/uid-1.ics", fake.base_url());
         seed_pushed_event(&pool, 1, &href).await;
+        fake.set_resource("uid-1", FakeResource::Missing(404));
         fake.set_ctag(Some("c1"));
         let uids: Vec<String> = (1..=19).map(|i| format!("ev-{i:02}")).collect();
         let good: Vec<(&str, &str)> = uids.iter().map(|u| (u.as_str(), "Fremd")).collect();
@@ -23635,7 +24308,7 @@ mod tests {
                 TrustPath::Pull => drop(sync_caldav_inner(&pool, &cancel).await),
                 TrustPath::BlockerPull => drop(sync_caldav_blockers_inner(&pool, &cancel).await),
                 TrustPath::EventPush => {
-                    drop(push_events_to_caldav_inner(&pool, &cancel, None).await)
+                    drop(push_events_to_caldav_inner(&pool, &cancel, None, &[]).await)
                 }
                 TrustPath::BlockerPush => {
                     drop(push_blockers_to_caldav_inner(&pool, &cancel, None).await)

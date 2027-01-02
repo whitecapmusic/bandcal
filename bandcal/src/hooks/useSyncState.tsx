@@ -195,6 +195,28 @@ export function collectFullSyncWarnings(result: FullSyncResult): string[] {
   return lines;
 }
 
+/** W-2: eigene Meldungen neben dem `sync`-Toast, in jedem Ergebnispfad und
+ *  auch beim stillen Autostart -- eine Absage ist endgültig. */
+function showCancelNotices(result: FullSyncResult): void {
+  const cancelled = result.icloudAutoCancelled;
+  if (cancelled.length > 0) {
+    // Ohne id, damit ein späterer Lauf die Meldung nicht ersetzt; ungekürzt,
+    // weil im Log nur IDs stehen.
+    toast.warning('In BandCal abgesagt', {
+      description: `In iCloud nicht mehr gefunden: ${joinWarnings(cancelled, cancelled.length)}. Hast du einen Termin nur in einen anderen Kalender verschoben, lege ihn in BandCal neu an.`,
+      duration: Infinity,
+    });
+  }
+  if (result.icloudCancelSkipped.length > 0) {
+    // Feste id: der Zustand wiederholt sich.
+    toast.warning('Termine nicht abgesagt', {
+      id: 'icloud-cancel-skipped',
+      description: `Sie fehlen im Abruf aus iCloud, in BandCal bleiben sie unverändert: ${joinWarnings(result.icloudCancelSkipped)}. Hast du einen davon in iCloud verschoben, passe ihn in BandCal an.`,
+      duration: Infinity,
+    });
+  }
+}
+
 /** B3/D-08: caldavSyncError wird aus den Result-Daten abgeleitet statt aus einer
  *  geworfenen Exception -- muss in JEDEM Ergebnispfad laufen (Setzen bei Fehlern,
  *  Leeren bei Erfolg), sonst stirbt das Import-Tab-Badge nach der full_sync-
@@ -306,6 +328,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
       // (Setzen bei Fehlern, Leeren bei Erfolg), bevor die vier Ergebnispfade
       // unten ueberhaupt verzweigen.
       setCaldavSyncError(deriveCaldavSyncError(result));
+      showCancelNotices(result);
 
       if (result.cancelled) {
         console.info('[BandCal] full_sync abgebrochen durch Benutzer');

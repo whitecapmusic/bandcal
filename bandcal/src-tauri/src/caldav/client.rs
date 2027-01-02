@@ -164,6 +164,8 @@ pub enum CaldavError {
     /// hinaus (SEC-06). Nie wie ein 404 behandeln: Die Ressource gibt es
     /// womöglich noch. Enthält die fertige Meldung.
     ForeignAddress(String),
+    /// Der Einzelabruf kam an, die 207-Antwort sagt aber weder "da" noch "weg".
+    Unusable(String),
     /// Any other failure (network, non-2xx status, size limit, parse, …).
     Other(String),
 }
@@ -184,7 +186,9 @@ impl std::fmt::Display for CaldavError {
                     "App-Passwort ungültig -- bitte in Einstellungen aktualisieren"
                 )
             }
-            CaldavError::ForeignAddress(s) | CaldavError::Other(s) => write!(f, "{}", s),
+            CaldavError::ForeignAddress(s) | CaldavError::Unusable(s) | CaldavError::Other(s) => {
+                write!(f, "{}", s)
+            }
         }
     }
 }
@@ -589,7 +593,7 @@ pub(crate) async fn fetch_calendar_resource(
 
     let report = xml::parse_calendar_events(&resp, calendar_url).map_err(|e| {
         log::warn!("CalDAV-Einzelabruf: Antwort nicht lesbar");
-        CaldavError::Other(e)
+        CaldavError::Unusable(e)
     })?;
     let (found_count, missing_count) = (report.events.len(), report.missing_hrefs.len());
     let asked = |other: &str| xml::same_resource(calendar_url, href, other);
@@ -607,7 +611,7 @@ pub(crate) async fn fetch_calendar_resource(
                 report.empty_count,
                 missing_count
             );
-            Err(CaldavError::Other(
+            Err(CaldavError::Unusable(
                 "CalDAV-Abruf ohne verwertbare Antwort".to_string(),
             ))
         }
