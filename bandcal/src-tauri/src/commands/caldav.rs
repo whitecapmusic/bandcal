@@ -4971,6 +4971,126 @@ pub(crate) fn tombstone_host_matches(server_url: &str, target_url: &str) -> bool
     }
 }
 
+/// Was aus einem offenen Tombstone nach seinen Anfragen wird.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceDelete {
+    /// Die Quelle ist weg.
+    Confirmed,
+    /// Keine Einzeltermin-Quelle dieser UID (mehr): nicht loeschen, nur sperren.
+    Block,
+    /// Naechster Versuch beim naechsten Sync.
+    Open,
+}
+
+/// Eine iCloud-Quelle samt Zugang, fuer [`delete_single_source`].
+struct SourceTarget<'a> {
+    client: &'a caldav::client::CalDavClient,
+    calendar_url: &'a str,
+    resource_url: &'a str,
+    href: &'a str,
+    uid: &'a str,
+    username: &'a str,
+    password: &'a str,
+}
+
+impl SourceTarget<'_> {
+    async fn delete(
+        &self,
+        etag: Option<&str>,
+    ) -> std::result::Result<caldav::client::DeleteOutcome, String> {
+        caldav::client::caldav_delete_if_unchanged(
+            self.client,
+            self.resource_url,
+            self.username,
+            self.password,
+            etag,
+        )
+        .await
+    }
+}
+
+/// D-44: loescht eine iCloud-Quelle nur, solange sie ein Einzeltermin ist.
+///
+/// Ein `etag` am Tombstone heisst "dieser Stand wurde als Einzeltermin erkannt",
+/// dann reicht das bedingte DELETE. Ohne etag oder nach 412 wird erst abgerufen
+/// und geprueft. Ohne `If-Match` geht ein DELETE nur unmittelbar nach so einem
+/// Abruf hinaus: ohne ETag, oder mit genau dem gerade abgelehnten (der Server
+/// nimmt die Bedingung offenbar nicht an). Hoechstens drei DELETE und zwei
+/// Abrufe.
+async fn delete_single_source(target: &SourceTarget<'_>, etag: Option<String>) -> SourceDelete {
+    use caldav::client::{DeleteOutcome, FetchedResource};
+
+    let mut rejected: Option<String> = None;
+    if let Some(etag) = etag {
+        match target.delete(Some(&etag)).await {
+            Ok(DeleteOutcome::Gone) => return SourceDelete::Confirmed,
+            Ok(DeleteOutcome::Changed) => rejected = Some(etag),
+            Err(_) => return SourceDelete::Open,
+        }
+    }
+
+    for first_fetch in [true, false] {
+        let fetched = caldav::client::fetch_calendar_resource(
+            target.client,
+            target.calendar_url,
+            target.href,
+            target.username,
+            target.password,
+        )
+        .await;
+        let (ics, fresh) = match fetched {
+            Ok(FetchedResource::Found { ics, etag }) => (ics, etag),
+            Ok(FetchedResource::Gone) => return SourceDelete::Confirmed,
+            Err(_) => return SourceDelete::Open,
+        };
+        match caldav::source::classify_source_guarded(ics).await {
+            caldav::source::SourceKind::Single { uid } if uid == target.uid => {}
+            _ => return SourceDelete::Block,
+        }
+        let Some(fresh) = fresh.filter(|f| rejected.as_ref() != Some(f)) else {
+            return match target.delete(None).await {
+                Ok(DeleteOutcome::Gone) => SourceDelete::Confirmed,
+                _ => SourceDelete::Open,
+            };
+        };
+        if !first_fetch {
+            break;
+        }
+        match target.delete(Some(&fresh)).await {
+            Ok(DeleteOutcome::Gone) => return SourceDelete::Confirmed,
+            Ok(DeleteOutcome::Changed) => rejected = Some(fresh),
+            Err(_) => return SourceDelete::Open,
+        }
+    }
+    SourceDelete::Open
+}
+
+/// D-44: aus einem offenen Tombstone wird eine Import-Sperre des aktuellen
+/// Kontos; die Quelle bleibt in iCloud.
+async fn convert_open_tombstone_to_block(db: &sqlx::SqlitePool, uid: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
+    let account = current_account_conn(&mut tx).await?;
+    sqlx::query(
+        "INSERT INTO icloud_import_blocks (icloud_uid, account) \
+         SELECT icloud_uid, ? FROM caldav_source_tombstones \
+         WHERE icloud_uid = ? AND confirmed_at IS NULL \
+         ON CONFLICT(icloud_uid, account) DO NOTHING",
+    )
+    .bind(account)
+    .bind(uid)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM caldav_source_tombstones WHERE icloud_uid = ? AND confirmed_at IS NULL",
+    )
+    .bind(uid)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// D-13/D-13b: wiederholt den DELETE der iCloud-Quell-Kopie fuer jeden Eintrag in
 /// `caldav_source_tombstones` mit ausstehendem DELETE (`confirmed_at IS NULL`) und
 /// liefert die Anzahl der danach noch UNBESTAETIGTEN Tombstones. Gemeinsam genutzt
@@ -4986,7 +5106,10 @@ pub(crate) fn tombstone_host_matches(server_url: &str, target_url: &str) -> bool
 /// - 204/404 -> Zeile als bestaetigt markiert (`confirmed_at`), NICHT geloescht
 ///   (WR-01): sie sperrt weiter den Pull-Import der UID, bis ein vollstaendiger
 ///   REPORT die UID nicht mehr listet. Bestaetigte Zeilen werden nie erneut
-///   geDELETEt und zaehlen nicht in der Rueckgabe. Jeder andere Ausgang -> Zeile
+///   geDELETEt und zaehlen nicht in der Rueckgabe.
+/// - D-44 ([`delete_single_source`]): Steht hinter der Adresse inzwischen eine
+///   Serie, etwas Unlesbares oder eine andere UID, wird die Zeile zur
+///   Import-Sperre und zaehlt ebenfalls nicht. Jeder andere Ausgang -> Zeile
 ///   bleibt unbestaetigt.
 ///
 /// Remote-Fehler sind nie ein `Err`; `Err` gibt es nur fuer DB-Fehler beim Lesen.
@@ -5054,7 +5177,10 @@ async fn retry_source_tombstones_limited(
         }
         let uid: String = row.get("icloud_uid");
         let href: String = row.get("href");
-        let etag: Option<String> = row.get("etag");
+        // Ein leeres etag (REPORT ohne getetag) gilt wie keines.
+        let etag: Option<String> = row
+            .get::<Option<String>, _>("etag")
+            .filter(|e| !e.is_empty());
 
         let absolute_url = match caldav::client::resolve_url(&calendar_url, &href) {
             Ok(u) => u,
@@ -5077,23 +5203,25 @@ async fn retry_source_tombstones_limited(
             continue;
         }
 
-        match caldav::client::caldav_delete(
-            &client,
-            &absolute_url,
-            &username,
-            &password,
-            etag.as_deref(),
-        )
-        .await
-        {
-            Ok(()) => {
-                limit.record(true);
+        let target = SourceTarget {
+            client: &client,
+            calendar_url: &calendar_url,
+            resource_url: &absolute_url,
+            href: &href,
+            uid: &uid,
+            username: &username,
+            password: &password,
+        };
+        let outcome = delete_single_source(&target, etag).await;
+        limit.record(outcome != SourceDelete::Open);
+        match outcome {
+            SourceDelete::Confirmed => {
                 // WR-01: nicht loeschen, sondern als bestaetigt markieren. Die Zeile
                 // sperrt weiter den Pull-Import, bis ein vollstaendiger REPORT die
                 // UID nicht mehr listet (siehe `pull_and_reconcile_events`).
                 if let Err(e) = sqlx::query(
                     "UPDATE caldav_source_tombstones SET confirmed_at = datetime('now') \
-                     WHERE icloud_uid = ?",
+                     WHERE icloud_uid = ? AND confirmed_at IS NULL",
                 )
                 .bind(&uid)
                 .execute(db)
@@ -5109,12 +5237,25 @@ async fn retry_source_tombstones_limited(
                     log::info!("Tombstone-Retry: iCloud-Quelle geloescht: {}", uid);
                 }
             }
-            Err(e) => {
-                limit.record(false);
+            SourceDelete::Block => {
+                if let Err(e) = convert_open_tombstone_to_block(db, &uid).await {
+                    log::warn!(
+                        "Tombstone-Retry: Tombstone {} nicht in eine Import-Sperre umwandelbar: {}",
+                        uid,
+                        e
+                    );
+                    remaining += 1;
+                } else {
+                    log::info!(
+                        "Tombstone-Retry: {} ist kein Einzeltermin mehr, Original bleibt in iCloud",
+                        uid
+                    );
+                }
+            }
+            SourceDelete::Open => {
                 log::warn!(
-                    "Tombstone-Retry: DELETE von {} fehlgeschlagen, Tombstone bleibt: {}",
-                    uid,
-                    e
+                    "Tombstone-Retry: Quelle {} nicht geloescht, Tombstone bleibt",
+                    uid
                 );
                 remaining += 1;
             }
@@ -10012,6 +10153,81 @@ mod tests {
         /// SEC-08: Status und Body fuer PUT. Default 405 ohne Body.
         put_status: u16,
         put_body: String,
+        /// D-44: Status des Einzelabrufs (`calendar-multiget`). Default 207.
+        multiget_status: u16,
+        /// Abweichende Antworten je Dateiname; sonst [`FakeResource::default_for`].
+        resources: std::collections::HashMap<String, FakeResource>,
+        /// Jeder Abruf aendert danach alle ETags.
+        bump_etag: bool,
+        etag_rev: u32,
+        if_match: IfMatch,
+        /// `If-Match` jedes DELETE, in Reihenfolge.
+        delete_if_match: Vec<Option<String>>,
+    }
+
+    /// D-44: was der Testserver zu einer Ressource liefert.
+    #[derive(Clone)]
+    enum FakeResource {
+        File {
+            ics: String,
+            etag: Option<String>,
+        },
+        /// Status direkt unter `<response>`.
+        Missing(u16),
+        /// Ganzer Antwort-Body.
+        Body(String),
+    }
+
+    impl FakeResource {
+        /// Einzeltermin, UID gleich Dateiname, ETag wie in [`FakeCaldav::report`].
+        fn default_for(name: &str) -> Self {
+            FakeResource::File {
+                ics: format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{name}\r\n\
+                     DTSTART:20270601T190000Z\r\nDURATION:PT2H\r\nSUMMARY:Gig\r\n\
+                     END:VEVENT\r\nEND:VCALENDAR"
+                ),
+                etag: Some(format!("\"e-{name}\"")),
+            }
+        }
+    }
+
+    /// Wie der Testserver `If-Match` eines DELETE beantwortet.
+    #[derive(Clone, Copy, PartialEq)]
+    enum IfMatch {
+        Ignore,
+        Exact,
+        AlwaysRejects,
+    }
+
+    impl FakeState {
+        fn resource(&self, name: &str) -> FakeResource {
+            let resource = self
+                .resources
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| FakeResource::default_for(name));
+            match resource {
+                FakeResource::File {
+                    ics,
+                    etag: Some(etag),
+                } if self.etag_rev > 0 && !etag.is_empty() => FakeResource::File {
+                    ics,
+                    etag: Some(format!(
+                        "{}-r{}\"",
+                        etag.trim_end_matches('"'),
+                        self.etag_rev
+                    )),
+                },
+                other => other,
+            }
+        }
+    }
+
+    /// Dateiname ohne `.ics` aus einer Adresse.
+    fn fake_resource_name(href: &str) -> String {
+        let file = href.rsplit('/').next().unwrap_or("");
+        file.strip_suffix(".ics").unwrap_or(file).to_string()
     }
 
     /// Minimaler HTTP/1.1-Server (nur std, keine neue Abhaengigkeit): PROPFIND ->
@@ -10040,6 +10256,12 @@ mod tests {
                 error_body: "boom".to_string(),
                 put_status: 405,
                 put_body: String::new(),
+                multiget_status: 207,
+                resources: std::collections::HashMap::new(),
+                bump_etag: false,
+                etag_rev: 0,
+                if_match: IfMatch::Ignore,
+                delete_if_match: Vec::new(),
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let (req2, state2, stop2) = (requests.clone(), state.clone(), stop.clone());
@@ -10081,10 +10303,57 @@ mod tests {
                             }
                             buf.extend_from_slice(&chunk[..n]);
                         }
+                        let request_body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                        // Der Einzelabruf zaehlt als eigene Anfrageart.
+                        let method =
+                            if method == "REPORT" && request_body.contains("calendar-multiget") {
+                                "MULTIGET".to_string()
+                            } else {
+                                method
+                            };
                         req3.lock().unwrap().push(method.clone());
                         let (status, body) = {
-                            let st = state3.lock().unwrap();
+                            let mut st = state3.lock().unwrap();
                             match method.as_str() {
+                                "MULTIGET" if st.multiget_status == 207 => {
+                                    let href = request_body
+                                        .split_once("<d:href>")
+                                        .and_then(|(_, rest)| rest.split_once("</d:href>"))
+                                        .map(|(href, _)| href.to_string())
+                                        .unwrap_or_default();
+                                    let response = match st.resource(&fake_resource_name(&href)) {
+                                        FakeResource::File { ics, etag } => {
+                                            let etag = etag
+                                                .map(|e| format!("<d:getetag>{e}</d:getetag>"))
+                                                .unwrap_or_default();
+                                            Ok(format!(
+                                                "<d:response><d:href>{href}</d:href><d:propstat>\
+                                                 <d:prop>{etag}<c:calendar-data>{ics}\
+                                                 </c:calendar-data></d:prop>\
+                                                 <d:status>HTTP/1.1 200 OK</d:status>\
+                                                 </d:propstat></d:response>"
+                                            ))
+                                        }
+                                        FakeResource::Missing(code) => Ok(format!(
+                                            "<d:response><d:href>{href}</d:href>\
+                                             <d:status>HTTP/1.1 {code} Gone</d:status></d:response>"
+                                        )),
+                                        FakeResource::Body(body) => Err(body),
+                                    };
+                                    if st.bump_etag {
+                                        st.etag_rev += 1;
+                                    }
+                                    let body = match response {
+                                        Ok(response) => format!(
+                                            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
+                                             xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{response}\
+                                             </d:multistatus>"
+                                        ),
+                                        Err(body) => body,
+                                    };
+                                    (207u16, body)
+                                }
+                                "MULTIGET" => (st.multiget_status, st.error_body.clone()),
                                 "PROPFIND" if st.propfind_status == 207 => {
                                     let inner = match &st.ctag {
                                         Some(c) => format!("<cs:getctag>{}</cs:getctag>", c),
@@ -10112,7 +10381,25 @@ mod tests {
                                     if let Some(flag) = &st.cancel_on_delete {
                                         flag.store(true, Ordering::SeqCst);
                                     }
-                                    (st.delete_status, String::new())
+                                    let if_match = head.lines().find_map(|l| {
+                                        let (name, value) = l.split_once(':')?;
+                                        name.eq_ignore_ascii_case("if-match")
+                                            .then(|| value.trim().to_string())
+                                    });
+                                    let path = head.split_whitespace().nth(1).unwrap_or("");
+                                    let current = match st.resource(&fake_resource_name(path)) {
+                                        FakeResource::File { etag, .. } => etag,
+                                        _ => None,
+                                    };
+                                    let rejected = if_match.is_some()
+                                        && match st.if_match {
+                                            IfMatch::Ignore => false,
+                                            IfMatch::Exact => if_match != current,
+                                            IfMatch::AlwaysRejects => true,
+                                        };
+                                    st.delete_if_match.push(if_match);
+                                    let status = if rejected { 412 } else { st.delete_status };
+                                    (status, String::new())
                                 }
                                 _ => (405u16, String::new()),
                             }
@@ -10158,6 +10445,32 @@ mod tests {
 
         fn set_ctag(&self, ctag: Option<&str>) {
             self.state.lock().unwrap().ctag = ctag.map(str::to_string);
+        }
+
+        fn set_multiget_status(&self, status: u16) {
+            self.state.lock().unwrap().multiget_status = status;
+        }
+
+        fn set_resource(&self, name: &str, resource: FakeResource) {
+            let mut state = self.state.lock().unwrap();
+            state.resources.insert(name.to_string(), resource);
+        }
+
+        fn set_bump_etag(&self, on: bool) {
+            self.state.lock().unwrap().bump_etag = on;
+        }
+
+        fn set_if_match(&self, mode: IfMatch) {
+            self.state.lock().unwrap().if_match = mode;
+        }
+
+        fn delete_if_matches(&self) -> Vec<Option<String>> {
+            self.state.lock().unwrap().delete_if_match.clone()
+        }
+
+        fn request_count(&self, method: &str) -> usize {
+            let requests = self.requests.lock().unwrap();
+            requests.iter().filter(|m| *m == method).count()
         }
 
         fn set_propfind_status(&self, status: u16) {
@@ -17743,6 +18056,15 @@ mod tests {
                 let pool = setup_pool().await;
                 let fake = FakeCaldav::start();
                 fake.set_delete_status(204);
+                // Das DELETE gelingt nur mit dem unveraenderten ETag des Imports.
+                fake.set_if_match(IfMatch::Exact);
+                fake.set_resource(
+                    "ic-a",
+                    FakeResource::File {
+                        ics: ics.clone(),
+                        etag: Some("\"e-ic-a\"".to_string()),
+                    },
+                );
                 let event_id = d44_import(&pool, &fake, &ics).await;
 
                 if cancel {
@@ -17760,6 +18082,374 @@ mod tests {
                 assert_eq!(fake_delete_count(&fake), 1, "cancel={cancel}");
                 assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
             }
+        });
+    }
+
+    // ----- D-44: Quell-DELETE nur fuer geprueften Einzeltermin -----
+
+    const D44_RECHECK_MIGRATION_VERSION: i64 = 20270102120000;
+
+    /// Offener Tombstone mit Adresse `/cal/{uid}.ics`.
+    async fn d44_seed_tombstone(pool: &sqlx::SqlitePool, uid: &str, etag: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) VALUES (?, ?, ?)",
+        )
+        .bind(uid)
+        .bind(format!("/cal/{uid}.ics"))
+        .bind(etag)
+        .execute(pool)
+        .await
+        .expect("seed tombstone");
+    }
+
+    /// Verbunden, DELETE 204, `If-Match` wird exakt verglichen.
+    async fn d44_connected() -> (sqlx::SqlitePool, FakeCaldav) {
+        let pool = setup_pool().await;
+        let fake = FakeCaldav::start();
+        fake.set_delete_status(204);
+        fake.set_if_match(IfMatch::Exact);
+        seed_caldav_settings(&pool, &fake).await;
+        sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+        (pool, fake)
+    }
+
+    fn d44_series_ics() -> String {
+        d44_series_forms().remove(0).1
+    }
+
+    fn d44_file(ics: &str, etag: Option<&str>) -> FakeResource {
+        FakeResource::File {
+            ics: ics.to_string(),
+            etag: etag.map(str::to_string),
+        }
+    }
+
+    fn d44_if_match(etag: &str) -> Option<String> {
+        Some(etag.to_string())
+    }
+
+    async fn d44_retry(pool: &sqlx::SqlitePool) -> usize {
+        retry_source_tombstones(pool).await.expect("retry")
+    }
+
+    #[test]
+    fn tombstone_new_single_one_request() {
+        block_on(async {
+            for multiget_status in [207u16, 403, 405, 501] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                fake.set_delete_status(204);
+                fake.set_if_match(IfMatch::Exact);
+                fake.set_multiget_status(multiget_status);
+                let event_id = d44_import(&pool, &fake, &d44_calendar(&d44_vevent(""))).await;
+                // Der Testserver kennt fuer `ic-a` dasselbe ETag wie der Import.
+
+                crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                    .await
+                    .expect("delete");
+
+                assert_eq!(
+                    fake.delete_if_matches(),
+                    vec![d44_if_match("\"e-ic-a\"")],
+                    "{multiget_status}"
+                );
+                assert_eq!(fake.request_count("MULTIGET"), 0);
+                assert_eq!(int03_tombstones(&pool).await, 1);
+                assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn tombstone_single_became_series() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            fake.set_if_match(IfMatch::Exact);
+            let event_id = d44_import(&pool, &fake, &d44_calendar(&d44_vevent(""))).await;
+            fake.set_resource("ic-a", d44_file(&d44_series_ics(), Some("\"neu\"")));
+            fake.set_report_raw(&[("ic-a", &d44_series_ics())]);
+            crate::commands::events::finish_hard_delete(&pool, event_id)
+                .await
+                .expect("local delete");
+
+            assert_eq!(d44_retry(&pool).await, 0);
+
+            assert_eq!(fake.delete_if_matches(), vec![d44_if_match("\"e-ic-a\"")]);
+            assert_eq!(fake.request_count("MULTIGET"), 1);
+            let requests = fake.requests.lock().unwrap().len();
+            assert_eq!(d44_retry(&pool).await, 0, "zweiter Lauf");
+            assert_eq!(fake.requests.lock().unwrap().len(), requests);
+
+            d44_full_sync(&pool, &fake).await;
+            assert_eq!(count_table(&pool, "events").await, 0, "kein Termin");
+            assert_eq!(int03_tombstones(&pool).await, 0);
+            d44_assert_blocked(&pool, "Serie").await;
+        });
+    }
+
+    #[test]
+    fn tombstone_changed_single_deleted() {
+        block_on(async {
+            let (pool, fake) = d44_connected().await;
+            d44_seed_tombstone(&pool, "ic-a", Some("\"alt\"")).await;
+
+            assert_eq!(d44_retry(&pool).await, 0);
+
+            assert_eq!(
+                fake.delete_if_matches(),
+                vec![d44_if_match("\"alt\""), d44_if_match("\"e-ic-a\"")]
+            );
+            assert_eq!(fake.request_count("MULTIGET"), 1);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+            assert_eq!(int03_tombstones(&pool).await, 1, "bestaetigt");
+        });
+    }
+
+    #[test]
+    fn tombstone_if_match_rejected() {
+        block_on(async {
+            // Einzeltermin: am Ende ein DELETE ohne Bedingung.
+            let (pool, fake) = d44_connected().await;
+            fake.set_if_match(IfMatch::AlwaysRejects);
+            d44_seed_tombstone(&pool, "ic-a", Some("\"alt\"")).await;
+            assert_eq!(d44_retry(&pool).await, 0);
+            assert_eq!(
+                fake.delete_if_matches(),
+                vec![d44_if_match("\"alt\""), d44_if_match("\"e-ic-a\""), None]
+            );
+            assert_eq!(fake.request_count("MULTIGET"), 2);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+
+            // Unveraenderter Stand: schon nach dem ersten Abruf.
+            let (pool, fake) = d44_connected().await;
+            fake.set_if_match(IfMatch::AlwaysRejects);
+            d44_seed_tombstone(&pool, "ic-a", Some("\"e-ic-a\"")).await;
+            assert_eq!(d44_retry(&pool).await, 0);
+            assert_eq!(
+                fake.delete_if_matches(),
+                vec![d44_if_match("\"e-ic-a\""), None]
+            );
+            assert_eq!(fake.request_count("MULTIGET"), 1);
+
+            // Serie: nie ein DELETE ohne Bedingung.
+            let (pool, fake) = d44_connected().await;
+            fake.set_if_match(IfMatch::AlwaysRejects);
+            fake.set_resource("ic-a", d44_file(&d44_series_ics(), Some("\"neu\"")));
+            d44_seed_tombstone(&pool, "ic-a", Some("\"alt\"")).await;
+            assert_eq!(d44_retry(&pool).await, 0);
+            assert_eq!(fake.delete_if_matches(), vec![d44_if_match("\"alt\"")]);
+            assert_eq!(int03_tombstones(&pool).await, 0);
+            d44_assert_blocked(&pool, "Serie").await;
+        });
+    }
+
+    #[test]
+    fn tombstone_changes_again() {
+        block_on(async {
+            let (pool, fake) = d44_connected().await;
+            fake.set_bump_etag(true);
+            d44_seed_tombstone(&pool, "ic-a", Some("\"alt\"")).await;
+
+            assert_eq!(d44_retry(&pool).await, 1, "bleibt offen");
+
+            assert_eq!(
+                fake.delete_if_matches(),
+                vec![d44_if_match("\"alt\""), d44_if_match("\"e-ic-a\"")]
+            );
+            assert_eq!(fake.request_count("MULTIGET"), 2);
+            assert!(fake.requests.lock().unwrap().len() <= 5);
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 1);
+
+            fake.set_bump_etag(false);
+            assert_eq!(d44_retry(&pool).await, 0, "stabiler Server");
+            assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+            assert!(!fake.delete_if_matches().contains(&None));
+        });
+    }
+
+    #[test]
+    fn tombstone_migration_rechecks_open() {
+        block_on(async {
+            let pool = pool_before_migration(D44_RECHECK_MIGRATION_VERSION).await;
+            d44_seed_tombstone(&pool, "ic-a", Some("\"e-ic-a\"")).await;
+            d44_seed_tombstone(&pool, "ic-done", Some("\"e-ic-done\"")).await;
+            sqlx::query(
+                "UPDATE caldav_source_tombstones SET confirmed_at = '2026-12-01 00:00:00' \
+                 WHERE icloud_uid = 'ic-done'",
+            )
+            .execute(&pool)
+            .await
+            .expect("confirm");
+
+            sqlx::migrate!("./migrations")
+                .run(&pool)
+                .await
+                .expect("new migrations");
+
+            let etags: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT icloud_uid, etag FROM caldav_source_tombstones ORDER BY icloud_uid",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("etags");
+            assert_eq!(
+                etags,
+                vec![
+                    ("ic-a".to_string(), None),
+                    ("ic-done".to_string(), d44_if_match("\"e-ic-done\"")),
+                ]
+            );
+
+            let fake = FakeCaldav::start();
+            fake.set_delete_status(204);
+            fake.set_resource("ic-a", d44_file(&d44_series_ics(), Some("\"e-ic-a\"")));
+            seed_caldav_settings(&pool, &fake).await;
+            sc6_set_principal(&pool, SC6_PRINCIPAL).await;
+            assert_eq!(d44_retry(&pool).await, 0);
+            assert_eq!(fake_delete_count(&fake), 0);
+            d44_assert_blocked(&pool, "alter Tombstone").await;
+        });
+    }
+
+    /// Ausgang eines Abrufs fuer einen Tombstone ohne ETag.
+    enum D44Fetch {
+        /// Bestaetigt mit genau diesem einen DELETE.
+        Deleted(Option<&'static str>),
+        GoneWithoutDelete,
+        Open,
+        Blocked,
+    }
+
+    #[test]
+    fn tombstone_fetch_outcomes() {
+        block_on(async {
+            let single = match FakeResource::default_for("ic-a") {
+                FakeResource::File { ics, .. } => ics,
+                _ => unreachable!(),
+            };
+            let other_uid = single.replace("UID:ic-a", "UID:ic-b");
+            let no_vevent = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR";
+            let empty = "<d:multistatus xmlns:d=\"DAV:\"></d:multistatus>";
+            let cases: Vec<(&str, Option<&str>, u16, Option<FakeResource>, D44Fetch)> = vec![
+                (
+                    "Einzeltermin mit ETag",
+                    None,
+                    207,
+                    None,
+                    D44Fetch::Deleted(Some("\"e-ic-a\"")),
+                ),
+                (
+                    "Einzeltermin ohne ETag",
+                    None,
+                    207,
+                    Some(d44_file(&single, None)),
+                    D44Fetch::Deleted(None),
+                ),
+                (
+                    "leeres ETag am Server",
+                    None,
+                    207,
+                    Some(d44_file(&single, Some(""))),
+                    D44Fetch::Deleted(None),
+                ),
+                (
+                    "leeres ETag am Tombstone",
+                    Some(""),
+                    207,
+                    None,
+                    D44Fetch::Deleted(Some("\"e-ic-a\"")),
+                ),
+                (
+                    "404 je Adresse",
+                    None,
+                    207,
+                    Some(FakeResource::Missing(404)),
+                    D44Fetch::GoneWithoutDelete,
+                ),
+                (
+                    "410 je Adresse",
+                    None,
+                    207,
+                    Some(FakeResource::Missing(410)),
+                    D44Fetch::GoneWithoutDelete,
+                ),
+                ("HTTP-Fehler", None, 500, None, D44Fetch::Open),
+                ("HTTP 404 zum Kalender", None, 404, None, D44Fetch::Open),
+                (
+                    "kein XML",
+                    None,
+                    207,
+                    Some(FakeResource::Body("<d:multistatus><kaputt".to_string())),
+                    D44Fetch::Open,
+                ),
+                (
+                    "Adresse fehlt",
+                    None,
+                    207,
+                    Some(FakeResource::Body(empty.to_string())),
+                    D44Fetch::Open,
+                ),
+                (
+                    "ohne VEVENT",
+                    None,
+                    207,
+                    Some(d44_file(no_vevent, Some("\"x\""))),
+                    D44Fetch::Blocked,
+                ),
+                (
+                    "andere UID",
+                    None,
+                    207,
+                    Some(d44_file(&other_uid, Some("\"x\""))),
+                    D44Fetch::Blocked,
+                ),
+            ];
+            for (case, etag, multiget_status, resource, expected) in cases {
+                let (pool, fake) = d44_connected().await;
+                fake.set_multiget_status(multiget_status);
+                if let Some(resource) = resource {
+                    fake.set_resource("ic-a", resource);
+                }
+                d44_seed_tombstone(&pool, "ic-a", etag).await;
+
+                let left = d44_retry(&pool).await;
+
+                assert_eq!(fake.request_count("MULTIGET"), 1, "{case}");
+                let (deletes, open, tombstones, blocks) = match expected {
+                    D44Fetch::Deleted(if_match) => (vec![if_match.map(str::to_string)], 0, 1, 0),
+                    D44Fetch::GoneWithoutDelete => (vec![], 0, 1, 0),
+                    D44Fetch::Open => (vec![], 1, 1, 0),
+                    D44Fetch::Blocked => (vec![], 0, 0, 1),
+                };
+                assert_eq!(fake.delete_if_matches(), deletes, "{case}");
+                assert_eq!(left, open, "{case}: Rest");
+                assert_eq!(
+                    int03_unconfirmed_tombstones(&pool).await,
+                    open as i64,
+                    "{case}: offen"
+                );
+                assert_eq!(int03_tombstones(&pool).await, tombstones, "{case}");
+                assert_eq!(sc6_blocks(&pool).await.len(), blocks, "{case}: Sperre");
+            }
+        });
+    }
+
+    #[test]
+    fn tombstone_fetch_errors_share_limit() {
+        block_on(async {
+            let (pool, fake) = d44_connected().await;
+            fake.set_multiget_status(500);
+            for i in 0..5 {
+                d44_seed_tombstone(&pool, &format!("ic-{i}"), None).await;
+            }
+
+            let left = delete_open_event_copies(&pool).await.expect("cleanup");
+
+            assert_eq!(fake.request_count("MULTIGET"), 3);
+            assert_eq!(left, 5);
+            assert_eq!(fake_delete_count(&fake), 0);
         });
     }
 
