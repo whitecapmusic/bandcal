@@ -557,6 +557,51 @@ pub async fn fetch_calendar_entries(
     })
 }
 
+/// Antwort auf den Abruf einer einzelnen Ressource.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FetchedResource {
+    /// `etag` unveraendert samt Anfuehrungszeichen; ein leeres gilt als keines.
+    Found { ics: String, etag: Option<String> },
+    /// Der Server meldet die Adresse als nicht (mehr) vorhanden.
+    Gone,
+}
+
+/// Holt genau eine Ressource des Kalenders (`calendar-multiget`). Alles, was
+/// nicht eindeutig "da" oder "weg" ist, ist ein Fehler.
+pub(crate) async fn fetch_calendar_resource(
+    client: &CalDavClient,
+    calendar_url: &str,
+    href: &str,
+    username: &str,
+    password: &str,
+) -> Result<FetchedResource, CaldavError> {
+    let body = xml::build_calendar_multiget(href);
+    let resp = caldav_request(
+        client,
+        report_method(),
+        calendar_url,
+        username,
+        password,
+        &body,
+        "1",
+    )
+    .await?;
+
+    let report = xml::parse_calendar_events(&resp, calendar_url).map_err(CaldavError::Other)?;
+    let asked = |other: &str| xml::same_resource(calendar_url, href, other);
+    let found = report.events.into_iter().find(|(h, _, _)| asked(h));
+    match found {
+        Some((_, etag, ics)) if report.empty_count == 0 => Ok(FetchedResource::Found {
+            ics,
+            etag: Some(etag).filter(|e| !e.is_empty()),
+        }),
+        None if report.missing_hrefs.iter().any(|h| asked(h)) => Ok(FetchedResource::Gone),
+        _ => Err(CaldavError::Other(
+            "CalDAV-Abruf ohne verwertbare Antwort".to_string(),
+        )),
+    }
+}
+
 /// Fetch events from a specific calendar within a time range.
 ///
 /// Fetches the raw entries via [`fetch_calendar_entries`] and parses the
@@ -1009,16 +1054,24 @@ pub async fn caldav_put(
 // CalDAV DELETE (remove resource)
 // ---------------------------------------------------------------------------
 
-/// DELETE a VCALENDAR resource from a CalDAV server.
-/// `resource_url` is the full URL of the .ics resource to delete.
-/// `etag` is optional -- if provided, sets If-Match for conditional delete.
-pub async fn caldav_delete(
+/// Ergebnis eines [`caldav_delete_if_unchanged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteOutcome {
+    /// 204 oder 404: die Ressource ist weg.
+    Gone,
+    /// 412: `If-Match` abgelehnt, nichts geloescht.
+    Changed,
+}
+
+/// Ein einzelnes DELETE ohne Wiederholung. Mit `etag` traegt es `If-Match`
+/// (Wert unveraendert).
+pub(crate) async fn caldav_delete_if_unchanged(
     client: &CalDavClient,
     resource_url: &str,
     username: &str,
     password: &str,
     etag: Option<&str>,
-) -> Result<(), String> {
+) -> Result<DeleteOutcome, String> {
     client.scope.check(resource_url)?;
     log::info!("CalDAV DELETE {}", url_for_log(resource_url));
 
@@ -1033,40 +1086,21 @@ pub async fn caldav_delete(
         request = request.header("If-Match", etag_val);
     }
 
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("CalDAV DELETE fehlgeschlagen: {}", e))?;
+    let response = request.send().await.map_err(|e| {
+        let meldung = format!("CalDAV DELETE fehlgeschlagen: {}", e);
+        // Ohne den Fehlertext: er nennt die Adresse.
+        log::warn!("CalDAV DELETE ohne Antwort vom Server");
+        meldung
+    })?;
 
     let status = response.status();
 
     if status.as_u16() == 204 || status.as_u16() == 404 {
         // 204 = deleted, 404 = already gone -- both are success
         log::info!("CalDAV DELETE erfolgreich (Status {})", status);
-        Ok(())
+        Ok(DeleteOutcome::Gone)
     } else if status.as_u16() == 412 {
-        // Precondition failed (stale ETag). Retry without If-Match (last-writer-wins,
-        // same pattern as caldav_put).
-        log::warn!("CalDAV DELETE 412 -- Retry ohne If-Match");
-        let retry = client
-            .http
-            .delete(resource_url)
-            .header("Authorization", format!("Basic {}", auth))
-            .send()
-            .await
-            .map_err(|e| format!("CalDAV DELETE retry fehlgeschlagen: {}", e))?;
-
-        let retry_status = retry.status();
-        if retry_status.as_u16() == 204 || retry_status.as_u16() == 404 {
-            log::info!("CalDAV DELETE Retry erfolgreich (Status {})", retry_status);
-            Ok(())
-        } else {
-            log::error!("CalDAV DELETE-Fehler nach Retry: {}", retry_status);
-            Err(format!(
-                "CalDAV DELETE-Fehler nach Retry {}: Kalender-Eintrag konnte nicht gelöscht werden",
-                retry_status
-            ))
-        }
+        Ok(DeleteOutcome::Changed)
     } else if status.as_u16() == 401 {
         Err("App-Passwort ungültig -- bitte in Einstellungen aktualisieren".to_string())
     } else {
@@ -1079,6 +1113,50 @@ pub async fn caldav_delete(
             text.len()
         );
         Err(format_delete_error(status, &text))
+    }
+}
+
+/// DELETE a VCALENDAR resource from a CalDAV server.
+/// `resource_url` is the full URL of the .ics resource to delete.
+/// `etag` is optional -- if provided, sets If-Match for conditional delete.
+/// A 412 is retried without If-Match: only for BandCal's own copies, never for
+/// an iCloud source (D-44, see [`caldav_delete_if_unchanged`]).
+pub async fn caldav_delete(
+    client: &CalDavClient,
+    resource_url: &str,
+    username: &str,
+    password: &str,
+    etag: Option<&str>,
+) -> Result<(), String> {
+    match caldav_delete_if_unchanged(client, resource_url, username, password, etag).await? {
+        DeleteOutcome::Gone => Ok(()),
+        DeleteOutcome::Changed => {
+            // Precondition failed (stale ETag). Retry without If-Match (last-writer-wins,
+            // same pattern as caldav_put).
+            log::warn!("CalDAV DELETE 412 -- Retry ohne If-Match");
+            let retry = client
+                .http
+                .delete(resource_url)
+                .header(
+                    "Authorization",
+                    format!("Basic {}", auth_header(username, password)),
+                )
+                .send()
+                .await
+                .map_err(|e| format!("CalDAV DELETE retry fehlgeschlagen: {}", e))?;
+
+            let retry_status = retry.status();
+            if retry_status.as_u16() == 204 || retry_status.as_u16() == 404 {
+                log::info!("CalDAV DELETE Retry erfolgreich (Status {})", retry_status);
+                Ok(())
+            } else {
+                log::error!("CalDAV DELETE-Fehler nach Retry: {}", retry_status);
+                Err(format!(
+                    "CalDAV DELETE-Fehler nach Retry {}: Kalender-Eintrag konnte nicht gelöscht werden",
+                    retry_status
+                ))
+            }
+        }
     }
 }
 

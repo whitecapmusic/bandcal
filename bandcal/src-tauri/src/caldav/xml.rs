@@ -76,6 +76,22 @@ pub fn build_calendar_query(start_utc: &str, end_utc: &str) -> String {
     )
 }
 
+/// REPORT-Body, der genau eine Ressource ueber ihre Adresse abfragt
+/// (`calendar-multiget`), unabhaengig von jedem Zeitraum.
+pub fn build_calendar_multiget(href: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-multiget xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:">
+  <d:prop>
+    <d:getetag/>
+    <c:calendar-data/>
+  </d:prop>
+  <d:href>{}</d:href>
+</c:calendar-multiget>"#,
+        quick_xml::escape::escape(href)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // XML Response Parsers (event-based, namespace-agnostic)
 // ---------------------------------------------------------------------------
@@ -362,6 +378,10 @@ pub struct ParsedReport {
     /// Antworten (507) eingeschlossen. Groesser als 0 heisst: aus dem Fehlen
     /// eines Termins darf in diesem Lauf nichts geschlossen werden.
     pub empty_count: usize,
+    /// Adressen, deren Status direkt unter `<response>` 404 oder 410 ist. Nur
+    /// bei `calendar-multiget` heisst das "nicht vorhanden" (RFC 4918); sie
+    /// zaehlen unveraendert auch in `empty_count`.
+    pub missing_hrefs: Vec<String>,
 }
 
 /// Parse calendar event data from a REPORT multistatus response.
@@ -369,8 +389,8 @@ pub struct ParsedReport {
 /// `calendar_url` ist der abgefragte Kalender: `calendar_data` enthaelt den
 /// vollen VCALENDAR/VEVENT-Text. Ein `response` ohne Daten zaehlt als leer,
 /// auch mit Status 404 direkt darunter: "nicht vorhanden" bedeutet er laut
-/// RFC 4918 nur bei multiget/sync-collection, BandCal fragt nur mit
-/// calendar-query. Nicht gezaehlt wird der Kalenderordner selbst, ausser bei
+/// RFC 4918 nur bei multiget/sync-collection (dafuer `missing_hrefs`), nicht
+/// bei calendar-query. Nicht gezaehlt wird der Kalenderordner selbst, ausser bei
 /// 507 (Antwort gekuerzt).
 ///
 /// Per RFC 4918 each `<response>` can carry several `<propstat>` blocks, each
@@ -383,6 +403,7 @@ pub struct ParsedReport {
 pub fn parse_calendar_events(xml: &str, calendar_url: &str) -> Result<ParsedReport, String> {
     let mut reader = Reader::from_str(xml);
     let mut events = Vec::new();
+    let mut missing_hrefs = Vec::new();
     let mut empty_count = 0usize;
     // Offene Elemente: am Ende groesser 0 = Antwort mitten im XML abgebrochen.
     let mut depth = 0usize;
@@ -498,6 +519,9 @@ pub fn parse_calendar_events(xml: &str, calendar_url: &str) -> Result<ParsedRepo
                         {
                             empty_count += 1;
                         }
+                        if is_missing(&response_status) && !current_href.is_empty() {
+                            missing_hrefs.push(current_href.clone());
+                        }
                         in_response = false;
                     }
                     _ => {}
@@ -528,7 +552,16 @@ pub fn parse_calendar_events(xml: &str, calendar_url: &str) -> Result<ParsedRepo
     Ok(ParsedReport {
         events,
         empty_count,
+        missing_hrefs,
     })
+}
+
+/// "HTTP/1.1 404 Not Found" oder "410 Gone".
+fn is_missing(status_line: &str) -> bool {
+    matches!(
+        status_line.split_whitespace().nth(1),
+        Some("404") | Some("410")
+    )
 }
 
 /// "HTTP/1.1 507 Insufficient Storage": der Server hat die Antwort gekuerzt.
@@ -540,17 +573,23 @@ fn is_insufficient_storage(status_line: &str) -> bool {
 /// Pfade: absolute und relative hrefs, mit und ohne Schlussstrich,
 /// Prozentkodierung egal. Im Zweifel `false` (der Eintrag zaehlt dann).
 fn is_calendar_itself(calendar_url: &str, href: &str) -> bool {
-    // Ein leerer href loeste sich sonst zum Kalender selbst auf.
-    if href.is_empty() {
+    same_resource(calendar_url, calendar_url, href)
+}
+
+/// Meinen zwei Adressen, beide gegen `base_url` aufgeloest, dieselbe Ressource?
+/// Vergleich wie bei [`is_calendar_itself`], im Zweifel `false`.
+pub(crate) fn same_resource(base_url: &str, first: &str, second: &str) -> bool {
+    // Ein leerer href loeste sich sonst zur Basis selbst auf.
+    if first.is_empty() || second.is_empty() {
         return false;
     }
-    let Ok(base) = reqwest::Url::parse(calendar_url) else {
+    let Ok(base) = reqwest::Url::parse(base_url) else {
         return false;
     };
-    let Ok(target) = base.join(href) else {
+    let (Ok(first), Ok(second)) = (base.join(first), base.join(second)) else {
         return false;
     };
-    comparable_path(base.path()) == comparable_path(target.path())
+    comparable_path(first.path()) == comparable_path(second.path())
 }
 
 /// Pfad in Vergleichsform: Prozentkodierung aufgeloest, ohne Schlussstrich.
@@ -673,6 +712,40 @@ mod tests {
 
         let complete = r#"<d:multistatus xmlns:d="DAV:"></d:multistatus>"#;
         assert_eq!(parse_calendar_events(complete, CAL).unwrap().empty_count, 0);
+    }
+
+    #[test]
+    fn multiget_reports_missing_address() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/cal/weg.ics</d:href>
+    <d:status>HTTP/1.1 404 Not Found</d:status>
+  </d:response>
+  <d:response>
+    <d:href>/cal/halb.ics</d:href>
+    <d:propstat>
+      <d:prop><d:getetag/></d:prop>
+      <d:status>HTTP/1.1 404 Not Found</d:status>
+    </d:propstat>
+  </d:response>
+</d:multistatus>"#;
+        let report = parse_calendar_events(xml, CAL).expect("valid XML must parse");
+        assert_eq!(report.missing_hrefs, vec!["/cal/weg.ics".to_string()]);
+        assert_eq!(report.empty_count, 2, "zaehlt weiter wie bisher");
+    }
+
+    #[test]
+    fn multiget_body_escapes_address() {
+        let body = build_calendar_multiget("/cal/a&b.ics");
+        assert!(body.contains("<d:href>/cal/a&amp;b.ics</d:href>"), "{body}");
+        let mut reader = Reader::from_str(&body);
+        loop {
+            match reader.read_event().expect("valid XML") {
+                Event::Eof => break,
+                _ => continue,
+            }
+        }
     }
 
     #[test]
