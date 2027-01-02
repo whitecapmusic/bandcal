@@ -195,6 +195,33 @@ export function collectFullSyncWarnings(result: FullSyncResult): string[] {
   return lines;
 }
 
+/** W-2: Text der Absage-Meldung. Eine lange Liste rollt für sich, der Hinweis
+ *  darunter bleibt sichtbar. */
+function cancelledDescription(cancelled: string[]): React.ReactNode {
+  const intro = 'In iCloud nicht mehr gefunden: ';
+  const list = `${joinWarnings(cancelled, cancelled.length)}.`;
+  const hint =
+    'Hast du einen Termin nur in einen anderen Kalender verschoben, lege ihn in BandCal neu an.';
+  if (cancelled.length <= MAX_TOAST_WARNINGS) return `${intro}${list} ${hint}`;
+  return (
+    <>
+      {intro}
+      {/* Ohne stopPropagation begänne sonner beim Ziehen am Rollbalken eine
+          Wischgeste und schlösse die Meldung. */}
+      <div
+        // Die Liste muss auch per Tastatur rollbar sein.
+        // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex
+        tabIndex={0}
+        className="max-h-[40vh] overflow-y-auto"
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        {list}
+      </div>
+      {hint}
+    </>
+  );
+}
+
 /** W-2: eigene Meldungen neben dem `sync`-Toast, in jedem Ergebnispfad und
  *  auch beim stillen Autostart -- eine Absage ist endgültig. */
 function showCancelNotices(result: FullSyncResult): void {
@@ -203,7 +230,7 @@ function showCancelNotices(result: FullSyncResult): void {
     // Ohne id, damit ein späterer Lauf die Meldung nicht ersetzt; ungekürzt,
     // weil im Log nur IDs stehen.
     toast.warning('In BandCal abgesagt', {
-      description: `In iCloud nicht mehr gefunden: ${joinWarnings(cancelled, cancelled.length)}. Hast du einen Termin nur in einen anderen Kalender verschoben, lege ihn in BandCal neu an.`,
+      description: cancelledDescription(cancelled),
       duration: Infinity,
     });
   }

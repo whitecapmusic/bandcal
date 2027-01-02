@@ -94,6 +94,16 @@ describe('Header: Sync-Knopf', () => {
     expect(mockCancel).not.toHaveBeenCalled();
   });
 
+  it('nennt in der Rückfrage auch die Absagen in BandCal und per E-Mail', () => {
+    renderHeader();
+
+    fireEvent.click(syncButton());
+
+    expect(screen.getByRole('alertdialog')).toHaveAccessibleDescription(
+      /werden in BandCal abgesagt\. Dafür gehen Absagen per E-Mail raus/,
+    );
+  });
+
   it('bleibt während des Syncs dasselbe Element und bricht beim Klick ab', () => {
     renderHeader();
     const button = syncButton();
