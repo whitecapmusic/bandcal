@@ -12538,6 +12538,8 @@ mod tests {
             assert_eq!(event_status(&pool, 1).await, "CONFIRMED");
             assert_eq!(event_sequence(&pool, 1).await, 0);
             assert_eq!(event_push_log_rows(&pool).await, 1, "row untouched");
+            // Die fremde Adresse darf gar nicht erst Kandidat werden.
+            assert!(r.cancel_skipped.is_empty(), "{:?}", r.cancel_skipped);
         });
     }
 
@@ -13442,6 +13444,8 @@ mod tests {
             let fake = FakeCaldav::start();
             seed_caldav_settings(&pool, &fake).await;
             seed_pushed_event(&pool, 1, &format!("{}/cal/uid-1.ics", fake.base_url())).await;
+            // Ohne die Sperre für leere REPORTs würde diese Antwort absagen.
+            fake.set_resource("uid-1", FakeResource::Missing(404));
             fake.set_ctag(Some("c1"));
             fake.set_report(&[]);
 
@@ -14105,6 +14109,8 @@ mod tests {
             switch_event_calendar_inner(&pool, "/cal/", "Band")
                 .await
                 .expect("select calendar");
+            // Bliebe die push_log-Zeile des alten Kontos, würde diese Antwort absagen.
+            fake.set_resource("uid-1", FakeResource::Missing(404));
             fake.set_ctag(Some("c1"));
             fake.set_report(&[("ev-other", "Anderes")]);
             let r = sync_caldav_inner(&pool, &no_cancel()).await.expect("sync");
@@ -24659,6 +24665,8 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("seed detached");
+                // Ohne die Sperre würde diese Antwort absagen.
+                fake.set_resource("uid-1", FakeResource::Missing(404));
                 fake.set_ctag(Some("c1"));
                 let complete = extra.is_none();
                 fake.set_report_with_extra(&[], extra.as_deref().unwrap_or(""));
