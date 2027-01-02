@@ -2,9 +2,11 @@
 
 ## Stand
 
-- Datum: 2026-12-25
-- cargo-audit 0.22.2, Advisory-Datenbank vom 2026-12-24
+- Datum: 2027-01-02
+- cargo-audit 0.22.2, Advisory-Datenbank vom 2027-01-01
 - Ergebnis: 0 Vulnerabilities, 15 Warnungen (12 unmaintained, 3 unsound, 0 yanked)
+
+Im Dezember 2026 gemeldet und mit der Hebung auf `zbus` 5.19.3 und `zvariant` 5.15.3 behoben: RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0752 (`zbus`) und RUSTSEC-2026-0741 (`zvariant`).
 
 Es gibt bewusst keine Ignore-Einträge und kein `.cargo/audit.toml`. Die Warnungen bleiben in jedem Lauf und im CI-Log sichtbar.
 
@@ -32,9 +34,9 @@ Geprüft mit `cargo tree --target x86_64-pc-windows-msvc -i <crate>@<version>`.
 | tao                | 0.34.5  | RUSTSEC-2026-0717 | unsound      | ja                | Laut Advisory sind nur Linux und die BSDs betroffen (X11-Display), Windows nicht. Fix ab 0.37.2; `tauri-runtime-wry` 2.10.0 verlangt `^0.34.5`.              | Volles Tauri-Update (`tauri-runtime-wry` 2.14.0 verlangt `tao ^0.38`) |
 | glib               | 0.18.5  | RUSTSEC-2024-0429 | unsound      | nein              | Nur im GTK-Stack für Linux. Fix ab 0.20.0.                                                                                                                   | Volles Tauri-Update, siehe unten                                      |
 | proc-macro-error   | 1.0.4   | RUSTSEC-2024-0370 | unmaintained | nein              | Nur über `glib-macros` und `gtk3-macros` im GTK-Stack für Linux.                                                                                             | Wie `glib`                                                            |
-| zbus_names         | 4.3.1   | RUSTSEC-2026-0371 | unmaintained | nein              | Über `zbus` 5 aus `tauri-plugin-opener`, nicht für Windows. In `zbus` 6 aufgegangen.                                                                         | Ein `tauri-plugin-opener` mit `zbus` 6                                |
-| zvariant           | 5.9.2   | RUSTSEC-2026-0370 | unmaintained | nein              | Wie `zbus_names`.                                                                                                                                            | Ein `tauri-plugin-opener` mit `zbus` 6                                |
-| zvariant_derive    | 5.9.2   | RUSTSEC-2026-0372 | unmaintained | nein              | Wie `zbus_names`.                                                                                                                                            | Ein `tauri-plugin-opener` mit `zbus` 6                                |
+| zbus_names         | 4.3.5   | RUSTSEC-2026-0371 | unmaintained | nein              | Über `zbus` 5 aus `tauri-plugin-opener` und `tauri-plugin-single-instance`, nicht für Windows. In `zbus` 6 aufgegangen.                                      | Beide Plugins mit `zbus` 6                                            |
+| zvariant           | 5.15.3  | RUSTSEC-2026-0370 | unmaintained | nein              | Wie `zbus_names`.                                                                                                                                            | Beide Plugins mit `zbus` 6                                            |
+| zvariant_derive    | 5.15.1  | RUSTSEC-2026-0372 | unmaintained | nein              | Wie `zbus_names`.                                                                                                                                            | Beide Plugins mit `zbus` 6                                            |
 
 ## Tauri-Update
 
