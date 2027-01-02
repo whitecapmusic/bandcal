@@ -46,4 +46,4 @@ Hebt man nur `tauri`, `tauri-build`, `tauri-utils` und `tauri-runtime-wry`, fall
 
 ## RUSTSEC-2023-0071 (rsa)
 
-`rsa` steht nicht in `Cargo.lock`. Der frühere Ignore für RUSTSEC-2023-0071 ist damit gegenstandslos und kann aus der CI entfallen.
+`rsa` steht nicht in `Cargo.lock`. Der frühere Ignore für RUSTSEC-2023-0071 war damit gegenstandslos und ist aus der CI entfernt.
