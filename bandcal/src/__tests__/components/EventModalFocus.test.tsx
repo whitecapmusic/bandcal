@@ -313,7 +313,9 @@ describe('Termin-Dialog: Ersatzziele', () => {
   async function deleteEvent(user: User) {
     await user.click(inEdit('Termin löschen'));
     const confirm = await screen.findByRole('alertdialog');
-    await user.click(within(confirm).getByRole('button', { name: 'Löschen' }));
+    const confirmDelete = within(confirm).getByRole('button', { name: 'Löschen' });
+    await waitFor(() => expect(confirmDelete).toBeEnabled());
+    await user.click(confirmDelete);
     await waitFor(noDialog);
     await settleFrames();
   }

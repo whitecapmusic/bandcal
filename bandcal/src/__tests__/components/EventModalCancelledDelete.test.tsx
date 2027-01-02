@@ -96,7 +96,9 @@ describe('EventModal: abgesagten Termin löschen', () => {
 
     await user.click(button);
     const confirm = await screen.findByRole('alertdialog', { name: 'Termin löschen?' });
-    await user.click(within(confirm).getByRole('button', { name: 'Löschen' }));
+    const confirmDelete = within(confirm).getByRole('button', { name: 'Löschen' });
+    await waitFor(() => expect(confirmDelete).toBeEnabled());
+    await user.click(confirmDelete);
 
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(mockDeleteEvent).toHaveBeenCalledWith(7);
