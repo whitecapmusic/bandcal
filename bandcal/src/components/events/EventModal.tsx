@@ -7,6 +7,7 @@ import { DatePickerPopover } from './DatePickerPopover';
 import { RecipientPicker } from './RecipientPicker';
 import { EventModalDialogs } from './EventModalDialogs';
 import { EventConflictDialog } from './EventConflictDialog';
+import { SourceChangedDialog } from './SourceChangedDialog';
 import { DiscardDialog } from '@/components/DiscardDialog';
 import { keepOpenForToast } from '@/lib/toastOutside';
 import { useKeepFocusWhileBusy } from '@/hooks/useKeepFocusWhileBusy';
@@ -423,6 +424,16 @@ export function EventModal(props: EventModalProps) {
           onDismiss={form.dismissConflict}
           onLoad={() => void form.handleLoadFresh()}
           onKeep={() => void form.handleKeepMine()}
+        />
+      )}
+
+      {open && (
+        <SourceChangedDialog
+          conflict={form.sourceConflict}
+          busy={form.saving}
+          onDismiss={form.dismissSourceConflict}
+          onLoad={form.handleLoadSource}
+          onKeep={() => void form.handleKeepOverSource()}
         />
       )}
 

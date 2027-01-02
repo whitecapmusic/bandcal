@@ -18,8 +18,6 @@ import { sendErrorText } from '@/lib/sendErrors';
 import { scheduleEventDelete } from '@/lib/pendingDeletes';
 import { parseLocalISO, parseTimeFromISO, buildLocalISO } from '@/lib/dates';
 
-const SOURCE_CHANGED_TEXT =
-  'Der iCloud-Termin wurde inzwischen geändert. Es wurde nichts angelegt. Schließe das Fenster und leite ihn erneut weiter.';
 const SOURCE_GONE_TEXT = 'Den iCloud-Termin gibt es nicht mehr. Es wurde nichts angelegt.';
 
 /** Pre-fill data from an iCloud event for the forward flow */
@@ -44,6 +42,13 @@ export interface SaveConflict {
   sequence: number;
   status: EventStatus;
   intent: SaveIntent;
+}
+
+/** Die iCloud-Quelle ist nicht mehr die gesehene, es wurde nichts angelegt (D-26). */
+export interface SourceConflict {
+  /** Der Stand, gegen den gerade angelegt werden sollte. */
+  seen: ICloudSource;
+  current: ICloudSource;
 }
 
 export interface UseEventFormParams {
@@ -147,6 +152,14 @@ export interface UseEventFormReturn {
   /** Speichert die Eingaben über den Stand aus dem Konflikt, wie zuvor gewählt. */
   handleKeepMine: () => Promise<void>;
 
+  /** Offene Wahl nach einem Weiterleiten, dessen iCloud-Quelle sich geändert hat. */
+  sourceConflict: SourceConflict | null;
+  dismissSourceConflict: () => void;
+  /** Übernimmt die Felder der neuen Quelle, ohne zu speichern. */
+  handleLoadSource: () => void;
+  /** Legt mit den Eingaben an; die neue Quelle ist jetzt der Vergleichsstand (D-27). */
+  handleKeepOverSource: () => Promise<void>;
+
   // Actions
   handleSave: () => Promise<void>;
   /** Speichert und öffnet dann den Sendedialog mit dem gespeicherten Stand (D-13). */
@@ -244,6 +257,22 @@ function timeOrDefault(iso: string, fallback: string, source: string): string {
   }
 }
 
+/** Die Vorbelegung aus iCloud als Formular, beim Öffnen und bei „Neuen Stand laden“. */
+function prefillFields(prefill: EventPrefill): FormFields {
+  return {
+    eventType: null,
+    title: prefill.title,
+    startDate: parseLocalISO(prefill.startAt),
+    startTime: timeOrDefault(prefill.startAt, '19:00', 'prefill.startAt'),
+    endDate: parseLocalISO(prefill.endAt),
+    endTime: timeOrDefault(prefill.endAt, '22:00', 'prefill.endAt'),
+    location: prefill.location,
+    description: prefill.description,
+    managerNotes: '',
+    allDay: prefill.allDay,
+  };
+}
+
 function eventFields(event: BandEvent): FormFields {
   return {
     eventType: event.event_type,
@@ -329,9 +358,9 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   // "no recipients".
   const [recipientsLoaded, setRecipientsLoaded] = useState(false);
 
-  // iCloud event ID for forward tracking
-  // Die Vorbelegung beim Öffnen: iCloud-Id und gesehener Quellstand gehören zusammen.
-  const [forwardFrom, setForwardFrom] = useState<EventPrefill | null>(null);
+  // Weiterleiten: iCloud-Id und gesehener Quellstand gehören zusammen. Ref, weil „Meinen
+  // behalten“ den Stand ändert und im selben Zug speichert.
+  const forwardFromRef = useRef<EventPrefill | null>(null);
 
   // Enabled event types from settings
   const [enabledTypes, setEnabledTypes] = useState<string[]>(['gig']);
@@ -355,6 +384,8 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
   const intentRef = useRef<SaveIntent>('save');
   const [conflict, setConflict] = useState<SaveConflict | null>(null);
   if (!open && conflict) setConflict(null);
+  const [sourceConflict, setSourceConflict] = useState<SourceConflict | null>(null);
+  if (!open && sourceConflict) setSourceConflict(null);
   // „Einladung senden“ liest nach gescheitertem Neuladen erst nach; solange ist gesperrt.
   const [openingSend, setOpeningSend] = useState(false);
   const openingSendRef = useRef(false);
@@ -444,7 +475,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         // darf er ohne Dauer bleiben, auch verschoben.
         const zeroDurationAllowed = currentEvent
           ? currentEvent.start_at === currentEvent.end_at
-          : forwardFrom !== null;
+          : forwardFromRef.current !== null;
         if (zeroDurationAllowed) {
           // [D-13] iCloud-Forward: Termine ohne Dauer sind erlaubt, abgelehnt wird nur
           // end < start (Parität zu Batch-Forward und Backend validate_event_input).
@@ -509,11 +540,12 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           return false;
         }
         baseRef.current = { sequence: outcome.sequence, status: base.status };
-      } else if (forwardFrom !== null) {
+      } else if (forwardFromRef.current !== null) {
+        const { icloudEventId, source } = forwardFromRef.current;
         // [D-23] Weiterleiten: Anlegen und Verknuepfen in einer Transaktion,
         // der Status (Option) kommt aus dem Backend.
         const outcome = await api.createEventFromIcloud(
-          forwardFrom.icloudEventId,
+          icloudEventId,
           title.trim(),
           startAt,
           endAt,
@@ -523,7 +555,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           allDay,
           eventType,
           recipientIds,
-          forwardFrom.source,
+          source,
         );
         if (outcome.kind === 'created') skippedRef.current = outcome.skippedMemberIds;
         // Wie beim Speichern oben: der Fehlertext gehört nicht in ein inzwischen anderes Formular.
@@ -535,7 +567,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
           return false;
         }
         if (outcome.kind === 'sourceChanged') {
-          setSaveError(SOURCE_CHANGED_TEXT);
+          setSourceConflict({ seen: source, current: outcome.current });
           return false;
         }
         if (outcome.kind === 'sourceGone') {
@@ -641,13 +673,14 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     async function initForm() {
       setReloaded(null);
       setConflict(null);
+      setSourceConflict(null);
       if (event) {
         // [D-06c] Zuruecksetzen VOR dem Aufloesen -- ein stales true von einem
         // vorherigen Event darf nicht ueber ein Wieder-Oeffnen hinweg bestehen
         // bleiben (sonst koennte ein neues Event mit unbekanntem Teilnehmerkreis
         // faelschlich als "geladen" gelten).
         setRecipientsLoaded(false);
-        setForwardFrom(null);
+        forwardFromRef.current = null;
         // Edit mode: populate from event (unchanged — preserves original selection)
         applyEvent(event, currentEventMemberIds);
         // [D-06c / AUD-008] "Unbekannt" (eventMemberIds === undefined, z.B.
@@ -679,21 +712,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
         // damit währenddessen Getipptes stehen bleibt.
         if (prefill) {
           // iCloud forward mode: pre-fill from iCloud event data
-          applyFields(
-            {
-              eventType: null,
-              title: prefill.title,
-              startDate: parseLocalISO(prefill.startAt),
-              startTime: timeOrDefault(prefill.startAt, '19:00', 'prefill.startAt'),
-              endDate: parseLocalISO(prefill.endAt),
-              endTime: timeOrDefault(prefill.endAt, '22:00', 'prefill.endAt'),
-              location: prefill.location,
-              description: prefill.description,
-              managerNotes: '',
-              allDay: prefill.allDay,
-            },
-            null,
-          );
+          applyFields(prefillFields(prefill), null);
         } else {
           // Create mode: use initialDate (from calendar click) or tomorrow default
           const baseDate = initialDate ?? getDefaultDate();
@@ -717,7 +736,7 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
             null,
           );
         }
-        setForwardFrom(prefill ?? null);
+        forwardFromRef.current = prefill ?? null;
         setRecipientIds([]);
         setOriginalRecipientIds([]);
 
@@ -935,6 +954,46 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     await (conflict.intent === 'send' ? handleSaveAndSend() : handleSave());
   }
 
+  function handleLoadSource(): void {
+    const from = forwardFromRef.current;
+    if (!sourceConflict || !from || saving) return;
+    const { current } = sourceConflict;
+    const loaded: EventPrefill = {
+      ...from,
+      title: current.title,
+      startAt: current.startAt,
+      endAt: current.endAt,
+      location: current.location ?? '',
+      description: current.description ?? '',
+      allDay: current.allDay === 1,
+      source: current,
+    };
+    forwardFromRef.current = loaded;
+    const fields = prefillFields(loaded);
+    // Nicht `applyFields`: Terminart und Notizen sind Eigenes und bleiben.
+    setTitle(fields.title);
+    setStartDate(fields.startDate);
+    setStartTime(fields.startTime);
+    setEndDate(fields.endDate);
+    setEndTime(fields.endTime);
+    setLocation(fields.location);
+    setDescription(fields.description);
+    setAllDay(fields.allDay);
+    // Der geladene Stand ist der Ausgang, die eigenen Angaben zählen weiter als ungespeichert.
+    setBaseline((b) => b && { ...b, fields: fieldsKey(fields) });
+    setTitleError(null);
+    setSourceConflict(null);
+  }
+
+  // Nur „Speichern“: Ohne angelegten Termin gibt es beim Weiterleiten keinen Sendeknopf.
+  async function handleKeepOverSource(): Promise<void> {
+    const from = forwardFromRef.current;
+    if (!sourceConflict || !from || saving) return;
+    forwardFromRef.current = { ...from, source: sourceConflict.current };
+    setSourceConflict(null);
+    await handleSave();
+  }
+
   async function handleDelete(): Promise<void> {
     if (!currentEvent) return;
     // Synchronous in-flight guard: a rapid double-click on the destructive
@@ -1126,6 +1185,11 @@ export function useEventForm(params: UseEventFormParams): UseEventFormReturn {
     dismissConflict: () => setConflict(null),
     handleLoadFresh,
     handleKeepMine,
+
+    sourceConflict,
+    dismissSourceConflict: () => setSourceConflict(null),
+    handleLoadSource,
+    handleKeepOverSource,
 
     handleSave,
     handleSaveAndSend,
