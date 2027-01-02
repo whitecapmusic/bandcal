@@ -24714,7 +24714,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("seed detached");
-                // Ohne die Sperre würde diese Antwort absagen.
+                // Ohne die Sperre für leere REPORTs würde diese Antwort absagen.
                 fake.set_resource("uid-1", FakeResource::Missing(404));
                 fake.set_ctag(Some("c1"));
                 let complete = extra.is_none();
