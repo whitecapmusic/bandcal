@@ -906,6 +906,9 @@ export const api = {
   getEventMembersBatch: (eventIds: number[]): Promise<Record<number, number[]>> =>
     invoke('get_event_members_batch', { eventIds }),
   deleteEvent: (id: number): Promise<void> => invoke('delete_event', { id }),
+  /** D-23: Entfernt das Löschen dieses Termins auch das Original in iCloud? */
+  eventDeleteRemovesIcloudOriginal: (id: number): Promise<boolean> =>
+    invoke('event_delete_removes_icloud_original', { id }),
   /**
    * Cancel-and-delete: flips the event to CANCELLED, sends METHOD:CANCEL
    * mails to all members who previously got a REQUEST, then performs the
