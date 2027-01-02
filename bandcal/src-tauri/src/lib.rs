@@ -16,6 +16,7 @@ mod net_safety;
 pub mod recurrence;
 mod send_activity;
 mod server_trust;
+mod window_position;
 
 use db::{setup_db, AppState, StartupError};
 use native_dialog::StartupChoice;
@@ -26,8 +27,9 @@ use tauri::Manager;
 use tauri_plugin_window_state::{StateFlags, WindowExt};
 
 /// D-07: Was das Window-State-Plugin speichert und wiederherstellt: alles außer
-/// `VISIBLE`, sonst zeigte es das Fenster selbst. Builder und `restore_state`
-/// müssen dieselben Flags bekommen.
+/// `VISIBLE`, sonst zeigte es das Fenster selbst. Gespeichert wird auch
+/// `MAXIMIZED`, wiederhergestellt wird es in `reveal_main_window` ohne das
+/// Plugin.
 fn window_state_flags() -> StateFlags {
     StateFlags::all().difference(StateFlags::VISIBLE)
 }
@@ -58,13 +60,21 @@ fn reveal_main_window(app: &tauri::AppHandle, reload: bool) -> Result<(), String
         }
     }
 
-    // D-08: Größe und Position erst jetzt, nach dem Datenbank-Setup.
-    // `maximize()` kann ein verstecktes Fenster schon sichtbar machen, früher
-    // aufgerufen blitzte es vor dem Setup auf.
-    if let Err(e) = window.restore_state(window_state_flags()) {
+    // D-08: Größe und Position erst jetzt, nach dem Datenbank-Setup. D-45: ohne
+    // `MAXIMIZED`, denn `maximize()` zeigt ein verstecktes Fenster kurz und
+    // versteckt es wieder. Das Plugin setzt dann die Position des normalen
+    // Fensters, dahin führt „Wiederherstellen“.
+    let maximized = window_position::saved_maximized(app);
+    if let Err(e) = window.restore_state(window_state_flags().difference(StateFlags::MAXIMIZED)) {
         log::warn!("Fensterzustand nicht wiederhergestellt: {}", e);
     }
 
+    // Zwischen `show_maximized` und `show()` darf kein Fensteraufruf stehen.
+    if maximized {
+        if let Err(e) = window_position::show_maximized(&window) {
+            log::warn!("Hauptfenster nicht maximiert: {}", e);
+        }
+    }
     if let Err(e) = window.show() {
         log::error!("Hauptfenster show() fehlgeschlagen, zweiter Versuch: {}", e);
         window
@@ -188,6 +198,9 @@ pub fn run() {
                 .skip_initial_state("main")
                 .build(),
         )
+        // D-45: direkt dahinter, berichtigt die Datei, die das Plugin beim
+        // Beenden schreibt.
+        .plugin(window_position::plugin())
         .setup(|app| {
             // PERS-03/D-01..D-06: setup_db liefert Result<SetupOutcome, StartupError>
             // statt zu paniken. Bei Err zeigt diese Schleife den blockierenden nativen
@@ -611,9 +624,23 @@ mod tests {
 
         let reveal = &prod[at(&prod, "\nfn reveal_main_window(")..];
         let reveal: String = reveal[..at(reveal, "\n}\n")].split_whitespace().collect();
+        // D-45: `MAXIMIZED` beim Wiederherstellen ließe das Fenster flackern.
+        let restore = at(
+            &reveal,
+            ".restore_state(window_state_flags().difference(StateFlags::MAXIMIZED))",
+        );
+        let maximized = at(&reveal, "window_position::show_maximized(&window)");
         assert!(
-            at(&reveal, ".restore_state(window_state_flags())") < at(&reveal, ".show()"),
+            restore < maximized && maximized < at(&reveal, ".show()"),
             "erst Größe und Position setzen, dann anzeigen"
+        );
+        assert!(
+            !reveal.contains(".maximize("),
+            "zeigt ein verstecktes Fenster nur kurz"
+        );
+        assert!(
+            state < at(&chain, ".plugin(window_position::plugin())"),
+            "berichtigt wird die Datei, die window-state zuvor geschrieben hat"
         );
         assert_eq!(
             prod.matches("restore_state(").count(),
