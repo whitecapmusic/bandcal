@@ -640,12 +640,42 @@ pub(crate) async fn block_detached_source_conn(
     };
     let uid: String = row.get("icloud_uid");
     let account: Option<String> = row.get("account");
+    insert_import_block_conn(
+        conn,
+        &uid,
+        &normalize_principal(&account.unwrap_or_default()),
+    )
+    .await
+}
+
+/// D-44: Import-Sperre fuer eine aktiv weitergeleitete Quelle, die in iCloud
+/// bleibt, unter dem aktuellen Konto (leer = unbekannt).
+pub(crate) async fn block_active_source_conn(
+    conn: &mut sqlx::SqliteConnection,
+    icloud_event_id: i64,
+) -> Result<()> {
+    let uid: Option<String> = sqlx::query_scalar("SELECT uid FROM icloud_events WHERE id = ?")
+        .bind(icloud_event_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(uid) = uid else {
+        return Ok(());
+    };
+    let account = current_account_conn(conn).await?;
+    insert_import_block_conn(conn, &uid, &account).await
+}
+
+async fn insert_import_block_conn(
+    conn: &mut sqlx::SqliteConnection,
+    uid: &str,
+    account: &str,
+) -> Result<()> {
     sqlx::query(
         "INSERT INTO icloud_import_blocks (icloud_uid, account) VALUES (?, ?) \
          ON CONFLICT(icloud_uid, account) DO NOTHING",
     )
-    .bind(&uid)
-    .bind(normalize_principal(&account.unwrap_or_default()))
+    .bind(uid)
+    .bind(account)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -6208,9 +6238,15 @@ mod tests {
         end: &str,
         etag: &str,
     ) {
+        // Echte Einzeltermin-ICS: ohne sie bliebe das Original stehen (D-44).
+        let raw_ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTART:20260101T190000Z\r\nDTEND:20260101T210000Z\r\nSUMMARY:Quelle\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
         sqlx::query(
-            "INSERT INTO icloud_events (id, uid, etag, title, start_at, end_at, all_day) \
-             VALUES (?, ?, ?, ?, ?, ?, 0)",
+            "INSERT INTO icloud_events (id, uid, etag, title, start_at, end_at, all_day, raw_ics) \
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
         )
         .bind(id)
         .bind(uid)
@@ -6218,6 +6254,7 @@ mod tests {
         .bind(title)
         .bind(start)
         .bind(end)
+        .bind(raw_ics)
         .execute(pool)
         .await
         .expect("insert icloud_event");
@@ -17413,6 +17450,316 @@ mod tests {
                 count_table(&pool, "icloud_event_forwards_detached").await,
                 1
             );
+        });
+    }
+
+    // ---------------------------------------------------------------------
+    // INT / D-44: Eine iCloud-Serie bleibt beim Loeschen in iCloud
+    // ---------------------------------------------------------------------
+
+    /// `offset_days` nach dem Termin in 30 Tagen, in ICS-Schreibweise.
+    fn d44_stamp(offset_days: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::days(30 + offset_days))
+            .format("%Y%m%dT%H0000Z")
+            .to_string()
+    }
+
+    /// Ein VEVENT der UID `ic-a` mit `extra` Zeilen.
+    fn d44_vevent(extra: &str) -> String {
+        format!(
+            "BEGIN:VEVENT\r\nUID:ic-a\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:{}\r\n\
+             DURATION:PT2H\r\n{extra}SUMMARY:Gig\r\nEND:VEVENT\r\n",
+            d44_stamp(0)
+        )
+    }
+
+    fn d44_calendar(components: &str) -> String {
+        format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fake//EN\r\n{components}END:VCALENDAR")
+    }
+
+    fn d44_series_forms() -> Vec<(&'static str, String)> {
+        let rrule = "RRULE:FREQ=WEEKLY;COUNT=3\r\n";
+        vec![
+            ("RRULE", d44_calendar(&d44_vevent(rrule))),
+            (
+                "nur RDATE",
+                d44_calendar(&d44_vevent(&format!("RDATE:{}\r\n", d44_stamp(7)))),
+            ),
+            (
+                "Master plus Override",
+                d44_calendar(&format!(
+                    "{}{}",
+                    d44_vevent(rrule),
+                    d44_vevent(&format!("RECURRENCE-ID:{}\r\n", d44_stamp(7)))
+                )),
+            ),
+        ]
+    }
+
+    /// Verbunden am Fake, der Kalender liefert `ics`, ein Sync hat importiert.
+    async fn d44_import(pool: &sqlx::SqlitePool, fake: &FakeCaldav, ics: &str) -> i64 {
+        fake.set_report_raw(&[("ic-a", ics)]);
+        fake.set_ctag(Some("c1"));
+        seed_caldav_settings(pool, fake).await;
+        sc6_set_principal(pool, SC6_PRINCIPAL).await;
+        sync_caldav_inner(pool, &no_cancel())
+            .await
+            .expect("first sync");
+        assert_eq!(count_table(pool, "events").await, 1, "Auto-Import");
+        sqlx::query_scalar("SELECT id FROM events")
+            .fetch_one(pool)
+            .await
+            .expect("event id")
+    }
+
+    /// Neuer CTag und voller Sync. Dass der REPORT wirklich lief, zeigt der
+    /// zurueckgesetzte Titel der Quelle.
+    async fn d44_full_sync(pool: &sqlx::SqlitePool, fake: &FakeCaldav) {
+        sqlx::query("UPDATE icloud_events SET title = 'vor dem Sync'")
+            .execute(pool)
+            .await
+            .expect("mark source");
+        fake.set_ctag(Some("c2"));
+        sync_caldav_inner(pool, &no_cancel())
+            .await
+            .expect("full sync");
+        let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM icloud_events")
+            .fetch_all(pool)
+            .await
+            .expect("titles");
+        assert_eq!(titles, vec!["Gig".to_string()], "voller REPORT gelaufen");
+    }
+
+    async fn d44_suppressed(pool: &sqlx::SqlitePool) -> bool {
+        let at: Option<String> =
+            sqlx::query_scalar("SELECT suppressed_at FROM icloud_event_forwards")
+                .fetch_one(pool)
+                .await
+                .expect("forward");
+        at.is_some()
+    }
+
+    /// Weiterleitung und Quellzeile weg, wie nach dem 30-Tage-Cleanup.
+    async fn d44_cleanup(pool: &sqlx::SqlitePool) {
+        for sql in [
+            "DELETE FROM icloud_event_forwards",
+            "DELETE FROM icloud_events",
+        ] {
+            sqlx::query(sql).execute(pool).await.expect("cleanup");
+        }
+    }
+
+    async fn d44_assert_blocked(pool: &sqlx::SqlitePool, case: &str) {
+        assert_eq!(
+            sc6_blocks(pool).await,
+            vec![sc6_block("ic-a", SC6_PRINCIPAL)],
+            "{case}: Sperre"
+        );
+    }
+
+    /// Nichts geht nach iCloud und die Quellzeile bleibt.
+    async fn d44_assert_kept(pool: &sqlx::SqlitePool, fake: &FakeCaldav, case: &str) {
+        assert_eq!(int03_tombstones(pool).await, 0, "{case}: Tombstone");
+        assert_eq!(fake_delete_count(fake), 0, "{case}: DELETE");
+        assert_eq!(icloud_uids(pool).await, vec!["ic-a"], "{case}: Zeile");
+    }
+
+    #[test]
+    fn series_hard_delete_keeps_source() {
+        block_on(async {
+            for (form, ics) in d44_series_forms() {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                let event_id = d44_import(&pool, &fake, &ics).await;
+
+                crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                    .await
+                    .expect("delete");
+
+                assert_eq!(count_table(&pool, "events").await, 0, "{form}");
+                d44_assert_kept(&pool, &fake, form).await;
+
+                d44_full_sync(&pool, &fake).await;
+                assert_eq!(count_table(&pool, "events").await, 0, "{form}: bleibt weg");
+                d44_assert_blocked(&pool, form).await;
+
+                // Von Hand uebernehmen geht weiter und hebt die Sperre auf.
+                type Row = (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    i64,
+                );
+                let (id, title, start_at, end_at, location, description, all_day): Row =
+                    sqlx::query_as(
+                        "SELECT id, title, start_at, end_at, location, description, all_day \
+                         FROM icloud_events",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .expect("source");
+                let expected = IcloudSourceSnapshot {
+                    title,
+                    start_at,
+                    end_at,
+                    location,
+                    description,
+                    all_day,
+                };
+                let outcome = create_event_from_icloud_inner(&pool, id, sc6c_fields(), expected)
+                    .await
+                    .expect("takeover");
+                sc6c_created_id(outcome);
+                assert_eq!(count_table(&pool, "events").await, 1, "{form}");
+                assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
+            }
+        });
+    }
+
+    #[test]
+    fn series_cancel_keeps_source() {
+        block_on(async {
+            for (form, ics) in d44_series_forms() {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                let event_id = d44_import(&pool, &fake, &ics).await;
+
+                if form == "RRULE" {
+                    sqlx::query(
+                        "UPDATE settings SET smtp_host = '127.0.0.1', smtp_port = 1, \
+                         organizer_email = 'band@example.com' WHERE id = 1",
+                    )
+                    .execute(&pool)
+                    .await
+                    .expect("smtp settings");
+                    crate::commands::events::cancel_and_delete_core(
+                        &pool,
+                        &|_| {},
+                        Some(&Sc6BlockSender),
+                        None,
+                        event_id,
+                        None,
+                    )
+                    .await
+                    .expect("cancel and delete");
+                } else {
+                    crate::commands::events::delete_source_for_cancelled(&pool, event_id)
+                        .await
+                        .expect("delete source");
+                }
+
+                d44_assert_kept(&pool, &fake, form).await;
+                assert!(d44_suppressed(&pool).await, "{form}: suppressed_at");
+
+                d44_cleanup(&pool).await;
+                fake.set_ctag(Some("c2"));
+                sync_caldav_inner(&pool, &no_cancel())
+                    .await
+                    .expect("full sync");
+                assert_eq!(icloud_uids(&pool).await, vec!["ic-a"], "{form}: REPORT");
+                assert_eq!(
+                    count_table(&pool, "events").await,
+                    1,
+                    "{form}: kein neuer Termin"
+                );
+                d44_assert_blocked(&pool, form).await;
+            }
+        });
+    }
+
+    #[test]
+    fn series_missing_ics_keeps_source() {
+        block_on(async {
+            for raw_ics in [None, Some("kein ICS")] {
+                for cancel in [false, true] {
+                    let case = format!("raw_ics={raw_ics:?} cancel={cancel}");
+                    let pool = setup_pool().await;
+                    let fake = FakeCaldav::start();
+                    let event_id = d44_import(&pool, &fake, &d44_calendar(&d44_vevent(""))).await;
+                    sqlx::query("UPDATE icloud_events SET raw_ics = ?")
+                        .bind(raw_ics)
+                        .execute(&pool)
+                        .await
+                        .expect("damage source");
+
+                    if cancel {
+                        crate::commands::events::delete_source_for_cancelled(&pool, event_id)
+                            .await
+                            .expect("delete source");
+                        assert!(d44_suppressed(&pool).await, "{case}");
+                    } else {
+                        crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                            .await
+                            .expect("delete");
+                        assert_eq!(count_table(&pool, "events").await, 0, "{case}");
+                    }
+                    d44_assert_kept(&pool, &fake, &case).await;
+                    d44_assert_blocked(&pool, &case).await;
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn series_hard_delete_rolls_back() {
+        block_on(async {
+            let pool = setup_pool().await;
+            let fake = FakeCaldav::start();
+            let (_, ics) = d44_series_forms().remove(0);
+            let event_id = d44_import(&pool, &fake, &ics).await;
+            sqlx::query(
+                "CREATE TRIGGER t_fail BEFORE DELETE ON events \
+                 BEGIN SELECT RAISE(ABORT, 'test'); END",
+            )
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let result = crate::commands::events::finish_hard_delete(&pool, event_id).await;
+
+            assert!(result.is_err());
+            assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
+            assert_eq!(count_table(&pool, "events").await, 1);
+            assert_eq!(count_table(&pool, "icloud_event_forwards").await, 1);
+        });
+    }
+
+    /// RRULE nur in der Zeitzonendefinition: ein Einzeltermin wie jeder andere.
+    #[test]
+    fn series_rule_in_timezone_is_single() {
+        block_on(async {
+            let timezone = "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\n\
+                 DTSTART:19701025T030000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\n\
+                 TZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n";
+            let ics = d44_calendar(&format!(
+                "{timezone}BEGIN:VEVENT\r\nUID:ic-a\r\nDTSTART;TZID=Europe/Berlin:{}\r\n\
+                 DURATION:PT2H\r\nSUMMARY:Gig\r\nEND:VEVENT\r\n",
+                d44_stamp(0).trim_end_matches('Z')
+            ));
+            for cancel in [false, true] {
+                let pool = setup_pool().await;
+                let fake = FakeCaldav::start();
+                fake.set_delete_status(204);
+                let event_id = d44_import(&pool, &fake, &ics).await;
+
+                if cancel {
+                    crate::commands::events::delete_source_for_cancelled(&pool, event_id)
+                        .await
+                        .expect("delete source");
+                } else {
+                    crate::commands::events::delete_event_hard_inner(&pool, event_id)
+                        .await
+                        .expect("delete");
+                }
+
+                assert_eq!(int03_tombstones(&pool).await, 1, "cancel={cancel}");
+                assert_eq!(int03_unconfirmed_tombstones(&pool).await, 0);
+                assert_eq!(fake_delete_count(&fake), 1, "cancel={cancel}");
+                assert_eq!(sc6_blocks(&pool).await, Vec::<(String, String)>::new());
+            }
         });
     }
 

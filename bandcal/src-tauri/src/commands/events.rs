@@ -1,4 +1,5 @@
 use crate::caldav;
+use crate::caldav::source::{classify_source_guarded, SourceKind};
 use crate::commands::mail::{send_cancel_core, MailSender, SendProgress, SendResult};
 use crate::commands::settings::Settings;
 use crate::dateutil::normalize_datetime_to_canonical;
@@ -593,8 +594,9 @@ pub async fn get_event_members_batch(
 
 /// Hard-delete an event by id. Reserved for the "fresh draft" case where no
 /// REQUEST mail has been sent yet. ON DELETE CASCADE removes event_members
-/// rows. If the event was forwarded from an iCloud event, also deletes the
-/// source event from the CalDAV server and cleans up tracking entries.
+/// rows. If the event was forwarded from a single iCloud event, also deletes the
+/// source event from the CalDAV server and cleans up tracking entries. A
+/// recurring or unreadable source stays in iCloud (D-44).
 ///
 /// Guard (Phase post-19, Bug delete-event-no-cancel-mails):
 /// If the event has any REQUEST in `event_send_log` that was sent or may have
@@ -611,6 +613,54 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     delete_event_hard_inner(&state.db, id).await
 }
 
+/// Was beim Löschen eines Termins mit seinem Original in iCloud geschieht (D-44).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IcloudOriginalFate {
+    /// Keines betroffen: keine aktive Weiterleitung oder ein Einzeltermin ohne href.
+    None,
+    /// Einzeltermin: das Original wird in iCloud gelöscht.
+    Deleted,
+    /// Serie oder nicht sicher als Einzeltermin erkannt: das Original bleibt.
+    Kept,
+}
+
+/// Die eine Entscheidung für Auskunft und beide Löschwege, dazu die Zeilen-id der
+/// aktiv weitergeleiteten Quelle in `icloud_events`. Die Löschwege rufen sie in
+/// ihrer Transaktion auf.
+async fn icloud_original_fate_conn(
+    conn: &mut sqlx::SqliteConnection,
+    event_id: i64,
+) -> Result<(IcloudOriginalFate, Option<i64>)> {
+    let forwarded_source: Option<i64> = sqlx::query_scalar(FORWARD_SOURCE_SQL)
+        .bind(event_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(icloud_event_id) = forwarded_source else {
+        return Ok((IcloudOriginalFate::None, None));
+    };
+    let source = sqlx::query("SELECT href, raw_ics FROM icloud_events WHERE id = ?")
+        .bind(icloud_event_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let (href, raw_ics): (Option<String>, Option<String>) = match source {
+        Some(row) => (row.try_get("href")?, row.try_get("raw_ics")?),
+        None => (None, None),
+    };
+    let kind = match raw_ics {
+        Some(ics) => classify_source_guarded(ics).await,
+        None => SourceKind::Unreadable,
+    };
+    // Erst die Art, dann der href: eine Serie bleibt auch ohne href eine Serie.
+    let fate = match kind {
+        SourceKind::Series | SourceKind::Unreadable => IcloudOriginalFate::Kept,
+        SourceKind::Single { .. } if href.is_some_and(|h| !h.is_empty()) => {
+            IcloudOriginalFate::Deleted
+        }
+        SourceKind::Single { .. } => IcloudOriginalFate::None,
+    };
+    Ok((fate, Some(icloud_event_id)))
+}
+
 /// Sagt der Löschrückfrage, ob das harte Löschen auch das Original in iCloud
 /// entfernt (D-23).
 #[tauri::command]
@@ -621,25 +671,12 @@ pub async fn event_delete_removes_icloud_original(
     delete_removes_icloud_original(&state.db, id).await
 }
 
-/// Liest nur. Dieselbe Bedingung, unter der `finish_hard_delete` und
-/// `delete_source_for_cancelled` das Original vormerken: eine aktive Weiterleitung
-/// (`FORWARD_SOURCE_SQL`), deren Quelle einen href hat (`TOMBSTONE_INSERT_SQL`).
+/// Liest nur. Dieselbe Entscheidung, nach der `finish_hard_delete` und
+/// `delete_source_for_cancelled` handeln (`icloud_original_fate_conn`).
 async fn delete_removes_icloud_original(db: &sqlx::SqlitePool, id: i64) -> Result<bool> {
-    let forwarded_source: Option<i64> = sqlx::query_scalar(FORWARD_SOURCE_SQL)
-        .bind(id)
-        .fetch_optional(db)
-        .await?;
-    let Some(icloud_event_id) = forwarded_source else {
-        return Ok(false);
-    };
-    let deletable: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM icloud_events \
-         WHERE id = ? AND href IS NOT NULL AND href != ''",
-    )
-    .bind(icloud_event_id)
-    .fetch_one(db)
-    .await?;
-    Ok(deletable > 0)
+    let mut conn = db.acquire().await?;
+    let (fate, _) = icloud_original_fate_conn(&mut conn, id).await?;
+    Ok(fate == IcloudOriginalFate::Deleted)
 }
 
 /// Anzahl der REQUEST-Mails eines Termins, die angekommen sind oder sein können
@@ -681,15 +718,16 @@ fn request_already_sent_error() -> crate::error::AppError {
 /// Wiederholtes Einfuegen derselben UID aktualisiert href/etag (idempotent) und
 /// setzt `confirmed_at` zurueck (WR-01): neue href/etag bedeuten einen neuen
 /// ausstehenden DELETE, ein zuvor bestaetigter Tombstone wird wieder geDELETEt.
-/// Die Loeschrueckfrage folgt der href-Bedingung (`delete_removes_icloud_original`, D-23).
+/// Nur fuer Quellen, die `icloud_original_fate_conn` nicht behaelt (D-44): ein
+/// hier geschriebenes etag erlaubt das DELETE ohne vorherigen Abruf.
 const TOMBSTONE_INSERT_SQL: &str = "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
      SELECT uid, href, etag FROM icloud_events \
      WHERE id = ? AND href IS NOT NULL AND href != '' \
      ON CONFLICT(icloud_uid) DO UPDATE SET href = excluded.href, etag = excluded.etag, \
      confirmed_at = NULL";
 
-/// Aktive Weiterleitung eines Termins (Zeilen-id der Quelle in `icloud_events`).
-/// Auch die Loeschrueckfrage liest sie (`delete_removes_icloud_original`, D-23).
+/// Aktive Weiterleitung eines Termins (Zeilen-id der Quelle in `icloud_events`),
+/// gelesen von `icloud_original_fate_conn`.
 const FORWARD_SOURCE_SQL: &str =
     "SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?";
 
@@ -798,8 +836,9 @@ pub(crate) async fn try_delete_pushed_event_copy(db: &sqlx::SqlitePool, id: i64)
 /// 0. Der REQUEST-Guard wird VOR allem geprueft -- eine Ablehnung beruehrt weder
 ///    Server noch lokale Daten.
 /// 1. Ob der Termin eine aktive oder eine abgetrennte Weiterleitung hat, liest
-///    erst `finish_hard_delete` in seiner Transaktion (D-37): aktiv entsteht ein
-///    Tombstone (D-13), abgetrennt eine Import-Sperre.
+///    erst `finish_hard_delete` in seiner Transaktion (D-37): aktiv entsteht bei
+///    einem Einzeltermin ein Tombstone (D-13), bei einer Serie oder unlesbaren
+///    Quelle (D-44) und abgetrennt eine Import-Sperre.
 /// 2. `finish_hard_delete` loescht lokal atomar in EINER Transaktion und prueft
 ///    den Guard erneut, bevor es etwas aendert. Scheitert oder lehnt sie ab, wurde
 ///    noch kein Remote-DELETE gesendet: der Zustand "remote weg, lokal da" ist
@@ -882,8 +921,13 @@ pub(crate) async fn delete_event_hard_inner(db: &sqlx::SqlitePool, id: i64) -> R
 /// D-37: Ohne aktive Weiterleitung faellt eine abgetrennte Zeile mit dem Termin
 /// per CASCADE weg; ihre UID wird vorher als Import-Sperre gemerkt.
 ///
-/// D-13: Fuer die iCloud-Quelle (falls sie einen href hat) legt die Transaktion
-/// einen Eintrag in `caldav_source_tombstones` an. Er ist der Retry-Traeger fuer
+/// D-44: Eine Serie oder eine nicht lesbare Quelle bleibt in iCloud. Dann entsteht
+/// kein Tombstone, die Zeile in `icloud_events` bleibt (sonst fehlte sie bei
+/// unveraendertem CTag bis zum naechsten UTC-Tag), und eine Import-Sperre haelt
+/// den Auto-Import auf.
+///
+/// D-13: Fuer einen Einzeltermin als iCloud-Quelle (falls er einen href hat) legt
+/// die Transaktion einen Eintrag in `caldav_source_tombstones` an. Er ist der Retry-Traeger fuer
 /// den Quell-DELETE (`caldav::retry_source_tombstones`) und sperrt den Pull-Import
 /// der Quell-UID, solange der DELETE nicht bestaetigt ist -- sonst kaeme die
 /// Quelle als neuer TENTATIVE-Termin zurueck.
@@ -913,10 +957,7 @@ pub(crate) async fn finish_hard_delete(db: &sqlx::SqlitePool, id: i64) -> Result
 
     // D-37: die Quelle liest erst die Transaktion -- ein Sync kann eine
     // abgetrennte Weiterleitung jederzeit wieder anhaengen.
-    let forwarded_source: Option<i64> = sqlx::query_scalar(FORWARD_SOURCE_SQL)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let (fate, forwarded_source) = icloud_original_fate_conn(&mut tx, id).await?;
 
     // Clean up icloud_event_forwards entry
     sqlx::query("DELETE FROM icloud_event_forwards WHERE bandcal_event_id = ?")
@@ -929,14 +970,19 @@ pub(crate) async fn finish_hard_delete(db: &sqlx::SqlitePool, id: i64) -> Result
     // ohne lokales Loeschen gibt (Rollback nimmt ihn mit) und nie ein lokales
     // Loeschen ohne Tombstone. Ohne href ist die Quelle remote nicht loeschbar.
     if let Some(icloud_event_id) = forwarded_source {
-        sqlx::query(TOMBSTONE_INSERT_SQL)
-            .bind(icloud_event_id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM icloud_events WHERE id = ?")
-            .bind(icloud_event_id)
-            .execute(&mut *tx)
-            .await?;
+        if fate == IcloudOriginalFate::Kept {
+            // D-44: das Original bleibt, nur der Auto-Import wird gesperrt.
+            super::caldav::block_active_source_conn(&mut tx, icloud_event_id).await?;
+        } else {
+            sqlx::query(TOMBSTONE_INSERT_SQL)
+                .bind(icloud_event_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM icloud_events WHERE id = ?")
+                .bind(icloud_event_id)
+                .execute(&mut *tx)
+                .await?;
+        }
     }
 
     // D-37: VOR dem Loeschen -- danach ist die abgetrennte Zeile weg.
@@ -970,16 +1016,17 @@ pub(crate) async fn finish_hard_delete(db: &sqlx::SqlitePool, id: i64) -> Result
 /// irgendein Remote-Aufruf passiert. Nur DB-Fehler sind ein `Err`; Remote-Fehler
 /// und fehlende Verbindung nie (die lokale Absage darf daran nicht scheitern).
 ///
+/// D-44: Eine Serie oder eine nicht lesbare Quelle bekommt statt des Tombstones
+/// eine Import-Sperre. Die Sperre braucht es zusaetzlich zur Suppression: der
+/// 30-Tage-Cleanup entfernt die Weiterleitung samt `suppressed_at`.
+///
 /// D-37: Ohne aktive Weiterleitung gibt es keinen Tombstone. Eine abgetrennte
 /// Quelle wird als Import-Sperre gemerkt und unterdrueckt. Welcher Fall vorliegt,
 /// liest dieselbe Transaktion, die auch schreibt.
 pub(crate) async fn delete_source_for_cancelled(db: &sqlx::SqlitePool, id: i64) -> Result<()> {
     let mut tx = db.begin().await?;
     sqlx::query(TAKE_WRITE_LOCK_SQL).execute(&mut *tx).await?;
-    let forwarded_source: Option<i64> = sqlx::query_scalar(FORWARD_SOURCE_SQL)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let (fate, forwarded_source) = icloud_original_fate_conn(&mut tx, id).await?;
 
     let Some(icloud_event_id) = forwarded_source else {
         // D-37: ohne aktive Weiterleitung ist remote nichts zu loeschen. Eine
@@ -996,11 +1043,16 @@ pub(crate) async fn delete_source_for_cancelled(db: &sqlx::SqlitePool, id: i64) 
         return Ok(());
     };
 
-    // D-13b: Retry-Traeger anlegen (ohne href der Quelle entsteht keine Zeile).
-    sqlx::query(TOMBSTONE_INSERT_SQL)
-        .bind(icloud_event_id)
-        .execute(&mut *tx)
-        .await?;
+    if fate == IcloudOriginalFate::Kept {
+        // D-44: das Original bleibt, nur der Auto-Import wird gesperrt.
+        super::caldav::block_active_source_conn(&mut tx, icloud_event_id).await?;
+    } else {
+        // D-13b: Retry-Traeger anlegen (ohne href der Quelle entsteht keine Zeile).
+        sqlx::query(TOMBSTONE_INSERT_SQL)
+            .bind(icloud_event_id)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     // Step 6: Soft-suppression. Mark the forward link as suppressed so
     // `auto_import_icloud_events` skips the UID even if iCloud momentarily
@@ -1154,7 +1206,7 @@ pub(crate) async fn cancel_and_delete_core(
         }
     );
 
-    // Step 5+6 (D-13b): Quell-Kopie der Weiterleitung -- siehe
+    // Step 5+6 (D-13b, D-44): Quell-Kopie der Weiterleitung -- siehe
     // `delete_source_for_cancelled`.
     delete_source_for_cancelled(db, id).await?;
 
@@ -2173,12 +2225,20 @@ mod tests {
     /// Liefert die id der iCloud-Quelle.
     async fn evt04_seed(pool: &sqlx::SqlitePool, id: i64) -> i64 {
         insert_link(pool, id, 7).await;
+        let uid = format!("ic-uid-{}", id);
+        // Echte Einzeltermin-ICS: ohne sie bliebe das Original stehen (D-44).
+        let raw_ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:{uid}\r\n\
+             DTSTART:20260101T000000Z\r\nDTEND:20260101T010000Z\r\nSUMMARY:Quelle\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
         let icloud_id: i64 = sqlx::query_scalar(
-            "INSERT INTO icloud_events (uid, title, start_at, end_at) \
-             VALUES (?, 'Quelle', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z') \
+            "INSERT INTO icloud_events (uid, title, start_at, end_at, raw_ics) \
+             VALUES (?, 'Quelle', '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z', ?) \
              RETURNING id",
         )
-        .bind(format!("ic-uid-{}", id))
+        .bind(uid)
+        .bind(raw_ics)
         .fetch_one(pool)
         .await
         .expect("insert icloud_event");
