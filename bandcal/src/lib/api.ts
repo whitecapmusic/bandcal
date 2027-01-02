@@ -594,12 +594,25 @@ export interface CalendarInfo {
 export interface SelectCalendarResponse {
   ok: boolean;
   syncWarning: string | null;
+  /** D-31: offene Löschungen, deren Kopie im bisherigen Kalender bleibt. */
+  remainingEventCopies: number;
+}
+
+export interface ConnectionTestResult {
+  calendars: CalendarInfo[];
+  /** D-33: nach einem Kontowechsel im alten Konto verbliebene Kopien, sonst 0. */
+  remainingEventCopies: number;
 }
 
 /** Eigene Sperrtermine im bisherigen Kalender: gelöscht bzw. stehen geblieben. */
 export interface BlockerCleanupResult {
   removed: number;
   remaining: number;
+}
+
+/** Trennen: dazu die offenen Löschungen, deren Kopie in iCloud bleibt (D-31). */
+export interface DisconnectResult extends BlockerCleanupResult {
+  remainingEventCopies: number;
 }
 
 export interface ICloudChangeInfo {
@@ -692,7 +705,9 @@ export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   /** M-15: fetch a single stored secret on demand (eye-click), e.g. 'smtp_password'. */
   revealPassword: (field: string) => invoke<string>('reveal_password', { field }),
-  updateSetting: (key: SettingKey, value: string) => invoke<void>('update_setting', { key, value }),
+  /** D-33: liefert nach einem Kontowechsel die Zahl der verbliebenen Termin-Kopien, sonst 0. */
+  updateSetting: (key: SettingKey, value: string) =>
+    invoke<number>('update_setting', { key, value }),
   sendTestEmail: (recipient: string) => invoke<string>('send_test_email', { recipient }),
   getResetCounts: () => invoke<ResetCounts>('get_reset_counts'),
   getResetFiles: () => invoke<ResetFiles>('get_reset_files'),
@@ -926,7 +941,7 @@ export const api = {
     password: string,
     /** D-25: nur aus dem sichtbaren Verbindungsformular. */
     serverConfirmed?: boolean,
-  ): Promise<CalendarInfo[]> =>
+  ): Promise<ConnectionTestResult> =>
     invoke('test_caldav_connection', { caldavUrl, username, password, serverConfirmed }),
   confirmCaldavServer: (entered: string, home: string): Promise<void> =>
     invoke('confirm_caldav_server', { entered, home }),
@@ -948,7 +963,7 @@ export const api = {
     calendarName: string,
   ): Promise<BlockerCleanupResult> =>
     invoke('select_caldav_blocker_calendar', { calendarPath, calendarName }),
-  disconnectCaldav: (): Promise<BlockerCleanupResult> => invoke('disconnect_caldav'),
+  disconnectCaldav: (): Promise<DisconnectResult> => invoke('disconnect_caldav'),
   listIcloudEvents: (): Promise<ICloudEvent[]> => invoke('list_icloud_events'),
   /** D-23: legt den Termin an (Status Option) und verknüpft ihn in einem Schritt.
    *  Weicht die Quelle von `expectedSource` ab, wird nichts angelegt (D-25). */

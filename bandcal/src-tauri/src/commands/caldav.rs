@@ -30,6 +30,15 @@ pub struct CalendarInfoResponse {
     pub ctag: Option<String>,
 }
 
+/// Ergebnis des Verbindungstests: die gefundenen Kalender und, nach einem
+/// Kontowechsel, wie viele Termin-Kopien im alten Konto stehen bleiben (D-33).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTestResponse {
+    pub calendars: Vec<CalendarInfoResponse>,
+    pub remaining_event_copies: i64,
+}
+
 /// A row from icloud_events with optional forward status.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -453,21 +462,31 @@ async fn drop_account_bound_state_conn(conn: &mut sqlx::SqliteConnection) -> Res
     Ok(())
 }
 
+/// Was nach einem Kontowechsel im alten Konto stehen bleibt.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AccountChangeLeftovers {
+    /// Verworfene Sperrtermin-Zeilen des Push-Logs.
+    pub blocker_segments: i64,
+    /// D-33: offene Loeschungen ([`count_open_event_copies`]).
+    pub remaining_event_copies: i64,
+}
+
 /// D-12/D-36: Kontowechsel ohne vorheriges Trennen. Anders als beim Trennen wird
 /// remote bewusst NICHTS geloescht: die Zugangsdaten gehoeren schon dem neuen
 /// Konto, ein DELETE ginge an fremde Adressen und ein 404 saehe wie Erfolg aus.
 /// Zugangsdaten und URL bleiben, die schreibt der Aufrufer, der auch die
-/// Transaktion stellt. Gibt die Zahl der verworfenen Sperrtermin-Zeilen zurueck
-/// (deren Eintraege bleiben im alten Konto stehen), fuer
-/// [`log_account_change`] nach dem Commit.
+/// Transaktion stellt. Gibt zurueck, was im alten Konto stehen bleibt, fuer die
+/// Meldung und [`log_account_change`] nach dem Commit.
 pub(crate) async fn reset_for_account_change_conn(
     conn: &mut sqlx::SqliteConnection,
-) -> Result<i64> {
-    let segments: i64 = sqlx::query_scalar(
+) -> Result<AccountChangeLeftovers> {
+    let blocker_segments: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM caldav_push_log WHERE item_type IN ('blocker', 'blocker_segment')",
     )
     .fetch_one(&mut *conn)
     .await?;
+    // Vor dem Verwerfen: danach sind Push-Log und Tombstones leer.
+    let remaining_event_copies = count_open_event_copies(conn).await?;
     drop_account_bound_state_conn(conn).await?;
     sqlx::query(
         "UPDATE settings SET \
@@ -481,13 +500,17 @@ pub(crate) async fn reset_for_account_change_conn(
     )
     .execute(&mut *conn)
     .await?;
-    Ok(segments)
+    Ok(AccountChangeLeftovers {
+        blocker_segments,
+        remaining_event_copies,
+    })
 }
 
-pub(crate) fn log_account_change(segments: i64) {
+pub(crate) fn log_account_change(leftovers: AccountChangeLeftovers) {
     log::warn!(
-        "CalDAV-Kontowechsel: Verbindung zurueckgesetzt, {} Sperrtermin-Eintraege bleiben im alten Konto stehen",
-        segments
+        "CalDAV-Kontowechsel: Verbindung zurueckgesetzt, {} Sperrtermin-Eintraege und {} Termin-Kopien bleiben im alten Konto stehen",
+        leftovers.blocker_segments,
+        leftovers.remaining_event_copies
     );
 }
 
@@ -2407,6 +2430,8 @@ async fn import_one_candidate(
 /// D-36: meldet der Test ein anderes Konto als das gespeicherte, wird die alte
 /// Verbindung in derselben Transaktion zurueckgesetzt, bevor die neuen
 /// Zugangsdaten stehen. Der Verbindungstest loescht dabei nichts remote (D-12).
+/// Gibt zurueck, wie viele Termin-Kopien dabei im alten Konto bleiben (D-33),
+/// ohne Wechsel 0.
 pub(crate) async fn persist_caldav_connection(
     db: &sqlx::SqlitePool,
     calendar_home_url: &str,
@@ -2414,7 +2439,7 @@ pub(crate) async fn persist_caldav_connection(
     caldav_url: &str,
     username: &str,
     password: &str,
-) -> Result<()> {
+) -> Result<i64> {
     let encrypted = crate::crypto::encrypt_secret(password).map_err(|e| {
         AppError::Other(format!("Passwort konnte nicht verschlüsselt werden: {}", e))
     })?;
@@ -2465,10 +2490,11 @@ pub(crate) async fn persist_caldav_connection(
     clear_ctag_conn(&mut tx, CtagKind::Blockers).await?;
     tx.commit().await?;
 
-    if let Some(segments) = discarded {
-        log_account_change(segments);
+    let remaining_event_copies = discarded.map_or(0, |left| left.remaining_event_copies);
+    if let Some(leftovers) = discarded {
+        log_account_change(leftovers);
     }
-    Ok(())
+    Ok(remaining_event_copies)
 }
 
 /// D-02: Vorab-Check des Verbindungstests, damit er bei laufendem Sync scheitert,
@@ -2490,11 +2516,11 @@ pub(crate) async fn persist_connection_guarded(
     caldav_url: &str,
     username: &str,
     password: &str,
-) -> Result<()> {
+) -> Result<i64> {
     // Zwei Bindungen: der Sync-Guard faellt vor der Config-Sperre.
     let _config = lock_caldav_config().await;
     let _sync = try_sync_guard(state)?;
-    persist_caldav_connection(
+    let remaining_event_copies = persist_caldav_connection(
         &state.db,
         calendar_home_url,
         principal_path,
@@ -2519,7 +2545,7 @@ pub(crate) async fn persist_connection_guarded(
     .bind(&now)
     .execute(&state.db)
     .await?;
-    Ok(())
+    Ok(remaining_event_copies)
 }
 
 const SERVER_CHANGED_MSG: &str = "Die Server-Einstellungen haben sich gerade geändert. \
@@ -2571,7 +2597,7 @@ pub async fn test_caldav_connection(
     username: String,
     password: String,
     server_confirmed: Option<bool>,
-) -> Result<Vec<CalendarInfoResponse>> {
+) -> Result<ConnectionTestResponse> {
     test_caldav_connection_inner(&state, &caldav_url, &username, &password, server_confirmed).await
 }
 
@@ -2584,7 +2610,7 @@ pub(crate) async fn test_caldav_connection_inner(
     username: &str,
     password: &str,
     server_confirmed: Option<bool>,
-) -> Result<Vec<CalendarInfoResponse>> {
+) -> Result<ConnectionTestResponse> {
     log::info!("CalDAV Verbindungstest gestartet");
     // D-25: Benutzerangaben tarnen den Zielhost (`https://bekannt@fremd/`). Vor jedem Byte.
     if reqwest::Url::parse(caldav_url)
@@ -2620,7 +2646,7 @@ pub(crate) async fn test_caldav_connection_inner(
     // a failed test never leaves a half-written settings row behind (L09 — discovery
     // metadata was previously persisted before list_calendars(), which violated the
     // M04 all-or-nothing contract on the credential triple).
-    persist_connection_guarded(
+    let remaining_event_copies = persist_connection_guarded(
         state,
         &discovery.calendar_home_url,
         &discovery.principal_path,
@@ -2648,7 +2674,10 @@ pub(crate) async fn test_caldav_connection_inner(
         response.len()
     );
 
-    Ok(response)
+    Ok(ConnectionTestResponse {
+        calendars: response,
+        remaining_event_copies,
+    })
 }
 
 /// DB part of `select_caldav_calendar` (everything before the initial sync):
@@ -3071,24 +3100,34 @@ async fn delete_orphaned_event_copies<R: caldav::push::PushRemote>(
     Ok(rows.len() - removed)
 }
 
+/// D-32/D-33: wie viele Loeschungen offen sind: verwaiste Termin-Kopien
+/// ([`ORPHANED_EVENT_PUSH_FILTER`]) und unbestaetigte Tombstones. Trennen,
+/// Kalender- und Kontowechsel meinen damit dieselben Mengen.
+async fn count_open_event_copies(conn: &mut sqlx::SqliteConnection) -> Result<i64> {
+    let orphans: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM caldav_push_log \
+         WHERE {ORPHANED_EVENT_PUSH_FILTER} AND caldav_href <> ''"
+    )))
+    .fetch_one(&mut *conn)
+    .await?;
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM caldav_source_tombstones WHERE confirmed_at IS NULL",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(orphans + tombstones)
+}
+
 /// D-31/D-35: ein letzter Löschversuch für offene Löschungen, bevor Trennen oder
 /// Kalenderwechsel Adressen und Tombstones verwerfen. Offen sind die verwaisten
 /// Termin-Kopien und die unbestätigten Tombstones (D-32). Liefert, wie viele
 /// übrig bleiben. Lässt sich der Versuch nicht starten, zählt alles als übrig.
 /// `Err` nur bei einem Fehler der lokalen Datenbank.
 async fn delete_open_event_copies(db: &sqlx::SqlitePool) -> Result<usize> {
-    let orphans: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM caldav_push_log \
-         WHERE {ORPHANED_EVENT_PUSH_FILTER} AND caldav_href <> ''"
-    )))
-    .fetch_one(db)
-    .await?;
-    let tombstones: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM caldav_source_tombstones WHERE confirmed_at IS NULL",
-    )
-    .fetch_one(db)
-    .await?;
-    let open = (orphans + tombstones) as usize;
+    let open = {
+        let mut conn = db.acquire().await?;
+        count_open_event_copies(&mut conn).await? as usize
+    };
     // Nichts offen -> Zugangsdaten gar nicht erst lesen.
     if open == 0 {
         return Ok(0);
@@ -12466,6 +12505,92 @@ mod tests {
         });
     }
 
+    /// Konto wie [`sc6_seed_account`] (gueltiger Termin, Sperrtermin-Segment,
+    /// offener Tombstone), dazu eine Waise und ein bestaetigter Tombstone.
+    async fn account_change_pool(fake: &FakeCaldav) -> sqlx::SqlitePool {
+        let pool = setup_pool().await;
+        sc6_seed_account(&pool, fake, SC6_PRINCIPAL).await;
+        let base = fake.base_url();
+        int11_seed_log_row(&pool, "event", 99, &format!("{base}/cal/uid-99.ics")).await;
+        int03_seed_tombstone(&pool, "ic-fertig", &format!("{base}/cal/fertig.ics")).await;
+        sqlx::query(
+            "UPDATE caldav_source_tombstones SET confirmed_at = '2026-12-01 00:00:00' \
+             WHERE icloud_uid = 'ic-fertig'",
+        )
+        .execute(&pool)
+        .await
+        .expect("confirm");
+        pool
+    }
+
+    /// D-32/D-33: Der Kontowechsel nennt die offenen Termin-Kopien (Waise und
+    /// unbestaetigter Tombstone), ueber beide Eingaenge und nur einmal, ohne
+    /// eine Anfrage an den Server.
+    #[test]
+    fn account_change_counts_open_event_copies() {
+        block_on(async {
+            let fake = FakeCaldav::start();
+
+            // Eingang 1: Verbindungstest.
+            let state = int10_app_state(account_change_pool(&fake).await);
+            for (principal, expected) in [(SC6_OTHER_PRINCIPAL, 2), (SC6_PRINCIPAL, 0)] {
+                let left = persist_connection_guarded(
+                    &state,
+                    "https://p01-caldav.icloud.com/1/calendars/",
+                    principal,
+                    "https://caldav.icloud.com",
+                    "neu",
+                    "neues-pw",
+                )
+                .await
+                .expect("persist");
+                assert_eq!(left, expected, "{principal}");
+            }
+
+            // Eingang 2: Speichern von Benutzername oder Adresse.
+            for (key, new, newer) in [
+                ("caldav_username", "neu@example.com", "noch@example.com"),
+                (
+                    "caldav_url",
+                    "https://dav.example.org",
+                    "https://dav.example.net",
+                ),
+            ] {
+                let state = int10_app_state(account_change_pool(&fake).await);
+                let same = sc6_setting(&state.db, key).await;
+                for (k, value, expected) in [
+                    (key, same.as_str(), 0),
+                    ("band_name", "Testband", 0),
+                    (key, new, 2),
+                    (key, newer, 0),
+                ] {
+                    let left = crate::commands::settings::update_setting_guarded(
+                        &state,
+                        k,
+                        value.to_string(),
+                    )
+                    .await
+                    .expect(k);
+                    assert_eq!(left, expected, "{key}: {k} = {value}");
+                }
+            }
+
+            assert_eq!(*fake.requests.lock().unwrap(), Vec::<String>::new());
+        });
+    }
+
+    #[test]
+    fn account_change_connection_test_response_is_camel_case() {
+        let response = ConnectionTestResponse {
+            calendars: Vec::new(),
+            remaining_event_copies: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(&response).expect("json"),
+            serde_json::json!({ "calendars": [], "remainingEventCopies": 2 })
+        );
+    }
+
     /// Naht (D-12): nach dem Wechsel gilt der frueher gepushte Termin nicht als
     /// "in iCloud geloescht". Der neue Kalender liegt unter demselben Pfad wie
     /// der alte und liefert nur einen fremden Termin -- so waere eine
@@ -12675,6 +12800,7 @@ mod tests {
             "neues-pw",
         )
         .await
+        .map(|_| ())
     }
 
     #[test]
@@ -22741,7 +22867,9 @@ mod tests {
     }
 
     async fn trust_save(state: &AppState, entered: &str, home: &str) -> Result<()> {
-        persist_connection_guarded(state, home, SC6_PRINCIPAL, entered, "user", "pw").await
+        persist_connection_guarded(state, home, SC6_PRINCIPAL, entered, "user", "pw")
+            .await
+            .map(|_| ())
     }
 
     #[test]
