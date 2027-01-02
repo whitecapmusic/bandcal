@@ -131,7 +131,7 @@ export default function Header() {
       <AlertDialog.Root open={showSyncConfirm} onOpenChange={setShowSyncConfirm}>
         <AlertDialog.Portal>
           <AlertDialog.Overlay className="fixed inset-0 z-[70] bg-black/50" />
-          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[440px] rounded-lg border border-border bg-card p-6 shadow-xl">
+          <AlertDialog.Content className="fixed left-1/2 top-1/2 z-[70] -translate-x-1/2 -translate-y-1/2 w-[600px] rounded-lg border border-border bg-card p-6 shadow-xl">
             <AlertDialog.Title className="text-base font-semibold mb-2">
               Synchronisieren und E-Mails versenden
             </AlertDialog.Title>
