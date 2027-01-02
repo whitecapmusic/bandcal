@@ -119,6 +119,11 @@ pub struct FullSyncResult {
     /// Plan 03-05 Task 3, Gegencheck B8) -- NICHT success-relevant, siehe
     /// `compute_success`. Anzeige in der UI folgt in Plan 03-07.
     pub icloud_warnings: Vec<String>,
+    /// W-2: automatisch abgesagte Termine (Titel und Datum), nicht
+    /// success-relevant.
+    pub icloud_auto_cancelled: Vec<String>,
+    /// W-2: im Abruf fehlende, aber nicht abgesagte Termine samt Grund.
+    pub icloud_cancel_skipped: Vec<String>,
     /// D-09/CAL-03-Erbe: gesetzt, wenn die Loesch-Erkennung fuer diesen Lauf
     /// ausgesetzt wurde (Skip-Quote > 10%).
     pub icloud_sync_warning: Option<String>,
@@ -396,6 +401,9 @@ pub(crate) async fn full_sync_inner(
             Ok(r) => r,
         };
         result.icloud_synced = sync_result.synced as i64;
+        // W-2: vor dem Abbruch-Return, Absagen dieses Laufs sind schon passiert.
+        result.icloud_auto_cancelled = sync_result.auto_cancelled;
+        result.icloud_cancel_skipped = sync_result.cancel_skipped;
         result.icloud_sync_warning = sync_result.sync_warning;
         // D-13 (INT-03): nicht-fatale Event-Pull-Hinweise ("Loeschung in iCloud steht
         // aus") nach icloud_warnings durchreichen -- nur diese Liste zeigt das
@@ -448,7 +456,8 @@ pub(crate) async fn full_sync_inner(
         }
 
         // Push events to iCloud (non-fatal, D-09) + cancel propagation.
-        let events_push = push_events_to_caldav_inner(db, cancel, app).await;
+        let events_push =
+            push_events_to_caldav_inner(db, cancel, app, &sync_result.unclear_event_ids).await;
         // D-06: vor dem Verbrauch des Ergebnisses festhalten, ob der Schritt
         // durchgelaufen ist (Ok und nicht abgebrochen).
         let events_push_completed = push_step_completed(&events_push);
@@ -1286,6 +1295,14 @@ mod tests {
         assert!(obj.contains_key("blockersPushTotal"));
         assert!(obj["eventsPushTotal"].is_null());
         assert!(obj["blockersPushTotal"].is_null());
+    }
+
+    #[test]
+    fn w2_full_sync_result_camel_case_notices() {
+        let v = serde_json::to_value(FullSyncResult::default()).unwrap();
+        let obj = v.as_object().expect("FullSyncResult ist ein JSON-Objekt");
+        assert!(obj["icloudAutoCancelled"].is_array());
+        assert!(obj["icloudCancelSkipped"].is_array());
     }
 
     #[test]

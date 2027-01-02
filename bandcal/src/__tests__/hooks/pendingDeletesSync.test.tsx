@@ -69,6 +69,8 @@ const FULL_SYNC_OK: FullSyncResult = {
   icloudErrors: [],
   icloudSyncWarning: null,
   icloudWarnings: [],
+  icloudAutoCancelled: [],
+  icloudCancelSkipped: [],
   syncErrors: [],
   newEmailsSent: 0,
   updateEmailsSent: 0,

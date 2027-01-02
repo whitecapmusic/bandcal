@@ -108,6 +108,8 @@ function makeFullSyncResult(overrides: Partial<FullSyncResult> = {}): FullSyncRe
     icloudErrors: [],
     icloudSyncWarning: null,
     icloudWarnings: [],
+    icloudAutoCancelled: [],
+    icloudCancelSkipped: [],
     syncErrors: [],
     newEmailsSent: 0,
     updateEmailsSent: 0,
@@ -534,6 +536,42 @@ describe('useSyncState -- collectFullSyncWarnings/formatSyncResult (B6/B7/B8, 03
     });
 
     expect(description).toContain('Warnungen: Max: Serie auf 365 Termine begrenzt');
+  });
+
+  it('W-2: Absagen und Verschonte erscheinen als eigene Warn-Toasts neben dem Sync-Toast', async () => {
+    const { result } = await renderSyncState();
+    mockToast.success.mockReset();
+    mockToast.warning.mockReset();
+    localStorage.removeItem(LS_KEY);
+    mockFullSync.mockResolvedValueOnce(
+      makeFullSyncResult({
+        success: true,
+        icloudAutoCancelled: ['„Sommerfest“ am 14.08.2027'],
+        icloudCancelSkipped: ['„Clubabend“ am 03.09.2027 (das Original steht noch in iCloud)'],
+      }),
+    );
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(mockToast.warning).toHaveBeenCalledWith('In BandCal abgesagt', {
+      description:
+        'In iCloud nicht mehr gefunden: „Sommerfest“ am 14.08.2027. Hast du einen Termin nur in einen anderen Kalender verschoben, lege ihn in BandCal neu an.',
+      duration: Infinity,
+    });
+    expect(mockToast.warning).toHaveBeenCalledWith('Termine nicht abgesagt', {
+      id: 'icloud-cancel-skipped',
+      description:
+        'Sie fehlen im Abruf aus iCloud, in BandCal bleiben sie unverändert: „Clubabend“ am 03.09.2027 (das Original steht noch in iCloud). Hast du einen davon in iCloud verschoben, passe ihn in BandCal an.',
+      duration: Infinity,
+    });
+    expect(mockToast.warning).toHaveBeenCalledTimes(2);
+    expect(mockToast.success).toHaveBeenCalledWith(expect.any(String), {
+      id: 'sync',
+      duration: 5000,
+    });
+    expect(localStorage.getItem(LS_KEY)).not.toBeNull();
   });
 
   it('Test 9 (B6): success:true MIT Warnungen zeigt toast.warning statt toast.success und setzt "Letzter Sync" trotzdem', async () => {
