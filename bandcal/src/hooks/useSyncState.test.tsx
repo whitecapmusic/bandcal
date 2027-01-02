@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { renderHook, act, waitFor } from '@testing-library/react';
+import { renderHook, act, waitFor, render, fireEvent } from '@testing-library/react';
 import {
   SyncProvider,
   useSyncState,
@@ -1094,5 +1094,128 @@ describe('useSyncState: Sync scheitert ganz', () => {
       id: 'sync',
       duration: Infinity,
     });
+  });
+});
+
+describe('useSyncState: Meldungen zu automatischen Absagen (W-2)', () => {
+  const CANCELLED_TITLE = 'In BandCal abgesagt';
+  const SKIPPED_TITLE = 'Termine nicht abgesagt';
+  const cancelled = '„Sommerfest“ am 14.08.2027';
+  const skipped = '„Clubabend“ am 03.09.2027 (das Original steht noch in iCloud)';
+  const bothLists = { icloudAutoCancelled: [cancelled], icloudCancelSkipped: [skipped] };
+  const titles = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrott', 'Golf'].map(
+    (name) => `„${name}“ am 14.08.2027`,
+  );
+
+  beforeEach(() => {
+    localStorage.clear();
+    mockFullSync.mockReset();
+    mockFullSync.mockResolvedValue(makeFullSyncResult());
+    mockRepush.mockReset();
+    mockRepush.mockResolvedValue(false);
+    Object.values(mockToast).forEach((fn) => fn.mockReset());
+    mockListen.mockReset();
+    setDefaultListenImpl();
+  });
+
+  /** Alle Warn-Toasts mit diesem Titel. */
+  function notices(title: string) {
+    return mockToast.warning.mock.calls
+      .filter((call) => call[0] === title)
+      .map((call) => call[1] as { id?: string; description: React.ReactNode; duration: number });
+  }
+
+  /** Ein Voll-Sync mit diesem Ergebnis, vom Nutzer ausgelöst. */
+  async function syncWith(overrides: Partial<FullSyncResult>) {
+    const { result } = await renderSyncState();
+    Object.values(mockToast).forEach((fn) => fn.mockClear());
+    mockFullSync.mockResolvedValueOnce(makeFullSyncResult(overrides));
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+  }
+
+  const outcomes: [string, Partial<FullSyncResult>, string, string][] = [
+    ['success', {}, 'success', 'success'],
+    ['Teilfehler', { success: false, emailErrors: ['SMTP down'] }, 'warning', 'warning'],
+    ['cancelled', { cancelled: true, success: false }, 'info', 'info'],
+    ['fatalError', { fatalError: 'iCloud weg', success: false }, 'error', 'dismiss'],
+  ];
+  const matrix = outcomes.flatMap(([label, outcome, manualEnd, silentEnd]) => [
+    { label, outcome, silent: false, end: manualEnd },
+    { label, outcome, silent: true, end: silentEnd },
+  ]);
+
+  it.each(matrix)(
+    '$label (stiller Start: $silent): jede Meldung genau einmal',
+    async ({ outcome, silent, end }) => {
+      const overrides = { ...outcome, ...bothLists };
+      if (silent) {
+        mockFullSync.mockResolvedValueOnce(makeFullSyncResult(overrides));
+        await renderSyncState();
+      } else {
+        await syncWith(overrides);
+      }
+
+      expect(notices(CANCELLED_TITLE)).toHaveLength(1);
+      expect(notices(CANCELLED_TITLE)[0].description).toContain(cancelled);
+      expect(notices(SKIPPED_TITLE)).toHaveLength(1);
+      expect(notices(SKIPPED_TITLE)[0].description).toContain(skipped);
+      expect(lastSyncToastAction()).toBe(end);
+      if (silent && end === 'dismiss') expect(mockToast.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it('ohne Absagen und Verschonte kommt keine der beiden Meldungen', async () => {
+    await syncWith({});
+
+    expect(notices(CANCELLED_TITLE)).toHaveLength(0);
+    expect(notices(SKIPPED_TITLE)).toHaveLength(0);
+  });
+
+  it('zwei Läufe: die Absage-Meldung hat keine id, die andere immer dieselbe', async () => {
+    const { result } = await renderSyncState();
+    mockFullSync.mockResolvedValue(makeFullSyncResult(bothLists));
+
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+    await act(async () => {
+      await result.current.triggerFullSync(false);
+    });
+
+    expect(notices(CANCELLED_TITLE)).toHaveLength(2);
+    for (const options of notices(CANCELLED_TITLE)) expect(options).not.toHaveProperty('id');
+    expect(notices(SKIPPED_TITLE).map((options) => options.id)).toEqual([
+      'icloud-cancel-skipped',
+      'icloud-cancel-skipped',
+    ]);
+  });
+
+  it('sieben Abgesagte stehen alle in einer rollbaren Liste', async () => {
+    await syncWith({ icloudAutoCancelled: titles });
+
+    const onPointerDown = vi.fn();
+    const view = render(
+      <div onPointerDown={onPointerDown}>{notices(CANCELLED_TITLE)[0].description}</div>,
+    );
+    for (const title of titles) expect(view.container).toHaveTextContent(title);
+    expect(view.container).toHaveTextContent('lege ihn in BandCal neu an');
+
+    const list = view.getByText(titles[0], { exact: false });
+    expect(list).toHaveClass('max-h-[40vh]', 'overflow-y-auto');
+    expect(list).toHaveAttribute('tabindex', '0');
+    // Sonner beginnt bei pointerdown eine Wischgeste, die die Meldung schlösse.
+    fireEvent.pointerDown(list);
+    expect(onPointerDown).not.toHaveBeenCalled();
+  });
+
+  it('von sieben Verschonten werden fünf genannt, der Rest als Anzahl', async () => {
+    await syncWith({ icloudCancelSkipped: titles });
+
+    const { description } = notices(SKIPPED_TITLE)[0];
+    for (const title of titles.slice(0, 5)) expect(description).toContain(title);
+    for (const title of titles.slice(5)) expect(description).not.toContain(title);
+    expect(description).toContain('… und 2 weitere');
   });
 });

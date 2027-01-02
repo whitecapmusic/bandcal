@@ -137,7 +137,9 @@ export default function Header() {
             </AlertDialog.Title>
             <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
               Termine werden mit iCloud synchronisiert. Für neue und geänderte Gig-Termine werden
-              automatisch E-Mail-Einladungen an alle zugewiesenen Mitglieder versendet.
+              automatisch E-Mail-Einladungen an alle zugewiesenen Mitglieder versendet. Termine, die
+              in iCloud gelöscht wurden, werden in BandCal abgesagt. Dafür gehen Absagen per E-Mail
+              raus, auch wenn du den Termin nur in einen anderen Kalender verschoben hast.
             </AlertDialog.Description>
             <div className="flex justify-end gap-2">
               <AlertDialog.Cancel asChild>

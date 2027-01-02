@@ -177,6 +177,11 @@ const THIRD_PERSON_ALLOWED: Allowed[] = [
     count: 1,
     reason: '„Sie enthalten“ meint die Einladungen und Absagen',
   },
+  {
+    path: '/src/hooks/useSyncState.tsx',
+    count: 1,
+    reason: '„Sie fehlen“ meint die nicht abgesagten Termine',
+  },
 ];
 
 describe('UI-Strings: echte Umlaute statt ASCII-Umschreibung', () => {
