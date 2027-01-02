@@ -306,6 +306,9 @@ export function SendDialog({
       toast.error(`Versand fehlgeschlagen: ${typeof err === 'string' ? err : String(err)}`, {
         duration: Infinity,
       });
+      // Inzwischen abgesagte oder gelöschte Termine lehnt das Backend mit einem Fehler ab, nicht mit
+      // `stale`. Ohne Nachladen bliebe der alte Stand samt bedienbarem „Senden“ stehen.
+      if (isShown()) void load();
     } finally {
       if (startedHere) {
         setIsSending(false);

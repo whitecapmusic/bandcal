@@ -523,6 +523,28 @@ describe('SendDialog veralteter Stand (D-39)', () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
+  it.each([
+    ['abgesagt', [{ ...PASSED, sequence: 3, status: 'CANCELLED' }], /wurde inzwischen abgesagt/],
+    ['gelöscht', [], /gibt es nicht mehr/],
+  ])(
+    'zwischen Laden und Klick %s: Fehler, danach neuer Stand und gesperrt',
+    async (_n, rows, text) => {
+      const { onSent, onOpenChange } = await renderLoaded();
+      mockSendEventInvitation.mockRejectedValue('abgelehnt');
+      mockListEvents.mockResolvedValue(rows);
+
+      await clickSend();
+
+      expect(toast.error).toHaveBeenCalledWith('Versand fehlgeschlagen: abgelehnt', {
+        duration: Infinity,
+      });
+      expect(screen.getByText(text, { selector: 'p' })).toBeInTheDocument();
+      expect(sendButton()).toBeDisabled();
+      expect(onSent).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+    },
+  );
+
   it('Nachladen gescheitert: gesperrt, bis „Neu laden“ gelingt', async () => {
     await renderLoaded();
     await clickSend();
