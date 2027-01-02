@@ -1,7 +1,8 @@
+import { useEffect, useState } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
-import type { BandEvent, EventSendStatus } from '@/lib/api';
+import { api, type BandEvent, type EventSendStatus } from '@/lib/api';
 import { UNDO_MS } from '@/lib/pendingDeletes';
 import { useBackendBusy } from '@/lib/syncActivity';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
@@ -37,6 +38,80 @@ interface EventModalDialogsProps {
   eventMemberIds?: number[];
   /** D-24: wie auf der Terminseite, siehe CancelDialog. */
   reportIfGone?: () => Promise<boolean>;
+}
+
+/** D-23: Antwort auf die Frage, ob das Löschen auch das Original in iCloud entfernt. */
+type OriginalLookup = 'pending' | 'yes' | 'no' | 'failed';
+
+const ORIGINAL_HINT: Record<OriginalLookup, string> = {
+  pending: '',
+  yes: ' Auch das Original in iCloud wird gelöscht.',
+  no: '',
+  failed: ' Stammt der Termin aus iCloud, wird auch das Original dort gelöscht.',
+};
+
+interface DeleteConfirmBodyProps {
+  /** Ohne gespeicherten Termin gibt es nichts nachzufragen. */
+  eventId?: number;
+  description: string;
+  confirmLabel: string;
+  isDeleting: boolean;
+  onDelete: () => Promise<void>;
+}
+
+// Radix hängt den Inhalt beim Schließen aus, und der `key` trennt die Termine: Jedes Öffnen
+// beginnt gesperrt und fragt neu, eine späte Antwort trifft nur die ausgehängte Instanz.
+function DeleteConfirmBody({
+  eventId,
+  description,
+  confirmLabel,
+  isDeleting,
+  onDelete,
+}: DeleteConfirmBodyProps) {
+  const [lookup, setLookup] = useState<OriginalLookup>(eventId === undefined ? 'no' : 'pending');
+
+  useEffect(() => {
+    if (eventId === undefined) return;
+    void (async () => {
+      try {
+        // `=== true`: alles andere als ein ausdrückliches Ja ist ein Nein.
+        const removes = await api.eventDeleteRemovesIcloudOriginal(eventId);
+        setLookup(removes === true ? 'yes' : 'no');
+      } catch (err) {
+        console.warn('Abfrage zum iCloud-Original gescheitert:', err);
+        setLookup('failed');
+      }
+    })();
+  }, [eventId]);
+
+  return (
+    <>
+      <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
+        {description + ORIGINAL_HINT[lookup]}
+      </AlertDialog.Description>
+      <div className="flex justify-end gap-2">
+        <AlertDialog.Cancel asChild>
+          <button
+            type="button"
+            disabled={isDeleting}
+            className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            Abbrechen
+          </button>
+        </AlertDialog.Cancel>
+        <AlertDialog.Action asChild>
+          <button
+            type="button"
+            onClick={onDelete}
+            disabled={isDeleting || lookup === 'pending'}
+            className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isDeleting ? 'Wird gelöscht...' : confirmLabel}
+          </button>
+        </AlertDialog.Action>
+      </div>
+    </>
+  );
 }
 
 export function EventModalDialogs({
@@ -88,30 +163,14 @@ export function EventModalDialogs({
             <AlertDialog.Title className="text-base font-semibold mb-2">
               {dialogTitle}
             </AlertDialog.Title>
-            <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-              {dialogDescription}
-            </AlertDialog.Description>
-            <div className="flex justify-end gap-2">
-              <AlertDialog.Cancel asChild>
-                <button
-                  type="button"
-                  disabled={isDeleting}
-                  className="px-4 py-2 rounded-md border border-border text-sm hover:bg-muted transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  Abbrechen
-                </button>
-              </AlertDialog.Cancel>
-              <AlertDialog.Action asChild>
-                <button
-                  type="button"
-                  onClick={onDelete}
-                  disabled={isDeleting}
-                  className="px-4 py-2 rounded-md bg-destructive text-destructive-foreground text-sm font-medium hover:bg-destructive/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                >
-                  {isDeleting ? 'Wird gelöscht...' : confirmLabel}
-                </button>
-              </AlertDialog.Action>
-            </div>
+            <DeleteConfirmBody
+              key={event?.id}
+              eventId={event?.id}
+              description={dialogDescription}
+              confirmLabel={confirmLabel}
+              isDeleting={isDeleting}
+              onDelete={onDelete}
+            />
           </AlertDialog.Content>
         </AlertDialog.Portal>
       </AlertDialog.Root>

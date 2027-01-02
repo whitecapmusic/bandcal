@@ -228,7 +228,9 @@ describe('EventModal: Rückfrage vor dem Verwerfen (D-11)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Termin löschen' }));
     const confirm = await screen.findByRole('alertdialog');
 
-    fireEvent.click(within(confirm).getByRole('button', { name: 'Absagen und löschen' }));
+    const confirmDelete = within(confirm).getByRole('button', { name: 'Absagen und löschen' });
+    await waitFor(() => expect(confirmDelete).toBeEnabled());
+    fireEvent.click(confirmDelete);
 
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
     expect(mockCancelAndDeleteEvent).toHaveBeenCalledTimes(1);

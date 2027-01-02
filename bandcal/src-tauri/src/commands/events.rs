@@ -611,6 +611,37 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
     delete_event_hard_inner(&state.db, id).await
 }
 
+/// Sagt der Löschrückfrage, ob das harte Löschen auch das Original in iCloud
+/// entfernt (D-23).
+#[tauri::command]
+pub async fn event_delete_removes_icloud_original(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<bool> {
+    delete_removes_icloud_original(&state.db, id).await
+}
+
+/// Liest nur. Dieselbe Bedingung, unter der `finish_hard_delete` und
+/// `delete_source_for_cancelled` das Original vormerken: eine aktive Weiterleitung
+/// (`FORWARD_SOURCE_SQL`), deren Quelle einen href hat (`TOMBSTONE_INSERT_SQL`).
+async fn delete_removes_icloud_original(db: &sqlx::SqlitePool, id: i64) -> Result<bool> {
+    let forwarded_source: Option<i64> = sqlx::query_scalar(FORWARD_SOURCE_SQL)
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    let Some(icloud_event_id) = forwarded_source else {
+        return Ok(false);
+    };
+    let deletable: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM icloud_events \
+         WHERE id = ? AND href IS NOT NULL AND href != ''",
+    )
+    .bind(icloud_event_id)
+    .fetch_one(db)
+    .await?;
+    Ok(deletable > 0)
+}
+
 /// Anzahl der REQUEST-Mails eines Termins, die angekommen sind oder sein können
 /// (Guard-Abfrage von `delete_event`, `reached_recipient_sql`, D-22).
 ///
@@ -650,6 +681,7 @@ fn request_already_sent_error() -> crate::error::AppError {
 /// Wiederholtes Einfuegen derselben UID aktualisiert href/etag (idempotent) und
 /// setzt `confirmed_at` zurueck (WR-01): neue href/etag bedeuten einen neuen
 /// ausstehenden DELETE, ein zuvor bestaetigter Tombstone wird wieder geDELETEt.
+/// Die Loeschrueckfrage folgt der href-Bedingung (`delete_removes_icloud_original`, D-23).
 const TOMBSTONE_INSERT_SQL: &str = "INSERT INTO caldav_source_tombstones (icloud_uid, href, etag) \
      SELECT uid, href, etag FROM icloud_events \
      WHERE id = ? AND href IS NOT NULL AND href != '' \
@@ -657,6 +689,7 @@ const TOMBSTONE_INSERT_SQL: &str = "INSERT INTO caldav_source_tombstones (icloud
      confirmed_at = NULL";
 
 /// Aktive Weiterleitung eines Termins (Zeilen-id der Quelle in `icloud_events`).
+/// Auch die Loeschrueckfrage liest sie (`delete_removes_icloud_original`, D-23).
 const FORWARD_SOURCE_SQL: &str =
     "SELECT icloud_event_id FROM icloud_event_forwards WHERE bandcal_event_id = ?";
 
@@ -3112,5 +3145,84 @@ mod tests {
             .expect("serialize"),
             serde_json::json!({ "id": 7, "skippedMemberIds": [] })
         );
+    }
+
+    /// Quelle in `icloud_events` samt aktiver Weiterleitung, mit dem gegebenen href.
+    async fn delete_hint_seed(pool: &sqlx::SqlitePool, id: i64, href: &str) {
+        let icloud_id = evt04_seed(pool, id).await;
+        sqlx::query("UPDATE icloud_events SET href = ? WHERE id = ?")
+            .bind(href)
+            .bind(icloud_id)
+            .execute(pool)
+            .await
+            .expect("set source href");
+    }
+
+    /// D-23: erst die Auskunft, dann das echte Loeschen. Ob ein Original betroffen
+    /// war, liest der Test an der Tombstone-Tabelle ab, nicht an einer zweiten Abfrage.
+    #[test]
+    fn delete_hint_matches_hard_delete() {
+        block_on(async {
+            for (case, removes) in [
+                ("aktive Weiterleitung mit href", true),
+                ("Weiterleitung mit leerem href", false),
+                ("nur abgetrennte Weiterleitung", false),
+                ("eigener Termin", false),
+            ] {
+                let pool = setup_pool().await;
+                match case {
+                    "aktive Weiterleitung mit href" => {
+                        delete_hint_seed(&pool, 1, "/cal/src.ics").await
+                    }
+                    "Weiterleitung mit leerem href" => delete_hint_seed(&pool, 1, "").await,
+                    "nur abgetrennte Weiterleitung" => {
+                        // Die Quelle bleibt mit href im Cache, nur die Verbindung
+                        // ist abgetrennt.
+                        delete_hint_seed(&pool, 1, "/cal/src.ics").await;
+                        sqlx::query("DELETE FROM icloud_event_forwards")
+                            .execute(&pool)
+                            .await
+                            .expect("drop forward");
+                        sqlx::query(
+                            "INSERT INTO icloud_event_forwards_detached \
+                             (bandcal_event_id, icloud_uid, detached_at) \
+                             VALUES (1, 'ic-uid-1', datetime('now'))",
+                        )
+                        .execute(&pool)
+                        .await
+                        .expect("insert detached");
+                    }
+                    _ => {
+                        // Ein fremder weitergeleiteter Termin darf nicht zaehlen.
+                        delete_hint_seed(&pool, 2, "/cal/other.ics").await;
+                        insert_link(&pool, 1, 7).await;
+                    }
+                }
+
+                let hint = delete_removes_icloud_original(&pool, 1)
+                    .await
+                    .expect("hint");
+                finish_hard_delete(&pool, 1).await.expect("hard delete");
+                let deleted = tombstone_count(&pool).await > 0;
+
+                assert_eq!(deleted, removes, "{case}: Loeschen");
+                assert_eq!(hint, deleted, "{case}: Auskunft");
+            }
+
+            let pool = setup_pool().await;
+            delete_hint_seed(&pool, 1, "/cal/src.ics").await;
+            let hint = delete_removes_icloud_original(&pool, 999).await;
+            assert!(!hint.expect("unbekannte id ist kein Fehler"));
+        });
+    }
+
+    /// Die Oberflaeche erreicht den Command nur ueber `generate_handler!`.
+    #[test]
+    fn delete_hint_command_is_registered() {
+        let src = include_str!("../lib.rs").replace("\r\n", "\n");
+        let start = src.find("generate_handler![").expect("handler list");
+        let len = src[start..].find("])").expect("end of handler list");
+        assert!(src[start..start + len]
+            .contains("commands::events::event_delete_removes_icloud_original,"));
     }
 }

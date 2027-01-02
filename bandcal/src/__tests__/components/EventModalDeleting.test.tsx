@@ -52,7 +52,9 @@ describe('EventModal während des Löschens', () => {
     await settleFrames();
     const remove = screen.getByRole('button', { name: 'Termin löschen' });
     await user.click(remove);
-    await user.click(screen.getByRole('button', { name: 'Absagen und löschen' }));
+    const confirmDelete = screen.getByRole('button', { name: 'Absagen und löschen' });
+    await waitFor(() => expect(confirmDelete).toBeEnabled());
+    await user.click(confirmDelete);
     await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
 
     const save = screen.getByRole('button', { name: 'Speichern' });
