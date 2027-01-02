@@ -43,9 +43,12 @@ const RESPONSES: Record<string, unknown> = {
   list_events: [{ ...EVENT, sequence: 0, updated_at: '2026-03-01T10:00:00.000Z' }],
   reveal_password: 'app-specific-password',
   update_setting: null,
-  test_caldav_connection: [
-    { href: '/cal/band/', displayName: 'Bandkalender', color: null, supportsVevent: true },
-  ],
+  test_caldav_connection: {
+    calendars: [
+      { href: '/cal/band/', displayName: 'Bandkalender', color: null, supportsVevent: true },
+    ],
+    remainingEventCopies: 0,
+  },
   select_caldav_calendar: { syncWarning: null },
   select_caldav_blocker_calendar: { remaining: 0 },
   disconnect_caldav: { remaining: 0 },
@@ -244,6 +247,45 @@ beforeEach(() => {
 
 afterEach(() => {
   resetPendingDeletesForTests();
+});
+
+describe('CalDavSection: Antworten über die IPC-Grenze (D-33)', () => {
+  const twoCopies =
+    '2 Einträge gelöschter oder abgesagter Termine stehen noch im bisherigen iCloud-Kalender. Bitte dort bei Bedarf von Hand entfernen.';
+
+  function expectWarning(title: string) {
+    return waitFor(() =>
+      expect(mockToast.warning).toHaveBeenCalledWith(title, {
+        description: twoCopies,
+        duration: Infinity,
+      }),
+    );
+  }
+
+  it('liest remainingEventCopies beim Trennen', async () => {
+    responses.disconnect_caldav = { removed: 0, remaining: 0, remainingEventCopies: 2 };
+    renderSection(connected);
+    fireEvent.click(button('Verbindung trennen'));
+    fireEvent.click(button('Trennen'));
+
+    await expectWarning('iCloud-Kalender getrennt');
+  });
+
+  it('liest remainingEventCopies beim Verbindungstest', async () => {
+    responses.test_caldav_connection = { calendars: [], remainingEventCopies: 2 };
+    renderSection(notConnected);
+    fireEvent.click(button('Verbindung testen'));
+
+    await expectWarning('iCloud-Konto gewechselt');
+  });
+
+  it('liest die Zahl von update_setting beim Speichern', async () => {
+    responses.update_setting = 2;
+    renderSection(notConnected);
+    fireEvent.blur(typeInto('Benutzername (Apple-ID E-Mail)', 'neu@icloud.com'));
+
+    await expectWarning('iCloud-Konto gewechselt');
+  });
 });
 
 describe('CalDavSection wartet auf ausstehende Löschungen', () => {

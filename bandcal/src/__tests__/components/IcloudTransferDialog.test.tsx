@@ -424,15 +424,18 @@ describe('IcloudTransferDialog im Zusammenspiel (D-32)', () => {
     let stored = before;
     mockGetSettings.mockImplementation(() => Promise.resolve(stored));
     mockRevealPassword.mockResolvedValue('app-specific-password');
-    mockTestConnection.mockResolvedValue([
-      {
-        href: '/cal/band/',
-        displayName: 'Bandkalender',
-        color: null,
-        supportsVevent: true,
-        ctag: null,
-      },
-    ]);
+    mockTestConnection.mockResolvedValue({
+      calendars: [
+        {
+          href: '/cal/band/',
+          displayName: 'Bandkalender',
+          color: null,
+          supportsVevent: true,
+          ctag: null,
+        },
+      ],
+      remainingEventCopies: 0,
+    });
     mockSelectCalendar.mockImplementation(() => {
       stored = { ...before, caldav_connected: 1, caldav_calendar_name: 'Bandkalender' };
       return Promise.resolve({ syncWarning: null });

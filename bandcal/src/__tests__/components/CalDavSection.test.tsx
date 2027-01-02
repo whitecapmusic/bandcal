@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { CalDavSection } from '@/components/settings/CalDavSection';
 import { resetUntrustedHosts } from '@/lib/untrustedHosts';
 import { mockSettings } from '@/__tests__/fixtures/fixtures';
-import type { CalendarInfo, Settings } from '@/lib/api';
+import type { CalendarInfo, ConnectionTestResult, Settings } from '@/lib/api';
 
 // AUD-017: CalDavSection must patch the global SettingsContext directly after
 // a successful connect/disconnect so Header.tsx's autoSendEnabled-Memo does
@@ -64,7 +64,10 @@ describe('CalDavSection', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockRevealPassword.mockResolvedValue('app-specific-password');
-    mockTestCaldavConnection.mockResolvedValue([testCalendar]);
+    mockTestCaldavConnection.mockResolvedValue({
+      calendars: [testCalendar],
+      remainingEventCopies: 0,
+    });
   });
 
   it('patches the global SettingsContext with caldav_connected: 1 after connecting', async () => {
@@ -267,6 +270,150 @@ describe('CalDavSection', () => {
     expect(toast.warning).not.toHaveBeenCalled();
   });
 
+  // D-33/D-34: Kopien gelöschter Termine, die in iCloud stehen bleiben.
+  const ONE_COPY =
+    '1 Eintrag eines gelöschten oder abgesagten Termins steht noch im bisherigen iCloud-Kalender. Bitte dort bei Bedarf von Hand entfernen.';
+  const twoCopies =
+    '2 Einträge gelöschter oder abgesagter Termine stehen noch im bisherigen iCloud-Kalender. Bitte dort bei Bedarf von Hand entfernen.';
+
+  function expectWarning(title: string, description: string) {
+    return waitFor(() => {
+      expect(toast.warning).toHaveBeenCalledWith(title, { description, duration: Infinity });
+    });
+  }
+
+  it('names the remaining event copies after disconnecting', async () => {
+    mockDisconnectCaldav.mockResolvedValue({ removed: 0, remaining: 0, remainingEventCopies: 2 });
+    disconnect();
+
+    await expectWarning('iCloud-Kalender getrennt', twoCopies);
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('names blocker entries and event copies in one message after disconnecting', async () => {
+    mockDisconnectCaldav.mockResolvedValue({ removed: 0, remaining: 1, remainingEventCopies: 1 });
+    disconnect();
+
+    await expectWarning(
+      'iCloud-Kalender getrennt',
+      `1 Eintrag konnte im alten Sperrtermin-Kalender nicht gelöscht werden. Bitte dort bei Bedarf von Hand entfernen. ${ONE_COPY}`,
+    );
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+  });
+
+  async function connectCalendar() {
+    render(
+      <CalDavSection
+        settings={{
+          ...mockSettings,
+          caldav_connected: 0,
+          caldav_username: 'test@icloud.com',
+          caldav_password_state: 'set',
+        }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Verbindung testen/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Bandkalender verbinden/i }));
+  }
+
+  it.each([
+    [null, ONE_COPY],
+    ['Initialer Sync fehlgeschlagen', `${ONE_COPY} Initialer Sync fehlgeschlagen`],
+  ])(
+    'names the remaining event copies after switching the event calendar (syncWarning %s)',
+    async (syncWarning, description) => {
+      mockSelectCaldavCalendar.mockResolvedValue({ syncWarning, remainingEventCopies: 1 });
+      await connectCalendar();
+
+      await expectWarning('Bandkalender "Bandkalender" ausgewählt', description);
+      expect(toast.success).not.toHaveBeenCalled();
+    },
+  );
+
+  async function saveUsername() {
+    render(
+      <CalDavSection
+        settings={{ ...mockSettings, caldav_connected: 0, caldav_username: 'alt@icloud.com' }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    const input = screen.getByLabelText('Benutzername (Apple-ID E-Mail)');
+    fireEvent.change(input, { target: { value: 'neu@icloud.com' } });
+    fireEvent.blur(input);
+    // Gespeichert ist, wenn der Context den neuen Wert bekommen hat.
+    await waitFor(() => {
+      expect(mockApplyLocalSettingsPatch).toHaveBeenCalled();
+    });
+  }
+
+  it('warns about the account change when saving the username leaves copies behind', async () => {
+    mockUpdateSetting.mockResolvedValue(2);
+    await saveUsername();
+
+    expect(toast.warning).toHaveBeenCalledWith('iCloud-Konto gewechselt', {
+      description: twoCopies,
+      duration: Infinity,
+    });
+  });
+
+  it.each([null, 0])('stays quiet when saving answers %s', async (answer) => {
+    mockUpdateSetting.mockResolvedValue(answer);
+    await saveUsername();
+
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('warns about the account change after the connection test and still lists calendars', async () => {
+    mockTestCaldavConnection.mockResolvedValue({
+      calendars: [testCalendar],
+      remainingEventCopies: 2,
+    });
+    render(
+      <CalDavSection
+        settings={{
+          ...mockSettings,
+          caldav_connected: 0,
+          caldav_username: 'test@icloud.com',
+          caldav_password_state: 'set',
+        }}
+        onRefresh={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Verbindung testen/i }));
+
+    await expectWarning('iCloud-Konto gewechselt', twoCopies);
+    expect(
+      await screen.findByRole('button', { name: /Bandkalender verbinden/i }),
+    ).toBeInTheDocument();
+  });
+
+  it.each(['Kalender wechseln', 'Kalender auswählen'])(
+    'warns about the account change when "%s" loads the calendars',
+    async (button) => {
+      mockTestCaldavConnection.mockResolvedValue({
+        calendars: [testCalendar],
+        remainingEventCopies: 2,
+      });
+      render(
+        <CalDavSection
+          settings={{
+            ...mockSettings,
+            caldav_connected: 1,
+            caldav_calendar_name: 'Bandkalender',
+            caldav_blocker_calendar_name: '',
+            caldav_password_state: 'set',
+          }}
+          onRefresh={vi.fn()}
+        />,
+      );
+      fireEvent.click(screen.getByRole('button', { name: button }));
+
+      await expectWarning('iCloud-Konto gewechselt', twoCopies);
+      expect(await screen.findByRole('radio', { name: /Bandkalender/i })).toBeInTheDocument();
+    },
+  );
+
   it('warns in the singular when one entry remains after switching the blocker calendar', async () => {
     mockSelectCaldavBlockerCalendar.mockResolvedValue({ removed: 0, remaining: 1 });
     openBlockerPicker();
@@ -344,7 +491,7 @@ describe('CalDavSection', () => {
   // ist, darf niemand sie ändern (auch nicht, während das Passwort geholt wird).
   it('locks the login fields from the click until the connection test has finished', async () => {
     let finishReveal!: (secret: string) => void;
-    let finishTest!: (calendars: CalendarInfo[]) => void;
+    let finishTest!: (result: ConnectionTestResult) => void;
     mockRevealPassword.mockReturnValue(new Promise((resolve) => (finishReveal = resolve)));
     mockTestCaldavConnection.mockReturnValue(new Promise((resolve) => (finishTest = resolve)));
     render(
@@ -372,7 +519,7 @@ describe('CalDavSection', () => {
     await waitFor(() => expect(mockTestCaldavConnection).toHaveBeenCalled());
     fields().forEach((field) => expect(field).toHaveAttribute('readonly'));
 
-    finishTest([testCalendar]);
+    finishTest({ calendars: [testCalendar], remainingEventCopies: 0 });
     await screen.findByRole('button', { name: /Bandkalender verbinden/i });
     fields().forEach((field) => expect(field).not.toHaveAttribute('readonly'));
   });
@@ -419,7 +566,7 @@ describe('CalDavSection', () => {
     it.each([/Kalender wechseln/i, /Kalender auswählen/i])(
       'does not allow disconnecting while calendars are loading (%s)',
       async (name) => {
-        let finishTest!: (calendars: CalendarInfo[]) => void;
+        let finishTest!: (result: ConnectionTestResult) => void;
         mockTestCaldavConnection.mockReturnValue(new Promise((resolve) => (finishTest = resolve)));
         renderConnected();
         expect(disconnectButton()).toBeEnabled();
@@ -428,7 +575,7 @@ describe('CalDavSection', () => {
         expect(disconnectButton()).toBeDisabled();
 
         await waitFor(() => expect(mockTestCaldavConnection).toHaveBeenCalled());
-        finishTest([testCalendar]);
+        finishTest({ calendars: [testCalendar], remainingEventCopies: 0 });
         await waitFor(() => expect(disconnectButton()).toBeEnabled());
       },
     );
@@ -512,7 +659,10 @@ describe('CalDavSection: Server bestätigen', () => {
     vi.clearAllMocks();
     resetUntrustedHosts();
     mockRevealPassword.mockResolvedValue('app-specific-password');
-    mockTestCaldavConnection.mockResolvedValue([testCalendar]);
+    mockTestCaldavConnection.mockResolvedValue({
+      calendars: [testCalendar],
+      remainingEventCopies: 0,
+    });
     mockConfirmCaldavServer.mockResolvedValue(undefined);
     mockUpdateSetting.mockResolvedValue(undefined);
   });

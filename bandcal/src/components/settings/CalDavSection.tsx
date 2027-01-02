@@ -37,6 +37,25 @@ function remainingText(remaining: number): string {
   return `${subject} im alten Sperrtermin-Kalender nicht gelöscht werden. Bitte dort bei Bedarf von Hand entfernen.`;
 }
 
+// D-33/D-34: Kopien gelöschter Termine, die im bisherigen Kalender stehen geblieben sind.
+function remainingEventsText(count: number): string {
+  const subject =
+    count === 1
+      ? '1 Eintrag eines gelöschten oder abgesagten Termins steht'
+      : `${count} Einträge gelöschter oder abgesagter Termine stehen`;
+  return `${subject} noch im bisherigen iCloud-Kalender. Bitte dort bei Bedarf von Hand entfernen.`;
+}
+
+// D-33: Das Backend nennt die Zahl nur einmal, direkt beim Kontowechsel.
+function warnAccountChanged(count: number) {
+  if (count > 0) {
+    toast.warning('iCloud-Konto gewechselt', {
+      description: remainingEventsText(count),
+      duration: Infinity,
+    });
+  }
+}
+
 const DEFAULT_CALDAV_URL = 'https://caldav.icloud.com';
 
 function parseUrl(url: string): URL | null {
@@ -234,7 +253,9 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
     if (own) ownCaldavSaves.add(value);
     try {
       // G4: Server und Benutzername wechseln das Konto.
-      await runAfterPendingDeletes('abort', () => api.updateSetting(key, value));
+      warnAccountChanged(
+        await runAfterPendingDeletes('abort', () => api.updateSetting(key, value)),
+      );
     } catch (err) {
       if (own) ownCaldavSaves.delete(value);
       throw err;
@@ -285,13 +306,14 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
       const result = await runAfterPendingDeletes('abort', () =>
         api.testCaldavConnection(caldavUrl, username, pw, serverConfirmed),
       );
+      warnAccountChanged(result.remainingEventCopies);
       // Der Test hat diese Zugangsdaten gespeichert und das Ziel bestätigt.
       markSaved('url', caldavUrl, loads);
       markSaved('username', username, loads);
       if (needsConfirm && visibleHost) freeHost('caldav', visibleHost);
       void reloadSettings();
       // Filter to only calendars that support VEVENT
-      const veventCalendars = result.filter((c) => c.supportsVevent);
+      const veventCalendars = result.calendars.filter((c) => c.supportsVevent);
       setCalendars(veventCalendars);
       if (veventCalendars.length === 1) {
         setSelectedCalendar(veventCalendars[0].href);
@@ -317,11 +339,16 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         api.selectCaldavCalendar(cal.href, cal.displayName),
       );
       applyLocalSettingsPatch({ caldav_connected: 1, caldav_calendar_name: cal.displayName });
-      if (response.syncWarning) {
+      const notes: string[] = [];
+      if (response.remainingEventCopies > 0) {
+        notes.push(remainingEventsText(response.remainingEventCopies));
+      }
+      if (response.syncWarning) notes.push(response.syncWarning);
+      if (notes.length > 0) {
         // BE-ERR-01 / D-07 (Phase 15): kein roter Fehler -- Auswahl OK. Der erste
         // Sync ist gescheitert oder hat Warnungen gemeldet (Phase 10.1, D-09).
         toast.warning(`Bandkalender "${cal.displayName}" ausgewählt`, {
-          description: response.syncWarning,
+          description: notes.join(' '),
           duration: Infinity,
         });
       } else {
@@ -341,15 +368,20 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
   async function handleDisconnect() {
     setIsDisconnecting(true);
     try {
-      const { remaining } = await runAfterPendingDeletes('abort', () => api.disconnectCaldav());
+      const { remaining, remainingEventCopies } = await runAfterPendingDeletes('abort', () =>
+        api.disconnectCaldav(),
+      );
       applyLocalSettingsPatch({
         caldav_connected: 0,
         caldav_calendar_name: '',
         caldav_blocker_calendar_name: '',
       });
-      if (remaining > 0) {
+      const notes: string[] = [];
+      if (remaining > 0) notes.push(remainingText(remaining));
+      if (remainingEventCopies > 0) notes.push(remainingEventsText(remainingEventCopies));
+      if (notes.length > 0) {
         toast.warning('iCloud-Kalender getrennt', {
-          description: remainingText(remaining),
+          description: notes.join(' '),
           duration: Infinity,
         });
       } else {
@@ -398,7 +430,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         settings.caldav_username,
         caldavPassword,
       );
-      const veventCalendars = result.filter((c) => c.supportsVevent);
+      warnAccountChanged(result.remainingEventCopies);
+      const veventCalendars = result.calendars.filter((c) => c.supportsVevent);
       setCalendars(veventCalendars);
       // Der Test kann einen neu gefundenen Home-Server bestätigt haben.
       void reloadSettings();
@@ -436,7 +469,8 @@ export function CalDavSection({ settings, onRefresh }: CalDavSectionProps) {
         settings.caldav_username,
         caldavPassword,
       );
-      setCalendars(result); // all calendars -- VEVENT filter removed for blocker picker
+      warnAccountChanged(result.remainingEventCopies);
+      setCalendars(result.calendars); // all calendars -- VEVENT filter removed for blocker picker
       void reloadSettings();
     } catch (err) {
       const msg = typeof err === 'string' ? err : 'Verbindungstest fehlgeschlagen';

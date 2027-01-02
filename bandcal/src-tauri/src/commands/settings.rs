@@ -940,7 +940,7 @@ pub(crate) fn is_valid_email(email: &str) -> bool {
 /// Validated fields (theme, organizer_email, smtp_host, smtp_encryption)
 /// are checked before persisting and return German error messages on failure.
 #[tauri::command]
-pub async fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<()> {
+pub async fn update_setting(state: State<'_, AppState>, key: String, value: String) -> Result<i64> {
     update_setting_guarded(&state, &key, value).await
 }
 
@@ -950,7 +950,7 @@ pub(crate) async fn update_setting_guarded(
     state: &AppState,
     key: &str,
     value: String,
-) -> Result<()> {
+) -> Result<i64> {
     let caldav = key.starts_with("caldav_");
     // Erst auf andere Speichervorgänge warten, dann den Sync prüfen. Zwei
     // getrennte Bindungen: so fällt der Sync-Guard vor der CalDAV-Sperre, und
@@ -972,8 +972,9 @@ pub(crate) async fn update_setting_guarded(
 /// Ändert sich sein Wert bei bestehender Verbindung, wird diese in derselben
 /// Transaktion zurückgesetzt, sonst liefe der nächste Sync mit den Adressen und
 /// dem Push-Log des alten Kontos. `key` muss aus den Identitäts-Armen von
-/// [`update_setting_inner`] stammen; Prüfungen wie HTTPS laufen davor.
-async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) -> Result<()> {
+/// [`update_setting_inner`] stammen; Prüfungen wie HTTPS laufen davor. Liefert,
+/// wie viele Termin-Kopien dabei im alten Konto bleiben (D-33), sonst 0.
+async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) -> Result<i64> {
     let mut tx = db.begin().await?;
     // Der erste Zugriff schreibt, damit die Transaktion nicht zwischen Lesen und
     // Schreiben an einem anderen Schreiber scheitert.
@@ -1008,10 +1009,11 @@ async fn write_caldav_identity(db: &sqlx::SqlitePool, key: &str, value: String) 
     .await?;
     tx.commit().await?;
 
-    if let Some(segments) = discarded {
-        log_account_change(segments);
+    let remaining_event_copies = discarded.map_or(0, |left| left.remaining_event_copies);
+    if let Some(leftovers) = discarded {
+        log_account_change(leftovers);
     }
-    Ok(())
+    Ok(remaining_event_copies)
 }
 
 /// `_inner` variant (project convention, see `get_settings_inner`,
@@ -1021,7 +1023,7 @@ pub(crate) async fn update_setting_inner(
     db: &sqlx::SqlitePool,
     key: &str,
     value: String,
-) -> Result<()> {
+) -> Result<i64> {
     log::info!("Einstellung geaendert: {}", key);
 
     match key {
@@ -1108,12 +1110,12 @@ pub(crate) async fn update_setting_inner(
                     value
                 )));
             }
-            write_caldav_identity(db, key, value).await?;
+            return write_caldav_identity(db, key, value).await;
         }
 
         // Der Benutzername kennzeichnet wie `caldav_url` das Konto.
         "caldav_username" => {
-            write_caldav_identity(db, key, value).await?;
+            return write_caldav_identity(db, key, value).await;
         }
 
         // Unvalidated text fields — value is stored as-is. The two SMTP/
@@ -1218,7 +1220,7 @@ pub(crate) async fn update_setting_inner(
         }
     }
 
-    Ok(())
+    Ok(0)
 }
 
 // ----- SMTP-Server (SEC-13 / D-25) -----
