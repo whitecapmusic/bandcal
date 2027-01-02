@@ -18459,6 +18459,89 @@ mod tests {
         });
     }
 
+    /// D-27: „Meinen behalten" legt gegen den neu gezeigten Stand an. Der
+    /// Schnappschuss stammt aus der Quellzeile, deshalb laesst der naechste Sync
+    /// die eigenen Felder stehen, solange sich in iCloud nichts mehr aendert.
+    #[test]
+    fn kept_version_survives_next_sync() {
+        block_on(async {
+            let cases = [
+                (
+                    "Zeit und Titel",
+                    "title = 'Neu', start_at = '2026-06-02T15:00:00.000Z', \
+                     end_at = '2026-06-02T17:00:00.000Z', etag = 'etag-2'",
+                ),
+                ("nur ganztaegig", "all_day = 1, etag = 'etag-2'"),
+            ];
+            for (case, set) in cases {
+                let pool = sc6c_setup().await;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE icloud_events SET {set} WHERE id = 1"
+                )))
+                .execute(&pool)
+                .await
+                .expect("sync");
+
+                let outcome =
+                    create_event_from_icloud_inner(&pool, 1, sc6c_fields(), sc6c_expected())
+                        .await
+                        .expect(case);
+                let CreateFromIcloudOutcome::SourceChanged { current } = outcome else {
+                    panic!("{case}: keine Abweichung gemeldet: {outcome:?}");
+                };
+                let id = sc6c_created_id(
+                    create_event_from_icloud_inner(&pool, 1, sc6c_fields(), current)
+                        .await
+                        .expect(case),
+                );
+
+                let event = || {
+                    sqlx::query_as::<_, (String, String, String, i64)>(
+                        "SELECT title, start_at, end_at, sequence FROM events WHERE id = ?",
+                    )
+                    .bind(id)
+                    .fetch_one(&pool)
+                };
+                let kept = (
+                    "Eigener Titel".to_string(),
+                    SC6C_START.to_string(),
+                    SC6C_END.to_string(),
+                    0,
+                );
+                assert_eq!(event().await.expect(case), kept, "{case}");
+
+                let counts = apply_icloud_changes_inner(&pool).await.expect(case);
+
+                assert_eq!(counts, (0, 0), "{case}");
+                assert_eq!(event().await.expect(case), kept, "{case}");
+
+                // Gegenprobe: eine spaetere Aenderung kommt an, die Uebernahme lebt.
+                sqlx::query(
+                    "UPDATE icloud_events SET title = 'Noch neuer', \
+                     start_at = '2026-06-03T15:00:00.000Z', \
+                     end_at = '2026-06-03T17:00:00.000Z', etag = 'etag-3' WHERE id = 1",
+                )
+                .execute(&pool)
+                .await
+                .expect("second sync");
+
+                let counts = apply_icloud_changes_inner(&pool).await.expect(case);
+
+                assert_eq!(counts, (1, 0), "{case}");
+                assert_eq!(
+                    event().await.expect(case),
+                    (
+                        "Noch neuer".to_string(),
+                        "2026-06-03T15:00:00.000Z".to_string(),
+                        "2026-06-03T17:00:00.000Z".to_string(),
+                        1,
+                    ),
+                    "{case}"
+                );
+            }
+        });
+    }
+
     #[test]
     fn create_from_icloud_source_gone() {
         block_on(async {
