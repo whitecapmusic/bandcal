@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertDialog } from 'radix-ui';
 import { SendDialog } from './SendDialog';
 import { CancelDialog } from './CancelDialog';
-import { api, type BandEvent, type EventSendStatus } from '@/lib/api';
+import { api, type BandEvent, type EventSendStatus, type IcloudOriginalFate } from '@/lib/api';
 import { UNDO_MS } from '@/lib/pendingDeletes';
 import { useBackendBusy } from '@/lib/syncActivity';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
@@ -42,20 +42,25 @@ interface EventModalDialogsProps {
   reportIfGone?: () => Promise<boolean>;
 }
 
-/** D-23: Antwort auf die Frage, ob das Löschen auch das Original in iCloud entfernt. */
-type OriginalLookup = 'pending' | 'yes' | 'no' | 'failed';
+/** D-23, D-44: Antwort auf die Frage, was beim Löschen mit dem Original in iCloud geschieht. */
+type OriginalLookup = IcloudOriginalFate | 'pending' | 'failed';
 
 const ORIGINAL_HINT: Record<OriginalLookup, string> = {
   pending: '',
-  yes: ' Auch das Original in iCloud wird gelöscht.',
-  no: '',
-  failed: ' Stammt der Termin aus iCloud, wird auch das Original dort gelöscht.',
+  deleted: ' Auch das Original in iCloud wird gelöscht.',
+  // Gilt auch ohne lesbare Quelle und behauptet deshalb keine Serie.
+  kept: ' Das Original in iCloud bleibt bestehen, bei einer Serie mit allen Terminen.',
+  none: '',
+  failed:
+    ' Stammt der Termin aus iCloud, wird auch das Original dort gelöscht. Eine Serie bleibt bestehen.',
 };
 
 interface DeleteConfirmBodyProps {
   /** Ohne gespeicherten Termin gibt es nichts nachzufragen. */
   eventId?: number;
   description: string;
+  /** Ersetzt `description`, wenn das Original in iCloud bleibt. */
+  keptDescription?: string;
   confirmLabel: string;
   isDeleting: boolean;
   onDelete: () => Promise<void>;
@@ -66,19 +71,20 @@ interface DeleteConfirmBodyProps {
 function DeleteConfirmBody({
   eventId,
   description,
+  keptDescription = description,
   confirmLabel,
   isDeleting,
   onDelete,
 }: DeleteConfirmBodyProps) {
-  const [lookup, setLookup] = useState<OriginalLookup>(eventId === undefined ? 'no' : 'pending');
+  const [lookup, setLookup] = useState<OriginalLookup>(eventId === undefined ? 'none' : 'pending');
 
   useEffect(() => {
     if (eventId === undefined) return;
     void (async () => {
       try {
-        // `=== true`: alles andere als ein ausdrückliches Ja ist ein Nein.
-        const removes = await api.eventDeleteRemovesIcloudOriginal(eventId);
-        setLookup(removes === true ? 'yes' : 'no');
+        // Nur die zwei bekannten Werte zählen, alles andere heißt „nicht betroffen“.
+        const fate = await api.eventDeleteRemovesIcloudOriginal(eventId);
+        setLookup(fate === 'deleted' || fate === 'kept' ? fate : 'none');
       } catch (err) {
         console.warn('Abfrage zum iCloud-Original gescheitert:', err);
         setLookup('failed');
@@ -89,7 +95,7 @@ function DeleteConfirmBody({
   return (
     <>
       <AlertDialog.Description className="text-sm text-muted-foreground mb-5">
-        {description + ORIGINAL_HINT[lookup]}
+        {(lookup === 'kept' ? keptDescription : description) + ORIGINAL_HINT[lookup]}
       </AlertDialog.Description>
       <div className="flex justify-end gap-2">
         <AlertDialog.Cancel asChild>
@@ -151,6 +157,10 @@ export function EventModalDialogs({
     : backendBusy
       ? 'Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.'
       : `Der Termin wird gelöscht. Du kannst das ${UNDO_MS / 1000} Sekunden lang rückgängig machen.`;
+  // Bleibt das Original, widerspräche die entfernte iCloud-Kopie dem Zusatzsatz.
+  const keptDescription = hasBeenSent
+    ? 'Allen Teilnehmern wird eine Absage-E-Mail (ICS METHOD:CANCEL) gesendet und der Termin wird als „Abgesagt" markiert. Diese Aktion kann nicht rückgängig gemacht werden.'
+    : undefined;
   const confirmLabel = hasBeenSent ? 'Absagen und löschen' : 'Löschen';
 
   return (
@@ -170,6 +180,7 @@ export function EventModalDialogs({
               key={event?.id}
               eventId={event?.id}
               description={dialogDescription}
+              keptDescription={keptDescription}
               confirmLabel={confirmLabel}
               isDeleting={isDeleting}
               onDelete={onDelete}

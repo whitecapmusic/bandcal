@@ -18322,6 +18322,15 @@ mod tests {
         Blocked,
     }
 
+    /// Name, ETag am Tombstone, Status des Abrufs, Antwort, Ausgang.
+    type D44FetchCase = (
+        &'static str,
+        Option<&'static str>,
+        u16,
+        Option<FakeResource>,
+        D44Fetch,
+    );
+
     #[test]
     fn tombstone_fetch_outcomes() {
         block_on(async {
@@ -18332,7 +18341,7 @@ mod tests {
             let other_uid = single.replace("UID:ic-a", "UID:ic-b");
             let no_vevent = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR";
             let empty = "<d:multistatus xmlns:d=\"DAV:\"></d:multistatus>";
-            let cases: Vec<(&str, Option<&str>, u16, Option<FakeResource>, D44Fetch)> = vec![
+            let cases: Vec<D44FetchCase> = vec![
                 (
                     "Einzeltermin mit ETag",
                     None,

@@ -614,8 +614,9 @@ pub async fn delete_event(state: State<'_, AppState>, id: i64) -> Result<()> {
 }
 
 /// Was beim Löschen eines Termins mit seinem Original in iCloud geschieht (D-44).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IcloudOriginalFate {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IcloudOriginalFate {
     /// Keines betroffen: keine aktive Weiterleitung oder ein Einzeltermin ohne href.
     None,
     /// Einzeltermin: das Original wird in iCloud gelöscht.
@@ -661,22 +662,25 @@ async fn icloud_original_fate_conn(
     Ok((fate, Some(icloud_event_id)))
 }
 
-/// Sagt der Löschrückfrage, ob das harte Löschen auch das Original in iCloud
-/// entfernt (D-23).
+/// Sagt der Löschrückfrage, was beim Löschen mit dem Original in iCloud
+/// geschieht (D-23, D-44).
 #[tauri::command]
 pub async fn event_delete_removes_icloud_original(
     state: State<'_, AppState>,
     id: i64,
-) -> Result<bool> {
+) -> Result<IcloudOriginalFate> {
     delete_removes_icloud_original(&state.db, id).await
 }
 
 /// Liest nur. Dieselbe Entscheidung, nach der `finish_hard_delete` und
 /// `delete_source_for_cancelled` handeln (`icloud_original_fate_conn`).
-async fn delete_removes_icloud_original(db: &sqlx::SqlitePool, id: i64) -> Result<bool> {
+async fn delete_removes_icloud_original(
+    db: &sqlx::SqlitePool,
+    id: i64,
+) -> Result<IcloudOriginalFate> {
     let mut conn = db.acquire().await?;
     let (fate, _) = icloud_original_fate_conn(&mut conn, id).await?;
-    Ok(fate == IcloudOriginalFate::Deleted)
+    Ok(fate)
 }
 
 /// Anzahl der REQUEST-Mails eines Termins, die angekommen sind oder sein können
@@ -3218,62 +3222,130 @@ mod tests {
             .expect("set source href");
     }
 
-    /// D-23: erst die Auskunft, dann das echte Loeschen. Ob ein Original betroffen
-    /// war, liest der Test an der Tombstone-Tabelle ab, nicht an einer zweiten Abfrage.
+    /// D-23, D-44: erst die Auskunft, dann das echte Loeschen ueber beide Wege, je
+    /// frische Datenbank. Was geschah, liest der Test an Tombstone und Sperre ab,
+    /// nicht an einer zweiten Abfrage.
     #[test]
     fn delete_hint_matches_hard_delete() {
+        use IcloudOriginalFate::{Deleted, Kept, None as Unaffected};
         block_on(async {
-            for (case, removes) in [
-                ("aktive Weiterleitung mit href", true),
-                ("Weiterleitung mit leerem href", false),
-                ("nur abgetrennte Weiterleitung", false),
-                ("eigener Termin", false),
+            for (case, expected) in [
+                ("aktive Weiterleitung mit href", Deleted),
+                ("Weiterleitung mit leerem href", Unaffected),
+                ("nur abgetrennte Weiterleitung", Unaffected),
+                ("eigener Termin", Unaffected),
+                ("Serie", Kept),
+                ("Serie ohne href", Kept),
+                ("fehlende ICS", Kept),
             ] {
-                let pool = setup_pool().await;
-                match case {
-                    "aktive Weiterleitung mit href" => {
-                        delete_hint_seed(&pool, 1, "/cal/src.ics").await
-                    }
-                    "Weiterleitung mit leerem href" => delete_hint_seed(&pool, 1, "").await,
-                    "nur abgetrennte Weiterleitung" => {
-                        // Die Quelle bleibt mit href im Cache, nur die Verbindung
-                        // ist abgetrennt.
-                        delete_hint_seed(&pool, 1, "/cal/src.ics").await;
-                        sqlx::query("DELETE FROM icloud_event_forwards")
-                            .execute(&pool)
-                            .await
-                            .expect("drop forward");
-                        sqlx::query(
-                            "INSERT INTO icloud_event_forwards_detached \
-                             (bandcal_event_id, icloud_uid, detached_at) \
-                             VALUES (1, 'ic-uid-1', datetime('now'))",
-                        )
-                        .execute(&pool)
+                for cancel in [false, true] {
+                    let case = format!("{case}, cancel={cancel}");
+                    let pool = setup_pool().await;
+                    delete_hint_case(&pool, &case).await;
+
+                    let hint = delete_removes_icloud_original(&pool, 1)
                         .await
-                        .expect("insert detached");
-                    }
-                    _ => {
-                        // Ein fremder weitergeleiteter Termin darf nicht zaehlen.
-                        delete_hint_seed(&pool, 2, "/cal/other.ics").await;
-                        insert_link(&pool, 1, 7).await;
-                    }
-                }
-
-                let hint = delete_removes_icloud_original(&pool, 1)
+                        .expect("hint");
+                    let forwarded: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM icloud_event_forwards WHERE bandcal_event_id = 1",
+                    )
+                    .fetch_one(&pool)
                     .await
-                    .expect("hint");
-                finish_hard_delete(&pool, 1).await.expect("hard delete");
-                let deleted = tombstone_count(&pool).await > 0;
+                    .expect("forward");
+                    if cancel {
+                        delete_source_for_cancelled(&pool, 1)
+                            .await
+                            .expect("delete source");
+                    } else {
+                        finish_hard_delete(&pool, 1).await.expect("hard delete");
+                    }
+                    let blocks: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM icloud_import_blocks")
+                            .fetch_one(&pool)
+                            .await
+                            .expect("blocks");
+                    let happened = if tombstone_count(&pool).await > 0 {
+                        Deleted
+                    } else if forwarded > 0 && blocks > 0 {
+                        Kept
+                    } else {
+                        Unaffected
+                    };
 
-                assert_eq!(deleted, removes, "{case}: Loeschen");
-                assert_eq!(hint, deleted, "{case}: Auskunft");
+                    assert_eq!(happened, expected, "{case}: Loeschen");
+                    assert_eq!(hint, happened, "{case}: Auskunft");
+                }
             }
 
             let pool = setup_pool().await;
             delete_hint_seed(&pool, 1, "/cal/src.ics").await;
             let hint = delete_removes_icloud_original(&pool, 999).await;
-            assert!(!hint.expect("unbekannte id ist kein Fehler"));
+            assert_eq!(hint.expect("unbekannte id ist kein Fehler"), Unaffected);
         });
+    }
+
+    /// Ausgangslage fuer Termin 1; `case` beginnt mit dem Namen aus dem Test.
+    async fn delete_hint_case(pool: &sqlx::SqlitePool, case: &str) {
+        let name = case.split(", cancel=").next().expect("case name");
+        match name {
+            "aktive Weiterleitung mit href" => delete_hint_seed(pool, 1, "/cal/src.ics").await,
+            "Weiterleitung mit leerem href" => delete_hint_seed(pool, 1, "").await,
+            "nur abgetrennte Weiterleitung" => {
+                // Die Quelle bleibt mit href im Cache, nur die Verbindung ist
+                // abgetrennt.
+                delete_hint_seed(pool, 1, "/cal/src.ics").await;
+                sqlx::query("DELETE FROM icloud_event_forwards")
+                    .execute(pool)
+                    .await
+                    .expect("drop forward");
+                sqlx::query(
+                    "INSERT INTO icloud_event_forwards_detached \
+                     (bandcal_event_id, icloud_uid, detached_at) \
+                     VALUES (1, 'ic-uid-1', datetime('now'))",
+                )
+                .execute(pool)
+                .await
+                .expect("insert detached");
+            }
+            "eigener Termin" => {
+                // Ein fremder weitergeleiteter Termin darf nicht zaehlen.
+                delete_hint_seed(pool, 2, "/cal/other.ics").await;
+                insert_link(pool, 1, 7).await;
+            }
+            "Serie" | "Serie ohne href" => {
+                let href = if name == "Serie" { "/cal/src.ics" } else { "" };
+                delete_hint_seed(pool, 1, href).await;
+                sqlx::query(
+                    "UPDATE icloud_events SET raw_ics = \
+                     replace(raw_ics, 'SUMMARY:', 'RRULE:FREQ=WEEKLY' || char(13, 10) || 'SUMMARY:')",
+                )
+                .execute(pool)
+                .await
+                .expect("make series");
+            }
+            "fehlende ICS" => {
+                delete_hint_seed(pool, 1, "/cal/src.ics").await;
+                sqlx::query("UPDATE icloud_events SET raw_ics = NULL")
+                    .execute(pool)
+                    .await
+                    .expect("drop ics");
+            }
+            other => panic!("unbekannter Fall {other}"),
+        }
+    }
+
+    /// Die Werte, wie `api.ts` sie kennt.
+    #[test]
+    fn delete_hint_serializes_as_contract() {
+        assert_eq!(
+            serde_json::to_value([
+                IcloudOriginalFate::None,
+                IcloudOriginalFate::Deleted,
+                IcloudOriginalFate::Kept
+            ])
+            .expect("serialize"),
+            serde_json::json!(["none", "deleted", "kept"])
+        );
     }
 
     /// Die Oberflaeche erreicht den Command nur ueber `generate_handler!`.

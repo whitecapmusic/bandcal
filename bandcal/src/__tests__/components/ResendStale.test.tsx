@@ -72,7 +72,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
       getEventSendStatus: () => Promise.resolve(null),
       getSettings: () => Promise.resolve(mockSettings),
       getDbPath: () => Promise.resolve({ path: 'test.sqlite' }),
-      eventDeleteRemovesIcloudOriginal: () => Promise.resolve(false),
+      eventDeleteRemovesIcloudOriginal: () => Promise.resolve('none'),
       updateEvent: () => mockUpdateEvent() as Promise<unknown>,
       sendEventInvitation: (id: number, expectedSequence?: number) => {
         sentSequence(expectedSequence);

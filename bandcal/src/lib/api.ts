@@ -701,6 +701,9 @@ export interface FullSyncResult {
   success: boolean;
 }
 
+/** D-44: `deleted` = Original wird gelöscht, `kept` = es bleibt, `none` = keines betroffen. */
+export type IcloudOriginalFate = 'none' | 'deleted' | 'kept';
+
 export const api = {
   getSettings: () => invoke<Settings>('get_settings'),
   /** M-15: fetch a single stored secret on demand (eye-click), e.g. 'smtp_password'. */
@@ -921,14 +924,15 @@ export const api = {
   getEventMembersBatch: (eventIds: number[]): Promise<Record<number, number[]>> =>
     invoke('get_event_members_batch', { eventIds }),
   deleteEvent: (id: number): Promise<void> => invoke('delete_event', { id }),
-  /** D-23: Entfernt das Löschen dieses Termins auch das Original in iCloud? */
-  eventDeleteRemovesIcloudOriginal: (id: number): Promise<boolean> =>
+  /** D-23, D-44: Was geschieht beim Löschen dieses Termins mit dem Original in iCloud? */
+  eventDeleteRemovesIcloudOriginal: (id: number): Promise<IcloudOriginalFate> =>
     invoke('event_delete_removes_icloud_original', { id }),
   /**
    * Cancel-and-delete: flips the event to CANCELLED, sends METHOD:CANCEL
    * mails to all members who previously got a REQUEST, then performs the
-   * CalDAV-DELETE for both the pushed copy and (if applicable) the
-   * iCloud source. The events row stays as CANCELLED for audit trail.
+   * CalDAV-DELETE for the pushed copy and for the iCloud source, the latter
+   * only if it is a single event (a recurring source stays, D-44). The events
+   * row stays as CANCELLED for audit trail.
    * Use this whenever event_send_log already has a REQUEST entry.
    */
   cancelAndDeleteEvent: (id: number, reason?: string): Promise<SendResult> =>

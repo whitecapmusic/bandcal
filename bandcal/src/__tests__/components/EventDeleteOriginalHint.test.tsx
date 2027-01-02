@@ -5,7 +5,7 @@ import { EventModalDialogs } from '@/components/events/EventModalDialogs';
 import { resetSyncActivityForTests } from '@/lib/syncActivity';
 import { mockEvent } from '@/__tests__/fixtures/fixtures';
 
-// D-23: Entfernt das Löschen auch das Original in iCloud, sagt die Rückfrage das vorher.
+// D-23, D-44: Die Rückfrage sagt vorher, ob das Original in iCloud gelöscht wird oder bleibt.
 
 vi.mock('@/components/events/SendDialog', () => ({ SendDialog: () => null }));
 vi.mock('@/components/events/CancelDialog', () => ({ CancelDialog: () => null }));
@@ -15,12 +15,17 @@ const FINAL =
   'Der Termin wird dauerhaft gelöscht. Diese Aktion kann nicht rückgängig gemacht werden.';
 const CANCEL =
   'Allen Teilnehmern wird eine Absage-E-Mail (ICS METHOD:CANCEL) gesendet, die iCloud-Kopie wird entfernt und der Termin wird als „Abgesagt" markiert. Diese Aktion kann nicht rückgängig gemacht werden.';
-const ORIGINAL = ' Auch das Original in iCloud wird gelöscht.';
-const MAYBE = ' Stammt der Termin aus iCloud, wird auch das Original dort gelöscht.';
+/** Absage-Text, wenn das Original bleibt: ohne entfernte iCloud-Kopie. */
+const CANCEL_KEPT =
+  'Allen Teilnehmern wird eine Absage-E-Mail (ICS METHOD:CANCEL) gesendet und der Termin wird als „Abgesagt" markiert. Diese Aktion kann nicht rückgängig gemacht werden.';
+const DELETED = ' Auch das Original in iCloud wird gelöscht.';
+const KEPT = ' Das Original in iCloud bleibt bestehen, bei einer Serie mit allen Terminen.';
+const MAYBE =
+  ' Stammt der Termin aus iCloud, wird auch das Original dort gelöscht. Eine Serie bleibt bestehen.';
 
 interface Query {
   id: number;
-  answer: (removes: boolean | null) => void;
+  answer: (fate: unknown) => void;
   fail: (reason: string) => void;
 }
 
@@ -68,41 +73,74 @@ const deleteButton = (name = 'Löschen') => screen.getByRole('button', { name })
 const cancelButton = () => screen.getByRole('button', { name: 'Abbrechen' });
 
 /** Lässt die offene Abfrage `index` antworten. */
-async function answer(removes: boolean | null, index = 0) {
+async function answer(fate: unknown, index = 0) {
   await act(async () => {
-    queries[index].answer(removes);
+    queries[index].answer(fate);
     await Promise.resolve();
   });
 }
 
 const VARIANTS = [
-  { name: 'nie eingeladen', idle: true, sent: false, text: UNDOABLE, button: 'Löschen' },
-  { name: 'während ein Sync läuft', idle: false, sent: false, text: FINAL, button: 'Löschen' },
-  { name: 'eingeladen', idle: true, sent: true, text: CANCEL, button: 'Absagen und löschen' },
+  {
+    name: 'nie eingeladen',
+    idle: true,
+    sent: false,
+    text: UNDOABLE,
+    keptText: UNDOABLE,
+    button: 'Löschen',
+  },
+  {
+    name: 'während ein Sync läuft',
+    idle: false,
+    sent: false,
+    text: FINAL,
+    keptText: FINAL,
+    button: 'Löschen',
+  },
+  {
+    name: 'eingeladen',
+    idle: true,
+    sent: true,
+    text: CANCEL,
+    keptText: CANCEL_KEPT,
+    button: 'Absagen und löschen',
+  },
 ];
 
 describe('Löschrückfrage: Original in iCloud', () => {
-  describe.each(VARIANTS)('$name', ({ idle, sent, text, button }) => {
+  describe.each(VARIANTS)('$name', ({ idle, sent, text, keptText, button }) => {
     beforeEach(() => resetSyncActivityForTests({ idle }));
 
-    it('Antwort ja: der Satz steht hinter dem bisherigen Text', async () => {
+    it('Antwort „deleted“: der Satz steht hinter dem bisherigen Text', async () => {
       render(dialogs({ hasBeenSent: sent }));
       expect(queries.map((q) => q.id)).toEqual([1]);
 
-      await answer(true);
+      await answer('deleted');
 
-      expect(confirmDialog()).toHaveAccessibleDescription(text + ORIGINAL);
+      expect(confirmDialog()).toHaveAccessibleDescription(text + DELETED);
       expect(deleteButton(button)).toBeEnabled();
     });
 
-    it('Antwort nein: Text wie bisher', async () => {
+    it('Antwort „kept“: das Original bleibt, Löschen frei', async () => {
       render(dialogs({ hasBeenSent: sent }));
 
-      await answer(false);
+      await answer('kept');
 
-      expect(confirmDialog()).toHaveAccessibleDescription(text);
+      expect(confirmDialog()).toHaveAccessibleDescription(keptText + KEPT);
       expect(deleteButton(button)).toBeEnabled();
     });
+
+    it.each(['none', null, 'vielleicht', true])(
+      'Antwort %s: Text wie bisher ohne Zusatz',
+      async (fate) => {
+        render(dialogs({ hasBeenSent: sent }));
+
+        await answer(fate);
+
+        expect(confirmDialog()).toHaveAccessibleDescription(text);
+        expect(deleteButton(button)).toBeEnabled();
+      },
+    );
 
     it('Antwort steht aus: Löschen gesperrt, „Abbrechen“ bedienbar', () => {
       render(dialogs({ hasBeenSent: sent }));
@@ -137,12 +175,12 @@ describe('Löschrückfrage: Original in iCloud', () => {
       rerender(dialogs({ eventId: 2 }));
       expect(queries.map((q) => q.id)).toEqual([1, 2]);
 
-      await answer(true, 0);
+      await answer('deleted', 0);
 
       expect(deleteButton()).toBeDisabled();
       expect(confirmDialog()).toHaveAccessibleDescription(UNDOABLE);
 
-      await answer(false, 1);
+      await answer('none', 1);
 
       expect(deleteButton()).toBeEnabled();
       expect(confirmDialog()).toHaveAccessibleDescription(UNDOABLE);
@@ -150,7 +188,7 @@ describe('Löschrückfrage: Original in iCloud', () => {
 
     it('wechselt der Termin bei offener Rückfrage, gilt die alte Antwort nicht mehr', async () => {
       const { rerender } = render(dialogs({ eventId: 1 }));
-      await answer(true);
+      await answer('kept');
       rerender(dialogs({ eventId: 2 }));
 
       expect(queries.map((q) => q.id)).toEqual([1, 2]);
@@ -160,7 +198,7 @@ describe('Löschrückfrage: Original in iCloud', () => {
 
     it('jedes Öffnen fragt neu und sperrt bis zur neuen Antwort', async () => {
       const { rerender } = render(dialogs({}));
-      await answer(true);
+      await answer('deleted');
       rerender(dialogs({ open: false }));
       rerender(dialogs({}));
 
