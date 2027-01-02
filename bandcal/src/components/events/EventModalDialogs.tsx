@@ -29,6 +29,8 @@ interface EventModalDialogsProps {
   onSent: () => void;
   /** Sende-Knopf des Termin-Dialogs: Nach „Speichern und senden“ gibt es keinen Öffner. */
   getSendFocusFallback?: () => HTMLElement | null;
+  /** D-42: an den Sendedialog durchgereicht. */
+  onStale?: (eventId: number) => void;
   cancelDialogOpen: boolean;
   onCancelDialogOpenChange: (open: boolean) => void;
   onCancelled: () => void;
@@ -126,6 +128,7 @@ export function EventModalDialogs({
   onSendDialogOpenChange,
   onSent,
   getSendFocusFallback,
+  onStale,
   cancelDialogOpen,
   onCancelDialogOpenChange,
   onCancelled,
@@ -183,6 +186,7 @@ export function EventModalDialogs({
           event={event}
           onSent={onSent}
           returnFocusFallback={getSendFocusFallback}
+          onStale={onStale}
         />
       )}
 

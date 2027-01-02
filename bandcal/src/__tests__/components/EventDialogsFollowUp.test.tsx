@@ -87,8 +87,7 @@ function thisMonth(event: BandEvent, day: number): BandEvent {
 const PARTIAL: SendResult = { succeeded: 1, failed: 1, skipped: 0, errors: ['Postfach voll'] };
 const DONE: SendResult = { succeeded: 1, failed: 0, skipped: 0, errors: [] };
 const STALE: SendResult = { succeeded: 0, failed: 0, skipped: 0, errors: [], stale: true };
-const OPEN_AGAIN =
-  'Nicht gesendet: Der Termin wurde inzwischen geändert. Öffne ihn und sende ihn erneut.';
+const STALE_TEXT = 'Nicht gesendet: Der Termin wurde inzwischen geändert.';
 
 function mount(view?: 'calendar') {
   const user = userEvent.setup();
@@ -265,31 +264,27 @@ describe('„Erneut senden“ schließt nur den eigenen Sendedialog', () => {
     await retryWhileOtherIsOpen();
   });
 
-  // D-39: Der Termin wurde seit dem ersten Versand geändert.
-  it.each([
-    ['Dialog zu', null],
-    ['anderer Termin offen', 'Zweite Probe'],
-  ])('veralteter Stand, %s: nur die Meldung', async (_name, other) => {
+  // D-42: Der Termin wurde seit dem ersten Versand geändert. Alles Weitere in ResendStale.test.tsx.
+  it('veralteter Stand, anderer Termin offen: der bleibt, Meldung mit Aktion', async () => {
     mockSendInvitation.mockReset();
     mockSendInvitation.mockResolvedValueOnce(PARTIAL).mockResolvedValue(STALE);
     const { user, openSend } = mountCalendar();
     await openSend('Sommerfest');
     await sendFromLayer(user);
-    if (other) await openSend(other);
+    await openSend('Zweite Probe');
     await settleFrames();
     vi.mocked(toast.info).mockClear();
 
     await runRetry();
 
-    expect(toast.warning).toHaveBeenLastCalledWith(OPEN_AGAIN, { duration: Infinity });
+    expect(toast.warning).toHaveBeenLastCalledWith(STALE_TEXT, {
+      duration: Infinity,
+      action: { label: 'Sendedialog öffnen', onClick: expect.any(Function) as unknown },
+    });
     expect(toast.info).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
-    if (!other) {
-      expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
-      return;
-    }
     const layer = screen.getByRole('alertdialog');
-    expect(within(layer).getByText(other)).toBeInTheDocument();
+    expect(within(layer).getByText('Zweite Probe')).toBeInTheDocument();
     expect(within(layer).getByRole('status')).toBeEmptyDOMElement();
     expect(within(layer).getByRole('button', { name: 'Senden' })).toBeEnabled();
     expect(within(layer).queryByText(/hat sich geändert/)).not.toBeInTheDocument();

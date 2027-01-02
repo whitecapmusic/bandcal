@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router';
 import { isPast } from 'date-fns';
 import { toast } from 'sonner';
@@ -17,6 +17,7 @@ import {
 import { useTheme } from '@/hooks/useTheme';
 import { reloadKeepingFocus, useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { showApiError } from '@/lib/errors';
+import { STALE_OPEN_AGAIN_TEXT, STALE_TEXT } from '@/lib/sendErrors';
 import { loadErrorId } from '@/lib/loadErrorId';
 import { clearJumpTarget, useJumpTarget, type JumpTarget } from '@/lib/jumpTarget';
 import { isEventHidden as isHiddenNow, useEventHidden } from '@/lib/pendingDeletes';
@@ -118,6 +119,8 @@ export interface UseEventsPageReturn {
   handlePopupEdit: (event: BandEvent) => void;
   handleRequestSend: (event: BandEvent) => void;
   handleSendDialogClose: () => void;
+  /** D-42: Nach einem veralteten „Erneut senden“ den Sendedialog mit frischer Zeile öffnen. */
+  handleStaleResend: (eventId: number) => Promise<void>;
   handleRequestCancel: (event: BandEvent) => void;
   handleStatusChange: (id: number, status: EventStatus) => Promise<void>;
   /** Nach gescheiterter Absage. `true`: Termin ist weg, gemeldet und Dialog geschlossen. */
@@ -590,6 +593,52 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     setCancelDialogEvent(event);
   }
 
+  // D-42: „Erneut senden“ hält fest, was beim ersten Versand galt. Bis zum Klick kann die Seite
+  // weg oder ein Dialog offen sein, beides steht deshalb in Refs.
+  const mountedRef = useRef(false);
+  const dialogOpenRef = useRef(false);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    dialogOpenRef.current =
+      modalOpen || sendDialogEvent !== null || cancelDialogEvent !== null || batchDialogOpen;
+  });
+
+  function reportStaleWithAction(eventId: number) {
+    toast.warning(STALE_TEXT, {
+      duration: Infinity,
+      action: { label: 'Sendedialog öffnen', onClick: () => void handleStaleResend(eventId) },
+    });
+  }
+
+  /** `true`: Jetzt darf kein Dialog aufgehen, gemeldet ist es dann schon. */
+  function staleBlocked(eventId: number): boolean {
+    if (!mountedRef.current) {
+      toast.warning(STALE_OPEN_AGAIN_TEXT, { duration: Infinity });
+      return true;
+    }
+    if (dialogOpenRef.current) {
+      reportStaleWithAction(eventId);
+      return true;
+    }
+    return false;
+  }
+
+  async function handleStaleResend(eventId: number) {
+    if (staleBlocked(eventId)) return;
+    const list = await loadEvents();
+    // Während des Ladens kann etwas aufgegangen oder die Seite verlassen worden sein.
+    if (staleBlocked(eventId)) return;
+    const row = list?.find((e) => e.id === eventId && !isHiddenNow(e));
+    if (row) handleRequestSend(row);
+    else if (list) toast.error(EVENT_GONE_RELOADED);
+    else reportStaleWithAction(eventId);
+  }
+
   // iCloud: forward single event to EventModal with pre-fill
   function handleForwardSingle(icloudEvent: ICloudEvent) {
     setEditEvent(null);
@@ -676,6 +725,7 @@ export function useEventsPage({ defaultView }: UseEventsPageParams = {}): UseEve
     handlePopupEdit,
     handleRequestSend,
     handleSendDialogClose,
+    handleStaleResend,
     handleRequestCancel,
     handleStatusChange,
     reportIfGone,

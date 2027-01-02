@@ -14,7 +14,7 @@ import { showApiError } from '@/lib/errors';
 import { useReturnFocus } from '@/hooks/useReturnFocus';
 import { useReloadAfterSync } from '@/hooks/useReloadAfterSync';
 import { formatEventWhen } from '@/lib/eventWhen';
-import { sendErrorText } from '@/lib/sendErrors';
+import { sendErrorText, STALE_OPEN_AGAIN_TEXT, STALE_TEXT } from '@/lib/sendErrors';
 
 interface SendDialogProps {
   open: boolean;
@@ -23,11 +23,12 @@ interface SendDialogProps {
   onSent: () => void;
   /** Fokusziel, falls der Öffner beim Schließen nicht mehr existiert (D-16). */
   returnFocusFallback?: () => HTMLElement | null;
+  /** D-42: `stale`, aber dieser Dialog ist zu oder zeigt einen anderen Termin. */
+  onStale?: (eventId: number) => void;
 }
 
 const MISSING_TEXT = 'Diesen Termin gibt es nicht mehr.';
 const CANCELLED_TEXT = 'Der Termin wurde inzwischen abgesagt.';
-const STALE_TEXT = 'Nicht gesendet: Der Termin wurde inzwischen geändert.';
 
 /** Was sich gegenüber dem zuletzt gezeigten Stand geändert hat (D-39). */
 function changeHintText(before: BandEvent, after: BandEvent): string {
@@ -57,6 +58,7 @@ export function SendDialog({
   event,
   onSent,
   returnFocusFallback,
+  onStale,
 }: SendDialogProps) {
   const returnFocus = useReturnFocus(returnFocusFallback);
   const [conflicts, setConflicts] = useState<ConflictMember[]>([]);
@@ -192,7 +194,8 @@ export function SendDialog({
   /** D-39: Das Backend hat nichts gesendet, der Nutzer muss den neuen Stand bestätigen. */
   function handleStale(target: BandEvent) {
     if (shownEventIdRef.current !== target.id) {
-      toast.warning(`${STALE_TEXT} Öffne ihn und sende ihn erneut.`, { duration: Infinity });
+      if (onStale) onStale(target.id);
+      else toast.warning(STALE_OPEN_AGAIN_TEXT, { duration: Infinity });
       return;
     }
     // Der Hinweis nennt, was sich seit dem abgeschickten Stand geändert hat.
